@@ -7,7 +7,15 @@ Research of 2026-12-02 for BuildMed/medsim-unreal#880. Four Gemini 4 Hydrogen `h
 | A | `lanes/A-launchers-and-stores.md` | How non-Steam launchers and stores update; how a multi-product hub is modelled |
 | B | `lanes/B-unreal-patching-and-trust.md` | Unreal's own patching (BuildPatchServices, ChunkDownloader, patch paks); Windows trust and code signing; signed manifests |
 | C | `lanes/C-building-blocks-and-hosting.md` | Open-source updaters, launcher UI shells and delta tools, with licences; hosting prices and terms |
-| D | `lanes/D-rust-cross-platform.md` | Rust for launchers; cross-platform UI; per-OS packaging and trust at $0 (still running at hand-off; fold it in when it lands) |
+| D | `lanes/D-rust-cross-platform.md` | Rust for launchers; cross-platform UI; per-OS packaging and trust at $0 |
+
+## Is Rust a good choice? (D)
+
+- **Usual?** The big commercial launchers are C++ with an embedded Chromium (Steam, Epic, Riot) or C++ with Qt (Battle.net). Rust is growing in newer cross-platform launchers (the Modrinth App is Tauri, though GPL, so study only) and in updaters (Velopack's core).
+- **Where it helps:** the updater core. Resumable HTTPS downloads, parallel hashing (blake3, sha2), Ed25519 checks (ed25519-dalek, minisign-verify), zstd, chunking (fastcdc) and binary diffs (qbsdiff, bidiff, ddelta) all have permissive crates. It builds one native binary per OS with no runtime to install.
+- **Recommended stack: Tauri 2** (**checked:** the tauri repo ships `LICENSE-MIT` and `LICENSE-APACHE-2.0`). A Rust backend and a web UI (HTML, CSS, TypeScript) in the OS webview: WebView2, WKWebView or WebKitGTK. It is small (~3–15 MB), and `tauri-plugin-updater` gives signed self-updates on all three OSes. Pure-Rust alternatives (egui, iced) are smaller but less polished as desktop UI.
+- **Risks:** on Linux with NVIDIA or Wayland, WebKitGTK can render a blank window unless `WEBKIT_DISABLE_DMABUF_RENDERER=1` is set. AppImages on Ubuntu 24.04 need `libfuse2t64`, so ship a `.deb` or tarball too.
+- **Windows-only products on macOS and Linux:** show "Not available on this OS" and disable Install and Launch. Bundling Wine, Proton or Apple's Game Porting Toolkit is out of scope.
 
 ## What the big launchers do
 
@@ -39,7 +47,8 @@ Research of 2026-12-02 for BuildMed/medsim-unreal#880. Four Gemini 4 Hydrogen `h
 - **SmartScreen:** since 2024, EV certificates no longer skip the warning; OV and EV build reputation the same way over time. An unsigned app shows "Windows protected your PC", and the tester clicks More info, then Run anyway.
 - **Cheapest real signing:** Azure Artifact Signing Basic at about $9.99 a month. For individuals it is US and Canada only; organisations wait 1–20 business days for vetting. The next option is an OV certificate at roughly $99–250 a year. SignPath's free tier excludes closed-source products. All of these are outside today's $0 budget.
 - **Signing the update data** is separate from code signing and is needed anyway. The manifest gets an Ed25519 signature (minisign or signify format, ISC licence), and the launcher embeds the public key. The manifest carries a sequence number that only goes up, which blocks downgrade attacks, and an expiry. TUF is the full standard if mirrors are ever added.
-- **macOS:** an unsigned, un-notarised app needs extra clicks to open, and notarisation needs the paid Apple Developer Program. Lane D has the details.
+- **macOS:** notarisation needs the Apple Developer Program ($99 a year). Without it, on macOS 15 and later, testers open the app through System Settings → Privacy & Security → Open Anyway (right-click → Open no longer works), or run `xattr -cr` on the app.
+- **Linux:** no signing fee. An AppImage needs `chmod +x`.
 
 ## Building blocks that pass the licence rule (C)
 

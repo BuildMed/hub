@@ -8,7 +8,7 @@ Each needs the owner's answer (it costs money, creates an account, or is a produ
    - (c) something else.
 
    Recommended: (a) for the tester phase. It needs no new service, and the hosting can move to R2 or a CDN when customers come; design the launcher so the download source is swappable.
-2. **Language and UI stack.** The owner asked about Rust. Candidates: Tauri 2 (Rust core, web UI), Rust with egui or iced, or C# with Avalonia. Recommend after lane D (`docs/research/lanes/D-rust-cross-platform.md`). The stack is hard to reverse, so it gets a second opinion before the ADR.
+2. **Language and UI stack.** The owner asked about Rust. Candidates: Tauri 2 (Rust core, web UI), Rust with egui or iced, or C# with Avalonia. Lane D recommends Tauri 2 (`docs/research/launcher-updater.md`, "Is Rust a good choice?"). The stack is hard to reverse, so it gets a second opinion before the ADR.
 3. **Patch format from day one, or full downloads first?** Full downloads are simplest; chunked or delta patches save testers about 1.3 GB per release. The design should allow chunked downloads either way.
 4. **Code signing and macOS notarisation,** when customers are near: Azure Artifact Signing (~$9.99/month) and the Apple Developer Program (paid yearly). Not needed while testing, by the $0 decision.
 5. **Who publishes MedSim builds to the hub, and how:** a step after `package.py` in medsim-unreal that chunks the build, signs the manifest and uploads it. It needs an issue on medsim-unreal and its owner's agreement on which repo holds the script.
