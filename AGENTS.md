@@ -1,0 +1,41 @@
+# Agent instructions
+
+`BuildMed/hub` is the BuildMed launcher: it installs, updates and launches BuildMed products, MedSim first. Read `README.md`, then `docs/handoff.md`, which says where things stand and what comes next. The owner's decisions are in `docs/decisions.md`; record each new one there (or in an ADR under `docs/adr/`) with its date.
+
+## Who decides
+
+Duresa Kadi is the owner. The lead session is this repo's **chief of staff**: it plans, briefs, delegates, reviews, decides, commits and pushes, from one task to the next.
+
+- **The owner is in the session** (writing to it): decisions that are theirs go through the question tool, at most four per call, with the recommended answer first.
+- **The owner is away:** decide from the docs, the research and the code, record the decision and its reasons in `docs/decisions.md` or an ADR, and keep going. Calls the owner reserved wait for them, and other work goes ahead.
+- **Reserved for the owner:** anything that costs money (hosting, a CDN, code-signing certificates, a domain, paid services); creating accounts on any service; making anything public; the sales model, and with it logins, licence keys and entitlement rules.
+- **Hard-to-reverse decisions** (the language and UI stack, the manifest and patch format, the install layout on disk, the update-signing scheme) get a second opinion from a reviewer on a different model family before they are recorded in an ADR.
+
+## Licences: what ships to players
+
+The launcher is closed-source and ships to players, so everything in it is one of:
+- first-party;
+- code under MIT, BSD, Apache-2.0, ISC or zlib, or the FreeType or Unicode V3 licences;
+- fonts under CC0, CC-BY, SIL OFL-1.1 or Apache-2.0; art and sounds under CC0 or CC-BY;
+- Unreal Engine runtime code under Epic's EULA, only if the launcher is built on Unreal (for example Epic's BuildPatchServices). Editor and Engine Tools modules, such as `BuildPatchTool.exe`, stay on build machines.
+
+Copyleft (GPL, LGPL, AGPL, MPL), share-alike, non-commercial, no-derivatives and paid licences stay out. Developer tools may use any free licence that allows commercial use, as long as they never ship. A PR that adds or upgrades a dependency names its licence and the notice it needs, and the launcher ships a generated third-party notices file. MedSim's full rules are in `BuildMed/medsim-unreal`'s `AGENTS.md` ("Licences").
+
+## Guardrails
+
+- Act only on this repo's GitHub. Spend nothing, and create no accounts or external services.
+- `BuildMed/medsim-unreal` is a separate project with its own chief of staff. Read it freely. Ask for changes there, such as a publish step in its packaging, as an issue on that repo naming the hub work it serves; its own lanes make them.
+- `main`'s history is never rewritten; force-push only a PR's own branch, with `--force-with-lease`.
+- Secrets, tokens and signing keys are never shown or committed. An update-signing private key lives outside the repo.
+- Every branch, worktree or file whose work isn't in `main` stays.
+- Builds stay private until the owner says otherwise.
+
+## Routing, review and reports
+
+Model routing, effort, review tiers and account caps follow `BuildMed/medsim-unreal`'s `AGENTS.md` ("Model selection", "Sub-agents, review and worktrees") together with the owner's latest routing calls in the MedSim memory index (`C:\Users\dures\.claude\projects\E--medsim-unreal\memory\MEMORY.md`), which are newer than that file. Until the owner sets hub-specific rules:
+
+- Every non-trivial change gets one reviewer from a different model family than the writer.
+- Research runs as three Gemini 4 Hydrogen `high` sessions in parallel on Antigravity Blue; check their citations before using them.
+- Each launch, review or reroute is reported to the owner in chat as a table of account, model and effort.
+- Reports to the owner are plain tables. Progress is given as steps done out of total per lane, plus what each step waits on, never as dates or durations.
+- Open work lives in GitHub Issues on `BuildMed/hub`. Label each issue when you file it, with a priority and an area.

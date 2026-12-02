@@ -1,0 +1,9 @@
+.verify/
+.mcp.json
+.claude/settings.local.json
+.env
+*.key
+*.pem
+target/
+node_modules/
+dist/
