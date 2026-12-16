@@ -7,3 +7,6 @@
 target/
 node_modules/
 dist/
+
+# Local agent skills (copied from Duresa7/ai-workflow; not part of the repo)
+.claude/skills/
