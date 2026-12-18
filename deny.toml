@@ -62,5 +62,9 @@ unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 
 [advisories]
+# Vulnerabilities fail CI at once, even in a crate we don't depend on directly. "Unmaintained" notices count only
+# for the workspace's direct dependencies: Tauri's Linux stack (gtk-rs GTK3 and friends) carries several, and only
+# Tauri can replace them.
+unmaintained = "workspace"
 yanked = "deny"
 ignore = []

@@ -14,7 +14,7 @@ The scripts need Python 3.11 or newer (`python3`, or `python`/`py` on Windows). 
 
 1. **Check the licence first.** `cargo add` it in a branch, then run `python3 -I scripts/licences.py check`. If anything it pulls in fails, find who pulls it in with `cargo tree -e normal,no-proc-macro --target all -i <crate>` and look for a feature flag or another crate that avoids it.
 2. **Never widen the list yourself.** Adding a licence to `allow`, or a crate to `licenses/shipping-exceptions.toml` (the owner's named exceptions, such as `option-ext` under MPL-2.0), is the owner's call. Copyleft (GPL, LGPL, AGPL, MPL), share-alike, non-commercial, no-derivatives and paid licences stay out of what ships.
-3. **Build-only crates** (a build script, a code generator, a proc macro) may use any free licence that allows commercial use, because they never ship. Add each one to `deny.toml`'s `exceptions` by crate name, and its licence to `about.toml`'s `accepted` if cargo-about needs it. `licences.py check` fails if an excepted crate ever ships.
+3. **Build-only crates** (a build script, a code generator, a proc macro) may use any free licence that allows commercial use, because they never ship. Add each one to `deny.toml`'s `exceptions` by crate name, and its licence to `about.toml`'s `accepted` if cargo-about needs it. `licences.py check` fails if an excepted crate ever ships, unless the owner approved that crate by name in `licenses/shipping-exceptions.toml`.
 4. **A crate with no `license` field:** read its licence files, then add a `[[licenses.clarify]]` entry to `deny.toml` (and a matching `clarify` to `about.toml`).
 5. **A crate awaiting the owner's decision** (only while the owner decides, with an issue): add it to `licenses/pending-owner.toml` and as a crate exception in `deny.toml` marked NOT APPROVED. CI then warns instead of failing, and a release still refuses it. Remove both entries once the owner decides.
 6. **Regenerate the notices** with `python3 -I scripts/licences.py notices` and commit `licenses/THIRD-PARTY-NOTICES.txt`.
@@ -28,7 +28,13 @@ The scripts need Python 3.11 or newer (`python3`, or `python`/`py` on Windows). 
 
 ## Copyright notices
 
-cargo-about falls back to a licence's template text when it can't match a crate's own licence file. A template names nobody (`<year> <copyright holders>`). `licences.py notices` replaces each such text with the crate's own licence files, verbatim. A crate that publishes no licence file gets the standard text, labelled with its Cargo.toml authors and repository.
+cargo-about falls back to a licence's template text when it can't match a crate's own licence file. A template names nobody (`<year> <copyright holders>`). `licences.py notices` replaces each such text with, in order:
+
+1. an entry in `licenses/overrides.toml`: the upstream licence for that exact crate version, verbatim in `licenses/overrides/`, with the URL it came from at the packaged commit;
+2. the crate's own licence files (including a `license-file` in a subfolder), verbatim;
+3. otherwise the standard text, labelled with its Cargo.toml authors and repository.
+
+The third case keeps CI usable, but `licences.py check --release` refuses it: before a release, every such crate gets an override (#26). Overrides are per version, so a version bump asks for the licence to be checked again.
 
 ## Components that aren't crates
 

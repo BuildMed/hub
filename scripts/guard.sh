@@ -35,7 +35,7 @@ report() {
 : > "$tmp/patch"
 if [ "$mode" = staged ]; then
     git diff --cached --raw --no-abbrev --no-renames --diff-filter=ACMR -z > "$tmp/raw" || die "git diff --cached failed"
-    git diff --cached --no-renames -U0 --no-color --no-ext-diff --diff-filter=ACMR > "$tmp/patch" ||
+    git diff --cached --no-renames -U0 --no-color --no-ext-diff --text --no-textconv --diff-filter=ACMR > "$tmp/patch" ||
         die "git diff --cached failed"
     if git cat-file -e ":$image_paths_file" 2>/dev/null; then
         git show ":$image_paths_file" > "$tmp/images" || die "can't read the staged $image_paths_file"
@@ -60,7 +60,7 @@ else
         fi
         git diff-tree -r --no-commit-id --no-renames --raw --no-abbrev --diff-filter=ACMR -z "$from" "$commit" \
             >> "$tmp/raw" || die "git diff-tree $commit failed"
-        git diff-tree -r --no-commit-id --no-renames -p -U0 --no-color --no-ext-diff --diff-filter=ACMR \
+        git diff-tree -r --no-commit-id --no-renames -p -U0 --no-color --no-ext-diff --text --no-textconv --diff-filter=ACMR \
             "$from" "$commit" >> "$tmp/patch" || die "git diff-tree $commit failed"
     done < "$tmp/commits"
     if git cat-file -e "$head:$image_paths_file" 2>/dev/null; then
@@ -81,10 +81,11 @@ while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
     paths+=("$path")
 done < "$tmp/raw"
 
-blocked_names='(^|/)(\.env(\.[^/]*)?|\.dev\.vars(\.[^/]*)?|[^/]*\.(pem|key|p12|pfx|keystore|jks|ovpn|kdbx|age)|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|credentials([._-][^/]*)?\.json|service[-_]account[^/]*\.json|secrets?\.(json|ya?ml|toml|txt)|\.npmrc|\.pypirc|\.netrc|\.git-credentials|wrangler\.secrets?\.[^/]*)$'
+blocked_names='(^|/)(\.env(\.[^/]*)?|\.dev\.vars(\.[^/]*)?|[^/]*\.(pem|key|p12|pfx|keystore|jks|ovpn|kdbx|age)|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|credentials([._-][^/]*)?\.json|service[-_]account[^/]*\.json|secrets?\.(json|ya?ml|toml|txt)|\.aws/credentials|\.npmrc|\.pypirc|\.netrc|\.git-credentials|wrangler\.secrets?\.[^/]*)$'
 allowed_names='(^|/)(\.env|\.dev\.vars)\.(example|sample|template)$'
 image_exts='\.(png|jpe?g|gif|webp|bmp|tiff?|heic|avif|ico|svg|psd)$'
-screenshot_names='(screen[ _-]?shot|screen[ _-]?cap(ture)?|snip(ping)?[ _-]|clipboard|capture[ _-]?[0-9])'
+raster_exts='\.(png|jpe?g|gif|webp|bmp|tiff?|heic|avif)$'
+screenshot_names='(screen[ _-]?shot|screen[ _-]?cap(ture)?|snip(ping)?[ _-]?(tool)?[ _-]?[0-9]|capture[ _-]?[0-9])'
 
 image_dirs=()
 while IFS= read -r rule || [ -n "$rule" ]; do
@@ -99,7 +100,7 @@ for path in "${paths[@]+"${paths[@]}"}"; do
     fi
     if [[ $path =~ $image_exts ]]; then
         base_name=${path##*/}
-        if [[ $base_name =~ $screenshot_names ]]; then
+        if [[ $base_name =~ $raster_exts ]] && [[ $base_name =~ $screenshot_names ]]; then
             report "screenshot: $path. Post screenshots on the pull request, never in the repo."
         else
             ok=0
@@ -113,13 +114,7 @@ for path in "${paths[@]+"${paths[@]}"}"; do
 done
 shopt -u nocasematch
 
-: > "$tmp/added"
-while IFS= read -r diff_line; do
-    case $diff_line in
-        "+++ "*) continue ;;
-        +*) printf '%s\n' "${diff_line:1}" >> "$tmp/added" ;;
-    esac
-done < "$tmp/patch"
+sed -n -e '/^+++ /d' -e 's/^+//p' "$tmp/patch" > "$tmp/added" || die "can't read the diff"
 
 seen_blobs=$'\n'
 while IFS= read -r entry; do
@@ -134,9 +129,9 @@ while IFS= read -r entry; do
     fi
     bom=$(git cat-file blob "$blob" | head -c 2 | od -An -tx1 | tr -d ' \n') || die "can't read $path ($blob)"
     case $bom in
-        fffe) git cat-file blob "$blob" | iconv -f UTF-16LE -t UTF-8 >> "$tmp/added" 2>/dev/null ||
+        fffe) { git cat-file blob "$blob" | iconv -f UTF-16LE -t UTF-8 && printf '\n'; } >> "$tmp/added" 2>/dev/null ||
                   report "can't read $path as UTF-16; refused so it can't hide a secret" ;;
-        feff) git cat-file blob "$blob" | iconv -f UTF-16BE -t UTF-8 >> "$tmp/added" 2>/dev/null ||
+        feff) { git cat-file blob "$blob" | iconv -f UTF-16BE -t UTF-8 && printf '\n'; } >> "$tmp/added" 2>/dev/null ||
                   report "can't read $path as UTF-16; refused so it can't hide a secret" ;;
     esac
 done < "$tmp/blobs"
@@ -153,23 +148,29 @@ patterns=(
     '-----BEGIN [A-Z ]*PRIVATE KEY-----'
     '"private_key"[[:space:]]*:[[:space:]]*"[^"]{16,}'
     'untrusted comment: (rsign|minisign) (encrypted )?secret key'
-    'dW50cnVzdGVkIGNvbW1lbnQ6I(HJzaWduIGVuY3J5cHRlZCBzZWNyZXQga2V5|G1pbmlzaWduIGVuY3J5cHRlZCBzZWNyZXQga2V5|G1pbmlzaWduIHNlY3JldCBrZXk)'
-    '(TAURI_SIGNING_PRIVATE_KEY(_PASSWORD)?|CLOUDFLARE_API_TOKEN|CF_API_TOKEN|R2_(ACCESS_KEY_ID|SECRET_ACCESS_KEY)|AWS_SECRET_ACCESS_KEY)["'"'"']?[[:space:]]*[:=][[:space:]]*["'"'"']?[A-Za-z0-9_/+=-]{16,}'
+    'dW50cnVzdGVkIGNvbW1lbnQ6I(HJzaWduIGVuY3J5cHRlZCBzZWNyZXQga2V5|G1pbmlzaWduIGVuY3J5cHRlZCBzZWNyZXQga2V5|G1pbmlzaWduIHNlY3JldCBrZXk|HJzaWduIHNlY3JldCBrZXk)'
     '(^|[^[:alnum:]_])bmhub_tk_[A-Za-z0-9_-]{16,}'
 )
 # shellcheck disable=SC2016
 placeholder_value='^[${<]'
 generic='(api[_-]?key|secret|password|passwd|token)["'"'"']?[[:space:]]*[:=][[:space:]]*["'"'"']([^"'"'"'[:space:]]{12,})["'"'"']'
+credential_names='(TAURI_SIGNING_PRIVATE_KEY(_PASSWORD)?|CLOUDFLARE_API_TOKEN|CF_API_TOKEN|R2_(ACCESS_KEY_ID|SECRET_ACCESS_KEY)|AWS_(ACCESS_KEY_ID|SECRET_ACCESS_KEY|SESSION_TOKEN))["'"'"']?[[:space:]]*[:=][[:space:]]*["'"'"']?[A-Za-z0-9_/+=-]{16,}'
 for pattern in "${patterns[@]}"; do
-    while IFS= read -r line; do
-        if [[ $line =~ $pattern ]]; then
-            report "possible secret matching /$pattern/"
-            break
-        fi
-    done < "$tmp/added"
+    if grep -Eq -e "$pattern" "$tmp/added"; then
+        report "possible secret matching /$pattern/"
+    else
+        [ $? -eq 1 ] || die "grep failed"
+    fi
 done
+if grep -Eiq -e "$credential_names" "$tmp/added"; then
+    report "possible secret assigned to a signing, Cloudflare, R2 or AWS credential name"
+else
+    [ $? -eq 1 ] || die "grep failed"
+fi
+grep -Ei -e "$generic" "$tmp/added" > "$tmp/generic"
+[ $? -le 1 ] || die "grep failed"
 shopt -s nocasematch
-while IFS= read -r line; do
+while IFS= read -r line || [ -n "$line" ]; do
     if [[ $line =~ $generic ]]; then
         value=${BASH_REMATCH[2]}
         if [[ $value =~ [0-9] ]] && [[ $value =~ [A-Za-z] ]] && ! [[ $value =~ $placeholder_value ]]; then
@@ -177,7 +178,7 @@ while IFS= read -r line; do
             break
         fi
     fi
-done < "$tmp/added"
+done < "$tmp/generic"
 shopt -u nocasematch
 
 if [ "$fail" -ne 0 ]; then

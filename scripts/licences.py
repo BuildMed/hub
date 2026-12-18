@@ -3,6 +3,7 @@
 
   python3 -I scripts/licences.py check            fail if a crate that ships has a licence outside the allow list
   python3 -I scripts/licences.py check --release  the same, and also refuse crates awaiting the owner's decision
+                                                  and crates whose notice would name nobody
   python3 -I scripts/licences.py notices          regenerate licenses/THIRD-PARTY-NOTICES.txt
   python3 -I scripts/licences.py notices --check  fail if the committed notices file is out of date
 
@@ -30,6 +31,7 @@ EXTRA = ROOT / "licenses" / "extra"
 ABOUT_CONFIG = ROOT / "about.toml"
 PENDING = ROOT / "licenses" / "pending-owner.toml"
 SHIPPING_EXCEPTIONS = ROOT / "licenses" / "shipping-exceptions.toml"
+OVERRIDES = ROOT / "licenses" / "overrides.toml"
 SHIPPING_DIR = "apps"
 
 
@@ -116,30 +118,26 @@ def locked():
     return ["--locked"] if (ROOT / "Cargo.lock").exists() else []
 
 
-def shipping_members():
+def workspace_metadata():
     metadata = json.loads(run(["cargo", "metadata", "--no-deps", "--format-version", "1", "--color", "never",
                                *locked()]))
-    members = []
-    for package in metadata["packages"]:
-        relative = Path(package["manifest_path"]).resolve().relative_to(ROOT)
-        if relative.parts[0] == SHIPPING_DIR:
-            members.append(package["name"])
+    ids = set(metadata["workspace_members"])
+    return [p for p in metadata["packages"] if p["id"] in ids]
+
+
+def shipping_members():
+    workspace = workspace_metadata()
+    members = sorted(p["name"] for p in workspace
+                     if Path(p["manifest_path"]).resolve().relative_to(ROOT).parts[0] == SHIPPING_DIR)
     if not members:
         raise GateError(f"the workspace has no member under {SHIPPING_DIR}/, so nothing would be checked")
-    return sorted(members)
-
-
-def inside_repo(path_text):
-    try:
-        Path(path_text).resolve().relative_to(ROOT)
-        return True
-    except ValueError:
-        return False
+    return members, {(p["name"], p["version"]) for p in workspace}
 
 
 def shipping_crates(targets):
-    """Map (name, version) to the declared licence for every third-party crate that ships."""
-    members = shipping_members()
+    """Map (name, version) to the declared licence for every third-party crate that ships. Only workspace members
+    are first-party: a vendored or patched crate on a path inside the repo is checked like any other."""
+    members, workspace = shipping_members()
     crates = {}
     for member in members:
         args = ["cargo", "tree", "-p", member, "-e", "normal,no-proc-macro", "--prefix", "none", "--color", "never",
@@ -153,8 +151,7 @@ def shipping_crates(targets):
             package, _, licence = line.partition("\t")
             fields = package.split(" ", 2)
             name, version = fields[0], fields[1].lstrip("v")
-            source = fields[2].strip() if len(fields) > 2 else ""
-            if source.startswith("(") and source.endswith(")") and inside_repo(source[1:-1]):
+            if (name, version) in workspace:
                 continue
             crates[(name, version)] = licence.strip()
     return members, crates
@@ -214,7 +211,18 @@ def check(release):
         print("See who pulls each in with: cargo tree -e normal,no-proc-macro --target all -i <crate>")
         print("Adding a licence to the list is the owner's call (docs/dependencies.md).")
         return 1
-    print("licences: every crate that ships is on the allow list.")
+    if release:
+        _, unresolved = build_sections()
+        if unresolved:
+            print("licences: these crates publish no licence file and have no override, so their notice names nobody:")
+            for name, version in unresolved:
+                print(f"  {name} {version}")
+            print("Add each upstream licence to licenses/overrides.toml (docs/dependencies.md) before a release.")
+            return 1
+    if waiting:
+        print("licences: every other crate that ships is on the allow list.")
+    else:
+        print("licences: every crate that ships is on the allow list.")
     return 0
 
 
@@ -242,27 +250,42 @@ def is_placeholder(licence_id, text):
 
 def package_info():
     metadata = json.loads(run(["cargo", "metadata", "--format-version", "1", "--color", "never", *locked()]))
-    info = {}
-    for package in metadata["packages"]:
-        if package["source"] is None and inside_repo(package["manifest_path"]):
-            continue
-        info[(package["name"], package["version"])] = package
-    return info
+    ids = set(metadata["workspace_members"])
+    return {(p["name"], p["version"]): p for p in metadata["packages"] if p["id"] not in ids}
 
 
-def own_notice(name, version, licence_name, licence_id, template, package):
-    """The notice for a crate whose cargo-about text is only a template: its own licence files, verbatim."""
+def load_overrides():
+    if not OVERRIDES.exists():
+        return {}
+    with open(OVERRIDES, "rb") as handle:
+        entries = tomllib.load(handle).get("override", [])
+    return {(e["crate"], e["version"]): e for e in entries}
+
+
+def own_notice(name, version, licence_name, licence_id, template, package, override):
+    """The notice for a crate whose cargo-about text is only a template. Returns (key, section, resolved): an
+    override or the crate's own licence files resolve it; otherwise the template is labelled with its authors."""
+    if override is not None:
+        text = normalise((OVERRIDES.parent / override["file"]).read_text(encoding="utf-8"))
+        title = f"{name} {version} (licence text from upstream: {override['source']})"
+        return (name, version, ""), (title, [f"{name} {version}"], text), True
     folder = Path(package["manifest_path"]).parent
-    files = sorted(p for p in folder.iterdir() if p.is_file() and LICENCE_FILE.match(p.name))
-    title = f"{licence_name} ({licence_id}): {name} {version}"
+    files = {p for p in folder.iterdir() if p.is_file() and LICENCE_FILE.match(p.name)}
+    if package.get("license_file"):
+        declared = folder / package["license_file"]
+        if declared.is_file():
+            files.add(declared)
     if files:
-        texts = [f"[{p.name}]\n{normalise(p.read_text(encoding='utf-8', errors='replace'))}" for p in files]
-        return (title, [f"{name} {version}"], "\n\n".join(texts))
+        texts = [f"[{p.relative_to(folder).as_posix()}]\n{normalise(p.read_text(encoding='utf-8', errors='replace'))}"
+                 for p in sorted(files)]
+        title = f"{name} {version} (licence files shipped with the crate)"
+        return (name, version, ""), (title, [f"{name} {version}"], "\n\n".join(texts)), True
     authors = ", ".join(package.get("authors") or []) or "not listed"
     source = package.get("repository") or package.get("homepage") or f"https://crates.io/crates/{name}"
     header = (f"This crate publishes no licence file. Copyright: the authors of {name} (Cargo.toml authors: "
               f"{authors}). Source: {source}")
-    return (title, [f"{name} {version}"], f"{header}\n\n{template}")
+    title = f"{licence_name} ({licence_id}): {name} {version}"
+    return (name, version, licence_id), (title, [f"{name} {version}"], f"{header}\n\n{template}"), False
 
 
 def named_notice(name, version, licence_name, licence_id, text, package):
@@ -294,46 +317,55 @@ def normalise(text):
     return "\n".join(line.rstrip() for line in text.replace("\r\n", "\n").strip("\n").split("\n"))
 
 
-def notices(check_only):
-    sections = []
-    if has_workspace():
-        _, targets, _ = load_deny()
-        _, crates = shipping_crates(targets)
-        about = about_json(targets)
-        packages = package_info()
-        named = load_shipping_exceptions()
-        covered = set()
-        grouped = {}
-        own = {}
-        for licence in about["licenses"]:
-            users = sorted({(u["crate"]["name"], u["crate"]["version"]) for u in licence["used_by"]} & crates.keys())
-            if not users:
-                continue
-            covered.update(users)
-            text = normalise(licence["text"])
+def build_sections():
+    """The crate sections of the notices, and the crates whose notice names nobody."""
+    _, targets, _ = load_deny()
+    _, crates = shipping_crates(targets)
+    about = about_json(targets)
+    packages = package_info()
+    named = load_shipping_exceptions()
+    overrides = load_overrides()
+    covered = set()
+    grouped = {}
+    own = {}
+    unresolved = set()
+    for licence in about["licenses"]:
+        users = sorted({(u["crate"]["name"], u["crate"]["version"]) for u in licence["used_by"]} & crates.keys())
+        if not users:
+            continue
+        covered.update(users)
+        text = normalise(licence["text"])
+        for name, version in users:
+            if (name, version) not in packages:
+                raise GateError(f"no package metadata for {name} {version}")
+            if name in named and named[name] == licence["id"]:
+                own.setdefault((name, version, licence["id"]),
+                               named_notice(name, version, licence["name"], licence["id"], text,
+                                            packages[(name, version)]))
+        users = [u for u in users if not (u[0] in named and named[u[0]] == licence["id"])]
+        if not users:
+            continue
+        if is_placeholder(licence["id"], text):
             for name, version in users:
-                if name in named and named[name] == licence["id"]:
-                    own.setdefault((name, version), named_notice(name, version, licence["name"], licence["id"], text,
-                                                                 packages[(name, version)]))
-            users = [u for u in users if not (u[0] in named and named[u[0]] == licence["id"])]
-            if not users:
-                continue
-            if is_placeholder(licence["id"], text):
-                for name, version in users:
-                    if (name, version) not in packages:
-                        raise GateError(f"no package metadata for {name} {version}")
-                    own.setdefault((name, version), own_notice(name, version, licence["name"], licence["id"], text,
-                                                               packages[(name, version)]))
-                continue
-            key = (licence["id"], text)
-            grouped.setdefault(key, (licence["name"], set()))[1].update(users)
-        missing = sorted(set(crates) - covered)
-        if missing:
-            raise GateError("cargo-about found no licence text for: "
-                            + ", ".join(f"{n} {v}" for n, v in missing))
-        for (licence_id, text), (name, users) in sorted(grouped.items(), key=lambda item: (item[0][0], sorted(item[1][1]))):
-            sections.append((f"{name} ({licence_id})", [f"{n} {v}" for n, v in sorted(users)], text))
-        sections += [own[key] for key in sorted(own)]
+                key, section, resolved = own_notice(name, version, licence["name"], licence["id"], text,
+                                                    packages[(name, version)], overrides.get((name, version)))
+                own.setdefault(key, section)
+                if not resolved:
+                    unresolved.add((name, version))
+            continue
+        grouped.setdefault((licence["id"], text), (licence["name"], set()))[1].update(users)
+    missing = sorted(set(crates) - covered)
+    if missing:
+        raise GateError("cargo-about found no licence text for: " + ", ".join(f"{n} {v}" for n, v in missing))
+    sections = [(f"{name} ({licence_id})", [f"{n} {v}" for n, v in sorted(users)], text)
+                for (licence_id, text), (name, users) in sorted(grouped.items(),
+                                                                key=lambda item: (item[0][0], sorted(item[1][1])))]
+    sections += [own[key] for key in sorted(own)]
+    return sections, sorted(unresolved)
+
+
+def notices(check_only):
+    sections = build_sections()[0] if has_workspace() else []
     output = render(sections)
     if check_only:
         current = NOTICES.read_text(encoding="utf-8").replace("\r\n", "\n") if NOTICES.exists() else ""

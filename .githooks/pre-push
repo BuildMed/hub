@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Protects main: no deleting it, no rewriting its history, and every commit a direct push adds to main may change
-# only docs (docs/** and *.md). Everything else reaches main through a pull request landed by scripts/land.sh.
+# only docs (docs/** and *.md). A merge counts only for what it changes beyond all its parents, so pulling main
+# (a merge of code already on main) doesn't block a docs push. Everything else reaches main through a pull request
+# landed by scripts/land.sh.
 set -u
 zero=0000000000000000000000000000000000000000
 
@@ -31,10 +33,15 @@ while read -r local_ref local_sha remote_ref remote_sha; do
     git rev-list "$remote_sha..$local_sha" > "$tmp/commits" || refuse "can't list the commits this push adds to main."
     blocked=()
     while IFS= read -r commit; do
-        parent=$(git rev-parse -q --verify "$commit^1") || parent=$(git hash-object -t tree /dev/null) ||
-            refuse "can't read the parent of $commit."
-        git diff-tree -r --no-commit-id --no-renames --name-only -z "$parent" "$commit" > "$tmp/names" ||
-            refuse "can't read what $commit changes."
+        if git rev-parse -q --verify "$commit^2" >/dev/null; then
+            git diff-tree -r -c --no-commit-id --name-only -z "$commit" > "$tmp/names" ||
+                refuse "can't read what merge $commit changes."
+        else
+            parent=$(git rev-parse -q --verify "$commit^1") || parent=$(git hash-object -t tree /dev/null) ||
+                refuse "can't read the parent of $commit."
+            git diff-tree -r --no-commit-id --no-renames --name-only -z "$parent" "$commit" > "$tmp/names" ||
+                refuse "can't read what $commit changes."
+        fi
         while IFS= read -r -d '' path; do
             docs_only_path "$path" || blocked+=("${commit:0:7} $path")
         done < "$tmp/names"

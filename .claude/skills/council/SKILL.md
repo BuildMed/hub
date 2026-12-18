@@ -16,8 +16,8 @@ Three read-only delegates, run in parallel, each on a different model family at 
 | Seat | Where | Model |
 |---|---|---|
 | 1 | Codex Hub (`codex_codex_hub`) | `gpt-6.3-astra`, `reasoningEffort` high. Never GPT-6.2 Sol. |
-| 2 | OpenCode on **Jedi**: `delegate_task` with `target.environmentId` `720451da-fbff-487b-9321-90bab5c9ad5e` and `projectId` `mcp:f956b781-0a5c-4349-b523-585afc3471e4` | `console-anthropic/claude-opus-5-5`, variant high |
-| 3 | Antigravity main (`antigravity`); Antigravity Alt (`antigravity_alt`) when main is out of usage | `gemini-4-neon`, `thought_level` high |
+| 2 | OpenCode on **Jedi**: `delegate_task` with `target.environmentId` and `projectId` set to Jedi's T3 environment and its hub project (`t3_environment_links` and `orchestrator_capabilities` list them) | `console-anthropic/claude-opus-5-5`, variant high |
+| 3 | Antigravity main (`antigravity`); Antigravity Alt (`antigravity_alt`) when main is out of usage; Antigravity Blue (`antigravity-blue`, `gemini-4-hydrogen`, `thought_level` high) when both are | `gemini-4-neon`, `thought_level` high |
 
 - Every seat is **read-only**: no edits, commits, pushes, comments or issues. Each reports back in its final message.
 - Seat 2 works in a checkout another lane uses: tell it to read the PR **through `gh` only** (`gh pr view`, `gh pr diff`, `gh api`), never the working tree.

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs the workspace's Rust checks the way it ships: wasm UI crates (a member folder with Trunk.toml or index.html)
 # are checked for wasm32-unknown-unknown, every other crate natively. CI and scripts/check.sh both call this.
+# Unit tests of wasm UI crates don't run here (they need a wasm runner); keep their logic in native crates.
 #   bash scripts/ci-rust.sh fmt | clippy | test | lockfile
 set -u
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel) || exit 2
@@ -11,7 +12,7 @@ if [ ! -f Cargo.lock ]; then
     exit 1
 fi
 py=
-for candidate in python3 python; do
+for candidate in python3 python py; do
     if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null; then
         py=$candidate
         break
@@ -27,6 +28,7 @@ for p in json.load(sys.stdin)["packages"]:
     if os.path.exists(os.path.join(d, "Trunk.toml")) or os.path.exists(os.path.join(d, "index.html")):
         print(p["name"])
 ') || exit 2
+wasm=$(printf '%s' "$wasm" | tr -d '\r')
 exclude=()
 for name in $wasm; do exclude+=(--exclude "$name"); done
 

@@ -49,8 +49,8 @@ file_exists_at() { # path, ref: 0 present, 1 absent, 2 unreadable
 checks=$(gh api --paginate "repos/$GH_REPO/commits/$sha/check-runs?per_page=100&filter=latest" \
     --jq '.check_runs[] | [.name, .status, (.conclusion // "none")] | join("\u001f")') ||
     { echo "land: could not read the checks on ${sha:0:7}" >&2; exit 2; }
-statuses=$(gh api --paginate "repos/$GH_REPO/commits/$sha/statuses?per_page=100" \
-    --jq '.[] | [.context, .state, .created_at] | join("\u001f")') ||
+statuses=$(gh api "repos/$GH_REPO/commits/$sha/status" \
+    --jq '.statuses[] | [.context, .state] | join("\u001f")') ||
     { echo "land: could not read the commit statuses on ${sha:0:7}" >&2; exit 2; }
 echo "Checks on ${sha:0:7}:"
 while IFS=$US read -r name status conclusion; do
@@ -66,19 +66,21 @@ while IFS=$US read -r name status conclusion; do
     fi
     printf '  %-8s %s (%s)\n' "$mark" "$name" "${conclusion/none/$status}"
 done <<< "$checks"
-seen_contexts=$'\n'
-while IFS=$US read -r context cstate _; do
+while IFS=$US read -r context cstate; do
     [ -n "$context" ] || continue
-    case $seen_contexts in *$'\n'"$context"$'\n'*) continue ;; esac
-    seen_contexts+="$context"$'\n'
     case $cstate in
         success) mark=ok ;;
         pending) mark=pending; refuse "status $context is pending; wait for it" ;;
         *) mark=failed; refuse "status $context is $cstate" ;;
     esac
     printf '  %-8s %s (status: %s)\n' "$mark" "$context" "$cstate"
-done < <(sort -t "$US" -k3,3r <<< "$statuses")
+done <<< "$statuses"
 [ -n "$checks$statuses" ] || echo "  (none)"
+
+behind=$(gh api "repos/$GH_REPO/compare/main...$sha" --jq .behind_by) ||
+    { echo "land: could not compare ${sha:0:7} with main" >&2; exit 2; }
+[ "$behind" = 0 ] ||
+    refuse "the branch is $behind commit(s) behind main, so its CI didn't run on what main has now; merge main into the branch, push, and let CI pass again"
 
 ci_required=0
 for ref in main "$sha"; do
@@ -88,7 +90,7 @@ for ref in main "$sha"; do
 done
 if [ "$ci_required" -eq 1 ]; then
     ci_run=$(gh api "repos/$GH_REPO/actions/runs?head_sha=$sha&per_page=100" --jq '
-        [.workflow_runs[] | select(.path == ".github/workflows/ci.yml")] | max_by(.run_number) // empty
+        [.workflow_runs[] | select(.path == ".github/workflows/ci.yml" and .event == "pull_request")] | max_by(.run_number) // empty
         | [.status, (.conclusion // "none"), .html_url] | join("\u001f")') ||
         { echo "land: could not read the CI runs on ${sha:0:7}" >&2; exit 2; }
     IFS=$US read -r ci_status ci_conclusion ci_url <<< "$ci_run"
@@ -177,30 +179,38 @@ if [ "$merged_state" != MERGED ] || [ "$merged_head" != "$sha" ]; then
 fi
 echo "Landed #$pr."
 
-if [ "$cross" != true ]; then
-    remote=$(gh api "repos/$GH_REPO/git/ref/heads/$branch" --jq .object.sha 2>/dev/null) || remote=
-    if [ -z "$remote" ]; then
-        echo "$branch is already gone on GitHub."
-    elif [ "$remote" != "$sha" ]; then
-        echo "Kept $branch on GitHub: it moved to ${remote:0:7} after the merged ${sha:0:7}."
-    elif gh api --silent -X DELETE "repos/$GH_REPO/git/refs/heads/$branch"; then
-        echo "Deleted $branch on GitHub."
-    else
-        echo "land: could not delete $branch on GitHub; delete it by hand" >&2
-    fi
+root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel 2>/dev/null) || root=
+if [ "$cross" = true ]; then
+    echo "#$pr came from a fork; its branch isn't ours to delete, here or on GitHub."
+    exit 0
+fi
+remote=$(gh api "repos/$GH_REPO/git/ref/heads/$branch" --jq .object.sha 2>/dev/null) || remote=
+if [ -z "$remote" ]; then
+    echo "$branch is already gone on GitHub."
+elif [ "$remote" != "$sha" ]; then
+    echo "Kept $branch on GitHub: it moved to ${remote:0:7} after the merged ${sha:0:7}."
+elif [ -n "$root" ] && git -C "$root" push --quiet --no-verify --force-with-lease="refs/heads/$branch:$sha" origin \
+        ":refs/heads/$branch"; then
+    echo "Deleted $branch on GitHub (only because it was still at ${sha:0:7})."
+else
+    echo "land: could not delete $branch on GitHub at ${sha:0:7}; check it and delete it by hand" >&2
 fi
 
-root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel 2>/dev/null) || exit 0
+[ -n "$root" ] || exit 0
+[ "$branch" != main ] || exit 0
 git -C "$root" fetch --quiet --prune origin 2>/dev/null || { echo "land: git fetch failed; clean up $branch locally later" >&2; exit 0; }
-git -C "$root" rev-parse -q --verify "refs/heads/$branch" >/dev/null || exit 0
-if ! git -C "$root" merge-base --is-ancestor "refs/heads/$branch" origin/main; then
-    echo "Kept the local $branch: it has commits that aren't in origin/main."
+local_sha=$(git -C "$root" rev-parse -q --verify "refs/heads/$branch") || exit 0
+if [ "$local_sha" != "$sha" ]; then
+    echo "Kept the local $branch: it is at ${local_sha:0:7}, not the merged ${sha:0:7}."
     exit 0
 fi
 worktree=$(git -C "$root" worktree list --porcelain | awk -v ref="branch refs/heads/$branch" '/^worktree /{w=substr($0, 10)} $0 == ref {print w}')
 if [ -n "$worktree" ]; then
     echo "The local $branch is merged but checked out in $worktree. When that worktree is clean, run:"
-    echo "  git worktree remove \"$worktree\" && git branch -d $branch"
+    echo "  git worktree remove \"$worktree\" && git branch -D $branch"
+elif git -C "$root" branch -D "$branch" >/dev/null; then
+    echo "Deleted the local $branch (it was at the merged ${sha:0:7})."
 else
-    git -C "$root" branch -d "$branch" && echo "Deleted the local $branch."
+    echo "land: #$pr landed, but the local $branch could not be deleted; delete it by hand" >&2
 fi
+exit 0

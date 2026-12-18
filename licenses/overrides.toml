@@ -1,0 +1,9 @@
+# Upstream licence texts for shipped crates whose package carries no licence file, so cargo-about can offer only a
+# template that names nobody. Each entry is for one crate version: when the version changes, check the upstream
+# licence again and add a new entry. `licences.py check --release` refuses a shipped crate that needs one and has none.
+#
+# [[override]]
+# crate = "webview2-com"
+# version = "0.39.1"
+# file = "overrides/webview2-com-0.39.1.txt"   # relative to this folder; the upstream LICENSE, verbatim
+# source = "https://github.com/wravery/webview2-rs/blob/<commit>/LICENSE"

@@ -17,6 +17,7 @@ git init -q -b main "$repo"
 git -C "$repo" config user.email test@example.invalid
 git -C "$repo" config user.name test
 git -C "$repo" config commit.gpgsign false
+git -C "$repo" config core.autocrlf false
 mkdir -p "$repo/scripts"
 cp -R "$src/.githooks" "$repo/.githooks"
 cp "$src/scripts/guard.sh" "$repo/scripts/guard.sh"
@@ -72,6 +73,10 @@ expect_commit refuse "Cloudflare token as a quoted JSON key" worker/config.json 
 expect_commit refuse "password with a real-looking value" app.toml "password = \"$(printf 'f%.0s' {1..10})42ab\""$'\n'
 expect_commit pass "null private_key field" schema.json $'{"private_key": null}\n'
 expect_commit pass "token constant that is a word" src/http.rs $'const token = "authorization";\n'
+expect_commit refuse "lowercase R2 credentials in an AWS profile" config/r2.ini "aws_secret_access_key = $(printf 'b2%.0s' {1..32})"$'\n'
+expect_commit refuse "AWS credentials file" .aws/credentials $'[default]\n'
+expect_commit refuse "unencrypted Tauri updater key (base64)" keys.json "{\"k\": \"$(printf '%s%s' dW50cnVzdGVkIGNvbW1lbnQ6IHJzaWdu IHNlY3JldCBrZXk6IGFiY2Q)\"}"$'\n'
+expect_commit pass "clipboard icon in an art folder" apps/hub/assets/icons/clipboard-copy.svg $'<svg/>\n'
 expect_commit pass "token read from an environment variable" ci.yml $'token: "${{ secrets.GITHUB_TOKEN }}"\n'
 utf16_file=$work/utf16.txt
 { printf '\377\376'; printf 'key %s\n' "$gh_token" | iconv -f UTF-8 -t UTF-16LE; } > "$utf16_file"
@@ -79,6 +84,11 @@ cp "$utf16_file" "$repo/settings.ps1"
 git -C "$repo" add settings.ps1
 if git -C "$repo" commit -q -m utf16 >/dev/null 2>&1; then bad "commit should be refused: token in a UTF-16 file"; else
     ok "commit refused: token in a UTF-16 file"; git -C "$repo" reset -q --hard HEAD; git -C "$repo" clean -qfd; fi
+# shellcheck disable=SC2016
+{ printf '\377\376'; printf 'x\n$t = "%s"' "$gh_token" | iconv -f UTF-8 -t UTF-16LE; } > "$repo/last-line.ps1"
+git -C "$repo" add last-line.ps1
+if git -C "$repo" commit -q -m utf16-last >/dev/null 2>&1; then bad "commit should be refused: token on a UTF-16 file's unterminated last line"; else
+    ok "commit refused: token on a UTF-16 file's unterminated last line"; git -C "$repo" reset -q --hard HEAD; git -C "$repo" clean -qfd; fi
 
 printf 'apps/hub/assets/\ndocs/\n' > "$repo/.githooks/image-paths"
 mkdir -p "$repo/docs"
@@ -145,18 +155,34 @@ if git -C "$repo" push -q origin main >/dev/null 2>&1; then bad "push to main sh
     ok "push to main refused: code"; fi
 if git -C "$repo" push -q origin main:feature >/dev/null 2>&1; then ok "push to a branch: code"; else
     bad "push to a branch should pass"; fi
-git -C "$repo" reset -q --hard HEAD~2
-printf 'rewrite\n' > "$repo/other.md"
-git -C "$repo" add other.md
-git -C "$repo" commit -q -m rewrite
-git -C "$repo" reset -q --hard HEAD~1
 git -C "$repo" fetch -q origin
+git -C "$repo" reset -q --hard origin/main
 printf 'fn y() {}\n' > "$repo/src/y.rs"
 git -C "$repo" add src/y.rs
 git -C "$repo" -c core.hooksPath=/dev/null commit -q -m "code"
 git -C "$repo" -c core.hooksPath=/dev/null revert --no-edit HEAD >/dev/null
-if git -C "$repo" push -q origin main >/dev/null 2>&1; then bad "push to main should be refused for code then its revert"; else
-    ok "push to main refused: code then its revert"; fi
+out=$(git -C "$repo" push origin main 2>&1)
+if [[ $out == *"may change only docs"* ]]; then ok "push to main refused by the hook: code then its revert"; else
+    bad "push to main should be refused by the hook for code then its revert: $out"; fi
+git -C "$repo" reset -q --hard origin/main
+
+git clone -q -b main "$remote" "$work/other"
+git -C "$work/other" config user.email test@example.invalid
+git -C "$work/other" config user.name test
+printf 'fn landed() {}\n' > "$work/other/landed.rs"
+git -C "$work/other" add landed.rs
+git -C "$work/other" commit -q -m "a PR lands code on main"
+git -C "$work/other" push -q --no-verify origin main || { echo "could not push from the second clone" >&2; exit 2; }
+mkdir -p "$repo/docs"
+printf 'local docs\n' > "$repo/docs/notes.md"
+git -C "$repo" add docs/notes.md
+git -C "$repo" commit -q -m "docs on local main"
+git -C "$repo" -c core.hooksPath=/dev/null pull -q --no-rebase --no-edit origin main >/dev/null 2>&1
+git -C "$repo" rev-parse -q --verify HEAD^2 >/dev/null || bad "the pull should have made a merge commit"
+if git -C "$repo" push -q origin main >/dev/null 2>&1; then ok "push to main: docs after pulling code that main already has"; else
+    bad "push to main should pass for docs after a pull that merged main's code"; fi
+
+git -C "$repo" fetch -q origin
 git -C "$repo" reset -q --hard origin/main
 printf 'rewrite\n' > "$repo/other.md"
 git -C "$repo" add other.md
@@ -166,10 +192,12 @@ git -C "$repo" reset -q --hard HEAD~1
 printf 'rewrite2\n' > "$repo/other2.md"
 git -C "$repo" add other2.md
 git -C "$repo" commit -q -m rewrite2
-if git -C "$repo" push -q --force origin main >/dev/null 2>&1; then bad "force-push to main should be refused"; else
-    ok "force-push to main refused"; fi
-if git -C "$repo" push -q origin :main >/dev/null 2>&1; then bad "deleting main should be refused"; else
-    ok "deleting main refused"; fi
+out=$(git -C "$repo" push --force origin main 2>&1)
+if [[ $out == *"rewrites main's history"* ]]; then ok "force-push to main refused by the hook"; else
+    bad "force-push to main should be refused by the hook: $out"; fi
+out=$(git -C "$repo" push origin :main 2>&1)
+if [[ $out == *"deleting main is not allowed"* ]]; then ok "deleting main refused by the hook"; else
+    bad "deleting main should be refused by the hook: $out"; fi
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]

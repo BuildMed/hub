@@ -5,7 +5,7 @@
 set -eu
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 py=
-for candidate in python3 python; do
+for candidate in python3 python py; do
     if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 8))' 2>/dev/null; then
         py=$candidate
         break
@@ -14,7 +14,7 @@ done
 [ -n "$py" ] || { echo "ci-prepare-frontend: no Python 3 found" >&2; exit 2; }
 shopt -s nullglob
 for conf in "$root"/apps/*/src-tauri/tauri.conf.json; do
-    dist=$("$py" -I -c 'import json, sys; v = json.load(open(sys.argv[1], encoding="utf-8")).get("build", {}).get("frontendDist"); print(v if isinstance(v, str) and "://" not in v else "")' "$conf")
+    dist=$("$py" -I -c 'import json, sys; v = json.load(open(sys.argv[1], encoding="utf-8")).get("build", {}).get("frontendDist"); print(v if isinstance(v, str) and "://" not in v else "")' "$conf" | tr -d '\r')
     [ -n "$dist" ] || continue
     target="$(dirname "$conf")/$dist"
     if [ ! -e "$target" ]; then
