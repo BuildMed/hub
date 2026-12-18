@@ -262,11 +262,21 @@ def load_overrides():
     return {(e["crate"], e["version"]): e for e in entries}
 
 
+def label(path, folder):
+    try:
+        return path.resolve().relative_to(folder.resolve()).as_posix()
+    except ValueError:
+        return path.name
+
+
 def own_notice(name, version, licence_name, licence_id, template, package, override):
     """The notice for a crate whose cargo-about text is only a template. Returns (key, section, resolved): an
     override or the crate's own licence files resolve it; otherwise the template is labelled with its authors."""
     if override is not None:
-        text = normalise((OVERRIDES.parent / override["file"]).read_text(encoding="utf-8"))
+        override_file = OVERRIDES.parent / override["file"]
+        if not override_file.is_file():
+            raise GateError(f"licenses/overrides.toml names {override['file']} for {name} {version}, but it doesn't exist")
+        text = normalise(override_file.read_text(encoding="utf-8"))
         title = f"{name} {version} (licence text from upstream: {override['source']})"
         return (name, version, ""), (title, [f"{name} {version}"], text), True
     folder = Path(package["manifest_path"]).parent
@@ -276,7 +286,7 @@ def own_notice(name, version, licence_name, licence_id, template, package, overr
         if declared.is_file():
             files.add(declared)
     if files:
-        texts = [f"[{p.relative_to(folder).as_posix()}]\n{normalise(p.read_text(encoding='utf-8', errors='replace'))}"
+        texts = [f"[{label(p, folder)}]\n{normalise(p.read_text(encoding='utf-8', errors='replace'))}"
                  for p in sorted(files)]
         title = f"{name} {version} (licence files shipped with the crate)"
         return (name, version, ""), (title, [f"{name} {version}"], "\n\n".join(texts)), True

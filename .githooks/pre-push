@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Protects main: no deleting it, no rewriting its history, and every commit a direct push adds to main may change
-# only docs (docs/** and *.md). A merge counts only for what it changes beyond all its parents, so pulling main
-# (a merge of code already on main) doesn't block a docs push. Everything else reaches main through a pull request
+# only docs (docs/** and *.md), and so may the push as a whole. A merge counts only for what it changes beyond all
+# its parents, so pulling main (a merge of code already on main) doesn't block a docs push; the whole-push check
+# catches a merge that puts an older version of a code file back. Everything else reaches main through a pull request
 # landed by scripts/land.sh.
 set -u
 zero=0000000000000000000000000000000000000000
@@ -32,6 +33,11 @@ while read -r local_ref local_sha remote_ref remote_sha; do
         refuse "this push rewrites main's history. main is never force-pushed."
     git rev-list "$remote_sha..$local_sha" > "$tmp/commits" || refuse "can't list the commits this push adds to main."
     blocked=()
+    git diff --no-renames --name-only -z "$remote_sha" "$local_sha" -- > "$tmp/names" ||
+        refuse "can't read what this push changes on main."
+    while IFS= read -r -d '' path; do
+        docs_only_path "$path" || blocked+=("(whole push) $path")
+    done < "$tmp/names"
     while IFS= read -r commit; do
         if git rev-parse -q --verify "$commit^2" >/dev/null; then
             git diff-tree -r -c --no-commit-id --name-only -z "$commit" > "$tmp/names" ||

@@ -156,18 +156,18 @@ placeholder_value='^[${<]'
 generic='(api[_-]?key|secret|password|passwd|token)["'"'"']?[[:space:]]*[:=][[:space:]]*["'"'"']([^"'"'"'[:space:]]{12,})["'"'"']'
 credential_names='(TAURI_SIGNING_PRIVATE_KEY(_PASSWORD)?|CLOUDFLARE_API_TOKEN|CF_API_TOKEN|R2_(ACCESS_KEY_ID|SECRET_ACCESS_KEY)|AWS_(ACCESS_KEY_ID|SECRET_ACCESS_KEY|SESSION_TOKEN))["'"'"']?[[:space:]]*[:=][[:space:]]*["'"'"']?[A-Za-z0-9_/+=-]{16,}'
 for pattern in "${patterns[@]}"; do
-    if grep -Eq -e "$pattern" "$tmp/added"; then
+    if grep -aEq -e "$pattern" "$tmp/added"; then
         report "possible secret matching /$pattern/"
     else
         [ $? -eq 1 ] || die "grep failed"
     fi
 done
-if grep -Eiq -e "$credential_names" "$tmp/added"; then
+if grep -aEiq -e "$credential_names" "$tmp/added"; then
     report "possible secret assigned to a signing, Cloudflare, R2 or AWS credential name"
 else
     [ $? -eq 1 ] || die "grep failed"
 fi
-grep -Ei -e "$generic" "$tmp/added" > "$tmp/generic"
+grep -aEi -e "$generic" "$tmp/added" > "$tmp/generic"
 [ $? -le 1 ] || die "grep failed"
 shopt -s nocasematch
 while IFS= read -r line || [ -n "$line" ]; do

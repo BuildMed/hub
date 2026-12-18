@@ -14,7 +14,8 @@ done
 [ -n "$py" ] || { echo "ci-prepare-frontend: no Python 3 found" >&2; exit 2; }
 shopt -s nullglob
 for conf in "$root"/apps/*/src-tauri/tauri.conf.json; do
-    dist=$("$py" -I -c 'import json, sys; v = json.load(open(sys.argv[1], encoding="utf-8")).get("build", {}).get("frontendDist"); print(v if isinstance(v, str) and "://" not in v else "")' "$conf" | tr -d '\r')
+    dist=$("$py" -I -c 'import json, sys; v = json.load(open(sys.argv[1], encoding="utf-8")).get("build", {}).get("frontendDist"); print(v if isinstance(v, str) and "://" not in v else "")' "$conf")
+    dist=$(printf '%s' "$dist" | tr -d '\r')
     [ -n "$dist" ] || continue
     target="$(dirname "$conf")/$dist"
     if [ ! -e "$target" ]; then

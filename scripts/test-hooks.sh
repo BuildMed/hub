@@ -76,6 +76,14 @@ expect_commit pass "token constant that is a word" src/http.rs $'const token = "
 expect_commit refuse "lowercase R2 credentials in an AWS profile" config/r2.ini "aws_secret_access_key = $(printf 'b2%.0s' {1..32})"$'\n'
 expect_commit refuse "AWS credentials file" .aws/credentials $'[default]\n'
 expect_commit refuse "unencrypted Tauri updater key (base64)" keys.json "{\"k\": \"$(printf '%s%s' dW50cnVzdGVkIGNvbW1lbnQ6IHJzaWdu IHNlY3JldCBrZXk6IGFiY2Q)\"}"$'\n'
+mkdir -p "$repo/apps/hub/assets"
+printf '\x89PNG\0\0\0\rIHDR\0\n' > "$repo/apps/hub/assets/logo.png"
+git -C "$repo" add apps/hub/assets/logo.png
+expect_commit refuse "password next to a binary image" app2.toml "password = \"$(printf 'g%.0s' {1..10})42cd\""$'\n'
+{ printf '\377\376'; printf 'password = "%s42ef"\n' "$(printf 'h%.0s' {1..10})" | iconv -f UTF-8 -t UTF-16LE; } > "$repo/pw16.ps1"
+git -C "$repo" add pw16.ps1
+if git -C "$repo" commit -q -m pw16 >/dev/null 2>&1; then bad "commit should be refused: password in a UTF-16 file"; else
+    ok "commit refused: password in a UTF-16 file"; git -C "$repo" reset -q --hard HEAD; git -C "$repo" clean -qfd; fi
 expect_commit pass "clipboard icon in an art folder" apps/hub/assets/icons/clipboard-copy.svg $'<svg/>\n'
 expect_commit pass "token read from an environment variable" ci.yml $'token: "${{ secrets.GITHUB_TOKEN }}"\n'
 utf16_file=$work/utf16.txt
@@ -169,6 +177,7 @@ git -C "$repo" reset -q --hard origin/main
 git clone -q -b main "$remote" "$work/other"
 git -C "$work/other" config user.email test@example.invalid
 git -C "$work/other" config user.name test
+git -C "$work/other" config core.autocrlf false
 printf 'fn landed() {}\n' > "$work/other/landed.rs"
 git -C "$work/other" add landed.rs
 git -C "$work/other" commit -q -m "a PR lands code on main"
@@ -181,6 +190,29 @@ git -C "$repo" -c core.hooksPath=/dev/null pull -q --no-rebase --no-edit origin 
 git -C "$repo" rev-parse -q --verify HEAD^2 >/dev/null || bad "the pull should have made a merge commit"
 if git -C "$repo" push -q origin main >/dev/null 2>&1; then ok "push to main: docs after pulling code that main already has"; else
     bad "push to main should pass for docs after a pull that merged main's code"; fi
+
+git -C "$repo" fetch -q origin
+git -C "$repo" reset -q --hard origin/main
+printf 'fn v() -> u8 { 1 }\n' > "$repo/src/v.rs"
+git -C "$repo" add src/v.rs
+git -C "$repo" -c core.hooksPath=/dev/null commit -q -m "code v1"
+git -C "$repo" branch old-docs
+printf 'fn v() -> u8 { 2 }\n' > "$repo/src/v.rs"
+git -C "$repo" add src/v.rs
+git -C "$repo" -c core.hooksPath=/dev/null commit -q -m "code v2"
+git -C "$repo" push -q --no-verify origin main || { echo "could not sync the scratch remote" >&2; exit 2; }
+git -C "$repo" checkout -q old-docs
+printf 'old docs\n' > "$repo/docs/old.md"
+git -C "$repo" add docs/old.md
+git -C "$repo" commit -q -m "old docs"
+git -C "$repo" checkout -q main
+git -C "$repo" -c core.hooksPath=/dev/null merge -q --no-ff --no-commit old-docs >/dev/null 2>&1
+git -C "$repo" checkout old-docs -- src/v.rs
+git -C "$repo" -c core.hooksPath=/dev/null commit -q -m "merge old docs, putting code v1 back"
+out=$(git -C "$repo" push origin main 2>&1)
+if [[ $out == *"may change only docs"* ]]; then ok "push to main refused by the hook: a merge that puts old code back"; else
+    bad "push to main should be refused for a merge that puts old code back: $out"; fi
+git -C "$repo" branch -q -D old-docs
 
 git -C "$repo" fetch -q origin
 git -C "$repo" reset -q --hard origin/main

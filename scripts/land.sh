@@ -49,7 +49,7 @@ file_exists_at() { # path, ref: 0 present, 1 absent, 2 unreadable
 checks=$(gh api --paginate "repos/$GH_REPO/commits/$sha/check-runs?per_page=100&filter=latest" \
     --jq '.check_runs[] | [.name, .status, (.conclusion // "none")] | join("\u001f")') ||
     { echo "land: could not read the checks on ${sha:0:7}" >&2; exit 2; }
-statuses=$(gh api "repos/$GH_REPO/commits/$sha/status" \
+statuses=$(gh api --paginate "repos/$GH_REPO/commits/$sha/status?per_page=100" \
     --jq '.statuses[] | [.context, .state] | join("\u001f")') ||
     { echo "land: could not read the commit statuses on ${sha:0:7}" >&2; exit 2; }
 echo "Checks on ${sha:0:7}:"
@@ -207,8 +207,8 @@ fi
 worktree=$(git -C "$root" worktree list --porcelain | awk -v ref="branch refs/heads/$branch" '/^worktree /{w=substr($0, 10)} $0 == ref {print w}')
 if [ -n "$worktree" ]; then
     echo "The local $branch is merged but checked out in $worktree. When that worktree is clean, run:"
-    echo "  git worktree remove \"$worktree\" && git branch -D $branch"
-elif git -C "$root" branch -D "$branch" >/dev/null; then
+    echo "  git worktree remove \"$worktree\" && git update-ref -d refs/heads/$branch $sha"
+elif git -C "$root" update-ref -d "refs/heads/$branch" "$sha"; then
     echo "Deleted the local $branch (it was at the merged ${sha:0:7})."
 else
     echo "land: #$pr landed, but the local $branch could not be deleted; delete it by hand" >&2
