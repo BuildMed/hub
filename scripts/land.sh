@@ -105,7 +105,7 @@ fi
 # comments from anyone but the owner, members and collaborators, don't count.
 # shellcheck disable=SC2016
 records=$(gh api --paginate "repos/$GH_REPO/issues/$pr/comments?per_page=100" --jq '
-    def models: "gpt-6\\.3-astra|opus-5\\.5|sonnet-5\\.5|fable-5\\.2|gemini-4-neon|gemini-4-hydrogen|gemini-4-argon";
+    def models: "council|gpt-6\\.3-astra|opus-5\\.5|sonnet-5\\.5|fable-5\\.2|gemini-4-neon|gemini-4-hydrogen|gemini-4-argon";
     def full: "^<!-- hub-review: (pass|fail) sha=[0-9a-f]{40} model=(" + models + ") account=[a-z0-9][a-z0-9-]* effort=(low|medium|high|xhigh|max) round=[1-9][0-9]* -->$";
     def bare: "^<!-- hub-review: trivial sha=[0-9a-f]{40} -->$";
     .[]

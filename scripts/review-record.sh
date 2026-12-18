@@ -3,12 +3,13 @@
 # section holds the findings and fixes; this comment pins the verdict to one commit.
 #   bash scripts/review-record.sh <pr> pass|fail <sha> --model <m> --account <a> --effort <e> --round <n>
 #   bash scripts/review-record.sh <pr> trivial <sha>     a trivial change, no separate reviewer (land.sh checks it)
-# <sha> is the full 40-character commit the reviewer read. Models: gpt-6.3-astra, opus-5.5, sonnet-5.5, fable-5.2,
-# gemini-4-neon, gemini-4-hydrogen, gemini-4-argon. GPT-6.2 Sol never reviews here (owner, 2026-12-18).
+# <sha> is the full 40-character commit the reviewer read. Models: council (the three-seat council, with
+# --account council), gpt-6.3-astra, opus-5.5, sonnet-5.5, fable-5.2, gemini-4-neon, gemini-4-hydrogen,
+# gemini-4-argon. GPT-6.2 Sol never reviews here (owner, 2026-12-18).
 set -euo pipefail
 export GH_REPO=${GH_REPO:-BuildMed/hub}
 
-usage() { sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 [ $# -ge 3 ] || usage
 pr=${1#\#}
 verdict=$2
@@ -38,6 +39,7 @@ if [ "$verdict" = trivial ]; then
 else
     case $model in
         gpt-6.2-sol) echo "review-record: GPT-6.2 Sol never reviews in this repo (owner, 2026-12-18); use gpt-6.3-astra" >&2; exit 2 ;;
+        council) [ "$account" = council ] || { echo "review-record: a council record uses --account council" >&2; usage; } ;;
         gpt-6.3-astra | opus-5.5 | sonnet-5.5 | fable-5.2 | gemini-4-neon | gemini-4-hydrogen | gemini-4-argon) ;;
         *) echo "review-record: unknown model '$model'" >&2; usage ;;
     esac

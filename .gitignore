@@ -19,6 +19,7 @@ dist/
 !.claude/skills/break-ui/
 !.claude/skills/choreograph/
 !.claude/skills/code-review/
+!.claude/skills/council/
 !.claude/skills/codebase-design/
 !.claude/skills/diagnosing-bugs/
 !.claude/skills/domain-modeling/

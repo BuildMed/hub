@@ -36,7 +36,7 @@ Copyleft (GPL, LGPL, AGPL, MPL), share-alike, non-commercial, no-derivatives and
 - **Hooks:** run `bash scripts/install-hooks.sh` once per clone. The pre-commit hook refuses secrets, key files, files over 5 MiB and screenshots, and checks `cargo fmt`. The pre-push hook keeps `main` from being deleted or rewritten, and lets a direct push to `main` change only `docs/**` and `*.md`. CI runs the same guard on every pull request and every push to `main`; a branch pushed without a PR is checked only by your own hooks, so install them. The pre-commit `cargo fmt` check reads the working tree, not the index; CI checks what was committed.
 - **Before review:** `bash scripts/check.sh` runs CI's checks locally.
 - **Dependencies:** follow [`docs/dependencies.md`](docs/dependencies.md). The licence gate checks what ships against the list above, and `licenses/THIRD-PARTY-NOTICES.txt` is generated.
-- **Review record:** the PR template's "Review record" section lists the reviewer, the findings and the fixes. After the last round, post the verdict at the head with `bash scripts/review-record.sh`.
+- **Review record:** the PR template's "Review record" section lists the reviewer (or the council table), the findings and the fixes. After the last round, post the verdict at the head with `bash scripts/review-record.sh`.
 - **Landing:** `bash scripts/land.sh <pr>` merges with a merge commit once the checks are green and the review record passes at the head. It then deletes the branch.
 - **Skills and issues:** [`docs/agents/skills.md`](docs/agents/skills.md) maps the tracked skills; [`docs/agents/issue-tracker.md`](docs/agents/issue-tracker.md) gives the labels and conventions.
 
@@ -44,7 +44,8 @@ Copyleft (GPL, LGPL, AGPL, MPL), share-alike, non-commercial, no-derivatives and
 
 Model routing, effort, review tiers and account caps follow `BuildMed/medsim-unreal`'s `AGENTS.md` ("Model selection", "Sub-agents, review and worktrees") together with the owner's latest routing calls in the MedSim memory index (the `E--medsim-unreal` project's `memory/MEMORY.md` under the owner's `.claude` folder), which are newer than that file. Until the owner sets hub-specific rules:
 
-- Every non-trivial change gets one reviewer from a different model family than the writer.
+- **Council review** (owner, 2026-12-18): when a lane's steps are done, its PR's final review is the three-seat council in `.claude/skills/council/SKILL.md`. The seats are GPT-6.3 Astra on Codex Hub, Claude Opus 5.5 through OpenCode on Jedi, and Gemini 4 Neon on Antigravity (Alt when main is out of usage), all read-only, in parallel, at high effort. Rounds repeat until every seat scores 9/10 or better, and the PR description carries the "Council review" table. Smaller changes keep one reviewer from a different model family than the writer.
+- **Sub-agents** (owner, 2026-12-18): a lane may spawn sub-agents to get more done in parallel: native Claude sub-agents, or `delegate_task` on Claude Hub. Keep each one's scope narrow.
 - On the Codex Hub account, use only GPT-6.3 Astra (`gpt-6.3-astra`). Never use GPT-6.2 Sol (owner, 2026-12-18).
 - Research runs as three Gemini 4 Hydrogen `high` sessions in parallel on Antigravity Blue; check their citations before using them.
 - Each launch, review or reroute is reported to the owner in chat as a table of account, model and effort.

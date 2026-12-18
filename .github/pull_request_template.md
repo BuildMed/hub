@@ -32,6 +32,9 @@ Closes #
 
 ## Review record
 
+<!-- A lane's final review is the council (.claude/skills/council/SKILL.md): replace the reviewer table with its
+     "Council review" table. Smaller changes keep one cross-family reviewer. -->
+
 Writer: <!-- model, account, effort -->
 
 | Round | Reviewer (account, model, effort) | Reviewed SHA | Verdict |
