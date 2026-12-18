@@ -1,8 +1,10 @@
 # ADR 0004: Install layout on disk
 
-- **Status:** accepted, 2026-12-18. **Revised the same day:** per-machine, replacing the first per-user version (see "History").
+- **Status:** proposed, 2026-12-18. It becomes accepted when the council review on PR #33 passes. **Revised the same day:** per-machine, replacing the first per-user version (see "History").
 - **Decided by:** the owner (per-machine install to Program Files with admin; a Library folder under Program Files that the hub can write to; the folder name "Library", not "Games"; the uninstall choice). Layout details are set by the chief of staff.
-- **Second opinion:** the first version had Codex GPT-6.2 Sol and GPT-6.3 Astra (on PR #1). This revision is reviewed by Codex GPT-6.3 Astra on its PR.
+- **Second opinion:**
+  - The first version had Codex GPT-6.2 Sol and GPT-6.3 Astra (on PR #1).
+  - This revision had two GPT-6.3 Astra rounds, then the council (Astra, OpenCode Claude Opus 5.5, Antigravity Gemini 4 Neon) on PR #33.
 
 ## The launcher
 
@@ -12,35 +14,53 @@
 - **Admin:** setup runs elevated. With Windows 11's default UAC settings, an administrator sees a consent prompt, and a standard user is asked for an administrator's credentials. While we're unsigned, the prompt says "Unknown publisher". The owner accepted this at setup and on every self-update.
 - **Template:** a custom template provides:
   - the one-page Riot-style setup;
-  - the default folder `%ProgramFiles%\BuildMed Hub`. A custom folder must be one that standard users can't write to, and it must lie outside every Library. Setup checks this and refuses otherwise, because the elevated uninstaller and updater run files from it;
+  - the default folder `%ProgramFiles%\BuildMed Hub`;
   - "Advanced options" with the folder picker and the shortcuts.
-- **Machine-wide folders:** setup creates them and grants write access (next section).
+- **Custom install folder:** the elevated uninstaller and updater run files from it, so setup refuses any folder unless:
+  - **the folder and every parent folder up to the drive root** can't be written by standard users;
+  - none of those folders is a reparse point;
+  - none of them lies inside a Library.
+- **Machine-wide folders:** setup creates them and sets their permissions (see "Machine-wide folders").
 - **Uninstall entry:** written under `HKLM\...\Uninstall`, so the hub shows in Settings → Apps for every user.
 - **Keeping the template safe:**
   - it is pinned to and diffed against Tauri's upstream template;
   - the bundle identifier and product name are kept;
   - downgrades are refused by both the installer and the updater.
-- **The hub runs unelevated.**
-  - Its manifest requests `asInvoker`.
-  - The installer relaunches it as the desktop user (`nsis_tauri_utils::RunAsUser`) and checks the result. `RunAsUser` can fall back to an elevated `ShellExecuteW`, so a successful result doesn't prove the hub is unelevated. **The hub checks its own token at startup** (`TokenElevation`). If it's elevated, it shows "Restart BuildMed Hub from the Start menu" and does nothing else: no downloads, no writes to the Library, no product launches. If the relaunch fails, the installer's last page says the same.
+
+### The hub runs unelevated
+
+- **Manifest:** requests `asInvoker`.
+- **Relaunch after setup or update:** the installer uses `nsis_tauri_utils::RunAsUser`, a fire-and-forget launch with the desktop shell's token. The template checks its return value. If the launch failed, the last page says "Start BuildMed Hub from the Start menu".
+- **The hub checks its own token at startup**, with `TokenElevationType`:
+  - **`TokenElevationTypeFull`** means a user with a split token who is running elevated. The hub shows "Restart BuildMed Hub from the Start menu" and does nothing else: no downloads, no writes to the Library, no product launches.
+  - **`TokenElevationTypeDefault`** means UAC is off, or this is the built-in Administrator account. The token is always elevated there, and restarting wouldn't help. The hub shows a one-time warning ("Windows is set to run apps as administrator") and carries on.
+  - **`TokenElevationTypeLimited`** is the normal case.
 
 ### Self-update
 
-The player is prompted: "Restart now / Later". The plugin then:
-1. verifies the installer;
-2. runs it with `/P /UPDATE /R /ARGS …` (`/R` makes the installer relaunch the hub);
-3. exits.
+The player is prompted: "Restart now / Later". After "Restart now":
+1. The engine stops its work and releases its product locks. Then it calls the updater's `install()`.
+2. The plugin verifies the installer, runs the `on_before_exit` hook and starts the installer through `ShellExecuteW` with `/P /UPDATE /R /ARGS …`. `/R` makes the installer relaunch the hub.
+3. **If the launch succeeds,** the plugin calls `std::process::exit(0)` at once. Nothing in the hub runs after that, so no tray icon is left behind (the hub has none).
+4. **If the launch fails,** `install()` returns an error, and the hub stays visible and usable.
 
-The hub overrides the updater's `on_before_exit` hook, because the default one tears down windows and tray icons before the installer has even started. The hub hides its windows only after the installer process has launched. If launching fails, the old hub stays visible and usable. The pinned updater gives the same error for a declined UAC prompt and for other access-denied cases, so the message covers both: "The update didn't start: the administrator prompt was declined or blocked."
+The hub sets `on_before_exit` to a no-op, because the default one tears down windows before the installer has even started. The pinned updater gives the same error for a declined UAC prompt and for other access-denied cases. So the hub shows one message for both: "The update didn't start: the administrator prompt was declined or blocked."
 
-The installer asks for admin (UAC), finds the existing folder from the HKLM uninstall entry and writes the new files over the old ones. In update mode **it doesn't run the old uninstaller**. It then relaunches the hub unelevated. The custom template keeps this behaviour, and the installer explicitly removes files that a release drops. Tests cover:
-- an update started from a standard user's session, including declining the UAC prompt (the hub keeps running the old version and says the update was cancelled);
-- an update to a hub installed in a custom folder;
-- a failure after the installer has started;
-- a release that removes a file;
-- a second Windows user starting the hub after another user updated it;
-- **another Windows user running the hub during an update or uninstall.** Restart Manager can't close apps in other sessions. Before changing any file, the installer detects this, defers, says which user session must close the hub, and leaves the old install intact;
-- a standard user installing with another account's administrator credentials (the hub must relaunch as the standard user, not the administrator).
+The installer then:
+- finds the existing folder from the HKLM uninstall entry;
+- in update mode, **doesn't run the old uninstaller**: it writes the new files over the old ones, and explicitly removes files that a release drops;
+- relaunches the hub unelevated.
+
+**If another Windows user's session is running the hub,** Restart Manager can't close apps in other sessions. Before changing any file, the installer detects this. It defers, says which session must close the hub, **relaunches the old hub** for the current user (the old hub had already exited) and leaves the old install intact.
+
+Tests cover:
+- **a standard user's session, declining the UAC prompt:** the hub stays usable and shows "declined or blocked";
+- **a custom install folder:** updating a hub that isn't in the default folder;
+- **a failure** after the installer has started;
+- **a release that removes a file;**
+- **a second Windows user** starting the hub after another user updated it;
+- **another Windows user running the hub** during an update or uninstall;
+- **another account's admin credentials:** a standard user installs with them, and the hub must relaunch as the standard user.
 
 ### Hosting
 
@@ -48,54 +68,96 @@ Installer and updater files are published together in an immutable GitHub Releas
 
 ## Machine-wide folders
 
-Setup runs elevated, so it creates these folders. It checks any folder that already exists before using it. Then it sets the ACLs with Windows' own `icacls`, so no extra dependency ships, and **fails setup if any ACL step fails**.
+Setup runs elevated and builds these folders **from the top down**. For each component of each path, starting at `%ProgramFiles%` and `%ProgramData%`, it checks two things:
+- the component isn't a reparse point;
+- it's owned by Administrators or SYSTEM.
+
+If either check fails (for example, a standard user created `%ProgramData%\BuildMed\` before setup ran), **setup stops** and names the folder. It then sets permissions with Windows' own `icacls`, so no extra dependency ships:
+- `/L` acts on the link itself;
+- `/T` and `/reset` are never used on `state\` or the Library.
+
+After setting them, setup reads the resulting ACLs back. **If any ACL step or read-back fails, setup fails.**
 
 | Folder | Owner | Access | Holds |
 |---|---|---|---|
-| `%ProgramFiles%\BuildMed\` and `%ProgramData%\BuildMed\Hub\` (parents) | Administrators | Inheritance cut. Administrators and SYSTEM: Full; Users: read and traverse only | Nothing users write to directly, so the roots below can't be renamed away or replaced |
-| `%ProgramFiles%\BuildMed\Library\` | Administrators | Inheritance cut. Administrators and SYSTEM: Full. Users (`*S-1-5-32-545`) on the root itself: read, traverse and create folders only (no delete, no change permissions). On descendants: inherit-only Modify `(OI)(CI)(IO)M` | The default product library |
-| `%ProgramData%\BuildMed\Hub\state\` | Administrators | Same as the Library | The Hub index and per-product locks: operational data that is **not trusted** |
-| `%ProgramData%\BuildMed\Hub\trust\` | Administrators | Users: **read only**; Administrators and SYSTEM: Full | The machine trust anchor: highest trusted root version, authorised epoch and highest accepted sequence per product, channel and platform |
+| `%ProgramFiles%\BuildMed\`, `%ProgramData%\BuildMed\`, `%ProgramData%\BuildMed\Hub\` | Administrators | Inheritance cut. Administrators and SYSTEM: Full. Users: read and traverse only. Unexpected explicit grants on an existing folder: setup fails | Nothing users write to, so nothing below can be renamed away or replaced |
+| `%ProgramFiles%\BuildMed\Library\` | Administrators | Inheritance cut. Administrators and SYSTEM: Full. **On the root itself,** Users (`*S-1-5-32-545`) get read, traverse and create folders only (no delete, no change permissions). **On descendants:** Users get inherit-only Modify `(OI)(CI)(IO)M`, and `OWNER RIGHTS` (`*S-1-3-4`) gets inherit-only Modify, which takes away a creator's implicit right to change permissions | The default product library |
+| `%ProgramData%\BuildMed\Hub\state\` | Administrators | Same as the Library. Setup also creates `state\index\` and `state\locks\`, so the hub writes only inside those subfolders | Untrusted operational data: the Hub index (`state\index\index.json`, replaced atomically inside `index\`) and per-product locks |
+| `%ProgramData%\BuildMed\Hub\trust\` | Administrators | Inheritance cut. Users: **read only**. Administrators and SYSTEM: Full | The machine trust anchor (next section) |
 
-No CREATOR OWNER grants. Tests create, replace and delete files as two different standard accounts, try to delete or rename the roots as a standard user (that must fail), and check the resulting ACLs.
+There are no CREATOR OWNER grants. Tests, run as two different standard accounts:
+- create, replace and delete files;
+- try to delete or rename each root and parent (that must fail);
+- have one user create a folder and try to lock the other user out (that must fail);
+- pre-create `%ProgramData%\BuildMed\` as a standard user before setup (setup must stop);
+- check the resulting ACLs.
 
 ### Who advances trust state
 
-- **The machine trust anchor** (`trust\`) is written only by elevated code: the hub's installer, at setup and at every self-update. Every hub release embeds the newest root, epoch and product sequences known when it was built, and the installer raises the anchor to them. It never lowers it.
+- **The machine trust anchor** (`trust\`) is written only by elevated code: the hub's installer, at setup and at every self-update.
+  - It holds the highest trusted root version, the authorised epochs, and the highest accepted position for each product, channel and platform.
+  - Every hub release embeds the newest values known when it was built. The installer raises the anchor to them and never lowers it.
 - **Per-user checkpoints** live in the user's own `%LOCALAPPDATA%\org.buildmed.hub\trust\`. Other standard users can't write there. The unelevated hub raises them every time it accepts a release record.
-- **Ordering:** a position is the pair (epoch, sequence), compared epoch first. A newly authorised epoch starts its own sequence, so a sequence reset in a new epoch is accepted. Retired epochs are refused. The engine uses the higher of the anchor and the user's checkpoint.
-- **The floor only gates accepting new metadata, not launching.** An installed build launches offline if its own signed evidence checks out (next section), even when a later hub update has raised the floor above it. Updating to that build would need new metadata above the floor; launching it doesn't.
+- **The engine uses the higher of the anchor and the user's checkpoint.**
+- **Ordering:**
+  - **Root version:** tracked on its own; it only goes up.
+  - **Release position:** the pair (epoch, sequence), compared epoch first. A newly authorised epoch starts its own sequence, so a sequence reset in a new epoch is accepted.
+  - **Accepting metadata:** a record **at** the current position is accepted. That covers a fresh install or a repair of the current release. A lower position is refused, and a newer release must have a higher position.
+- **Accepting new metadata is gated by the floor; launching is not.** An installed build launches offline if its own signed evidence checks out (next section), even when a later hub update has raised the floor above it, or its root or record has expired.
+- **Retired epochs vs revoked ones:**
+  - Builds signed under an epoch retired by **normal rotation** still launch.
+  - Root metadata may mark an epoch **revoked** because its key leaked. Builds signed under it don't launch, and the hub offers to update or repair them instead.
 - **Residual risk, documented:**
-  - Between hub releases, a release record newer than the anchor is protected only by the checkpoint of the user who saw it, so another user's metadata could be rolled back on the shared machine.
+  - Between hub releases, a release record newer than the anchor is protected only by the checkpoint of the user who saw it. Another user's metadata on the shared machine could be rolled back.
   - A local user could also swap an older, genuinely signed build into the writable Library.
   - Neither can introduce unsigned code: the checks below still apply.
 
 ### What protects products in a writable Library
 
-**Trade-off, accepted by the owner:** anything running as a standard user can change files in the Library, which is weaker protection than a normal Program Files folder. Steam's library makes the same trade. The engine treats everything in the Library and in `state\` as untrusted input. What makes up for it:
+**Trade-off, accepted by the owner:** anything running as a standard user can change files in the Library, which is weaker protection than a normal Program Files folder. Steam's library makes the same trade. The engine treats everything in the Library and in `state\` as untrusted input.
 
-- **Authenticated descriptor:**
-  - The receipt's descriptor digest is never trusted on its own.
-  - **Each installed build keeps its own signed evidence:** the signed release record and the descriptor are stored next to it (`builds\<buildId>\.hub\`). They're signed, so it doesn't matter that the folder is writable. Every Windows user can launch offline without a per-user cache.
-  - Before launch, the engine checks that record's signature against a trusted root and a non-retired epoch, then checks that the descriptor's digest matches it. Launching doesn't check the sequence floor (see "Who advances trust state").
-- **Before every launch:**
-  - The engine verifies **every loadable file** in the active build against the descriptor: `.exe`, `.dll`, plug-ins and any other file type the descriptor marks as loadable.
-  - It also lists the build tree and **refuses to launch if any loadable file isn't in the descriptor**.
-  - **Content files can hold code too:** Unreal's cooked containers (`.pak`, `.ucas`, `.utoc`) can contain Blueprint bytecode, so checking their size isn't enough. The descriptor marks each product's containers as either:
-    - **`runtime-verified`:** the product enforces Unreal's own pak/IoStore signing at runtime (signed containers that are checked on load, with the product refusing unsigned or modified ones). The engine then checks only the container signature files and sizes before launch.
-    - **otherwise:** the engine **fully hashes every container before every launch** (BLAKE3, in parallel). Launch takes longer, especially on hard drives.
-  - **MedSim's launch contract** asks for `runtime-verified` containers. That's a request for the issue on medsim-unreal.
-  - On any mismatch, the engine refuses to launch and offers Repair.
-- **DLL search:**
-  - The engine starts the product with its working directory set to the build root and a cleaned `PATH` (no Library folders in it).
-  - It doesn't load any DLL from the Library itself.
-  - Products are asked (in MedSim's launch contract) to use `SetDefaultDllDirectories` / safe DLL search.
-- **Residual risk, documented:**
-  - The files stay writable while the product runs, so a process running as another user could swap a file between the check and its use.
-  - Fully closing that would need admin-owned, read-only builds, which means a privileged service. That's deferred until code signing (see "Trust"). For `runtime-verified` containers, the product's own load-time check also covers content that is swapped later.
-  - This mainly matters on PCs shared by several Windows users.
+**Reparse points:** for **every** operation on the Library or `state\` (install, update, repair, launch, move, remove), the engine refuses any path that has a reparse point (junction, symlink, mount point) in **any** component, from the library root down. ADR 0002's check is widened to match.
 
-Per-user data stays per user. These paths follow the app identifier `org.buildmed.hub`, which is Tauri's default:
+**Signed evidence that works offline:** each installed build keeps everything needed to verify it with no network, in `builds\<buildId>\.hub\`. It's all signed, so the writable folder doesn't matter, and every Windows user can launch offline without a per-user cache. That folder holds:
+- the signed release record;
+- the build descriptor;
+- **the signed root chain and the release-key authorisation** that the record depends on.
+
+**Before every launch:**
+1. **Authenticate the descriptor.** The receipt's descriptor digest is never trusted on its own. The engine:
+   - checks the root chain from the root embedded in the hub;
+   - checks the release key's authorisation and the record's signature;
+   - refuses revoked epochs;
+   - then checks that the descriptor's digest matches the record.
+
+   Expiry and the sequence floor are ignored for launching.
+2. **Refuse extra files.** The engine lists `builds\<buildId>\` and **refuses to launch if any file outside `.hub\` isn't in the descriptor.** Player data lives outside `builds\`, so a build tree has no legitimate extra files.
+3. **Hash what can carry code.** The descriptor marks each file `loadable` (`.exe`, `.dll`, plug-ins and anything else the product loads as code) or not (ADR 0002). It also declares the product's container mode. Before every launch, the engine fully hashes, with BLAKE3 in parallel:
+   - every `loadable` file;
+   - every `.pak`, `.sig` and `.utoc`. Unreal's pak chunk hashes are CRC32, which isn't cryptographic, and a missing `.sig` only logs a warning by default.
+   - every `.ucas`, **unless** the descriptor declares `iostore-runtime-verified`. That mode means the product ships signed IoStore containers, with signatures stored in the `.utoc` and per-block SHA-1, and the product fails closed on any signature error. Under that mode, the engine checks each `.ucas`'s size and relies on the runtime check for the payload.
+
+   Other content files are checked by size, and fully hashed on repair, after every update and in a weekly background verify.
+4. **On any mismatch,** the engine refuses to launch and offers Repair.
+
+**MedSim's launch contract** (a request for the issue on medsim-unreal):
+- signed IoStore containers;
+- fatal handlers bound to `PakChunkSignatureCheckFailed` and `PakPrincipalSignatureTableCheckFailure`;
+- safe DLL search (`SetDefaultDllDirectories`).
+
+Until MedSim shows that it fails closed, its descriptor uses full hashing.
+
+**DLL search:**
+- The engine starts the product with its working directory set to the build root and a cleaned `PATH` (no Library folders in it).
+- It doesn't load any DLL from the Library itself.
+
+**Residual risk, documented:**
+- The files stay writable while the product runs. So a process running as another user could swap a file between the check and its use.
+- Fully closing that would need admin-owned, read-only builds, which means a privileged service. That's deferred until code signing (see "Trust").
+- `iostore-runtime-verified` containers are still checked by the product when it loads them.
+- This mainly matters on PCs shared by several Windows users.
+
+**Per-user data stays per user.** These paths follow the app identifier `org.buildmed.hub`, which is Tauri's default:
 - **Tester keys:** in the OS credential store.
 - **Settings:** in `%APPDATA%\org.buildmed.hub\`.
 - **Logs, caches and trust checkpoints:** in `%LOCALAPPDATA%\org.buildmed.hub\`.
@@ -104,51 +166,59 @@ Per-user data stays per user. These paths follow the app identifier `org.buildme
 
 ### Library and product folders
 
-A library is a folder that holds products. The default is `%ProgramFiles%\BuildMed\Library`. The player can add another library on any writable local NTFS drive (for example `D:\BuildMed Library`), and doesn't need admin for one the user can already write to. The UI calls it the **Library** everywhere. BuildMed products are simulators, not games, so "Games" isn't used.
+A library is a folder that holds products. The default is `%ProgramFiles%\BuildMed\Library`. The player can add another library on any writable local NTFS drive (for example `D:\BuildMed Library`), and needs no admin for one the user can already write to. The UI calls it the **Library** everywhere. BuildMed products are simulators, not games, so "Games" isn't used.
 
 ```
 <Library>\<ProductId>\
-  receipt.json            product ID, canonical path, volume ID, active build, descriptor digest
-  builds\<buildId>\...    immutable, verified build trees
+  receipt.json            product ID, canonical path, volume ID, active build, descriptor digest (untrusted)
+  builds\<buildId>\       immutable, verified build trees
+    .hub\                 signed evidence: release record, descriptor, root chain, key authorisation
   staging\                downloads for this product, on the same volume
 ```
 
-- **Activating a build:** the launcher verifies a complete build, then durably switches the active build in `receipt.json` while holding a per-product lock (in `%ProgramData%\BuildMed\Hub\state\locks\`). Windows can't rename one folder over another, so builds are never swapped in place.
+- **Activating a build:** the engine verifies a complete build, then durably switches the active build in `receipt.json`. It holds a per-product lock (in `state\locks\`) while it does. Windows can't rename one folder over another, so builds are never swapped in place.
 - **Old builds:** the previous build stays until the new one is committed and the old process has exited.
-- **Disk space:** unchanged files are hard-linked from the old build (same NTFS volume), so free space only has to cover the files that changed, plus staging. Hard-linked files share their contents and security descriptor, so **no build file is ever modified in place**. Repair and update write a fresh file and replace the link. If a hard link fails (another file system, or the link limit), the engine falls back to copying, and the disk-space check covers that case.
+- **Disk space:** unchanged files are hard-linked from the old build (same NTFS volume), so free space only has to cover the files that changed, plus staging.
+  - **No build file is ever modified in place,** because hard-linked files share their contents and security descriptor. Repair and update write a fresh file and replace the link.
+  - **Copy fallback:** if a hard link fails (another file system, or the link limit), the engine copies instead, and the disk-space check covers that case.
 - **Player data:** saves, config and logs live outside `builds\`, per user. MedSim's paths are settled before it ships.
 
 ### The Hub index
 
-A machine-wide, versioned index in `%ProgramData%\BuildMed\Hub\state\` lists every library and product. It is separate from the Windows Apps entry. If it's lost, the launcher rebuilds it by finding `receipt.json` files in known libraries.
+A machine-wide, versioned index in `state\index\index.json` lists every library and product. It is separate from the Windows Apps entry. If it's lost, the hub rebuilds it by finding `receipt.json` files in known libraries.
 
 ### Drives
 
 - **Supported:** writable local NTFS drives in the Windows beta.
-- **Missing drive:** the product shows as unavailable, and the launcher checks the volume ID when the drive returns.
+- **Missing drive:** the product shows as unavailable. The hub checks the volume ID when the drive returns.
 - **Moving a product:** copy, verify, switch, then clean up.
 
 ### Uninstall
 
 - **The choice:** the hub's uninstaller offers "Also remove installed BuildMed products", unchecked by default.
-- **Product cleanup runs unelevated, and only if it can prove it.** The elevated uninstaller starts `buildmed-hub.exe --remove-products` as the desktop user (`RunAsUser`), by absolute path, from the protected install folder, with a protected working directory. It never runs this command in update mode.
-  - **The command checks its own token first.** If it's elevated (for example after `RunAsUser` fell back to `ShellExecuteW`), it deletes nothing, exits with a distinct code, and the uninstaller tells the player to remove products from inside the hub before uninstalling.
-  - **The uninstaller waits for the command to finish** and reads its exit code before it removes anything itself.
-  - The command treats the index, the receipts and the library paths as **untrusted**.
-  - It checks every library root and every path component **without following reparse points** (junctions, symlinks), whether the reparse point is inside or above a product folder.
-  - It deletes only product folders whose receipt matches signed metadata, and keeps player data. Anything inaccessible or ambiguous is left alone and listed.
-- **The elevated part never deletes recursively in a writable folder.** It removes only objects the installer owns:
+- **Product cleanup runs unelevated, waits, and proves it.** `RunAsUser` can't wait for a process or read its exit code: it closes the process handle at once. So the uninstaller uses a **first-party launch-and-wait sequence** built from NSIS's own `System::Call` (zlib), adding no new dependency:
+  1. take the desktop shell's token and duplicate it;
+  2. start `buildmed-hub.exe --remove-products` with `CreateProcessWithTokenW`, by absolute path from the protected install folder, with an explicit protected working directory, and **no `ShellExecuteW` fallback**;
+  3. wait for it with `WaitForSingleObject`, and read `GetExitCodeProcess`;
+  4. never do any of this in update mode.
+- **What the cleanup command does:**
+  - **It checks its own token first.** Under `TokenElevationTypeFull`, it deletes nothing and exits with a distinct code. The uninstaller then tells the player to remove products from inside the hub before uninstalling.
+  - It treats the index, the receipts and the library paths as **untrusted**, and applies the reparse-point rule to every path component.
+  - It deletes only product folders whose receipt matches signed evidence, and keeps player data. Anything inaccessible or ambiguous is left alone and listed.
+  - **If every managed product was removed,** it also removes the index and lock files inside `state\index\` and `state\locks\`, which leaves `state\` empty.
+  - **It removes the desktop user's own app data** (`%APPDATA%` and `%LOCALAPPDATA%\org.buildmed.hub\`) if the player ticked that. The template's built-in "Delete app data" option is turned off, because it would act on the elevating account's profile.
+- **The elevated part never deletes recursively in a folder users can write to.** It removes only objects the installer owns:
   - the install folder;
   - the HKLM uninstall entry and shortcuts;
   - `%ProgramData%\BuildMed\Hub\trust\`, which users can't write;
-  - when products are removed too: the empty `state\` and Library roots, with a non-recursive directory removal that fails if anything is left. Anything left in them stays and is listed.
+  - **when products are removed too,** the `state\` subfolders, `state\`, the Library root and the parents (`%ProgramFiles%\BuildMed\`, `%ProgramData%\BuildMed\Hub\`, `%ProgramData%\BuildMed\`). Each goes with a non-recursive removal that fails if anything is left. Anything left stays and is listed.
 - **Keeping products:** if the player keeps them, `state\` and the Library stay, so a reinstalled hub finds them again.
 
 ## Trust
 
 - **Unsigned for now:** Smart App Control on Windows 11 can block the unsigned installer, updates or products, with no per-app override. Tester validation includes a clean Windows 11 PC with Smart App Control on.
-- **Admin prompts:** every self-update shows the yellow "Unknown publisher" UAC prompt until we're signed.
-- **Later:** code signing is an open question for the owner (`docs/open-questions.md`). Once we sign, a privileged update service (like Steam's or Battle.net's) could remove the per-update prompt. That needs its own ADR.
+- **Admin prompts:** every self-update shows the "Unknown publisher" UAC prompt until we're signed.
+- **Later:** code signing is an open question for the owner (`docs/open-questions.md`). Once we sign, a privileged update service (like Steam's or Battle.net's) could remove the per-update prompt and make builds read-only. That needs its own ADR.
 
 ## History
 
@@ -156,7 +226,7 @@ A machine-wide, versioned index in `%ProgramData%\BuildMed\Hub\state\` lists eve
   - per-user (`currentUser`) to `%LOCALAPPDATA%\Programs\BuildMed Hub`, with products in `%LOCALAPPDATA%\BuildMed\Games`;
   - no admin anywhere.
 - **2026-12-18, the owner's change:** the owner asked whether admin install is the standard.
-  - They were told that the big launchers install per-machine, but rely on code signing and a privileged service to avoid repeated prompts.
+  - They were told that the big launchers install per-machine but rely on code signing and a privileged service to avoid repeated prompts.
   - They chose per-machine with admin now.
   - For products, they chose Program Files with a writable folder created by setup, and renamed "Games" to "Library".
 
@@ -165,6 +235,6 @@ A machine-wide, versioned index in `%ProgramData%\BuildMed\Hub\state\` lists eve
 - **Per-user install:** the first version, replaced by the owner's choice.
 - **Products in Program Files with a UAC prompt for every install, update, repair and uninstall:** too many prompts.
 - **A privileged update service now:** a system-level component that needs signing to be trusted. Revisit with code signing.
-- **MSI:** Windows Installer can install per-machine too, but Tauri's MSI only builds on Windows. NSIS gives the one-page setup and Tauri's updater flow.
+- **MSI:** Tauri's updater supports MSI too, but its WiX template has no one-page Riot-style setup. NSIS gives us that with a pinned custom template.
 - **MSIX:** needs an admin step or a certificate import on each tester's PC, and it replaces our updater.
 - **In-place patching of a running install:** Windows locks open files, including IoStore.
