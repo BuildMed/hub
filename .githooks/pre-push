@@ -33,7 +33,7 @@ while read -r local_ref local_sha remote_ref remote_sha; do
         refuse "this push rewrites main's history. main is never force-pushed."
     git rev-list "$remote_sha..$local_sha" > "$tmp/commits" || refuse "can't list the commits this push adds to main."
     blocked=()
-    git diff --no-renames --name-only -z "$remote_sha" "$local_sha" -- > "$tmp/names" ||
+    git diff-tree -r --no-renames --name-only -z "$remote_sha" "$local_sha" > "$tmp/names" ||
         refuse "can't read what this push changes on main."
     while IFS= read -r -d '' path; do
         docs_only_path "$path" || blocked+=("(whole push) $path")

@@ -228,6 +228,7 @@ if [ -n "$worktree" ]; then
     echo "The local $branch is merged but checked out in $worktree. When that worktree is clean, run:"
     echo "  git worktree remove \"$worktree\" && git update-ref --no-deref -d refs/heads/$branch $sha"
 elif git -C "$root" update-ref --no-deref -d "refs/heads/$branch" "$sha"; then
+    git -C "$root" config --remove-section "branch.$branch" 2>/dev/null || true
     echo "Deleted the local $branch (it was at the merged ${sha:0:7})."
 else
     echo "land: #$pr landed, but the local $branch could not be deleted; delete it by hand" >&2
