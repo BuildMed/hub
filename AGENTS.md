@@ -31,6 +31,15 @@ Copyleft (GPL, LGPL, AGPL, MPL), share-alike, non-commercial, no-derivatives and
 - The launcher's own installer and updates are public on this repo's GitHub Releases (owner, 2026-12-18). Product builds (the test product, MedSim) stay private in R2 behind tester keys until the owner says otherwise.
 - The repo is public: never commit anything a stranger shouldn't read, such as tester keys, R2 or Cloudflare tokens, signing keys, or third-party screenshots.
 
+## Tooling
+
+- **Hooks:** run `bash scripts/install-hooks.sh` once per clone. The pre-commit hook refuses secrets, key files, files over 5 MiB and screenshots, and checks `cargo fmt`. The pre-push hook keeps `main` from being deleted or rewritten, and lets a direct push to `main` change only `docs/**` and `*.md`. CI runs the same guard on every push.
+- **Before review:** `bash scripts/check.sh` runs CI's checks locally.
+- **Dependencies:** follow [`docs/dependencies.md`](docs/dependencies.md). The licence gate checks what ships against the list above, and `licenses/THIRD-PARTY-NOTICES.txt` is generated.
+- **Review record:** the PR template's "Review record" section lists the reviewer, the findings and the fixes. After the last round, post the verdict at the head with `bash scripts/review-record.sh`.
+- **Landing:** `bash scripts/land.sh <pr>` merges with a merge commit once the checks are green and the review record passes at the head. It then deletes the branch.
+- **Skills and issues:** [`docs/agents/skills.md`](docs/agents/skills.md) maps the tracked skills; [`docs/agents/issue-tracker.md`](docs/agents/issue-tracker.md) gives the labels and conventions.
+
 ## Routing, review and reports
 
 Model routing, effort, review tiers and account caps follow `BuildMed/medsim-unreal`'s `AGENTS.md` ("Model selection", "Sub-agents, review and worktrees") together with the owner's latest routing calls in the MedSim memory index (the `E--medsim-unreal` project's `memory/MEMORY.md` under the owner's `.claude` folder), which are newer than that file. Until the owner sets hub-specific rules:
