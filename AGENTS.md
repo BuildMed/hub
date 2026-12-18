@@ -36,6 +36,7 @@ Copyleft (GPL, LGPL, AGPL, MPL), share-alike, non-commercial, no-derivatives and
 Model routing, effort, review tiers and account caps follow `BuildMed/medsim-unreal`'s `AGENTS.md` ("Model selection", "Sub-agents, review and worktrees") together with the owner's latest routing calls in the MedSim memory index (`C:\Users\dures\.claude\projects\E--medsim-unreal\memory\MEMORY.md`), which are newer than that file. Until the owner sets hub-specific rules:
 
 - Every non-trivial change gets one reviewer from a different model family than the writer.
+- On the Codex Hub account, use only GPT-6.3 Astra (`gpt-6.3-astra`). Never use GPT-6.2 Sol (owner, 2026-12-18).
 - Research runs as three Gemini 4 Hydrogen `high` sessions in parallel on Antigravity Blue; check their citations before using them.
 - Each launch, review or reroute is reported to the owner in chat as a table of account, model and effort.
 - Reports to the owner are plain tables. Progress is given as steps done out of total per lane, plus what each step waits on, never as dates or durations.

@@ -63,3 +63,11 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Repo visibility | `BuildMed/hub` is **public** (the owner made it public). This lets us use GitHub's free features for public repos, such as unlimited Actions minutes on standard runners. |
 | Licence | **Source-available, all rights reserved.** Anyone can read the code, but nobody may reuse or redistribute it. The licence rules for dependencies don't change. |
 | Hosting split | **The launcher is hosted on this repo's GitHub Releases** (public and free): the BuildMed Hub installer and its self-updates. **Products stay private on R2** (`buildmed-hub-builds`): the test product now and MedSim later, reached only with a tester key through the Worker. Anyone can install the hub; only testers can download products. |
+
+## 2026-12-18 (after the cross-family second opinion)
+
+| Topic | Decision |
+|---|---|
+| Hard $0 cap | **The Worker streams every product download from R2 itself** and hands out no presigned links. R2 bills once usage passes the free tier, and a reusable signed link can't be capped. The Workers Free plan stops at 100,000 requests a day instead of billing. Storage is kept under 10 GB by keeping only the builds testers need. This replaces the "short-lived signed download links" in round 3. |
+| ADRs | The second opinion (Codex GPT-6.2 Sol, high) agreed with changes on all four hard-to-reverse decisions. They are recorded in `docs/adr/0001`–`0004`. |
+| Codex routing | **The Codex Hub account uses only GPT-6.3 Astra; never GPT-6.2 Sol** (owner, 2026-12-18). The ADR second opinion ran on Sol before this rule, so the cross-family review of the ADR PR runs on Astra and re-checks the ADRs. |
