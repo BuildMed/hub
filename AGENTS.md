@@ -13,7 +13,7 @@ Duresa Kadi is the owner. The lead session is this repo's **chief of staff**: it
 
 ## Licences: what ships to players
 
-The launcher is closed-source and ships to players, so everything in it is one of:
+The repo is public but source-available, with all rights reserved (`LICENSE`). The launcher ships to players, so everything in it is one of:
 - first-party;
 - code under MIT, BSD, Apache-2.0, ISC or zlib, or the FreeType or Unicode V3 licences;
 - fonts under CC0, CC-BY, SIL OFL-1.1 or Apache-2.0; art and sounds under CC0 or CC-BY;
@@ -28,7 +28,8 @@ Copyleft (GPL, LGPL, AGPL, MPL), share-alike, non-commercial, no-derivatives and
 - `main`'s history is never rewritten; force-push only a PR's own branch, with `--force-with-lease`.
 - Secrets, tokens and signing keys are never shown or committed. An update-signing private key lives outside the repo.
 - Every branch, worktree or file whose work isn't in `main` stays.
-- Builds stay private until the owner says otherwise.
+- The launcher's own installer and updates are public on this repo's GitHub Releases (owner, 2026-12-18). Product builds (the test product, MedSim) stay private in R2 behind tester keys until the owner says otherwise.
+- The repo is public: never commit anything a stranger shouldn't read, such as tester keys, R2 or Cloudflare tokens, signing keys, or third-party screenshots.
 
 ## Routing, review and reports
 

@@ -4,7 +4,7 @@ From the MedSim chief of staff, 2026-12-02, at the owner's request. You run `Bui
 
 ## Where things stand
 
-- **Repo:** `BuildMed/hub`, private, cloned at `E:\hub` on Jedi. Docs and agent rules only, no code. PRs use merge commits, and merged branches are deleted.
+- **Repo:** `BuildMed/hub`, public and source-available since 2026-12-18 (it was private at handoff), cloned at `E:\hub` on Jedi. Docs and agent rules only, no code. PRs use merge commits, and merged branches are deleted.
 - **Owner decisions so far:** `docs/decisions.md`. In short: a full cross-platform launcher that is also the updater; the player chooses auto-update; one track; no logins yet; testers only; $0 a month; explore Rust.
 - **Research:** `docs/research/launcher-updater.md`, with all four lane notes (A–D) in `docs/research/lanes/`. Lane D recommends Tauri 2 (Rust core, web UI).
 - **Where it started:** BuildMed/medsim-unreal#880, which records the first two rounds of owner answers and points here.

@@ -2,9 +2,9 @@
 
 The BuildMed launcher: one app that installs, updates and launches BuildMed products. MedSim, the laparoscopic surgery simulator (`BuildMed/medsim-unreal`), is the first product.
 
-**Status:** set up on 2026-12-02, with no code yet. The research and the owner's first decisions are in; the stack, the hosting and the update format are still open.
+**Status:** no code yet. The owner settled the plan on 2026-12-18 (`docs/decisions.md`): a Rust engine with Tauri 2 and a Leptos UI, a per-user Windows installer, chunked signed downloads, the launcher on GitHub Releases and products on a private Cloudflare R2 bucket. Milestone 1 installs a small test product and shows MedSim as "Coming soon".
 
-Private and proprietary: all rights reserved. Nothing here is open source.
+Public and source-available: you may read the code, but all rights are reserved (see `LICENSE`). Nothing here is open source. Product builds stay private to testers.
 
 ## Start here
 
