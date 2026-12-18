@@ -7,16 +7,19 @@
 
 KV never holds a key: each key's entry is named "tk:" + the hex SHA-256 of the key (worker/src/access.rs), its
 value is "active" or "revoked", and its metadata holds the label and dates. A key is shown once, when it is
-created: on the terminal, or written to a new file readable only by you with --out. Hand it to the tester over a
-private channel and don't keep a copy. This script never logs a key and never passes one to wrangler; it only
-passes the hash.
+created: on the terminal (only when stdout is a terminal, so it can't land in a log), or in a new file with --out.
+On Linux and macOS that file is readable only by you; on Windows it takes the folder's permissions, so keep it
+under your user profile. Hand the key to the tester over a private channel and don't keep a copy. This script
+never logs a key and never passes one to wrangler; it only passes the hash. `list` reads each key's status from
+its metadata, which this script keeps in step with the value; don't edit entries by hand.
 
 --local edits the Miniflare state `wrangler dev` uses (worker/.wrangler/, ignored by git). --remote edits the
 real namespace on Cloudflare, which needs `wrangler login` (or CLOUDFLARE_API_TOKEN in the environment, never in
 a file in the repo) and the owner's go-ahead. One of the two is required, so nothing reaches Cloudflare by
 accident. A revocation reaches every Cloudflare location within KV's propagation time (up to about a minute).
 
-Runs wrangler from worker/node_modules (cd worker && npm ci). Set TESTER_KEYS_WRANGLER to use another command.
+Runs wrangler from worker/node_modules with node (cd worker && npm ci), never through a .cmd shim, so a label
+can't reach cmd.exe. Set TESTER_KEYS_WRANGLER to use another command.
 """
 
 from __future__ import annotations
@@ -29,6 +32,7 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -59,10 +63,11 @@ class Wrangler:
         if override:
             self.base = shlex.split(override)
         else:
-            local_bin = WORKER_DIR / "node_modules" / ".bin" / ("wrangler.cmd" if os.name == "nt" else "wrangler")
-            if not local_bin.exists():
-                sys.exit("tester-keys: wrangler isn't installed. Run: cd worker && npm ci")
-            self.base = [str(local_bin)]
+            script = WORKER_DIR / "node_modules" / "wrangler" / "bin" / "wrangler.js"
+            node = shutil.which("node")
+            if not script.exists() or not node:
+                sys.exit("tester-keys: wrangler isn't installed. Install Node, then run: cd worker && npm ci")
+            self.base = [node, str(script)]
         self.location = "--remote" if remote else "--local"
 
     def run(self, *args: str) -> str:
@@ -79,23 +84,32 @@ class Wrangler:
 
     def entries(self) -> list[dict]:
         out = self.run("list", "--prefix", KV_PREFIX)
-        start = out.find("[")
-        try:
-            return json.loads(out[start:]) if start >= 0 else []
-        except json.JSONDecodeError:
-            sys.exit("tester-keys: couldn't read wrangler's key list")
+        # The JSON array comes after any banner lines, some of which may also start with "[".
+        decoder = json.JSONDecoder()
+        for line in re.finditer(r"^\[", out, re.MULTILINE):
+            try:
+                entries, _ = decoder.raw_decode(out, line.start())
+            except json.JSONDecodeError:
+                continue
+            if isinstance(entries, list):
+                return entries
+        if not out.strip():
+            return []
+        sys.exit("tester-keys: couldn't read wrangler's key list")
 
 
 def create(wrangler: Wrangler, label: str, out: str | None) -> None:
     label = label.strip()
-    if not label or len(label) > 200:
-        sys.exit("tester-keys: --label must be 1 to 200 characters")
+    if not label or len(label) > 200 or not label.isprintable():
+        sys.exit("tester-keys: --label must be 1 to 200 printable characters")
+    if not out and not sys.stdout.isatty():
+        sys.exit("tester-keys: stdout isn't a terminal, so the key would land in a log; use --out FILE")
     key = new_key()
     name = entry_name(key)
     target = None
     if out:
         # Create the file first, readable only by its owner, so a key never sits in KV without its holder.
-        target = Path(out)
+        target = Path(out).expanduser()
         try:
             fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         except FileExistsError:
@@ -105,7 +119,7 @@ def create(wrangler: Wrangler, label: str, out: str | None) -> None:
     wrangler.put(name, "active", {"label": label, "created": today()})
     print(f"Created tester key for {label!r}. Its ID is {name[len(KV_PREFIX):]}.")
     if target:
-        print(f"The key is in {target} (readable only by you). Send it privately, then delete the file.")
+        print(f"The key is in {target}. Send it privately, then delete the file.")
     else:
         print("The key is shown once below. Send it privately; it can't be shown again.")
         print(key)

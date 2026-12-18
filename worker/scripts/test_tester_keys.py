@@ -40,7 +40,7 @@ FAKE_WRANGLER = textwrap.dedent(
         kv[name] = {"value": value, "metadata": metadata}
     elif args[2] == "list":
         prefix = args[args.index("--prefix") + 1]
-        print("wrangler banner")
+        print("[wrangler] banner with a [bracket]")
         print(json.dumps([{"name": n, "metadata": e["metadata"]} for n, e in kv.items() if n.startswith(prefix)]))
     json.dump(kv, open(store, "w"))
     """
@@ -70,11 +70,17 @@ class TesterKeys(unittest.TestCase):
     def calls(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()]
 
-    def test_create_stores_only_the_hash_and_shows_the_key_once(self):
-        out = self.run_script("--local", "create", "--label", "Ada").stdout
-        keys = KEY_RE.findall(out)
-        self.assertEqual(len(keys), 1)
-        name = "tk:" + hashlib.sha256(keys[0].encode()).hexdigest()
+    def create(self, label):
+        """Creates a key through --out (stdout isn't a terminal here) and returns it."""
+        path = self.dir / f"{label}.key.txt"
+        out = self.run_script("--local", "create", "--label", label, "--out", str(path)).stdout
+        self.assertNotIn("bmhub_tk_", out)
+        return path.read_text().strip()
+
+    def test_create_stores_only_the_hash(self):
+        key = self.create("Ada")
+        self.assertRegex(key, f"^{KEY_RE.pattern}$")
+        name = "tk:" + hashlib.sha256(key.encode()).hexdigest()
         self.assertEqual(self.kv(), {name: {"value": "active", "metadata": self.kv()[name]["metadata"]}})
         self.assertEqual(self.kv()[name]["metadata"]["label"], "Ada")
         self.assertNotIn("bmhub_tk_", self.store.read_text())
@@ -82,11 +88,15 @@ class TesterKeys(unittest.TestCase):
         self.assertIn("--local", self.calls()[0])
         self.assertIn("--binding", self.calls()[0])
 
+    def test_no_key_on_stdout_that_isnt_a_terminal(self):
+        result = self.run_script("--local", "create", "--label", "Ada", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("bmhub_tk_", result.stdout + result.stderr)
+        self.assertFalse(self.store.exists())
+
     def test_create_to_a_private_file(self):
-        out_file = self.dir / "key.txt"
-        out = self.run_script("--local", "create", "--label", "Ada", "--out", str(out_file)).stdout
-        self.assertNotIn("bmhub_tk_", out)
-        self.assertRegex(out_file.read_text().strip(), f"^{KEY_RE.pattern}$")
+        self.create("Ada")
+        out_file = self.dir / "Ada.key.txt"
         if os.name != "nt":
             self.assertEqual(stat.S_IMODE(out_file.stat().st_mode), 0o600)
         again = self.run_script("--local", "create", "--label", "Bo", "--out", str(out_file), check=False)
@@ -94,8 +104,8 @@ class TesterKeys(unittest.TestCase):
         self.assertEqual(len(self.kv()), 1)
 
     def test_revoke_one_key_by_id_prefix_or_stdin(self):
-        first = KEY_RE.search(self.run_script("--local", "create", "--label", "Ada").stdout).group()
-        second = KEY_RE.search(self.run_script("--local", "create", "--label", "Bo").stdout).group()
+        first = self.create("Ada")
+        second = self.create("Bo")
         first_id = hashlib.sha256(first.encode()).hexdigest()
         self.run_script("--local", "revoke", "--id", first_id[:12])
         kv = self.kv()
@@ -108,14 +118,14 @@ class TesterKeys(unittest.TestCase):
         self.assertNotIn("bmhub_tk_", self.log.read_text())
 
     def test_revoke_refuses_unknown_and_short_ids(self):
-        self.run_script("--local", "create", "--label", "Ada")
+        self.create("Ada")
         self.assertNotEqual(self.run_script("--local", "revoke", "--id", "0" * 64, check=False).returncode, 0)
         self.assertNotEqual(self.run_script("--local", "revoke", "--id", "abc", check=False).returncode, 0)
         bad = self.run_script("--local", "revoke", "--key-stdin", stdin="not a key\n", check=False)
         self.assertNotEqual(bad.returncode, 0)
 
     def test_list_never_shows_a_key(self):
-        self.run_script("--local", "create", "--label", "Ada")
+        self.create("Ada")
         out = self.run_script("--local", "list").stdout
         self.assertIn("Ada", out)
         self.assertIn("active", out)

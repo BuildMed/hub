@@ -90,7 +90,7 @@ fn meta(object: &R2ObjectRef) -> ObjectMeta {
 fn range_options(range: ByteRange) -> JsValue {
     let options = Object::new();
     let set = |field: &str, value: u64| {
-        // Object sizes stay far below 2^53, so the conversion is exact for any range R2 can serve.
+        // `byte_range` clamps every value to 2^53 - 1, so the conversion is exact.
         let _ = Reflect::set(
             &options,
             &JsValue::from_str(field),
@@ -110,15 +110,13 @@ fn range_options(range: ByteRange) -> JsValue {
     wrapper.into()
 }
 
-/// R2 rejects a range it can't serve (one starting at or past the end) with an error naming the range.
+/// R2 rejects a range it can't serve (one starting at or past the end) with error code 10039 in the message.
+/// Any other failure is a storage error (502), never a silent 416.
 fn is_range_error(error: &JsValue) -> bool {
-    let message = Reflect::get(error, &JsValue::from_str("message"))
+    Reflect::get(error, &JsValue::from_str("message"))
         .ok()
         .and_then(|m| m.as_string())
-        .or_else(|| error.as_string())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    message.contains("range") || message.contains("10039")
+        .is_some_and(|message| message.contains("(10039)"))
 }
 
 fn log_failure(what: &str, error: &JsValue) {
@@ -208,21 +206,23 @@ async fn fetch(
     let headers = req.headers();
     let authorization = headers.get("authorization")?;
     let range = headers.get("range")?;
+    let if_range = headers.get("if-range")?;
     let url = req.url();
     let request = handler::Request {
         method: Method::parse(&req.method()),
         path: url_path(&url),
         authorization: authorization.as_deref(),
         range: range.as_deref(),
+        if_range: if_range.as_deref(),
     };
     reply(handler::handle(&bindings, request).await)
 }
 
 /// The path of an absolute URL the runtime hands over (`https://host/path?query`), without query or fragment.
 fn url_path(url: &str) -> &str {
+    let url = url.split(['?', '#']).next().unwrap_or(url);
     let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
-    let path = after_scheme.find('/').map_or("/", |i| &after_scheme[i..]);
-    path.split(['?', '#']).next().unwrap_or("/")
+    after_scheme.find('/').map_or("/", |i| &after_scheme[i..])
 }
 
 fn reply(reply: handler::Reply<web_sys::ReadableStream>) -> worker::Result<web_sys::Response> {

@@ -35,9 +35,29 @@ pub enum ByteRange {
     Suffix { length: u64 },
 }
 
+/// The largest integer a JavaScript number holds exactly. R2 takes offsets and lengths as numbers, and its
+/// objects are far smaller, so larger values are clamped to this: R2 then shortens a length to the object or
+/// refuses an offset past the end, as it would the exact value.
+pub const MAX_SAFE: u64 = (1 << 53) - 1;
+
 /// Reads a `Range` header. Anything other than one well-formed byte range is ignored, and the whole object is
 /// served, as RFC 9110 (section 14.2) allows: multiple ranges, other units, `a > b`, `-0`, overflow.
 pub fn byte_range(header: Option<&str>) -> Option<ByteRange> {
+    parse_byte_range(header).map(|range| match range {
+        ByteRange::Bounded { offset, length } => ByteRange::Bounded {
+            offset: offset.min(MAX_SAFE),
+            length: length.min(MAX_SAFE),
+        },
+        ByteRange::From { offset } => ByteRange::From {
+            offset: offset.min(MAX_SAFE),
+        },
+        ByteRange::Suffix { length } => ByteRange::Suffix {
+            length: length.min(MAX_SAFE),
+        },
+    })
+}
+
+fn parse_byte_range(header: Option<&str>) -> Option<ByteRange> {
     let spec = header?.trim();
     let (unit, range) = spec.split_once('=')?;
     if !unit.trim().eq_ignore_ascii_case("bytes") {
@@ -139,8 +159,16 @@ mod tests {
             r("bytes=0-18446744073709551614"),
             Some(Bounded {
                 offset: 0,
-                length: u64::MAX
+                length: MAX_SAFE
             })
+        );
+        assert_eq!(
+            r("bytes=18446744073709551614-"),
+            Some(From { offset: MAX_SAFE })
+        );
+        assert_eq!(
+            r("bytes=-18446744073709551615"),
+            Some(Suffix { length: MAX_SAFE })
         );
         for ignored in [
             "",

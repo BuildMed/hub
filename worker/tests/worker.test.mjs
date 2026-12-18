@@ -39,6 +39,7 @@ describe("downloads", () => {
     assert.equal(response.headers.get("content-type"), "application/octet-stream");
     assert.equal(response.headers.get("accept-ranges"), "bytes");
     assert.match(response.headers.get("cache-control"), /no-transform/);
+    assert.equal(response.headers.get("x-content-type-options"), "nosniff");
     assert.match(response.headers.get("etag"), /^".+"$/);
     assert.equal(response.headers.get(MARKER), "1");
     assert.equal(sha256(Buffer.from(await response.arrayBuffer())), sha256(chunk));
@@ -50,6 +51,8 @@ describe("downloads", () => {
       [`bytes=${MiB}-`, MiB, 3 * MiB],
       ["bytes=-100", 4 * MiB - 100, 100],
       [`bytes=${4 * MiB - 10}-${8 * MiB}`, 4 * MiB - 10, 10],
+      [`bytes=-${8 * MiB}`, 0, 4 * MiB],
+      ["bytes=0-18446744073709551614", 0, 4 * MiB],
     ];
     for (const [range, first, length] of cases) {
       const response = await worker.fetch(`/${chunkKey}`, { headers: { ...bearer(active), range } });
@@ -67,6 +70,23 @@ describe("downloads", () => {
       assert.equal(response.status, 200, range);
       assert.equal((await response.arrayBuffer()).byteLength, 4 * MiB, range);
     }
+  });
+
+  test("If-Range sends the whole object, so a resume can't mix two versions", async () => {
+    const headers = { ...bearer(active), range: "bytes=0-9", "if-range": '"stale-etag"' };
+    const response = await worker.fetch(`/${chunkKey}`, { headers });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("content-range"), null);
+    assert.equal((await response.arrayBuffer()).byteLength, 4 * MiB);
+  });
+
+  test("an empty object is served whole", async () => {
+    await worker.bucket.put("chunks/00/empty", new Uint8Array(0));
+    const response = await worker.fetch("/chunks/00/empty", { headers: bearer(active) });
+    assert.equal(response.status, 200);
+    assert.equal((await response.arrayBuffer()).byteLength, 0);
+    // A range on an empty object: Miniflare's R2 answers some shapes with an unspecified error (502) where real
+    // R2 refuses with 10039 (416). The deploy checklist checks the real behaviour.
   });
 
   test("refuses a range that starts past the end with 416", async () => {
@@ -183,8 +203,11 @@ describe("read-only binding use", () => {
 
   test("the Rust source declares no other binding method", () => {
     const runtime = readFileSync(`${root}/src/runtime.rs`, "utf8").replace(/\/\/.*$/gm, "");
-    const declared = [...runtime.matchAll(/js_name = (\w+)/g)].map((m) => m[1]).filter((n) => n === n.toLowerCase());
-    assert.deepEqual([...new Set(declared)].sort(), ["get", "head"]);
+    // Every method or getter the bindings declare. Anything new here needs review against ADR 0003.
+    const declared = [...runtime.matchAll(/#\[wasm_bindgen\(method[^\]]*\]\s*fn (\w+)/g)].map((m) => m[1]);
+    assert.deepEqual(declared.sort(), ["body", "http_etag", "http_metadata", "kv_get", "r2_get", "r2_head", "range", "size"]);
+    const jsNames = [...runtime.matchAll(/js_name = (\w+)/g)].map((m) => m[1]);
+    assert.deepEqual([...new Set(jsNames)].sort(), ["get", "head", "httpEtag", "httpMetadata"]);
     assert.doesNotMatch(runtime, /worker::(Bucket|KvStore)|\.bucket\(|\.kv\(/);
   });
 });

@@ -25,6 +25,7 @@ export async function startWorker(options = {}) {
     throw new Error("Build the Worker first: (cd worker && npm run build)");
   }
   const mf = new Miniflare(convertV4MiniflareOptions({
+    cf: false, // placeholder request.cf, so Miniflare never downloads Cloudflare's cf.json
     ...(options.onLog && { handleStructuredLogs: (entry) => options.onLog(JSON.stringify(entry)) }),
     workers: [
       {

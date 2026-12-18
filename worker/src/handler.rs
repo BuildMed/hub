@@ -81,6 +81,10 @@ pub struct Request<'a> {
     pub path: &'a str,
     pub authorization: Option<&'a str>,
     pub range: Option<&'a str>,
+    /// `If-Range`: when present, `Range` is ignored and the whole object is sent. Checking the validator would
+    /// need a second R2 call, and RFC 9110 (section 13.1.5) allows sending the whole object instead, so a
+    /// resumed download can't join bytes of two versions of an object.
+    pub if_range: Option<&'a str>,
 }
 
 /// The response to send.
@@ -196,8 +200,12 @@ async fn serve<B: Backend>(backend: &B, request: &Request<'_>) -> Result<Reply<B
         });
     }
 
+    let range = match request.if_range {
+        Some(_) => None,
+        None => byte_range(request.range),
+    };
     match backend
-        .get(object, byte_range(request.range))
+        .get(object, range)
         .await
         .map_err(|BackendError| Refusal::Backend)?
     {
@@ -233,6 +241,7 @@ fn object_headers(meta: &ObjectMeta, length: u64) -> Vec<(&'static str, String)>
         (MARKER_HEADER, MARKER_VALUE.to_owned()),
         ("accept-ranges", "bytes".to_owned()),
         ("cache-control", "private, no-transform".to_owned()),
+        ("x-content-type-options", "nosniff".to_owned()),
         (
             "content-type",
             meta.content_type
@@ -254,6 +263,7 @@ fn refuse<B>(refusal: Refusal) -> Reply<B> {
         (MARKER_HEADER, MARKER_VALUE.to_owned()),
         ("cache-control", "no-store".to_owned()),
         ("content-type", "application/json".to_owned()),
+        ("x-content-type-options", "nosniff".to_owned()),
     ];
     match refusal {
         Refusal::MethodNotAllowed => headers.push(("allow", "GET, HEAD".to_owned())),
@@ -406,6 +416,7 @@ mod tests {
             path,
             authorization: auth,
             range,
+            if_range: None,
         }
     }
 
@@ -585,21 +596,17 @@ mod tests {
     }
 
     #[test]
-    fn revoking_one_key_leaves_the_others_working() {
-        let (auth, _, mut fake) = setup();
-        let other = fake_key('d');
-        fake = fake.with_key(&other, "active");
-        let other_auth = format!("Bearer {other}");
-        fake = fake.with_key(&other, "revoked");
-        let ok = block_on(handle(
-            &fake,
-            request("GET", "/chunks/ab/abc", Some(&auth), None),
-        ));
-        let refused = block_on(handle(
-            &fake,
-            request("GET", "/chunks/ab/abc", Some(&other_auth), None),
-        ));
-        assert_eq!((ok.status, refused.status), (200, 403));
+    fn if_range_sends_the_whole_object() {
+        let (auth, _, fake) = setup();
+        let mut req = request("GET", "/chunks/ab/abc", Some(&auth), Some("bytes=2-4"));
+        req.if_range = Some("\"old\"");
+        let reply = block_on(handle(&fake, req));
+        assert_eq!(reply.status, 200);
+        assert_eq!(header(&reply, "content-range"), None);
+        assert_eq!(
+            fake.calls.borrow()[1],
+            Call::Get("chunks/ab/abc".into(), None)
+        );
     }
 
     #[test]

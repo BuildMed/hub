@@ -20,7 +20,7 @@ Requests are `GET` or `HEAD` on `/<object key>` with `Authorization: Bearer bmhu
 | Status | `error` | When |
 |---|---|---|
 | 200 | | The whole object, streamed. `Content-Length`, `ETag`, `Accept-Ranges: bytes`. |
-| 206 | | One byte range (`Range: bytes=a-b`, `a-` or `-n`), with `Content-Range`. A multi-range or malformed `Range` is ignored and the whole object is sent. |
+| 206 | | One byte range (`Range: bytes=a-b`, `a-` or `-n`), with `Content-Range`. A multi-range or malformed `Range` is ignored and the whole object is sent, and so is any `Range` sent with `If-Range` (checking the validator would cost a second R2 call; a 200 can't mix two versions of an object). |
 | 400 | `bad_object_key` | The path isn't a valid object key. |
 | 401 | `key_missing` | No `Authorization: Bearer` header, or the key isn't in the tester key format. |
 | 401 | `key_unknown` | The key was never issued. |
@@ -28,8 +28,8 @@ Requests are `GET` or `HEAD` on `/<object key>` with `Authorization: Bearer bmhu
 | 403 | `key_entry_unreadable` | The key's KV entry holds something unexpected (fails closed). |
 | 404 | `not_found` | No such object. |
 | 405 | `method_not_allowed` | Anything but `GET` and `HEAD`. |
-| 416 | `range_not_satisfiable` | The range starts at or past the end of the object. |
-| 502 | `storage_unavailable` | KV or R2 failed, or a binding is missing. Retry later. |
+| 416 | `range_not_satisfiable` | The range starts at or past the end of the object (R2 error 10039). No `Content-Range: bytes */<size>`: the size would cost a second R2 call. |
+| 502 | `storage_unavailable` | KV or R2 failed (including KV's daily read limit), or a binding is missing. Retry later, with backoff. |
 
 Errors are JSON: `{"error": "<code>", "message": "<text for people>"}`, with `Cache-Control: no-store`.
 
@@ -57,8 +57,10 @@ To try it by hand:
 npx wrangler r2 object put buildmed-hub-builds/chunks/aa/demo --file some-file --local
 python3 -I scripts/tester-keys.py --local create --label "Local test" --out /tmp/key.txt
 npx wrangler dev --local --port 8799
-curl -H "Authorization: Bearer $(cat /tmp/key.txt)" http://127.0.0.1:8799/chunks/aa/demo -o out
+printf 'Authorization: Bearer %s\n' "$(cat /tmp/key.txt)" | curl -H @- http://127.0.0.1:8799/chunks/aa/demo -o out
 ```
+
+Miniflare's R2 differs from real R2 in one known case: a range on an empty object, or one starting exactly at the end, gets an unspecified error (502) where real R2 refuses it with 10039 (416). Deploy step 9 checks the real behaviour.
 
 ## CPU time
 
@@ -78,14 +80,16 @@ The full figure includes Miniflare's R2 and KV simulators and pushing 4 MiB thro
 
 ### Measuring CPU after deploying
 
-Once the Worker is deployed (with the owner's go-ahead):
+Once the Worker is deployed (with the owner's go-ahead), with the shell variables from the checklist's step 9 set:
 
-1. Run `npx wrangler tail buildmed-hub-worker --format json > tail.jsonl` in one terminal.
-2. In another, run 100 authenticated downloads of a 4 MiB object (step 9 of the checklist uploads one):
-   `for i in $(seq 100); do curl -s -o /dev/null -H "Authorization: Bearer $(cat key.txt)" https://<worker>.workers.dev/smoke/4mib.bin; done`
-3. Each tail event has `cpuTime` and `wallTime` in milliseconds:
-   `jq -s 'map(.cpuTime) | sort | {n: length, median: .[length/2|floor], p99: .[(length*0.99)|floor], max: .[-1]}' tail.jsonl`
-4. The dashboard shows the same per Worker under **Workers & Pages → buildmed-hub-worker → Metrics → CPU time**, and Workers Logs (on in `wrangler.toml`) records it for each invocation.
+1. In one terminal: `npx wrangler tail buildmed-hub-worker --format json > "$T/tail.jsonl"`. The tail holds testers' IP addresses, so it stays in the temp folder.
+2. In another, run 100 authenticated downloads of the 4 MiB smoke object and count the good ones:
+   `ok=0; for i in $(seq 100); do r=$(auth | curl -sS -o /dev/null -w '%{http_code} %{size_download}' -H @- "$W/smoke/4mib.bin"); [ "$r" = "200 4194304" ] && ok=$((ok+1)); done; echo "$ok of 100"`
+   It must print `100 of 100`; otherwise the numbers describe refusals, not downloads.
+3. Each tail event has `cpuTime` and `wallTime` in milliseconds. Keep only the 200s:
+   `jq -s 'map(select(.event.response.status == 200) | .cpuTime) | sort | {n: length, median: .[length/2|floor], p99: .[(length*0.99)|floor], max: .[-1]}' "$T/tail.jsonl"`
+   `n` should be 100.
+4. The dashboard shows the same per Worker under **Workers & Pages → buildmed-hub-worker → Metrics → CPU time**, and Workers Logs (on in `wrangler.toml`) records it for each invocation. Workers Logs redacts headers whose names contain `auth`.
 
 Record the numbers in the PR or issue #15. If the p99 comes near 10 ms, see `docs/decisions.md` for the TypeScript fallback.
 
@@ -99,26 +103,33 @@ python3 -I scripts/tester-keys.py --remote list
 python3 -I scripts/tester-keys.py --remote revoke --id <first 12+ characters of the ID>
 ```
 
-`create` shows the key once, on the terminal or in a new file readable only by you (`--out`). Send it to the tester privately, then delete your copy. The script never logs a key and never passes one to wrangler, only its hash. `--local` or `--remote` is required, so nothing reaches Cloudflare by accident. A revocation takes effect once KV propagates it, usually within a minute.
+`create` shows the key once: on the terminal (it refuses when stdout isn't a terminal, so a key can't land in a log), or in a new file with `--out`. On Linux and macOS that file is readable only by you; on Windows it takes its folder's permissions, so keep it under your user profile. Send it to the tester privately, then delete your copy. The script never logs a key and never passes one to wrangler, only its hash. `--local` or `--remote` is required, so nothing reaches Cloudflare by accident. A revocation takes effect once KV propagates it, usually within a minute. `list` reads status from metadata, which the script keeps in step with the value; don't edit entries by hand.
 
 ## Deploying
 
-Deploying, creating the KV namespace and binding the bucket all need **the owner's go-ahead**. Run these on a PC that has the repo, from `worker/`:
+Deploying, creating the KV namespace and binding the bucket all need **the owner's go-ahead**. Run these from `worker/` in bash (Git Bash on Windows):
 
 1. **Go-ahead:** the owner approves deploying to their Cloudflare account (Free plan; no paid feature is used).
 2. **Tools:** `npm ci`, `rustup target add wasm32-unknown-unknown`, `cargo install --locked worker-build@0.9.0`.
-3. **Sign in:** `npx wrangler login` (opens the browser; the owner signs in). Or set `CLOUDFLARE_API_TOKEN` in the shell, with Workers Scripts Edit, Workers KV Storage Edit and R2 read on the account, and never in a file. Check with `npx wrangler whoami`.
-4. **Plan check:** `npx wrangler whoami` shows the account; on the dashboard, **Workers & Pages → Plans** shows **Free**. On Free, going over the limits stops requests (error 1027) and never bills.
+3. **Sign in:** `npx wrangler login` (opens the browser; the owner signs in). Or set `CLOUDFLARE_API_TOKEN` in the shell (never in a file) with Workers Scripts Edit, Workers KV Storage Edit and Workers R2 Storage Edit on the account; R2 edit is for the smoke object in steps 9 and 11. Check with `npx wrangler whoami`.
+4. **Plan and budget check:**
+   - The dashboard's **Workers & Pages → Plans** shows **Free**. On Free, Workers and KV stop at their daily limits (error 1027, or a KV error) and never bill.
+   - **R2 does bill** past its free tier (10 GB-month storage, 1 million Class A and 10 million Class B operations a month). On **R2 → Overview**, check this month's usage is inside ADR 0003's account budget (storage under 8 GB, Class A under 500,000) before uploading anything. The smoke test adds 4 MiB and one Class A write.
 5. **Bucket:** `npx wrangler r2 bucket list` shows `buildmed-hub-builds`. The public `r2.dev` address stays off.
 6. **KV namespace:** `npx wrangler kv namespace create TESTER_KEYS`. Put the `id` it prints into `wrangler.toml` in place of the zeros and land that through a PR (a namespace ID isn't a secret).
 7. **Deploy:** `npx wrangler deploy --dry-run`, then `npx wrangler deploy`. Note the `https://buildmed-hub-worker.<subdomain>.workers.dev` address it prints; that goes into the launcher's config.
 8. **First key:** `python3 -I scripts/tester-keys.py --remote create --label "Owner" --out ~/owner.key.txt`.
-9. **Smoke test:**
-   - `curl -i https://<worker>.workers.dev/smoke/4mib.bin` → 401, `buildmed-hub-worker: 1`.
-   - `curl -i -H "Authorization: Bearer $(cat ~/owner.key.txt)" https://<worker>.workers.dev/smoke/none` → 404.
-   - `head -c 4194304 /dev/urandom > 4mib.bin && npx wrangler r2 object put buildmed-hub-builds/smoke/4mib.bin --file 4mib.bin --remote` (one Class A write), then download it with the key and compare `sha256sum`. A `Range: bytes=0-99` request returns 206 with 100 bytes.
-   - Revoke a second, throwaway key and check it gets 403 within a minute while the owner's key still works.
+9. **Smoke test.** Set up the shell first. `auth` uses bash's built-in `printf`, so the key never appears in a process list:
+   ```sh
+   W=https://buildmed-hub-worker.<subdomain>.workers.dev; K=~/owner.key.txt; T=$(mktemp -d)
+   auth() { printf 'Authorization: Bearer %s\n' "$(cat "$K")"; }
+   ```
+   - `curl -sSi "$W/smoke/4mib.bin"` → 401, with `buildmed-hub-worker: 1`.
+   - `auth | curl -sSi -H @- "$W/smoke/none"` → 404.
+   - `head -c 4194304 /dev/urandom > "$T/4mib.bin" && npx wrangler r2 object put buildmed-hub-builds/smoke/4mib.bin --file "$T/4mib.bin" --remote` (one Class A write). Then `auth | curl -sS -H @- "$W/smoke/4mib.bin" | sha256sum` matches `sha256sum "$T/4mib.bin"`.
+   - `auth | curl -sS -H @- -H 'Range: bytes=0-99' -o /dev/null -w '%{http_code} %{size_download}\n' "$W/smoke/4mib.bin"` → `206 100`. With `bytes=4194304-` → 416 (real R2's answer to a range at the end).
+   - Create a throwaway key with `--out "$T/throwaway.key.txt"`, revoke it, and check it gets 403 within a minute while the owner's key still works.
 10. **CPU:** run "Measuring CPU after deploying" above and record the median, p99 and max.
-11. **Clean up:** `npx wrangler r2 object delete buildmed-hub-builds/smoke/4mib.bin --remote`, and delete local copies of keys you've sent.
+11. **Clean up:** `npx wrangler r2 object delete buildmed-hub-builds/smoke/4mib.bin --remote`, `rm -r "$T"`, and delete local copies of keys you've sent.
 
 Rolling back: `npx wrangler rollback` restores the previous version; `npx wrangler delete` removes the Worker, which stops all downloads.
