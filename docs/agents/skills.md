@@ -14,6 +14,7 @@ The repo's own rules live in `AGENTS.md`, never in a skill file, because an upda
 | UI and motion | `emil-design-eng` first, then `animate`, `choreograph`, `break-ui`, `apple-design`, `review-animations`, `animation-performance`, `animation-vocabulary`, `find-animation-opportunities`, `improve-animations`, `remove-animations` | emilkowalski/skills |
 
 - **UI work** (the Leptos UI is HTML and CSS in a webview, so these web skills apply directly): the writer reads `emil-design-eng` first, adds `animate` or `choreograph` for motion, and runs `break-ui` on screens that show data (long product names, empty libraries, huge download sizes). The UI reviewer applies `review-animations`. Every PR that changes the UI posts screenshots on the PR.
+- **Missing references:** `animate` and some other UI skills point at `pick-ui-library`, which isn't installed here. The hub's UI is Leptos with hand-written HTML and CSS, so build modals, dropdowns and drawers as Leptos components and ignore that pointer.
 - **Tickets:** `to-tickets` files issues following [`issue-tracker.md`](issue-tracker.md).
 
 ## Left out, and why

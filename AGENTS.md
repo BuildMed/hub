@@ -33,7 +33,7 @@ Copyleft (GPL, LGPL, AGPL, MPL), share-alike, non-commercial, no-derivatives and
 
 ## Tooling
 
-- **Hooks:** run `bash scripts/install-hooks.sh` once per clone. The pre-commit hook refuses secrets, key files, files over 5 MiB and screenshots, and checks `cargo fmt`. The pre-push hook keeps `main` from being deleted or rewritten, and lets a direct push to `main` change only `docs/**` and `*.md`. CI runs the same guard on every push.
+- **Hooks:** run `bash scripts/install-hooks.sh` once per clone. The pre-commit hook refuses secrets, key files, files over 5 MiB and screenshots, and checks `cargo fmt`. The pre-push hook keeps `main` from being deleted or rewritten, and lets a direct push to `main` change only `docs/**` and `*.md`. CI runs the same guard on every pull request and every push to `main`; a branch pushed without a PR is checked only by your own hooks, so install them. The pre-commit `cargo fmt` check reads the working tree, not the index; CI checks what was committed.
 - **Before review:** `bash scripts/check.sh` runs CI's checks locally.
 - **Dependencies:** follow [`docs/dependencies.md`](docs/dependencies.md). The licence gate checks what ships against the list above, and `licenses/THIRD-PARTY-NOTICES.txt` is generated.
 - **Review record:** the PR template's "Review record" section lists the reviewer, the findings and the fixes. After the last round, post the verdict at the head with `bash scripts/review-record.sh`.

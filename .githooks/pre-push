@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Protects main: no deleting it, no rewriting its history, and a direct push may change only docs (docs/** and
-# *.md). Everything else reaches main through a pull request landed by scripts/land.sh.
+# Protects main: no deleting it, no rewriting its history, and every commit a direct push adds to main may change
+# only docs (docs/** and *.md). Everything else reaches main through a pull request landed by scripts/land.sh.
 set -u
 zero=0000000000000000000000000000000000000000
 
@@ -17,22 +17,30 @@ docs_only_path() {
     return 1
 }
 
+tmp=$(mktemp -d) || exit 1
+trap 'rm -rf "$tmp"' EXIT
+
 while read -r local_ref local_sha remote_ref remote_sha; do
     [ "$remote_ref" = refs/heads/main ] || continue
     [ "$local_sha" != "$zero" ] || refuse "deleting main is not allowed."
-    if [ "$remote_sha" = "$zero" ]; then
-        continue
-    fi
+    [ "$remote_sha" != "$zero" ] || continue
     git cat-file -e "$remote_sha^{commit}" 2>/dev/null ||
         refuse "can't tell what this push changes on main: fetch it first (git fetch $1 main)."
     git merge-base --is-ancestor "$remote_sha" "$local_sha" ||
         refuse "this push rewrites main's history. main is never force-pushed."
+    git rev-list "$remote_sha..$local_sha" > "$tmp/commits" || refuse "can't list the commits this push adds to main."
     blocked=()
-    while IFS= read -r -d '' path; do
-        docs_only_path "$path" || blocked+=("$path")
-    done < <(git diff --no-renames --name-only -z "$remote_sha" "$local_sha" --)
+    while IFS= read -r commit; do
+        parent=$(git rev-parse -q --verify "$commit^1") || parent=$(git hash-object -t tree /dev/null) ||
+            refuse "can't read the parent of $commit."
+        git diff-tree -r --no-commit-id --no-renames --name-only -z "$parent" "$commit" > "$tmp/names" ||
+            refuse "can't read what $commit changes."
+        while IFS= read -r -d '' path; do
+            docs_only_path "$path" || blocked+=("${commit:0:7} $path")
+        done < "$tmp/names"
+    done < "$tmp/commits"
     if [ ${#blocked[@]} -gt 0 ]; then
-        printf 'pre-push: a direct push to main may change only docs/** and *.md files. %s changes:\n' "${local_ref#refs/heads/}" >&2
+        printf 'pre-push: a direct push to main may change only docs/** and *.md files. %s adds:\n' "${local_ref#refs/heads/}" >&2
         printf '  %s\n' "${blocked[@]:0:20}" >&2
         [ ${#blocked[@]} -gt 20 ] && printf '  ... and %d more\n' $((${#blocked[@]} - 20)) >&2
         refuse "open a pull request and land it with: bash scripts/land.sh <pr>"

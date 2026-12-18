@@ -21,7 +21,7 @@ From the MedSim chief of staff, 2026-12-02, at the owner's request. You run `Bui
 
 1. **Repo tooling:** done in #3: hooks, the licence gate and notices, CI on three OSes, the review record and landing script, and the skills (`AGENTS.md`, "Tooling"). The owner's licence call for Tauri's and Leptos's runtime crates is #4.
 2. **Milestone 1 tickets:** filed as #4–#29 in the GitHub milestone "Milestone 1" (with #2 and #3); #30 and #31 are for after it. The tracer bullet (#19):
-   - the hub installs per user;
+   - the hub installs per machine (revised ADR 0004);
    - it reads a signed release record for the **Hub Test App** through the Worker;
    - it downloads and verifies the chunks;
    - it activates the build;

@@ -5,6 +5,13 @@ set -u
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel) || exit 2
 cd "$root" || exit 2
 failed=()
+py=
+for candidate in python3 python py; do
+    if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+        py=$candidate
+        break
+    fi
+done
 step() {
     local name=$1
     shift
@@ -24,21 +31,21 @@ else
     skip shellcheck "shellcheck is not installed"
 fi
 step "hook tests" bash scripts/test-hooks.sh
-step "licence script tests" python3 -I scripts/test_licences.py
+[ -n "$py" ] || { echo "check: Python 3.11 or newer is needed (python3, python or py on PATH)" >&2; exit 2; }
+step "licence script tests" "$py" -I scripts/test_licences.py
 if [ -f Cargo.toml ]; then
-    locked=()
-    [ -f Cargo.lock ] && locked=(--locked)
-    bash scripts/ci-prepare-frontend.sh
-    step "cargo fmt" cargo fmt --all --check
-    step "cargo clippy" cargo clippy --workspace --all-targets "${locked[@]}" -- -D warnings
-    step "cargo test" cargo test --workspace "${locked[@]}"
-    if command -v cargo-deny >/dev/null 2>&1; then step "cargo deny" cargo deny check; else
-        skip "cargo deny" "cargo install --locked cargo-deny"; fi
-    step "licences of what ships" python3 -I scripts/licences.py check
+    step "Cargo.lock is committed" bash scripts/ci-rust.sh lockfile
+    step "placeholder frontend" bash scripts/ci-prepare-frontend.sh
+    step "cargo fmt" bash scripts/ci-rust.sh fmt
+    step "cargo clippy" bash scripts/ci-rust.sh clippy
+    step "cargo test" bash scripts/ci-rust.sh test
+    if command -v cargo-deny >/dev/null 2>&1; then step "cargo deny" cargo deny --locked check; else
+        step "cargo deny (install: cargo install --locked cargo-deny)" false; fi
+    step "licences of what ships" "$py" -I scripts/licences.py check
 else
     skip "Rust checks" "no Cargo.toml yet"
 fi
-step "third-party notices" python3 -I scripts/licences.py notices --check
+step "third-party notices" "$py" -I scripts/licences.py notices --check
 
 if [ ${#failed[@]} -gt 0 ]; then
     printf '\nFailed: %s\n' "${failed[*]}"

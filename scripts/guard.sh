@@ -2,11 +2,13 @@
 # The public-repo guard: secrets, key files, large files and screenshots. The pre-commit hook runs it on the
 # index; CI runs it on every commit a pull request or a push to main adds, so it holds even without the hooks.
 #   bash scripts/guard.sh --staged          check what is staged (the pre-commit hook)
-#   bash scripts/guard.sh --range A..B      check every file the commits from A to B add or change (CI)
+#   bash scripts/guard.sh --range A..B      check every commit from A to B, merges included (CI)
+# Runs on bash 3.2 (stock macOS) and Git Bash. Any git error refuses rather than passes.
 set -u
 export LC_ALL=C
 
-usage() { sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+usage() { sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+die() { printf 'guard: %s; refused.\n' "$1" >&2; exit 2; }
 
 mode=
 range=
@@ -18,54 +20,68 @@ esac
 
 root=$(git rev-parse --show-toplevel) || exit 2
 cd "$root" || exit 2
+tmp=$(mktemp -d) || exit 2
+trap 'rm -rf "$tmp"' EXIT
 
 max_bytes=$((5 * 1024 * 1024))
 image_paths_file=.githooks/image-paths
-
 fail=0
 report() {
     printf 'guard: %s\n' "$1" >&2
     fail=1
 }
 
+: > "$tmp/raw"
+: > "$tmp/patch"
 if [ "$mode" = staged ]; then
-    raw() { git diff --cached --raw --no-abbrev --no-renames --diff-filter=ACMR -z; }
-    added_lines() { git diff --cached --no-renames -U0 --no-color --diff-filter=ACMR; }
-    image_rules() { [ -f "$image_paths_file" ] && cat "$image_paths_file"; }
+    git diff --cached --raw --no-abbrev --no-renames --diff-filter=ACMR -z > "$tmp/raw" || die "git diff --cached failed"
+    git diff --cached --no-renames -U0 --no-color --no-ext-diff --diff-filter=ACMR > "$tmp/patch" ||
+        die "git diff --cached failed"
+    if git cat-file -e ":$image_paths_file" 2>/dev/null; then
+        git show ":$image_paths_file" > "$tmp/images" || die "can't read the staged $image_paths_file"
+    else
+        : > "$tmp/images"
+    fi
 else
     base=${range%%..*}
     head=${range##*..}
-    [ -n "$base" ] && [ -n "$head" ] && [ "$range" != "$base" ] || usage
-    git cat-file -e "$base^{commit}" 2>/dev/null || { echo "guard: $base is not a commit in this clone" >&2; exit 2; }
-    git cat-file -e "$head^{commit}" 2>/dev/null || { echo "guard: $head is not a commit in this clone" >&2; exit 2; }
-    commits=$(git rev-list --no-merges "$base..$head") || exit 2
-    raw() {
-        local c
-        for c in $commits; do
-            git diff-tree --root --no-commit-id --no-renames -r --raw --no-abbrev --diff-filter=ACMR -z "$c"
-        done
-    }
-    added_lines() {
-        local c
-        for c in $commits; do
-            git diff-tree --root --no-commit-id --no-renames -r -p -U0 --no-color --diff-filter=ACMR "$c"
-        done
-    }
-    image_rules() { git show "$head:$image_paths_file" 2>/dev/null; }
+    { [ -n "$base" ] && [ -n "$head" ] && [ "$range" != "$base" ]; } || usage
+    git cat-file -e "$base^{commit}" 2>/dev/null || die "$base is not a commit in this clone"
+    git cat-file -e "$head^{commit}" 2>/dev/null || die "$head is not a commit in this clone"
+    git rev-list "$base..$head" > "$tmp/commits" || die "git rev-list $range failed"
+    while IFS= read -r commit; do
+        parents=$(git rev-list --parents -n 1 "$commit") || die "can't read the parents of $commit"
+        # shellcheck disable=SC2086
+        set -- $parents
+        if [ $# -ge 2 ]; then
+            from=$2
+        else
+            from=$(git hash-object -t tree /dev/null) || die "can't make the empty tree"
+        fi
+        git diff-tree -r --no-commit-id --no-renames --raw --no-abbrev --diff-filter=ACMR -z "$from" "$commit" \
+            >> "$tmp/raw" || die "git diff-tree $commit failed"
+        git diff-tree -r --no-commit-id --no-renames -p -U0 --no-color --no-ext-diff --diff-filter=ACMR \
+            "$from" "$commit" >> "$tmp/patch" || die "git diff-tree $commit failed"
+    done < "$tmp/commits"
+    if git cat-file -e "$head:$image_paths_file" 2>/dev/null; then
+        git show "$head:$image_paths_file" > "$tmp/images" || die "can't read $image_paths_file at $head"
+    else
+        : > "$tmp/images"
+    fi
 fi
 
+: > "$tmp/blobs"
+seen_paths=$'\n'
 paths=()
-blobs=()
-declare -A seen_path=()
 while IFS= read -r -d '' meta && IFS= read -r -d '' path; do
-    read -r _ _ _ blob _ <<< "$meta"
-    blobs+=("$blob $path")
-    [ -n "${seen_path[$path]:-}" ] && continue
-    seen_path[$path]=1
+    blob=$(printf '%s' "$meta" | awk '{ print $4 }')
+    printf '%s %s\n' "$blob" "$path" >> "$tmp/blobs"
+    case $seen_paths in *$'\n'"$path"$'\n'*) continue ;; esac
+    seen_paths+="$path"$'\n'
     paths+=("$path")
-done < <(raw)
+done < "$tmp/raw"
 
-blocked_names='(^|/)(\.env(\.[^/]*)?|[^/]*\.(pem|key|p12|pfx|keystore|jks|ovpn|kdbx|age)|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|credentials([._-][^/]*)?\.json|service[-_]account[^/]*\.json|secrets?\.(json|ya?ml|toml|txt)|\.npmrc|\.pypirc|\.netrc|\.git-credentials|\.dev\.vars|wrangler\.secrets?\.[^/]*)$'
+blocked_names='(^|/)(\.env(\.[^/]*)?|\.dev\.vars(\.[^/]*)?|[^/]*\.(pem|key|p12|pfx|keystore|jks|ovpn|kdbx|age)|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|credentials([._-][^/]*)?\.json|service[-_]account[^/]*\.json|secrets?\.(json|ya?ml|toml|txt)|\.npmrc|\.pypirc|\.netrc|\.git-credentials|wrangler\.secrets?\.[^/]*)$'
 allowed_names='(^|/)(\.env|\.dev\.vars)\.(example|sample|template)$'
 image_exts='\.(png|jpe?g|gif|webp|bmp|tiff?|heic|avif|ico|svg|psd)$'
 screenshot_names='(screen[ _-]?shot|screen[ _-]?cap(ture)?|snip(ping)?[ _-]|clipboard|capture[ _-]?[0-9])'
@@ -74,7 +90,7 @@ image_dirs=()
 while IFS= read -r rule || [ -n "$rule" ]; do
     case "$rule" in '' | \#*) continue ;; esac
     image_dirs+=("$rule")
-done < <(image_rules)
+done < "$tmp/images"
 
 shopt -s nocasematch
 for path in "${paths[@]+"${paths[@]}"}"; do
@@ -88,7 +104,7 @@ for path in "${paths[@]+"${paths[@]}"}"; do
         else
             ok=0
             for dir in "${image_dirs[@]+"${image_dirs[@]}"}"; do
-                [[ "$path" == "$dir"* ]] && ok=1
+                case $path in "$dir"*) ok=1 ;; esac
             done
             [ "$ok" -eq 1 ] ||
                 report "image outside the first-party art folders in $image_paths_file: $path. Screenshots go on the pull request; first-party or CC0/CC-BY art goes in a listed folder."
@@ -96,6 +112,34 @@ for path in "${paths[@]+"${paths[@]}"}"; do
     fi
 done
 shopt -u nocasematch
+
+: > "$tmp/added"
+while IFS= read -r diff_line; do
+    case $diff_line in
+        "+++ "*) continue ;;
+        +*) printf '%s\n' "${diff_line:1}" >> "$tmp/added" ;;
+    esac
+done < "$tmp/patch"
+
+seen_blobs=$'\n'
+while IFS= read -r entry; do
+    blob=${entry%% *}
+    path=${entry#* }
+    case $seen_blobs in *$'\n'"$blob"$'\n'*) continue ;; esac
+    seen_blobs+="$blob"$'\n'
+    size=$(git cat-file -s "$blob") || die "can't read $path ($blob)"
+    if [ "$size" -gt "$max_bytes" ]; then
+        report "file over 5 MiB: $path ($size bytes). Generated or large binaries stay out of git."
+        continue
+    fi
+    bom=$(git cat-file blob "$blob" | head -c 2 | od -An -tx1 | tr -d ' \n') || die "can't read $path ($blob)"
+    case $bom in
+        fffe) git cat-file blob "$blob" | iconv -f UTF-16LE -t UTF-8 >> "$tmp/added" 2>/dev/null ||
+                  report "can't read $path as UTF-16; refused so it can't hide a secret" ;;
+        feff) git cat-file blob "$blob" | iconv -f UTF-16BE -t UTF-8 >> "$tmp/added" 2>/dev/null ||
+                  report "can't read $path as UTF-16; refused so it can't hide a secret" ;;
+    esac
+done < "$tmp/blobs"
 
 patterns=(
     '(^|[^[:alnum:]_])gh[pousr]_[A-Za-z0-9]{36,}'
@@ -107,44 +151,34 @@ patterns=(
     '(^|[^[:alnum:]_])AIza[0-9A-Za-z_-]{35}'
     '(^|[^[:alnum:]_])xox[abprs]-[A-Za-z0-9-]{10,}'
     '-----BEGIN [A-Z ]*PRIVATE KEY-----'
-    '"private_key"[[:space:]]*:'
+    '"private_key"[[:space:]]*:[[:space:]]*"[^"]{16,}'
     'untrusted comment: (rsign|minisign) (encrypted )?secret key'
     'dW50cnVzdGVkIGNvbW1lbnQ6I(HJzaWduIGVuY3J5cHRlZCBzZWNyZXQga2V5|G1pbmlzaWduIGVuY3J5cHRlZCBzZWNyZXQga2V5|G1pbmlzaWduIHNlY3JldCBrZXk)'
-    '(TAURI_SIGNING_PRIVATE_KEY(_PASSWORD)?|CLOUDFLARE_API_TOKEN|CF_API_TOKEN|R2_(ACCESS_KEY_ID|SECRET_ACCESS_KEY)|AWS_SECRET_ACCESS_KEY)[[:space:]]*[:=][[:space:]]*["'"'"']?[A-Za-z0-9_/+=-]{16,}'
+    '(TAURI_SIGNING_PRIVATE_KEY(_PASSWORD)?|CLOUDFLARE_API_TOKEN|CF_API_TOKEN|R2_(ACCESS_KEY_ID|SECRET_ACCESS_KEY)|AWS_SECRET_ACCESS_KEY)["'"'"']?[[:space:]]*[:=][[:space:]]*["'"'"']?[A-Za-z0-9_/+=-]{16,}'
     '(^|[^[:alnum:]_])bmhub_tk_[A-Za-z0-9_-]{16,}'
-    '(api[_-]?key|secret|password|passwd|token)[[:space:]]*[:=][[:space:]]*["'"'"'][^"'"'"'[:space:]]{12,}["'"'"']'
 )
-added=""
-current=
-while IFS= read -r diff_line; do
-    case $diff_line in
-        "diff --git "*) current= ;;
-        "+++ b/"*) current=${diff_line#+++ b/}; continue ;;
-        "+++ "*) current=; continue ;;
-    esac
-    [ "$current" = scripts/guard.sh ] && continue
-    [[ $diff_line == +* ]] && added+="${diff_line:1}"$'\n'
-done < <(added_lines)
+# shellcheck disable=SC2016
+placeholder_value='^[${<]'
+generic='(api[_-]?key|secret|password|passwd|token)["'"'"']?[[:space:]]*[:=][[:space:]]*["'"'"']([^"'"'"'[:space:]]{12,})["'"'"']'
 for pattern in "${patterns[@]}"; do
     while IFS= read -r line; do
         if [[ $line =~ $pattern ]]; then
             report "possible secret matching /$pattern/"
             break
         fi
-    done <<< "$added"
+    done < "$tmp/added"
 done
-
-declare -A seen_blob=()
-for entry in "${blobs[@]+"${blobs[@]}"}"; do
-    blob=${entry%% *}
-    path=${entry#* }
-    [ -n "${seen_blob[$blob]:-}" ] && continue
-    seen_blob[$blob]=1
-    size=$(git cat-file -s "$blob" 2>/dev/null) || continue
-    if [ "$size" -gt "$max_bytes" ]; then
-        report "file over 5 MiB: $path ($size bytes). Generated or large binaries stay out of git."
+shopt -s nocasematch
+while IFS= read -r line; do
+    if [[ $line =~ $generic ]]; then
+        value=${BASH_REMATCH[2]}
+        if [[ $value =~ [0-9] ]] && [[ $value =~ [A-Za-z] ]] && ! [[ $value =~ $placeholder_value ]]; then
+            report "possible secret assigned to a key, password or token name"
+            break
+        fi
     fi
-done
+done < "$tmp/added"
+shopt -u nocasematch
 
 if [ "$fail" -ne 0 ]; then
     printf 'guard: refused. Remove the file or the secret (and rotate a leaked secret at once), then try again.\n' >&2

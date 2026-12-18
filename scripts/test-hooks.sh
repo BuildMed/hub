@@ -66,6 +66,35 @@ expect_commit refuse "Wrangler dev vars" worker/.dev.vars $'A=1\n'
 expect_commit refuse "screenshot in an art folder" "apps/hub/assets/Screenshot 2026-12-18.png" $'\x89PNG\n'
 expect_commit refuse "image outside the art folders" docs/riot-launcher.png $'\x89PNG\n'
 expect_commit pass "image in an art folder" apps/hub/assets/hero.png $'\x89PNG\n'
+expect_commit refuse "Wrangler env-specific dev vars" worker/.dev.vars.staging $'A=1\n'
+expect_commit pass "Wrangler dev vars template" worker/.dev.vars.example $'A=\n'
+expect_commit refuse "Cloudflare token as a quoted JSON key" worker/config.json "{\"CLOUDFLARE_""API_TOKEN\": \"$(printf 'e%.0s' {1..40})\"}"$'\n'
+expect_commit refuse "password with a real-looking value" app.toml "password = \"$(printf 'f%.0s' {1..10})42ab\""$'\n'
+expect_commit pass "null private_key field" schema.json $'{"private_key": null}\n'
+expect_commit pass "token constant that is a word" src/http.rs $'const token = "authorization";\n'
+expect_commit pass "token read from an environment variable" ci.yml $'token: "${{ secrets.GITHUB_TOKEN }}"\n'
+utf16_file=$work/utf16.txt
+{ printf '\377\376'; printf 'key %s\n' "$gh_token" | iconv -f UTF-8 -t UTF-16LE; } > "$utf16_file"
+cp "$utf16_file" "$repo/settings.ps1"
+git -C "$repo" add settings.ps1
+if git -C "$repo" commit -q -m utf16 >/dev/null 2>&1; then bad "commit should be refused: token in a UTF-16 file"; else
+    ok "commit refused: token in a UTF-16 file"; git -C "$repo" reset -q --hard HEAD; git -C "$repo" clean -qfd; fi
+
+printf 'apps/hub/assets/\ndocs/\n' > "$repo/.githooks/image-paths"
+mkdir -p "$repo/docs"
+printf '\x89PNG\n' > "$repo/docs/diagram.png"
+git -C "$repo" add docs/diagram.png
+if git -C "$repo" commit -q -m "image allowed only by an unstaged list" >/dev/null 2>&1; then
+    bad "an unstaged image-paths change should not allow a staged image"
+else ok "image-paths is read from the index, not the working tree"; git -C "$repo" reset -q --hard HEAD; git -C "$repo" clean -qfd; fi
+
+printf 'x\n' > "$repo/index-check.txt"
+git -C "$repo" add index-check.txt
+printf 'not an index' > "$work/bad-index"
+if (cd "$repo" && GIT_INDEX_FILE="$work/bad-index" bash scripts/guard.sh --staged) >/dev/null 2>&1; then
+    bad "guard should refuse when git can't read the index"
+else ok "guard refuses when git fails"; fi
+git -C "$repo" reset -q --hard HEAD
 
 head -c $((5 * 1024 * 1024 + 1)) /dev/zero > "$repo/big.bin"
 git -C "$repo" add big.bin
@@ -83,6 +112,24 @@ if (cd "$repo" && bash scripts/guard.sh --range "$start..HEAD") >/dev/null 2>&1;
 else ok "range guard catches a secret added and then removed"; fi
 if (cd "$repo" && bash scripts/guard.sh --range "$start..$start") >/dev/null 2>&1; then
     ok "range guard passes an empty range"; else bad "range guard should pass an empty range"; fi
+git -C "$repo" reset -q --hard "$start"
+git -C "$repo" checkout -q -b topic
+printf 'topic\n' > "$repo/topic.txt"
+git -C "$repo" add topic.txt
+git -C "$repo" commit -q -m topic
+git -C "$repo" checkout -q main
+printf 'main\n' > "$repo/main.txt"
+git -C "$repo" add main.txt
+git -C "$repo" commit -q -m main-side
+git -C "$repo" checkout -q topic
+git -C "$repo" -c core.hooksPath=/dev/null merge -q --no-commit main >/dev/null 2>&1
+printf 'token %s\n' "$gh_token" > "$repo/merge-leak.txt"
+git -C "$repo" add merge-leak.txt
+git -C "$repo" -c core.hooksPath=/dev/null commit -q -m "merge main, with a leak in the resolution"
+if (cd "$repo" && bash scripts/guard.sh --range "$start..topic") >/dev/null 2>&1; then
+    bad "range guard should catch a secret added in a merge commit"
+else ok "range guard catches a secret added in a merge commit"; fi
+git -C "$repo" checkout -q main
 git -C "$repo" reset -q --hard "$start"
 git -C "$repo" push -q --no-verify origin main || { echo "could not sync the scratch remote" >&2; exit 2; }
 
@@ -102,6 +149,23 @@ git -C "$repo" reset -q --hard HEAD~2
 printf 'rewrite\n' > "$repo/other.md"
 git -C "$repo" add other.md
 git -C "$repo" commit -q -m rewrite
+git -C "$repo" reset -q --hard HEAD~1
+git -C "$repo" fetch -q origin
+printf 'fn y() {}\n' > "$repo/src/y.rs"
+git -C "$repo" add src/y.rs
+git -C "$repo" -c core.hooksPath=/dev/null commit -q -m "code"
+git -C "$repo" -c core.hooksPath=/dev/null revert --no-edit HEAD >/dev/null
+if git -C "$repo" push -q origin main >/dev/null 2>&1; then bad "push to main should be refused for code then its revert"; else
+    ok "push to main refused: code then its revert"; fi
+git -C "$repo" reset -q --hard origin/main
+printf 'rewrite\n' > "$repo/other.md"
+git -C "$repo" add other.md
+git -C "$repo" commit -q -m rewrite
+git -C "$repo" push -q origin main || bad "push to main should pass for docs only (before the rewrite test)"
+git -C "$repo" reset -q --hard HEAD~1
+printf 'rewrite2\n' > "$repo/other2.md"
+git -C "$repo" add other2.md
+git -C "$repo" commit -q -m rewrite2
 if git -C "$repo" push -q --force origin main >/dev/null 2>&1; then bad "force-push to main should be refused"; else
     ok "force-push to main refused"; fi
 if git -C "$repo" push -q origin :main >/dev/null 2>&1; then bad "deleting main should be refused"; else

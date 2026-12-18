@@ -38,12 +38,20 @@ echo "#$pr \"$title\", head ${sha:0:7} on $branch"
 [ "$mergeable" != CONFLICTING ] || refuse "the PR conflicts with main; merge main into the branch first"
 [ "$state" != OPEN ] || [ "$mergeable" != UNKNOWN ] || refuse "GitHub hasn't worked out yet whether the PR merges cleanly; try again in a minute"
 
-checks=$(gh api --paginate "repos/$GH_REPO/commits/$sha/check-runs?per_page=100" \
+file_exists_at() { # path, ref: 0 present, 1 absent, 2 unreadable
+    local err
+    err=$(gh api --silent "repos/$GH_REPO/contents/$1?ref=$2" 2>&1 >/dev/null) && return 0
+    grep -q 'HTTP 404' <<< "$err" && return 1
+    echo "land: could not read $1 at $2 from GitHub: $err" >&2
+    return 2
+}
+
+checks=$(gh api --paginate "repos/$GH_REPO/commits/$sha/check-runs?per_page=100&filter=latest" \
     --jq '.check_runs[] | [.name, .status, (.conclusion // "none")] | join("\u001f")') ||
     { echo "land: could not read the checks on ${sha:0:7}" >&2; exit 2; }
-ci_required=0
-if gh api --silent "repos/$GH_REPO/contents/.github/workflows/ci.yml?ref=$sha" >/dev/null 2>&1; then ci_required=1; fi
-ci_seen=0
+statuses=$(gh api --paginate "repos/$GH_REPO/commits/$sha/statuses?per_page=100" \
+    --jq '.[] | [.context, .state, .created_at] | join("\u001f")') ||
+    { echo "land: could not read the commit statuses on ${sha:0:7}" >&2; exit 2; }
 echo "Checks on ${sha:0:7}:"
 while IFS=$US read -r name status conclusion; do
     [ -n "$name" ] || continue
@@ -56,20 +64,61 @@ while IFS=$US read -r name status conclusion; do
             *) mark=failed; refuse "$name is $conclusion" ;;
         esac
     fi
-    [ "$name" = "CI result" ] && [ "$mark" = ok ] && ci_seen=1
     printf '  %-8s %s (%s)\n' "$mark" "$name" "${conclusion/none/$status}"
 done <<< "$checks"
-[ -n "$checks" ] || echo "  (none)"
-if [ "$ci_required" -eq 1 ] && [ "$ci_seen" -eq 0 ]; then
-    refuse "CI hasn't passed on ${sha:0:7} (no green \"CI result\" check)"
+seen_contexts=$'\n'
+while IFS=$US read -r context cstate _; do
+    [ -n "$context" ] || continue
+    case $seen_contexts in *$'\n'"$context"$'\n'*) continue ;; esac
+    seen_contexts+="$context"$'\n'
+    case $cstate in
+        success) mark=ok ;;
+        pending) mark=pending; refuse "status $context is pending; wait for it" ;;
+        *) mark=failed; refuse "status $context is $cstate" ;;
+    esac
+    printf '  %-8s %s (status: %s)\n' "$mark" "$context" "$cstate"
+done < <(sort -t "$US" -k3,3r <<< "$statuses")
+[ -n "$checks$statuses" ] || echo "  (none)"
+
+ci_required=0
+for ref in main "$sha"; do
+    file_exists_at .github/workflows/ci.yml "$ref"; rc=$?
+    [ "$rc" -ne 2 ] || exit 2
+    [ "$rc" -ne 0 ] || ci_required=1
+done
+if [ "$ci_required" -eq 1 ]; then
+    ci_run=$(gh api "repos/$GH_REPO/actions/runs?head_sha=$sha&per_page=100" --jq '
+        [.workflow_runs[] | select(.path == ".github/workflows/ci.yml")] | max_by(.run_number) // empty
+        | [.status, (.conclusion // "none"), .html_url] | join("\u001f")') ||
+        { echo "land: could not read the CI runs on ${sha:0:7}" >&2; exit 2; }
+    IFS=$US read -r ci_status ci_conclusion ci_url <<< "$ci_run"
+    if [ -z "$ci_run" ]; then
+        refuse "CI (.github/workflows/ci.yml) hasn't run on ${sha:0:7}"
+    elif [ "$ci_status" != completed ] || [ "$ci_conclusion" != success ]; then
+        refuse "CI on ${sha:0:7} is ${ci_status}/${ci_conclusion}, not completed/success ($ci_url)"
+    else
+        echo "CI: passed on ${sha:0:7} ($ci_url)"
+    fi
 fi
 
+# A pass or fail record names its reviewer in full; a trivial record names none. Markers inside code fences, and
+# comments from anyone but the owner, members and collaborators, don't count.
 # shellcheck disable=SC2016
-records=$(gh api --paginate "repos/$GH_REPO/issues/$pr/comments?per_page=100" --jq '.[]
+records=$(gh api --paginate "repos/$GH_REPO/issues/$pr/comments?per_page=100" --jq '
+    def models: "gpt-6\\.3-astra|opus-5\\.5|sonnet-5\\.5|fable-5\\.2|gemini-4-neon|gemini-4-hydrogen|gemini-4-argon";
+    def full: "^<!-- hub-review: (pass|fail) sha=[0-9a-f]{40} model=(" + models + ") account=[a-z0-9][a-z0-9-]* effort=(low|medium|high|xhigh|max) round=[1-9][0-9]* -->$";
+    def bare: "^<!-- hub-review: trivial sha=[0-9a-f]{40} -->$";
+    .[]
     | select(.author_association == "OWNER" or .author_association == "MEMBER" or .author_association == "COLLABORATOR")
-    | . as $c | (.body // "") | split("\n")[] | sub("\r$"; "")
-    | select(test("^<!-- hub-review: (pass|fail|trivial) sha=[0-9a-f]{40}( [a-z]+=[A-Za-z0-9.-]+)* -->$"))
-    | [$c.created_at, ($c.id | tostring), (capture("hub-review: (?<v>[a-z]+) sha=(?<s>[0-9a-f]{40})") | .v, .s)] | join("\u001f")') ||
+    | . as $c
+    | reduce ((.body // "") | split("\n")[] | sub("\r$"; "")) as $line ({fence: false, found: []};
+        if ($line | test("^ {0,3}(```|~~~)")) then .fence = (.fence | not)
+        elif .fence then .
+        elif ($line | test(full)) or ($line | test(bare)) then .found += [$line]
+        else . end)
+    | .found[]
+    | [$c.created_at, ($c.id | tostring), (capture("hub-review: (?<v>[a-z]+) sha=(?<s>[0-9a-f]{40})") | .v, .s)]
+    | join("\u001f")') ||
     { echo "land: could not read #$pr's comments" >&2; exit 2; }
 record=$(sort <<< "$records" | tail -n 1)
 if [ -z "$record" ]; then
@@ -82,19 +131,24 @@ else
         refuse "the newest review record is for ${reviewed:0:7}, not the head ${sha:0:7}; review the new commits and record the verdict at the head"
     elif [ "$verdict" = trivial ]; then
         files=$(gh api --paginate "repos/$GH_REPO/pulls/$pr/files?per_page=100" \
-            --jq '.[] | [.filename, .status, (.additions + .deletions | tostring)] | join("\u001f")') ||
+            --jq '.[] | [.filename, .status, (.additions + .deletions | tostring), (if .patch == null then "nopatch" else "patch" end)] | join("\u001f")') ||
             { echo "land: could not read #$pr's files" >&2; exit 2; }
         lines=0
-        while IFS=$US read -r file fstatus changed; do
+        count=0
+        while IFS=$US read -r file fstatus changed patch; do
             [ -n "$file" ] || continue
+            count=$((count + 1))
             lines=$((lines + changed))
             [ "$fstatus" = modified ] || refuse "a trivial change only modifies existing files; $file is $fstatus"
+            [ "$patch" = patch ] || refuse "a trivial change is text only; $file has no text diff"
             case $file in
-                .github/* | .githooks/* | scripts/* | deny.toml | about.toml | Cargo.toml | */Cargo.toml | Cargo.lock | \
-                    AGENTS.md | CLAUDE.md | .claude/* | licenses/* | */tauri.conf.json | */capabilities/*)
-                    refuse "a trivial change can't touch $file (CI, hooks, dependencies, licences, security or agent rules)" ;;
+                licenses/* | .claude/* | .github/* | .githooks/* | scripts/* | AGENTS.md | CLAUDE.md | LICENSE*)
+                    refuse "a trivial change can't touch $file (CI, hooks, licences or agent rules)" ;;
+                *.md | *.rs | *.css | *.html | *.txt) ;;
+                *) refuse "a trivial change touches only .md, .rs, .css, .html or .txt files; $file is none of those" ;;
             esac
         done <<< "$files"
+        [ "$count" -gt 0 ] || refuse "GitHub listed no changed files for #$pr"
         [ "$lines" -le 10 ] || refuse "a trivial change is at most 10 changed lines; this one has $lines"
         echo "Review: trivial at ${sha:0:7} ($lines changed lines)."
     else
@@ -114,14 +168,25 @@ fi
 
 echo "Green: merging #$pr at ${sha:0:7} with a merge commit."
 gh pr merge "$pr" --merge --match-head-commit "$sha" || { echo "land: the merge failed" >&2; exit 2; }
+merged=$(gh pr view "$pr" --json state,headRefOid --jq '[.state, .headRefOid] | join("\u001f")') ||
+    { echo "land: could not confirm the merge of #$pr" >&2; exit 2; }
+IFS=$US read -r merged_state merged_head <<< "$merged"
+if [ "$merged_state" != MERGED ] || [ "$merged_head" != "$sha" ]; then
+    echo "land: #$pr is $merged_state at ${merged_head:0:7} after the merge call; not deleting its branch" >&2
+    exit 2
+fi
 echo "Landed #$pr."
 
 if [ "$cross" != true ]; then
-    if gh api --silent "repos/$GH_REPO/git/ref/heads/$branch" >/dev/null 2>&1; then
-        if gh api --silent -X DELETE "repos/$GH_REPO/git/refs/heads/$branch"; then echo "Deleted $branch on GitHub."; else
-            echo "land: could not delete $branch on GitHub; delete it by hand" >&2; fi
-    else
+    remote=$(gh api "repos/$GH_REPO/git/ref/heads/$branch" --jq .object.sha 2>/dev/null) || remote=
+    if [ -z "$remote" ]; then
         echo "$branch is already gone on GitHub."
+    elif [ "$remote" != "$sha" ]; then
+        echo "Kept $branch on GitHub: it moved to ${remote:0:7} after the merged ${sha:0:7}."
+    elif gh api --silent -X DELETE "repos/$GH_REPO/git/refs/heads/$branch"; then
+        echo "Deleted $branch on GitHub."
+    else
+        echo "land: could not delete $branch on GitHub; delete it by hand" >&2
     fi
 fi
 

@@ -1,0 +1,13 @@
+# Crates that ship with a licence outside AGENTS.md's list while the owner decides (#4). Nothing here is approved.
+# `licences.py check` warns about them so CI stays usable; `licences.py check --release` refuses them, and the
+# launcher's release procedure runs that, so no release ships them undecided. Remove an entry once #4 settles it.
+
+[[pending]]
+crate = "option-ext"
+licence = "MPL-2.0"
+issue = 4
+
+[[pending]]
+crate = "xxhash-rust"
+licence = "BSL-1.0"
+issue = 4

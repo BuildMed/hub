@@ -4,11 +4,11 @@ Everything that ships to players follows the licence list in `AGENTS.md` ("Licen
 
 | Check | What it covers |
 |---|---|
-| `python3 -I scripts/licences.py check` | **What ships:** the normal dependency graph (no build, dev or proc-macro crates) of every workspace member under `apps/`, on every target in `deny.toml`. Each crate's licence must be on `deny.toml`'s `allow` list, which is exactly `AGENTS.md`'s list. No exceptions apply here. |
+| `python3 -I scripts/licences.py check` (`--release` before a release) | **What ships:** the normal dependency graph (no build, dev or proc-macro crates) of every workspace member under `apps/`, on every target in `deny.toml`. Each crate's licence must be on `deny.toml`'s `allow` list, which is exactly `AGENTS.md`'s list. No exceptions apply here, except that crates awaiting the owner's decision in `licenses/pending-owner.toml` only warn; `--release` refuses them too. |
 | `cargo deny check` | **The whole workspace:** licences (with crate exceptions for build-only tools), security advisories, yanked crates, and crates.io as the only source. |
 | `python3 -I scripts/licences.py notices --check` | `licenses/THIRD-PARTY-NOTICES.txt` matches what ships. The launcher bundles this file. |
 
-cargo-deny and cargo-about are developer tools and never ship: `cargo install --locked cargo-deny` and `cargo install --locked cargo-about --features cli`.
+The scripts need Python 3.11 or newer (`python3`, or `python`/`py` on Windows). cargo-deny and cargo-about are developer tools and never ship: `cargo install --locked cargo-deny` and `cargo install --locked cargo-about --features cli`.
 
 ## Steps
 
@@ -16,14 +16,19 @@ cargo-deny and cargo-about are developer tools and never ship: `cargo install --
 2. **Never widen the list yourself.** Adding a licence to `allow` is the owner's call. Copyleft (GPL, LGPL, AGPL, MPL), share-alike, non-commercial, no-derivatives and paid licences stay out of what ships.
 3. **Build-only crates** (a build script, a code generator, a proc macro) may use any free licence that allows commercial use, because they never ship. Add each one to `deny.toml`'s `exceptions` by crate name, and its licence to `about.toml`'s `accepted` if cargo-about needs it. `licences.py check` fails if an excepted crate ever ships.
 4. **A crate with no `license` field:** read its licence files, then add a `[[licenses.clarify]]` entry to `deny.toml` (and a matching `clarify` to `about.toml`).
-5. **Regenerate the notices** with `python3 -I scripts/licences.py notices` and commit `licenses/THIRD-PARTY-NOTICES.txt`.
-6. **In the PR**, list each new or upgraded dependency with its licence and the notice it needs (the PR template has a section for it).
+5. **A crate awaiting the owner's decision** (only while the owner decides, with an issue): add it to `licenses/pending-owner.toml` and as a crate exception in `deny.toml` marked NOT APPROVED. CI then warns instead of failing, and a release still refuses it. Remove both entries once the owner decides.
+6. **Regenerate the notices** with `python3 -I scripts/licences.py notices` and commit `licenses/THIRD-PARTY-NOTICES.txt`.
+7. **In the PR**, list each new or upgraded dependency with its licence and the notice it needs (the PR template has a section for it).
 
 ## Workspace rules the gate relies on
 
 - First-party crates set `publish = false`; cargo-deny and cargo-about skip them as private.
 - Shipping members live under `apps/` (the launcher, its UI and the Hub Test App). `crates/` ships only through them. `tools/` and `worker/` never ship to players.
 - `Cargo.lock` is committed; CI runs with `--locked`.
+
+## Copyright notices
+
+cargo-about falls back to a licence's template text when it can't match a crate's own licence file. A template names nobody (`<year> <copyright holders>`). `licences.py notices` replaces each such text with the crate's own licence files, verbatim. A crate that publishes no licence file gets the standard text, labelled with its Cargo.toml authors and repository.
 
 ## Components that aren't crates
 

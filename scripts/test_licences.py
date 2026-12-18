@@ -2,6 +2,8 @@
 """Unit tests for scripts/licences.py: python3 -I scripts/test_licences.py"""
 
 import importlib.util
+import os
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -46,6 +48,36 @@ class LicenceExpressionTest(unittest.TestCase):
         for expression in ["MIT OR", "(MIT", "MIT)", "AND MIT", "MIT Apache-2.0"]:
             with self.assertRaises(licences.GateError, msg=expression):
                 self.allowed(expression)
+
+
+class NoticeTextTest(unittest.TestCase):
+    def test_template_copyright_lines_are_placeholders(self):
+        self.assertTrue(licences.is_placeholder("MIT", "Copyright (c) <year> <copyright holders>"))
+        self.assertTrue(licences.is_placeholder("BSD-3-Clause", "Copyright (c) <YEAR>, <OWNER>"))
+        self.assertFalse(licences.is_placeholder("MIT", "Copyright (c) 2019-2025 Frank Denis"))
+
+    def test_apache_appendix_is_not_a_placeholder(self):
+        self.assertFalse(licences.is_placeholder("Apache-2.0", "Copyright [yyyy] [name of copyright owner]"))
+
+
+class CargoOutputTest(unittest.TestCase):
+    def test_cargo_runs_without_colour(self):
+        seen = {}
+
+        def fake_run(args, **kwargs):
+            seen.update(kwargs)
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        original = licences.subprocess.run
+        licences.subprocess.run = fake_run
+        try:
+            os.environ["CARGO_TERM_COLOR"] = "always"
+            licences.run(["cargo", "tree"])
+        finally:
+            licences.subprocess.run = original
+            os.environ.pop("CARGO_TERM_COLOR", None)
+        self.assertEqual(seen["env"]["CARGO_TERM_COLOR"], "never")
+        self.assertEqual(seen["encoding"], "utf-8")
 
 
 if __name__ == "__main__":
