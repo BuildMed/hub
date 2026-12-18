@@ -12,7 +12,7 @@ Signed and short-lived. It binds:
 - the schema version, product, channel, OS and architecture;
 - the immutable build ID and the human-readable version;
 - the signing key ID and epoch;
-- a **release sequence that only goes up**, the issue time and an **expiry**;
+- a **release sequence that only goes up within an epoch** (a new epoch starts its own sequence), the issue time and an **expiry**;
 - the minimum Hub version;
 - the digest and size of the build descriptor.
 
@@ -25,7 +25,7 @@ Immutable, and addressed by its digest. It holds:
 - **the container mode:** `full-hash` (the default) or `iostore-runtime-verified` (ADR 0004, "What protects products in a writable Library");
 - for each file:
   - its canonical relative path, length and BLAKE3 hash, plus an executable bit where needed;
-  - a **`loadable`** flag for anything the product loads as code (`.exe`, `.dll`, plug-ins). Loadable files are fully hashed before every launch;
+  - an optional **`size-only`** flag. It is allowed only on a `.ucas` under `iostore-runtime-verified`, or on declared large media (`.bk2`, `.mp4`, `.wem` …). Every other file is fully hashed before every launch (ADR 0004);
   - its ordered chunk references, each giving the decoded BLAKE3 digest and length, the codec and the encoded length.
 
 Offsets come from the lengths. Where a chunk is stored is kept separate from what the chunk is.
@@ -46,14 +46,16 @@ The launcher rejects, in file paths, product IDs, launch paths and working direc
 - reserved Windows names (`CON`, `NUL`, `COM1` …, with or without an extension), alternate data streams (`:`), and names ending in a dot or a space;
 - two paths that are the same after case folding and Unicode normalisation.
 
-For every operation on a library (install, update, repair, launch, move, remove), the engine refuses any path that has a junction, symlink or other reparse point in **any** component from the library root down (ADR 0004). Decompression output and window size are bounded.
+For every filesystem operation, the engine refuses any path with a junction, symlink or other reparse point in **any** component, from the volume root to the target. It also traverses by handle and never re-resolves a path by name (ADR 0004, "Safe path handling"). Decompression output and window size are bounded.
+
+**Reserved names:** a descriptor may not list any path under `.hub\`. That folder in each build holds only the signed evidence files ADR 0004 names.
 
 ### Anti-rollback and offline use
 
 - **Position:** a release's position is (epoch, sequence), compared epoch first. A newly authorised epoch starts its own sequence. The root version is tracked separately, and it only goes up.
 - **Accepting:** the highest accepted position is stored per product, channel and platform, apart from the active build (on Windows, see ADR 0004, "Who advances trust state"). A record at the current position is accepted (fresh install, repair), a lower one is refused, and a newer release must have a higher position.
 - **Rolling back:** the operator publishes an older build under a new sequence.
-- **Expiry and launching:** expiry and the position floor only limit accepting new release metadata. An installed build launches offline from its own signed evidence: the record, the descriptor, the root chain and the key authorisation, stored with the build. Only a **revoked** epoch blocks launching (`docs/decisions.md`: always launch offline).
+- **Expiry and launching:** expiry and the position floor only limit accepting new release metadata. An installed build launches offline from its own signed evidence: the record, the descriptor, the root chain and the key authorisation, stored with the build. Only a **revoked** epoch blocks launching, checked against every revocation known locally, not just the build's own chain (`docs/decisions.md`: always launch offline).
 
 ## Still to prove (milestone 1 tickets)
 

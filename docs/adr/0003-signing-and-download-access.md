@@ -24,10 +24,10 @@
 ### Recovery
 
 These are defined before the first release:
-- **Lost or leaked release key:** the root signs new metadata with a new key epoch. That resets the sequence scope.
+- **Lost or leaked release key:** the root signs new metadata with a new key epoch, which starts its own sequence. The root marks the old epoch **revoked (leaked key)**, so its builds stop launching, or just **retired (normal rotation)**, so its builds keep launching.
 - **Root rotation:** each new root is signed by both the old and the new root, and clients apply rotations in order.
 - **Tauri key rotation:** a bridge release signed by the old key carries the new key, and it is tested from the oldest supported launcher. The updater's static manifest keeps pointing old launchers (those still embedding the old key) at the bridge release until they have crossed it, so a launcher that skipped releases still finds the bridge. If the Tauri key is lost or leaked, players reinstall from GitHub Releases.
-- **Trust state on the client:** the engine keeps the highest trusted root version and the currently authorised release-key epoch apart from product receipts, so uninstalling a product can't reset it. On Windows this state is a machine anchor that only the elevated installer writes, plus a checkpoint for each user; the engine uses the higher of the two (ADR 0004, "Who advances trust state"). It rejects release records from retired epochs, and stops accepting new updates once the root has expired (launching installed builds still works). Every intermediate root stays published, so a client that missed rotations can step through them in order.
+- **Trust state on the client:** the engine keeps the newest trusted root (and its bytes), the authorised release-key epochs and the revoked ones apart from product receipts, so uninstalling a product can't reset it. On Windows this state is a machine anchor that only the elevated installer writes, plus a checkpoint for each user; the engine uses the higher of the two (ADR 0004, "Who advances trust state"). It rejects release records from retired epochs, and stops accepting new updates once the root has expired (launching installed builds still works). Every intermediate root stays published, so a client that missed rotations can step through them in order.
 
 ### Download access (Cloudflare Worker, Free plan)
 
