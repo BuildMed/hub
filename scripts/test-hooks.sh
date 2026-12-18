@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# Tests the hooks and scripts/guard.sh in a scratch repository. Fake secrets are assembled at run time, so this
+# file never holds one.
+set -u
+src=$(git -C "$(dirname "$0")" rev-parse --show-toplevel) || exit 2
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+passed=0
+failed=0
+ok() { passed=$((passed + 1)); printf 'ok    %s\n' "$1"; }
+bad() { failed=$((failed + 1)); printf 'FAIL  %s\n' "$1"; }
+
+repo=$work/repo
+remote=$work/remote.git
+git init -q -b main "$repo"
+git -C "$repo" config user.email test@example.invalid
+git -C "$repo" config user.name test
+git -C "$repo" config commit.gpgsign false
+mkdir -p "$repo/scripts"
+cp -R "$src/.githooks" "$repo/.githooks"
+cp "$src/scripts/guard.sh" "$repo/scripts/guard.sh"
+git -C "$repo" config core.hooksPath .githooks
+printf '# test\n' > "$repo/README.md"
+git -C "$repo" add -A
+git -C "$repo" commit -q -m init || { echo "could not make the first commit" >&2; exit 2; }
+git init -q --bare "$remote"
+git -C "$repo" remote add origin "$remote"
+git -C "$repo" push -q origin main 2>/dev/null || { echo "could not push the first commit" >&2; exit 2; }
+
+expect_commit() { # pass|refuse, description, then the file to write and its content
+    local want=$1 what=$2 file=$3 content=$4
+    mkdir -p "$(dirname "$repo/$file")"
+    printf '%s' "$content" > "$repo/$file"
+    git -C "$repo" add -- "$file"
+    if git -C "$repo" commit -q -m "$what" >/dev/null 2>&1; then
+        if [ "$want" = pass ]; then ok "commit passes: $what"; else bad "commit should be refused: $what"; fi
+    else
+        if [ "$want" = refuse ]; then ok "commit refused: $what"; else bad "commit should pass: $what"; fi
+        git -C "$repo" reset -q --hard HEAD
+        git -C "$repo" clean -qfd
+    fi
+}
+
+gh_token="ghp_$(printf 'A%.0s' {1..36})"
+aws_key="AKIA$(printf 'B%.0s' {1..16})"
+pem_head="-----BEGIN ""PRIVATE KEY-----"
+minisign_secret="untrusted comment: minisign encrypted ""secret key"
+tauri_secret="$(printf '%s%s' dW50cnVzdGVkIGNvbW1lbnQ6IHJzaWduIGVu Y3J5cHRlZCBzZWNyZXQga2V5OiBhYmNk)"
+tester_key="bmhub_tk_$(printf 'c%.0s' {1..24})"
+cf_token="CLOUDFLARE_API_TOKEN=$(printf 'd%.0s' {1..40})"
+
+expect_commit pass "plain source file" src/main.rs $'fn main() {}\n'
+expect_commit refuse "GitHub token" notes.txt "token $gh_token"$'\n'
+expect_commit refuse "AWS key id" notes.txt "$aws_key"$'\n'
+expect_commit refuse "PEM private key" notes.txt "$pem_head"$'\n'
+expect_commit refuse "minisign secret key file" sign.txt "$minisign_secret"$'\n'
+expect_commit refuse "Tauri updater private key (base64)" conf.json "{\"key\": \"$tauri_secret\"}"$'\n'
+expect_commit refuse "tester key" config.toml "key = \"$tester_key\""$'\n'
+expect_commit refuse "Cloudflare token" ci.env "$cf_token"$'\n'
+expect_commit pass "Tauri updater public key" conf2.json $'{"pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEFCQ0Q="}\n'
+expect_commit refuse ".env file" .env $'A=1\n'
+expect_commit pass ".env.example file" .env.example $'A=\n'
+expect_commit refuse "key file" signing/updater.key $'x\n'
+expect_commit refuse "Wrangler dev vars" worker/.dev.vars $'A=1\n'
+expect_commit refuse "screenshot in an art folder" "apps/hub/assets/Screenshot 2026-12-18.png" $'\x89PNG\n'
+expect_commit refuse "image outside the art folders" docs/riot-launcher.png $'\x89PNG\n'
+expect_commit pass "image in an art folder" apps/hub/assets/hero.png $'\x89PNG\n'
+
+head -c $((5 * 1024 * 1024 + 1)) /dev/zero > "$repo/big.bin"
+git -C "$repo" add big.bin
+if git -C "$repo" commit -q -m big >/dev/null 2>&1; then bad "commit should be refused: file over 5 MiB"; else
+    ok "commit refused: file over 5 MiB"; git -C "$repo" reset -q --hard HEAD; fi
+
+start=$(git -C "$repo" rev-parse HEAD)
+printf 'token %s\n' "$gh_token" > "$repo/leak.txt"
+git -C "$repo" add leak.txt
+git -C "$repo" -c core.hooksPath=/dev/null commit -q -m "leak, hooks skipped"
+git -C "$repo" rm -q leak.txt
+git -C "$repo" -c core.hooksPath=/dev/null commit -q -m "remove the leak"
+if (cd "$repo" && bash scripts/guard.sh --range "$start..HEAD") >/dev/null 2>&1; then
+    bad "range guard should catch a secret added and then removed"
+else ok "range guard catches a secret added and then removed"; fi
+if (cd "$repo" && bash scripts/guard.sh --range "$start..$start") >/dev/null 2>&1; then
+    ok "range guard passes an empty range"; else bad "range guard should pass an empty range"; fi
+git -C "$repo" reset -q --hard "$start"
+git -C "$repo" push -q --no-verify origin main || { echo "could not sync the scratch remote" >&2; exit 2; }
+
+printf 'more\n' >> "$repo/docs.md"
+git -C "$repo" add docs.md
+git -C "$repo" commit -q -m docs
+if git -C "$repo" push -q origin main >/dev/null 2>&1; then ok "push to main: docs only"; else
+    bad "push to main should pass for docs only"; fi
+printf 'fn x() {}\n' > "$repo/src/lib.rs"
+git -C "$repo" add src/lib.rs
+git -C "$repo" commit -q -m code
+if git -C "$repo" push -q origin main >/dev/null 2>&1; then bad "push to main should be refused for code"; else
+    ok "push to main refused: code"; fi
+if git -C "$repo" push -q origin main:feature >/dev/null 2>&1; then ok "push to a branch: code"; else
+    bad "push to a branch should pass"; fi
+git -C "$repo" reset -q --hard HEAD~2
+printf 'rewrite\n' > "$repo/other.md"
+git -C "$repo" add other.md
+git -C "$repo" commit -q -m rewrite
+if git -C "$repo" push -q --force origin main >/dev/null 2>&1; then bad "force-push to main should be refused"; else
+    ok "force-push to main refused"; fi
+if git -C "$repo" push -q origin :main >/dev/null 2>&1; then bad "deleting main should be refused"; else
+    ok "deleting main refused"; fi
+
+printf '\n%d passed, %d failed\n' "$passed" "$failed"
+[ "$failed" -eq 0 ]

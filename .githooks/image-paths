@@ -1,0 +1,6 @@
+# Folders that may hold images: first-party art, or CC0/CC-BY art with its credit in licenses/extra/.
+# Screenshots never go in the repo; they go on the pull request. One repository-relative prefix per line.
+apps/hub/assets/
+apps/hub/public/
+apps/hub/src-tauri/icons/
+apps/hub-test-app/assets/

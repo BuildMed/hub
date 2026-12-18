@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Protects main: no deleting it, no rewriting its history, and a direct push may change only docs (docs/** and
+# *.md). Everything else reaches main through a pull request landed by scripts/land.sh.
+set -u
+zero=0000000000000000000000000000000000000000
+
+refuse() {
+    printf 'pre-push: %s\n' "$@" >&2
+    exit 1
+}
+
+docs_only_path() {
+    case $1 in
+        docs/*) return 0 ;;
+        *.md) return 0 ;;
+    esac
+    return 1
+}
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+    [ "$remote_ref" = refs/heads/main ] || continue
+    [ "$local_sha" != "$zero" ] || refuse "deleting main is not allowed."
+    if [ "$remote_sha" = "$zero" ]; then
+        continue
+    fi
+    git cat-file -e "$remote_sha^{commit}" 2>/dev/null ||
+        refuse "can't tell what this push changes on main: fetch it first (git fetch $1 main)."
+    git merge-base --is-ancestor "$remote_sha" "$local_sha" ||
+        refuse "this push rewrites main's history. main is never force-pushed."
+    blocked=()
+    while IFS= read -r -d '' path; do
+        docs_only_path "$path" || blocked+=("$path")
+    done < <(git diff --no-renames --name-only -z "$remote_sha" "$local_sha" --)
+    if [ ${#blocked[@]} -gt 0 ]; then
+        printf 'pre-push: a direct push to main may change only docs/** and *.md files. %s changes:\n' "${local_ref#refs/heads/}" >&2
+        printf '  %s\n' "${blocked[@]:0:20}" >&2
+        [ ${#blocked[@]} -gt 20 ] && printf '  ... and %d more\n' $((${#blocked[@]} - 20)) >&2
+        refuse "open a pull request and land it with: bash scripts/land.sh <pr>"
+    fi
+done
+exit 0
