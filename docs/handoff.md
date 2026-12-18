@@ -21,7 +21,7 @@ From the MedSim chief of staff, 2026-12-02, at the owner's request. You run `Bui
 
 1. **Repo tooling:** git hooks, a cargo-deny licence gate with generated third-party notices, GitHub Actions CI on Windows, macOS and Linux, a review record, a landing script, and the agent skills that apply from medsim-unreal.
 2. **Milestone 1 tickets** on `BuildMed/hub`, labelled with a priority and an area. The tracer bullet:
-   - the hub installs per user;
+   - the hub installs per-machine to Program Files (ADR 0004);
    - it reads a signed release record for the **Hub Test App** through the Worker;
    - it downloads and verifies the chunks;
    - it activates the build;
