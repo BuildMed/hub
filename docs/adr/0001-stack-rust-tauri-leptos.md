@@ -16,7 +16,7 @@
   - The owner asked for Rust, then for "full Rust".
   - They weighed one native UI per OS (WinUI 3, SwiftUI, GTK) and turned it down: that means three UI codebases and a branded look that is hard to keep the same on each, and GTK and Qt are LGPL.
   - A GPU-drawn Rust UI (iced) makes an art-heavy launcher harder to build.
-- **Tauri:** it supplies the per-user NSIS installer and a signed self-updater on every OS. Its licences are MIT and Apache-2.0.
+- **Tauri:** it supplies the NSIS installer (per-machine, ADR 0004) and a signed self-updater on every OS. Its licences are MIT and Apache-2.0.
 - **Leptos:** MIT licensed, and Tauri documents it as a supported frontend.
 
 ## Rules that follow
