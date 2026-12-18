@@ -19,8 +19,8 @@ From the MedSim chief of staff, 2026-12-02, at the owner's request. You run `Bui
 
 ## Next steps (updated 2026-12-18)
 
-1. **Repo tooling:** git hooks, a cargo-deny licence gate with generated third-party notices, GitHub Actions CI on Windows, macOS and Linux, a review record, a landing script, and the agent skills that apply from medsim-unreal.
-2. **Milestone 1 tickets** on `BuildMed/hub`, labelled with a priority and an area. The tracer bullet:
+1. **Repo tooling:** done in #3: hooks, the licence gate and notices, CI on three OSes, the review record and landing script, and the skills (`AGENTS.md`, "Tooling"). The owner's licence call for Tauri's and Leptos's runtime crates is #4.
+2. **Milestone 1 tickets:** filed as #4–#29 in the GitHub milestone "Milestone 1" (with #2 and #3); #30 and #31 are for after it. The tracer bullet (#19):
    - the hub installs per user;
    - it reads a signed release record for the **Hub Test App** through the Worker;
    - it downloads and verifies the chunks;

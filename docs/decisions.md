@@ -73,3 +73,14 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Hard $0 cap | **The Worker streams every product download from R2 itself** and hands out no presigned links. The Worker cap alone can't guarantee $0, because storage, writes and publishing are billed separately, so `hub-publish` also enforces a budget for the whole account (ADR 0003). R2 bills once usage passes the free tier, and a reusable signed link can't be capped. The Workers Free plan stops at 100,000 requests a day instead of billing. Storage is kept under 10 GB by keeping only the builds testers need. This replaces the "short-lived signed download links" in round 3. |
 | ADRs | The second opinion (Codex GPT-6.2 Sol, high) agreed with changes on all four hard-to-reverse decisions. They are recorded in `docs/adr/0001`–`0004`. |
 | Codex routing | **The Codex Hub account uses only GPT-6.3 Astra; never GPT-6.2 Sol** (owner, 2026-12-18). The ADR second opinion ran on Sol before this rule, so the cross-family review of the ADR PR runs on Astra and re-checks the ADRs. |
+
+## 2026-12-18 (tooling lane, #3; made by the agent, for the chief of staff to confirm on review)
+
+| Topic | Decision |
+|---|---|
+| Build-only crates | **Build scripts, code generators and proc macros may use any free licence that allows commercial use**, under `AGENTS.md`'s rule for tools that never ship. `deny.toml` names each one as a crate exception, and `scripts/licences.py check` proves none ships: it checks the graph that ships against the strict list with no exceptions. For Tauri 2 and Leptos 0.8 these are `cssparser`, `cssparser-macros`, `dtoa-short`, `selectors` (MPL-2.0), `target-lexicon` (Apache-2.0 WITH LLVM-exception), `base16` (CC0-1.0) and `webpki-root-certs` (CDLA-Permissive-2.0). |
+| Crates that ship outside the list | **Left to the owner** (#4): `option-ext` (MPL-2.0, through Tauri's `dirs`), `xxhash-rust` (BSL-1.0, through Leptos) and `webpki-roots` (CDLA-Permissive-2.0, avoidable). The licence job fails on them until then. |
+| Repo guard | Files over 5 MiB, key and secret files, and screenshots are refused at commit and in CI. Images are allowed only in the first-party art folders in `.githooks/image-paths`. Screenshots go on pull requests. |
+| Direct pushes to `main` | Allowed only for `docs/**` and `*.md`. Everything else lands through a PR with `scripts/land.sh`. |
+| Trivial changes | `land.sh` accepts a "trivial" review record (no separate reviewer) only for at most 10 changed lines in existing files outside CI, hooks, scripts, dependencies, licences, Tauri config and agent rules. |
+| Tester key format | Proposed prefix `bmhub_tk_`, so the guard can catch a leaked key (#14 settles it). |
