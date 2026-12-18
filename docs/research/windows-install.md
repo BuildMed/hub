@@ -65,7 +65,7 @@ Short names for the most-cited files:
 | | NSIS (`-setup.exe`) | MSI (WiX) |
 |---|---|---|
 | Build host | Windows; also Linux and macOS via `cargo-xwin`, "as a last resort" ([guide](https://v2.tauri.app/distribute/windows-installer/)) | **Windows only**: "WiX can only run on Windows systems" (guide) |
-| Install scope | `currentUser` (default), `perMachine`, `both` | **perMachine only** ([`main.wxs` L28](https://github.com/tauri-apps/tauri/blob/tauri-bundler-v2.11.1/crates/tauri-bundler/src/bundle/windows/msi/main.wxs#L28)) |
+| Install scope | `currentUser` (default), `perMachine`, `both` | **perMachine only in Tauri's template**; Windows Installer itself supports per-user packages ([installation context](https://learn.microsoft.com/en-us/windows/win32/msi/installation-context)) ([`main.wxs` L28](https://github.com/tauri-apps/tauri/blob/tauri-bundler-v2.11.1/crates/tauri-bundler/src/bundle/windows/msi/main.wxs#L28)) |
 | Folder picker | Yes: `MUI_PAGE_DIRECTORY` (`installer.nsi` L247–249) | Yes: `WixUI_InstallDir` (`main.wxs` L125) |
 | Languages | one installer holding every listed language; OS language picked; optional selector (guide; `config.rs` `NsisConfig`) | one MSI **per language** (guide) |
 | Hooks | `installerHooks` `.nsh`: pre/post install, pre/post uninstall, pre-finish-page (`config.rs`) | WiX fragments |
@@ -118,7 +118,7 @@ The look is the classic NSIS Modern UI 2 wizard. A fully custom-styled setup wou
 
 - The updater downloads the **whole** new `-setup.exe` (or `.msi`) and verifies its signature.
 - It starts the installer with `ShellExecuteW("open", …)` and arguments `/P /UPDATE /R /ARGS …`, then calls `std::process::exit(0)` (L1037–1050). Passive mode is the default `windows.installMode`; `basicUi` and `quiet` are the other options.
-- The installer removes the old version's files without asking, installs into the **same folder**, and relaunches the app as the normal user with `nsis_tauri_utils::RunAsUser` (`installer.nsi` L516–526).
+- In update mode the installer **skips the old uninstaller** for an existing NSIS install ([`reinstall.nsh` L200–211](https://github.com/tauri-apps/tauri/blob/tauri-bundler-v2.11.1/crates/tauri-bundler/src/bundle/windows/nsis/includes/pages/reinstall.nsh#L200-L211)) and writes the new files over the old ones in the **same folder**. Files a release drops are not removed automatically. It and relaunches the app as the normal user with `nsis_tauri_utils::RunAsUser` (`installer.nsi` L516–526).
 - **UAC on every update?** It depends on the install mode:
   - `currentUser`: the installer is `RequestExecutionLevel user`, so there is **no prompt**.
   - `perMachine`: the installer is `RequestExecutionLevel admin`, so **every self-update shows a UAC prompt**. Because the build is unsigned, the prompt is the yellow "Unknown publisher" one. In `quiet` mode, the plugin itself warns that it "Requires admin privileges if the installer does" ([`config.rs` L14–23](https://github.com/tauri-apps/plugins-workspace/blob/updater-v2.14.1/plugins/updater/src/config.rs#L14-L23)).

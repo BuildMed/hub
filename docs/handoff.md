@@ -5,8 +5,10 @@ From the MedSim chief of staff, 2026-12-02, at the owner's request. You run `Bui
 ## Where things stand
 
 - **Repo:** `BuildMed/hub`, public and source-available since 2026-12-18 (it was private at handoff), cloned at `E:\hub` on Jedi. Docs and agent rules only, no code. PRs use merge commits, and merged branches are deleted.
-- **Owner decisions so far:** `docs/decisions.md`. In short: a full cross-platform launcher that is also the updater; the player chooses auto-update; one track; no logins yet; testers only; $0 a month; explore Rust.
-- **Research:** `docs/research/launcher-updater.md`, with all four lane notes (A–D) in `docs/research/lanes/`. Lane D recommends Tauri 2 (Rust core, web UI).
+- **Owner decisions:** `docs/decisions.md`. The 2026-12-18 sections replace parts of the 2026-12-02 ones (public repo, hosting, logins in a later Security milestone).
+- **Architecture:** ADRs 0001–0004 in `docs/adr/` (stack, manifest and chunk format, signing and download access, install layout). Each had a cross-family second opinion.
+- **Research:** `docs/research/launcher-updater.md` with lanes A–D in `docs/research/lanes/`, and `docs/research/windows-install.md`.
+- **Infrastructure:** the private R2 bucket exists (free tier, public address off). The Worker, its KV store and the signing keys don't exist yet.
 - **Where it started:** BuildMed/medsim-unreal#880, which records the first two rounds of owner answers and points here.
 
 ## The product being installed
@@ -15,13 +17,19 @@ From the MedSim chief of staff, 2026-12-02, at the owner's request. You run `Bui
 - Packaged in medsim-unreal by `python -P tools/unreal/package.py --platform Win64`, after `bash tools/unreal/import_assets.sh`; its licence gate runs inside `package.py`.
 - Today's prototype builds are private GitHub pre-releases on medsim-unreal: `v0.1.0-prototype.2026-12-02`, with `.2` being cut on 2026-12-02. They don't need to be updatable.
 
-## Next steps
+## Next steps (updated 2026-12-18)
 
-1. **Settle the open questions** (`docs/open-questions.md`) with the owner, starting with private hosting (question 1) and the stack (question 2, after lane D). Record each answer in `docs/decisions.md`.
-2. **Get a second opinion** on the stack, the manifest and patch format, and the update-signing scheme from a reviewer on a different model family. Then write the ADRs (`docs/adr/0001-...`).
-3. **Set up the repo's tooling:** agent skills, git hooks, CI, a review record and a landing script, borrowing from medsim-unreal's `.githooks/`, `scripts/` and `.claude/skills/` where they fit. Ask the owner which of medsim-unreal's rules carry over.
-4. **Break the work into tickets** (`to-tickets` skill) on `BuildMed/hub`, starting with a tracer bullet: the launcher reads a signed manifest, downloads one MedSim build from the chosen private host, verifies it, installs it and launches it on Windows.
-5. **Ask MedSim for its half** as an issue on medsim-unreal: a publish step after `package.py` that produces the hub's manifest and data and uploads them.
+1. **Repo tooling:** git hooks, a cargo-deny licence gate with generated third-party notices, GitHub Actions CI on Windows, macOS and Linux, a review record, a landing script, and the agent skills that apply from medsim-unreal.
+2. **Milestone 1 tickets** on `BuildMed/hub`, labelled with a priority and an area. The tracer bullet:
+   - the hub installs per user;
+   - it reads a signed release record for the **Hub Test App** through the Worker;
+   - it downloads and verifies the chunks;
+   - it activates the build;
+   - it launches the app on Windows 11.
+
+   After that come the RSI-style UI with the MedSim "Coming soon" tile, the mock sign-in, the self-update prompt, repair, and uninstall.
+3. **Proofs the ADRs require before testers:** a WebView2 showcase screen; the Worker's CPU and quota tests; the account-wide R2 budget check in `hub-publish`; key generation and a restore test; Smart App Control on a clean Windows 11 PC.
+4. **MedSim integration comes after milestone 1:** chunking benchmarks on real MedSim builds (ADR 0002), then an issue on medsim-unreal for its publish step (`docs/open-questions.md`).
 
 ## Carry-overs to keep in mind
 

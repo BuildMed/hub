@@ -22,7 +22,7 @@
 ## Rules that follow
 
 - **Heavy work stays native:** transfers, hashing and file work run in native Rust. The UI receives progress in coalesced batches over Tauri IPC and never moves bytes.
-- **Rust owns the checks:** product IDs and paths are checked in Rust. Privileged commands are limited to the packaged UI through Tauri capabilities. News and remote artwork are treated as data only.
+- **Rust owns the checks:** product IDs and paths are checked in Rust. App commands are declared in the build script's `AppManifest::commands`, so every window can't reach them by default. Privileged ones are allowed only through explicit capabilities, for the packaged main window. News and remote artwork are treated as data only.
 - **Prove the UI first:** before any reusable UI components exist, one representative screen (hero image, transitions, resize, keyboard, reduced motion) is tested on WebView2. WKWebView and WebKitGTK are tested once those platforms are in scope.
 - **Linux packaging:** start with a `.deb` that uses the system's WebKitGTK and GTK. Audit an AppImage's bundled libraries against the licence list before shipping one. Test GPU rendering on Wayland and NVIDIA, because DMA-BUF can leave a blank window (`WEBKIT_DISABLE_DMABUF_RENDERER=1`).
 - **Windows WebView2 tests:** a missing or out-of-date runtime, a blocked bootstrapper, and high DPI.

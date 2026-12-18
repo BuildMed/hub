@@ -34,16 +34,17 @@ Offsets come from the lengths. Where a chunk is stored is kept separate from wha
 - **Small files:** a file smaller than the minimum is one chunk.
 - **Compression:** each chunk is compressed on its own with zstd level 3, or stored raw when compression barely saves anything.
 - **Publisher's choice:** the chunker belongs to the publisher, not the format. The launcher never re-chunks.
+- **Stored objects are immutable:** a stored chunk is keyed by its decoded BLAKE3 digest, and **its first encoding is permanent**. The publisher creates objects with a conditional write (`If-None-Match: *`). When an object already exists, the publisher reads its codec and encoded length and uses those in the new descriptor. It never overwrites the object, so older descriptors stay valid when the encoder changes.
 
 ### Checks before writing anything
 
-The launcher rejects:
-- unknown schema versions;
-- absolute paths, `..` and reserved Windows names;
-- name collisions that differ only by case;
-- inconsistent lengths.
+The launcher rejects, in file paths, product IDs, launch paths and working directories alike:
+- unknown schema versions and inconsistent lengths;
+- absolute, drive-relative (`C:foo`), UNC and device-namespace (`\\?\`, `\\.\`) paths, and `..` segments;
+- reserved Windows names (`CON`, `NUL`, `COM1` …, with or without an extension), alternate data streams (`:`), and names ending in a dot or a space;
+- two paths that are the same after case folding and Unicode normalisation.
 
-Decompression output and window size are bounded.
+While installing, repairing and deleting, the engine refuses to follow junctions, symlinks or other reparse points inside a product folder. Decompression output and window size are bounded.
 
 ### Anti-rollback and offline use
 

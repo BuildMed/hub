@@ -22,12 +22,13 @@
 
 The player is prompted: "Restart now / Later". The plugin then:
 1. verifies the installer;
-2. runs it with `/P /UPDATE`;
+2. runs it with `/P /UPDATE /R /ARGS …` (`/R` makes the installer relaunch the hub);
 3. exits.
 
-The installer finds the existing folder from the uninstall entry and relaunches the launcher. Tests cover:
+The installer finds the existing folder from the uninstall entry. In update mode it **doesn't run the old uninstaller**: it writes the new files over the old ones, then relaunches. The custom template keeps that behaviour, and the installer removes files that a release drops explicitly. Tests cover:
 - an update from a custom folder, as a standard user;
-- a failure after the installer has started.
+- a failure after the installer has started;
+- a release that removes a file.
 
 ### Hosting
 
@@ -48,7 +49,7 @@ A product library is a folder the player picks. The default is `%LOCALAPPDATA%\B
 
 - **Activating a build:** the launcher verifies a complete build, then durably switches the active build in `receipt.json` while holding a per-product lock. Windows can't rename one folder over another, so builds are never swapped in place.
 - **Old builds:** the previous build stays until the new one is committed and the old process has exited.
-- **Disk space:** unchanged files are hard-linked from the old build (same NTFS volume), so free space only has to cover the files that changed.
+- **Disk space:** unchanged files are hard-linked from the old build (same NTFS volume), so free space only has to cover the files that changed, plus staging. Hard-linked files share their contents and security descriptor, so **no build file is ever modified in place**. Repair and update write a fresh file and replace the link. If a hard link fails (another file system, or the link limit), the engine falls back to copying, and the disk-space check covers that case.
 - **Player data:** saves, config and logs live outside `builds\`. MedSim's paths are settled before it ships.
 
 ### The Hub index
@@ -75,6 +76,6 @@ A per-user, versioned index in `%LOCALAPPDATA%\BuildMed\Hub\` lists every librar
 ## Rejected
 
 - **perMachine / Program Files:** asks for admin on every self-update.
-- **MSI:** always per-machine.
+- **MSI:** Windows Installer can install per user, but Tauri's WiX template is fixed to per-machine, so every update would ask for admin.
 - **MSIX:** needs an admin step or a certificate import on each tester's PC, and it replaces our updater.
 - **In-place patching of a running install:** Windows locks open files, including IoStore.

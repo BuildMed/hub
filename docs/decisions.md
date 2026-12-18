@@ -19,7 +19,9 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Budget | **$0 a month for now**, revisit later. Testers click through the OS warnings for unsigned apps (no code-signing certificate yet). |
 | Setup scope | This repo starts as docs and agent rules only; the hub's own chief of staff picks the stack and writes the code. |
 
-**The tension to settle first:** "testers only" and "$0" together rule out the easy free host (a public GitHub releases repo). See `docs/open-questions.md`, question 1.
+**Superseded on 2026-12-18:** the repo is now public ("Repo" above), the launcher is published on GitHub Releases, and the Security milestone covers logins (see the 2026-12-18 sections below). Hosting is settled.
+
+**The tension to settle first (settled 2026-12-18):** "testers only" and "$0" together rule out the easy free host (a public GitHub releases repo). See `docs/open-questions.md`, question 1.
 
 ## 2026-12-18 (hub chief-of-staff session, grilling round 1)
 
@@ -51,7 +53,7 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Download access | **Tester key + Worker.** We issue each tester an access key, which they paste into the launcher once. A small Worker on the free tier, at a `workers.dev` address, checks the key and returns short-lived signed download links. Keys can be revoked one tester at a time, and this becomes the real login later. |
 | Games folder | Products install by default to **`%LOCALAPPDATA%\BuildMed\Games\<Product>`**, which the player can change. The "Install to" dialog (GOG style) shows the download size, the installed size and the auto-update choice. |
 | Look | **RSI layout with the BuildMed website's brand:** a custom dark title bar, a left rail of product tiles, full-bleed hero art with the logo, a big Install/Update/Play button at the bottom left, news cards under the hero, and the avatar at the top right. Colours come from `Buildmed/main-website` (`#07111f`, `#0c1c33`, `#2ad4f0`, wordmark `#4c9aff`→`#2ad4f0`), along with its `logo.svg`. |
-| Signing key | **Offline on Jedi**, outside the repo and password-protected, with a backup in the owner's password manager. Releases are signed on Jedi. CI signing may come later. |
+| Signing key | **Offline on the owner's signing PC**, outside the repo and password-protected, with a backup in the owner's password manager. Releases are signed on Jedi. CI signing may come later. |
 | Launcher self-update | **The player is prompted:** "Update available — Restart now / Later". |
 | Offline | Installed products **always launch offline**. Update checks and downloads wait until the PC is back online. Licences, when they come, get an offline grace period. |
 | Repo tooling | Adopt from medsim-unreal: git hooks and a licence gate (cargo-deny plus a generated third-party notices file), GitHub Actions CI on Windows, macOS and Linux, a review record and landing script, and the agent skills that apply. |
@@ -68,6 +70,6 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 
 | Topic | Decision |
 |---|---|
-| Hard $0 cap | **The Worker streams every product download from R2 itself** and hands out no presigned links. R2 bills once usage passes the free tier, and a reusable signed link can't be capped. The Workers Free plan stops at 100,000 requests a day instead of billing. Storage is kept under 10 GB by keeping only the builds testers need. This replaces the "short-lived signed download links" in round 3. |
+| Hard $0 cap | **The Worker streams every product download from R2 itself** and hands out no presigned links. The Worker cap alone can't guarantee $0, because storage, writes and publishing are billed separately, so `hub-publish` also enforces a budget for the whole account (ADR 0003). R2 bills once usage passes the free tier, and a reusable signed link can't be capped. The Workers Free plan stops at 100,000 requests a day instead of billing. Storage is kept under 10 GB by keeping only the builds testers need. This replaces the "short-lived signed download links" in round 3. |
 | ADRs | The second opinion (Codex GPT-6.2 Sol, high) agreed with changes on all four hard-to-reverse decisions. They are recorded in `docs/adr/0001`–`0004`. |
 | Codex routing | **The Codex Hub account uses only GPT-6.3 Astra; never GPT-6.2 Sol** (owner, 2026-12-18). The ADR second opinion ran on Sol before this rule, so the cross-family review of the ADR PR runs on Astra and re-checks the ADRs. |
