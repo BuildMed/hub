@@ -9,7 +9,7 @@ KV never holds a key: each key's entry is named "tk:" + the hex SHA-256 of the k
 value is "active" or "revoked", and its metadata holds the label and dates. A key is shown once, when it is
 created: on the terminal (only when stdout is a terminal, so it can't land in a log), or in a new file with --out.
 On Linux and macOS that file is readable only by you; on Windows it takes the folder's permissions, so keep it
-under your user profile. Hand the key to the tester over a private channel and don't keep a copy. This script
+under your user profile. In Git Bash's mintty, Windows Python sees no terminal, so use --out there. Hand the key to the tester over a private channel and don't keep a copy. This script
 never logs a key and never passes one to wrangler; it only passes the hash. `list` reads each key's status from
 its metadata, which this script keeps in step with the value; don't edit entries by hand.
 
@@ -72,7 +72,8 @@ class Wrangler:
 
     def run(self, *args: str) -> str:
         command = [*self.base, "kv", "key", *args, "--binding", BINDING, self.location]
-        result = subprocess.run(command, cwd=WORKER_DIR, capture_output=True, text=True)
+        # wrangler writes UTF-8 whatever the locale (labels may hold any printable character).
+        result = subprocess.run(command, cwd=WORKER_DIR, capture_output=True, encoding="utf-8", errors="replace")
         if result.returncode != 0:
             # wrangler's output never holds a key: only hashes are passed to it.
             sys.stderr.write(result.stderr or result.stdout)
@@ -88,10 +89,15 @@ class Wrangler:
         decoder = json.JSONDecoder()
         for line in re.finditer(r"^\[", out, re.MULTILINE):
             try:
-                entries, _ = decoder.raw_decode(out, line.start())
+                entries, end = decoder.raw_decode(out, line.start())
             except json.JSONDecodeError:
                 continue
-            if isinstance(entries, list):
+            # The key list is the last thing printed, and every entry is an object with a name.
+            if (
+                isinstance(entries, list)
+                and not out[end:].strip()
+                and all(isinstance(e, dict) and "name" in e for e in entries)
+            ):
                 return entries
         if not out.strip():
             return []

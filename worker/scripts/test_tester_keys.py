@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import stat
 import subprocess
 import sys
@@ -41,6 +42,7 @@ FAKE_WRANGLER = textwrap.dedent(
     elif args[2] == "list":
         prefix = args[args.index("--prefix") + 1]
         print("[wrangler] banner with a [bracket]")
+        print("[1]")
         print(json.dumps([{"name": n, "metadata": e["metadata"]} for n, e in kv.items() if n.startswith(prefix)]))
     json.dump(kv, open(store, "w"))
     """
@@ -50,6 +52,7 @@ FAKE_WRANGLER = textwrap.dedent(
 class TesterKeys(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         (self.dir / "fake.py").write_text(FAKE_WRANGLER)
         self.store = self.dir / "kv.json"
         self.log = self.dir / "calls.log"
@@ -126,6 +129,7 @@ class TesterKeys(unittest.TestCase):
 
     def test_list_never_shows_a_key(self):
         self.create("Ada")
+        self.create("Íris Ünal")
         out = self.run_script("--local", "list").stdout
         self.assertIn("Ada", out)
         self.assertIn("active", out)

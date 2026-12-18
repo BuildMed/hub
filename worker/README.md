@@ -60,7 +60,7 @@ npx wrangler dev --local --port 8799
 printf 'Authorization: Bearer %s\n' "$(cat /tmp/key.txt)" | curl -H @- http://127.0.0.1:8799/chunks/aa/demo -o out
 ```
 
-Miniflare's R2 differs from real R2 in one known case: a range on an empty object, or one starting exactly at the end, gets an unspecified error (502) where real R2 refuses it with 10039 (416). Deploy step 9 checks the real behaviour.
+Miniflare's R2 differs from R2's documented behaviour in one known case: a bounded range that starts exactly at the end (`bytes=5-5` or `bytes=5-9` on a 5-byte object, `bytes=0-0` on an empty one) gets an unspecified error, so the Worker answers 502. Every other out-of-range form gets 10039 and 416 there too. Deploy step 9 checks what real R2 does.
 
 ## CPU time
 
@@ -87,9 +87,9 @@ Once the Worker is deployed (with the owner's go-ahead), with the shell variable
    `ok=0; for i in $(seq 100); do r=$(auth | curl -sS -o /dev/null -w '%{http_code} %{size_download}' -H @- "$W/smoke/4mib.bin"); [ "$r" = "200 4194304" ] && ok=$((ok+1)); done; echo "$ok of 100"`
    It must print `100 of 100`; otherwise the numbers describe refusals, not downloads.
 3. Each tail event has `cpuTime` and `wallTime` in milliseconds. Keep only the 200s:
-   `jq -s 'map(select(.event.response.status == 200) | .cpuTime) | sort | {n: length, median: .[length/2|floor], p99: .[(length*0.99)|floor], max: .[-1]}' "$T/tail.jsonl"`
-   `n` should be 100.
-4. The dashboard shows the same per Worker under **Workers & Pages → buildmed-hub-worker → Metrics → CPU time**, and Workers Logs (on in `wrangler.toml`) records it for each invocation. Workers Logs redacts headers whose names contain `auth`.
+   `jq -s 'map(select(.event.response.status == 200) | .cpuTime | numbers) | sort | {n: length, median: .[length/2|floor], p99: .[(length*0.99)|floor], max: .[-1]}' "$T/tail.jsonl"`
+   `n` should be 100; fewer means the tail left out `cpuTime`, so use the next step instead.
+4. The dashboard shows the same per Worker under **Workers & Pages → buildmed-hub-worker → Metrics → CPU time**, and Workers Logs (on in `wrangler.toml`) records it for each invocation as `$workers.cpuTimeMs` (whole milliseconds). Workers Logs redacts headers whose names contain `auth`, and keeps each request's IP address (`cf-connecting-ip`) for its retention period (7 days on Free).
 
 Record the numbers in the PR or issue #15. If the p99 comes near 10 ms, see `docs/decisions.md` for the TypeScript fallback.
 
@@ -103,7 +103,7 @@ python3 -I scripts/tester-keys.py --remote list
 python3 -I scripts/tester-keys.py --remote revoke --id <first 12+ characters of the ID>
 ```
 
-`create` shows the key once: on the terminal (it refuses when stdout isn't a terminal, so a key can't land in a log), or in a new file with `--out`. On Linux and macOS that file is readable only by you; on Windows it takes its folder's permissions, so keep it under your user profile. Send it to the tester privately, then delete your copy. The script never logs a key and never passes one to wrangler, only its hash. `--local` or `--remote` is required, so nothing reaches Cloudflare by accident. A revocation takes effect once KV propagates it, usually within a minute. `list` reads status from metadata, which the script keeps in step with the value; don't edit entries by hand.
+`create` shows the key once: on the terminal (it refuses when stdout isn't a terminal, so a key can't land in a log), or in a new file with `--out`. On Linux and macOS that file is readable only by you; on Windows it takes its folder's permissions, so keep it under your user profile. In Git Bash's default terminal (mintty), Windows Python doesn't see a terminal, so always use `--out` there. Send it to the tester privately, then delete your copy. The script never logs a key and never passes one to wrangler, only its hash. `--local` or `--remote` is required, so nothing reaches Cloudflare by accident. A revocation takes effect once KV propagates it, usually within a minute. `list` reads status from metadata, which the script keeps in step with the value; don't edit entries by hand.
 
 ## Deploying
 
@@ -127,8 +127,8 @@ Deploying, creating the KV namespace and binding the bucket all need **the owner
    - `curl -sSi "$W/smoke/4mib.bin"` → 401, with `buildmed-hub-worker: 1`.
    - `auth | curl -sSi -H @- "$W/smoke/none"` → 404.
    - `head -c 4194304 /dev/urandom > "$T/4mib.bin" && npx wrangler r2 object put buildmed-hub-builds/smoke/4mib.bin --file "$T/4mib.bin" --remote` (one Class A write). Then `auth | curl -sS -H @- "$W/smoke/4mib.bin" | sha256sum` matches `sha256sum "$T/4mib.bin"`.
-   - `auth | curl -sS -H @- -H 'Range: bytes=0-99' -o /dev/null -w '%{http_code} %{size_download}\n' "$W/smoke/4mib.bin"` → `206 100`. With `bytes=4194304-` → 416 (real R2's answer to a range at the end).
-   - Create a throwaway key with `--out "$T/throwaway.key.txt"`, revoke it, and check it gets 403 within a minute while the owner's key still works.
+   - `auth | curl -sS -H @- -H 'Range: bytes=0-99' -o /dev/null -w '%{http_code} %{size_download}\n' "$W/smoke/4mib.bin"` → `206 100`. With `bytes=4194304-` and with `bytes=4194304-4194305` → 416 both times. The second form is the one Miniflare answers with 502; record what real R2 does.
+   - Revoking: `python3 -I scripts/tester-keys.py --remote create --label "Throwaway" --out "$T/throwaway.key.txt"`, then `K="$T/throwaway.key.txt"` and `auth | curl -sS -o /dev/null -w '%{http_code}\n' -H @- "$W/smoke/none"` → 404 (the key works). Revoke it with `--id`, repeat the request until it gives 403 (within about a minute), then `K=~/owner.key.txt` and check the owner's key still gets 404.
 10. **CPU:** run "Measuring CPU after deploying" above and record the median, p99 and max.
 11. **Clean up:** `npx wrangler r2 object delete buildmed-hub-builds/smoke/4mib.bin --remote`, `rm -r "$T"`, and delete local copies of keys you've sent.
 

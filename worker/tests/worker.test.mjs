@@ -204,7 +204,10 @@ describe("read-only binding use", () => {
   test("the Rust source declares no other binding method", () => {
     const runtime = readFileSync(`${root}/src/runtime.rs`, "utf8").replace(/\/\/.*$/gm, "");
     // Every method or getter the bindings declare. Anything new here needs review against ADR 0003.
-    const declared = [...runtime.matchAll(/#\[wasm_bindgen\(method[^\]]*\]\s*fn (\w+)/g)].map((m) => m[1]);
+    // Any `#[wasm_bindgen(...)]` attribute naming `method`, in any order, followed by its fn.
+    const declared = [...runtime.matchAll(/#\[wasm_bindgen\(([^\]]*)\)\]\s*fn (\w+)/g)]
+      .filter((m) => /\bmethod\b/.test(m[1]))
+      .map((m) => m[2]);
     assert.deepEqual(declared.sort(), ["body", "http_etag", "http_metadata", "kv_get", "r2_get", "r2_head", "range", "size"]);
     const jsNames = [...runtime.matchAll(/js_name = (\w+)/g)].map((m) => m[1]);
     assert.deepEqual([...new Set(jsNames)].sort(), ["get", "head", "httpEtag", "httpMetadata"]);
