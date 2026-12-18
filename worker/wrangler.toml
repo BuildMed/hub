@@ -1,0 +1,25 @@
+# Wrangler configuration for the download Worker. Holds no secret: binding IDs aren't credentials.
+# Local testing (`npx wrangler dev`, the tests) uses Miniflare's local KV and R2, never the Cloudflare account.
+# Deploying needs the owner's go-ahead; the checklist is in worker/README.md ("Deploying").
+name = "buildmed-hub-worker"
+main = "build/index.js"
+compatibility_date = "2026-12-01"
+# Served only at the workers.dev address (ADR 0003): no custom domain, no route, no preview URLs.
+workers_dev = true
+preview_urls = false
+
+[build]
+command = "worker-build --release"
+
+[[r2_buckets]]
+binding = "BUILDS"
+bucket_name = "buildmed-hub-builds"
+
+[[kv_namespaces]]
+binding = "TESTER_KEYS"
+# Replaced at deploy time with the namespace ID `wrangler kv namespace create` prints (README, "Deploying").
+id = "00000000000000000000000000000000"
+
+[observability]
+enabled = true
+head_sampling_rate = 1

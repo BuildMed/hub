@@ -46,6 +46,14 @@ else
     skip "Rust checks" "no Cargo.toml yet"
 fi
 step "third-party notices" "$py" -I scripts/licences.py notices --check
+# The download Worker is its own Cargo workspace (worker/README.md); it never ships to players.
+step "worker: Rust checks and tests" bash scripts/ci-worker.sh rust
+step "worker: tester-keys.py tests" "$py" -I worker/scripts/test_tester_keys.py
+if command -v npm >/dev/null 2>&1 && command -v worker-build >/dev/null 2>&1; then
+    step "worker: Miniflare tests" bash scripts/ci-worker.sh miniflare
+else
+    skip "worker: Miniflare tests" "needs npm and worker-build (cargo install --locked worker-build@0.9.0)"
+fi
 
 if [ ${#failed[@]} -gt 0 ]; then
     printf '\nFailed: %s\n' "${failed[*]}"

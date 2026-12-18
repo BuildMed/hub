@@ -12,4 +12,11 @@ if [ -n "$rust_staged" ] && [ -f "$root/Cargo.toml" ]; then
         exit 1
     fi
 fi
+worker_staged=$(git diff --cached --name-only --diff-filter=ACMR -- 'worker/*.rs' | head -n 1)
+if [ -n "$worker_staged" ] && command -v cargo >/dev/null 2>&1; then
+    if ! cargo fmt --manifest-path "$root/worker/Cargo.toml" -- --check >/dev/null 2>&1; then
+        printf 'pre-commit: worker/ is not formatted. Run "cargo fmt --manifest-path worker/Cargo.toml", stage the result, and commit again.\n' >&2
+        exit 1
+    fi
+fi
 exit 0

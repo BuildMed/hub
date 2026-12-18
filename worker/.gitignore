@@ -1,0 +1,8 @@
+# Built Worker, local Miniflare state (wrangler dev, tester-keys.py --local) and local secrets.
+build/
+target/
+node_modules/
+.wrangler/
+.dev.vars
+.dev.vars.*
+*.key.txt
