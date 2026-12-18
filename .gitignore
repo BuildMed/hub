@@ -8,5 +8,39 @@ target/
 node_modules/
 dist/
 
-# Local agent skills (copied from Duresa7/ai-workflow; not part of the repo)
-.claude/skills/
+# Agent skills: the ones listed below are tracked (docs/agents/skills.md); any other skill in .claude/skills/ is a
+# local copy (for example from Duresa7/ai-workflow) and stays out of the repo.
+.claude/skills/*
+!.claude/skills/animate/
+!.claude/skills/animation-performance/
+!.claude/skills/animation-vocabulary/
+!.claude/skills/apple-design/
+!.claude/skills/architect/
+!.claude/skills/break-ui/
+!.claude/skills/choreograph/
+!.claude/skills/code-review/
+!.claude/skills/council/
+!.claude/skills/codebase-design/
+!.claude/skills/diagnosing-bugs/
+!.claude/skills/domain-modeling/
+!.claude/skills/emil-design-eng/
+!.claude/skills/find-animation-opportunities/
+!.claude/skills/grilling/
+!.claude/skills/handoff/
+!.claude/skills/how/
+!.claude/skills/improve-animations/
+!.claude/skills/principle-boundary-discipline/
+!.claude/skills/principle-fix-root-causes/
+!.claude/skills/principle-redesign-from-first-principles/
+!.claude/skills/principle-type-system-discipline/
+!.claude/skills/prototype/
+!.claude/skills/remove-animations/
+!.claude/skills/research/
+!.claude/skills/review-animations/
+!.claude/skills/tdd/
+!.claude/skills/to-tickets/
+!.claude/skills/unslop/
+!.claude/skills/why/
+!.claude/skills/wizard/
+!.claude/skills/writing-for-agents/
+__pycache__/

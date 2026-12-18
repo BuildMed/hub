@@ -15,11 +15,12 @@ Duresa Kadi is the owner. The lead session is this repo's **chief of staff**: it
 
 The repo is public but source-available, with all rights reserved (`LICENSE`). The launcher ships to players, so everything in it is one of:
 - first-party;
-- code under MIT, BSD, Apache-2.0, ISC or zlib, or the FreeType or Unicode V3 licences;
+- code under MIT, BSD, Apache-2.0, ISC, zlib or the Boost Software Licence (BSL-1.0), or the FreeType or Unicode V3 licences;
+- crates the owner approved by name in `licenses/shipping-exceptions.toml` (so far `option-ext` under MPL-2.0, shipped unmodified with its notice and a link to its source; owner, 2026-12-18);
 - fonts under CC0, CC-BY, SIL OFL-1.1 or Apache-2.0; art and sounds under CC0 or CC-BY;
 - Unreal Engine runtime code under Epic's EULA, only if the launcher is built on Unreal (for example Epic's BuildPatchServices). Editor and Engine Tools modules, such as `BuildPatchTool.exe`, stay on build machines.
 
-Copyleft (GPL, LGPL, AGPL, MPL), share-alike, non-commercial, no-derivatives and paid licences stay out. Developer tools may use any free licence that allows commercial use, as long as they never ship. A PR that adds or upgrades a dependency names its licence and the notice it needs, and the launcher ships a generated third-party notices file. MedSim's full rules are in `BuildMed/medsim-unreal`'s `AGENTS.md` ("Licences").
+Copyleft (GPL, LGPL, AGPL, and MPL apart from the named exceptions), share-alike, non-commercial, no-derivatives and paid licences stay out. Developer tools may use any free licence that allows commercial use, as long as they never ship; build-only crates (build scripts, code generators, proc macros) count as developer tools, each named as an exception in `deny.toml` (owner, 2026-12-18). A PR that adds or upgrades a dependency names its licence and the notice it needs, and the launcher ships a generated third-party notices file. MedSim's full rules are in `BuildMed/medsim-unreal`'s `AGENTS.md` ("Licences").
 
 ## Guardrails
 
@@ -31,11 +32,21 @@ Copyleft (GPL, LGPL, AGPL, MPL), share-alike, non-commercial, no-derivatives and
 - The launcher's own installer and updates are public on this repo's GitHub Releases (owner, 2026-12-18). Product builds (the test product, MedSim) stay private in R2 behind tester keys until the owner says otherwise.
 - The repo is public: never commit anything a stranger shouldn't read, such as tester keys, R2 or Cloudflare tokens, signing keys, or third-party screenshots.
 
+## Tooling
+
+- **Hooks:** run `bash scripts/install-hooks.sh` once per clone. The pre-commit hook refuses secrets, key files, files over 5 MiB and screenshots, and checks `cargo fmt`. The pre-push hook keeps `main` from being deleted or rewritten, and lets a direct push to `main` change only `docs/**` and `*.md`. CI runs the same guard on every pull request and every push to `main`; a branch pushed without a PR is checked only by your own hooks, so install them. The pre-commit `cargo fmt` check reads the working tree, not the index; CI checks what was committed. Tests that need a fake secret (a token, a `bmhub_tk_` key) assemble it at run time from pieces, as `scripts/test-hooks.sh` does, so no file holds a whole one.
+- **Before review:** `bash scripts/check.sh` runs CI's checks locally.
+- **Dependencies:** follow [`docs/dependencies.md`](docs/dependencies.md). The licence gate checks what ships against the list above, and `licenses/THIRD-PARTY-NOTICES.txt` is generated.
+- **Review record:** the PR template's "Review record" section lists the reviewer (or the council table), the findings and the fixes. After the last round, post the verdict at the head with `bash scripts/review-record.sh`.
+- **Landing:** `bash scripts/land.sh <pr>` merges with a merge commit once the checks are green and the review record passes at the head. It then deletes the branch.
+- **Skills and issues:** [`docs/agents/skills.md`](docs/agents/skills.md) maps the tracked skills; [`docs/agents/issue-tracker.md`](docs/agents/issue-tracker.md) gives the labels and conventions.
+
 ## Routing, review and reports
 
 Model routing, effort, review tiers and account caps follow `BuildMed/medsim-unreal`'s `AGENTS.md` ("Model selection", "Sub-agents, review and worktrees") together with the owner's latest routing calls in the MedSim memory index (the `E--medsim-unreal` project's `memory/MEMORY.md` under the owner's `.claude` folder), which are newer than that file. Until the owner sets hub-specific rules:
 
-- Every non-trivial change gets one reviewer from a different model family than the writer.
+- **Council review** (owner, 2026-12-18): when a lane's steps are done, its PR's final review is the three-seat council in `.claude/skills/council/SKILL.md`. The seats are GPT-6.3 Astra on Codex Hub, Claude Opus 5.5 through OpenCode on Jedi, and Gemini 4 Neon on Antigravity (Alt when main is out of usage), all read-only, in parallel, at high effort. Rounds repeat until every seat scores 9/10 or better, and the PR description carries the "Council review" table. Smaller changes keep one reviewer from a different model family than the writer.
+- **Sub-agents** (owner, 2026-12-18): a lane may spawn sub-agents to get more done in parallel: native Claude sub-agents, or `delegate_task` on Claude Hub. Keep each one's scope narrow.
 - On the Codex Hub account, use only GPT-6.3 Astra (`gpt-6.3-astra`). Never use GPT-6.2 Sol (owner, 2026-12-18).
 - Research runs as three Gemini 4 Hydrogen `high` sessions in parallel on Antigravity Blue; check their citations before using them.
 - Each launch, review or reroute is reported to the owner in chat as a table of account, model and effort.

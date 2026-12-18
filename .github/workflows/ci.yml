@@ -1,0 +1,146 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  guard:
+    name: Guard, hooks and scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Guard the pushed commits (secrets, keys, large files, screenshots)
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            range="$PR_BASE..$PR_HEAD"
+          elif [ -n "$BEFORE" ] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ]; then
+            range="$BEFORE..$AFTER"
+          else
+            echo "No earlier commit to compare with; nothing to guard."
+            exit 0
+          fi
+          bash scripts/guard.sh --range "$range"
+      - name: shellcheck
+        run: shellcheck -x scripts/*.sh .githooks/pre-commit .githooks/pre-push
+      - name: Hook tests
+        run: bash scripts/test-hooks.sh
+      - name: Licence script tests
+        run: python3 -I scripts/test_licences.py
+
+  detect:
+    name: Find the Cargo workspace
+    runs-on: ubuntu-latest
+    outputs:
+      workspace: ${{ steps.find.outputs.workspace }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: find
+        run: |
+          if [ -f Cargo.toml ]; then echo "workspace=true" >> "$GITHUB_OUTPUT"; else
+            echo "workspace=false" >> "$GITHUB_OUTPUT"
+            echo "No Cargo.toml yet, so the Rust jobs are skipped."
+          fi
+
+  rust:
+    name: Rust (${{ matrix.os }})
+    needs: detect
+    if: needs.detect.outputs.workspace == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Tauri's Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev build-essential curl \
+            wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      - name: Rust toolchain
+        run: |
+          if [ -f rust-toolchain.toml ] || [ -f rust-toolchain ]; then rustup toolchain install; fi
+          rustup component add rustfmt clippy
+          rustup target add wasm32-unknown-unknown
+          rustc --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Placeholder frontend for the Tauri build
+        run: bash scripts/ci-prepare-frontend.sh
+      - name: Cargo.lock is committed
+        run: bash scripts/ci-rust.sh lockfile
+      - name: cargo fmt
+        if: runner.os == 'Linux'
+        run: bash scripts/ci-rust.sh fmt
+      - name: cargo clippy (wasm UI crates on wasm32)
+        run: bash scripts/ci-rust.sh clippy
+      - name: cargo test
+        run: bash scripts/ci-rust.sh test
+
+  licences:
+    name: Licences and notices
+    needs: detect
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        if: needs.detect.outputs.workspace == 'true'
+        with:
+          tool: cargo-deny@0.22.3,cargo-about@0.9.3
+      - name: Cargo.lock is committed
+        if: needs.detect.outputs.workspace == 'true'
+        run: bash scripts/ci-rust.sh lockfile
+      - name: cargo deny (licences, advisories, sources)
+        if: needs.detect.outputs.workspace == 'true'
+        run: cargo deny --locked check
+      - name: Licences of what ships
+        run: python3 -I scripts/licences.py check
+      - name: Third-party notices are up to date
+        run: python3 -I scripts/licences.py notices --check
+
+  result:
+    name: CI result
+    needs: [guard, detect, rust, licences]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every job passed or was skipped
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "Job results: $RESULTS"
+          for r in $RESULTS; do
+            case $r in success | skipped) ;; *) exit 1 ;; esac
+          done

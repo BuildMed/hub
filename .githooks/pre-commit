@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -u
+root=$(git rev-parse --show-toplevel) || exit 1
+bash "$root/scripts/guard.sh" --staged || exit 1
+
+rust_staged=$(git diff --cached --name-only --diff-filter=ACMR -- '*.rs' | head -n 1)
+if [ -n "$rust_staged" ] && [ -f "$root/Cargo.toml" ]; then
+    if ! command -v cargo >/dev/null 2>&1; then
+        printf 'pre-commit: cargo is not on PATH, so formatting is not checked here; CI checks it.\n' >&2
+    elif ! (cd "$root" && cargo fmt --all -- --check >/dev/null 2>&1); then
+        printf 'pre-commit: Rust code is not formatted. Run "cargo fmt --all", stage the result, and commit again.\n' >&2
+        exit 1
+    fi
+fi
+exit 0
