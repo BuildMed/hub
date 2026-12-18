@@ -1,6 +1,6 @@
 # ADR 0004: Install layout on disk
 
-- **Status:** proposed, 2026-12-18. It becomes accepted when the council review on PR #33 passes. **Revised the same day:** per-machine, replacing the first per-user version (see "History").
+- **Status:** accepted, 2026-12-18, by the owner's call after three council rounds (two of three seats passed). The findings still open are tracked in issue #40, and each must be settled before the work it affects ships. **Revised the same day:** per-machine, replacing the first per-user version (see "History").
 - **Decided by:** the owner (per-machine install to Program Files with admin; a Library folder under Program Files that the hub can write to; the folder name "Library", not "Games"; the uninstall choice). Layout details are set by the chief of staff.
 - **Second opinion:**
   - The first version had Codex GPT-6.2 Sol and GPT-6.3 Astra (on PR #1).
