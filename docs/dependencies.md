@@ -1,0 +1,37 @@
+# Adding a dependency
+
+Everything that ships to players follows the licence list in `AGENTS.md` ("Licences"). The gate is in three parts, all run by CI and by `bash scripts/check.sh`:
+
+| Check | What it covers |
+|---|---|
+| `python3 -I scripts/licences.py check` | **What ships:** the normal dependency graph (no build, dev or proc-macro crates) of every workspace member under `apps/`, on every target in `deny.toml`. Each crate's licence must be on `deny.toml`'s `allow` list, which is exactly `AGENTS.md`'s list. No exceptions apply here. |
+| `cargo deny check` | **The whole workspace:** licences (with crate exceptions for build-only tools), security advisories, yanked crates, and crates.io as the only source. |
+| `python3 -I scripts/licences.py notices --check` | `licenses/THIRD-PARTY-NOTICES.txt` matches what ships. The launcher bundles this file. |
+
+cargo-deny and cargo-about are developer tools and never ship: `cargo install --locked cargo-deny` and `cargo install --locked cargo-about --features cli`.
+
+## Steps
+
+1. **Check the licence first.** `cargo add` it in a branch, then run `python3 -I scripts/licences.py check`. If anything it pulls in fails, find who pulls it in with `cargo tree -e normal,no-proc-macro --target all -i <crate>` and look for a feature flag or another crate that avoids it.
+2. **Never widen the list yourself.** Adding a licence to `allow` is the owner's call. Copyleft (GPL, LGPL, AGPL, MPL), share-alike, non-commercial, no-derivatives and paid licences stay out of what ships.
+3. **Build-only crates** (a build script, a code generator, a proc macro) may use any free licence that allows commercial use, because they never ship. Add each one to `deny.toml`'s `exceptions` by crate name, and its licence to `about.toml`'s `accepted` if cargo-about needs it. `licences.py check` fails if an excepted crate ever ships.
+4. **A crate with no `license` field:** read its licence files, then add a `[[licenses.clarify]]` entry to `deny.toml` (and a matching `clarify` to `about.toml`).
+5. **Regenerate the notices** with `python3 -I scripts/licences.py notices` and commit `licenses/THIRD-PARTY-NOTICES.txt`.
+6. **In the PR**, list each new or upgraded dependency with its licence and the notice it needs (the PR template has a section for it).
+
+## Workspace rules the gate relies on
+
+- First-party crates set `publish = false`; cargo-deny and cargo-about skip them as private.
+- Shipping members live under `apps/` (the launcher, its UI and the Hub Test App). `crates/` ships only through them. `tools/` and `worker/` never ship to players.
+- `Cargo.lock` is committed; CI runs with `--locked`.
+
+## Components that aren't crates
+
+Notices for what isn't a Cargo dependency live as text files in `licenses/extra/`, and `licences.py notices` appends them. Today that is:
+
+- **NSIS** (zlib licence): the installer stub, the zlib compression module and the NSISdl, StartMenu, System and nsDialogs plug-ins. The installer uses `compression: zlib`; NSIS's LZMA module is CPL-1.0 and stays out (ADR 0004).
+- **nsis_tauri_utils** (MIT): the plug-in Tauri's NSIS template calls.
+
+Check this list against the plug-ins the built installer really contains whenever the Tauri version or the NSIS template changes. Fonts, art and sounds follow `AGENTS.md`'s font and art rules; each third-party one gets a credit file here.
+
+The WebView2 runtime isn't bundled: the installer downloads Microsoft's bootstrapper (ADR 0001), so it needs no notice in this file.

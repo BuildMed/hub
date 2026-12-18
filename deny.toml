@@ -1,0 +1,62 @@
+# cargo-deny: licences, advisories and sources for the whole Cargo workspace (AGENTS.md, "Licences").
+# How to add a dependency: docs/dependencies.md. Adding a licence to `allow` is the owner's call.
+#
+# `allow` is exactly AGENTS.md's list for code that ships. `exceptions` name build-only crates (build scripts,
+# code generators, proc macros) under other free licences: AGENTS.md lets tools that never ship use any free
+# licence that allows commercial use. `python3 -I scripts/licences.py check` proves none of them ships: it checks
+# the graph that ships against `allow` alone, with no exceptions. scripts/licences.py also reads `targets`,
+# `allow` and `[[licenses.clarify]]` from this file.
+
+[graph]
+all-features = false
+targets = [
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+    "wasm32-unknown-unknown",
+]
+
+[licenses]
+allow = [
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Apache-2.0",
+    "ISC",
+    "Zlib",
+    "FTL",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.93
+exceptions = [
+    # Tauri 2's build-time HTML handling (tauri-utils through tauri-build and tauri-codegen).
+    { crate = "cssparser", allow = ["MPL-2.0"] },
+    { crate = "cssparser-macros", allow = ["MPL-2.0"] },
+    { crate = "dtoa-short", allow = ["MPL-2.0"] },
+    { crate = "selectors", allow = ["MPL-2.0"] },
+    # Build script of the Linux webview bindings (system-deps through cfg-expr).
+    { crate = "target-lexicon", allow = ["Apache-2.0 WITH LLVM-exception"] },
+    # Proc macro inside Leptos (wasm_split_macros).
+    { crate = "base16", allow = ["CC0-1.0"] },
+    # Root certificates for rustls-platform-verifier on targets we don't ship.
+    { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
+]
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+
+[advisories]
+yanked = "deny"
+ignore = []
