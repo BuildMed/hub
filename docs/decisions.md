@@ -110,3 +110,12 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Topic | Decision |
 |---|---|
 | Council length | **Capped at 4 rounds.** After round 4, a PR merges once at least 2 of the 3 seats score 9/10 or better and every blocker raised so far is fixed. The remaining findings go into one labelled ticket. PR #39 (installer, round 6) is the first case. Owner's choice, 2026-12-18. |
+
+## 2026-12-18 (download Worker, #15)
+
+| Topic | Decision |
+|---|---|
+| Worker language | **Rust, with `workers-rs`** (`worker` 0.9, Apache-2.0), following the owner's "full Rust" choice (orchestrator, 2026-12-18). The fallback was TypeScript if CPU per authenticated 4 MiB request couldn't stay well under the Free plan's 10 ms. Measured locally (`worker/README.md`, "CPU time"): the Worker's own work is about 0.7 ms on top of a bare R2 stream, against about 0.6 ms for the same flow in JavaScript, and the whole local runtime, simulators included, is about 4.6 ms. So Rust stays. Re-check the deployed numbers with `wrangler tail` before testers use it. |
+| Worker layout | `worker/` is a **standalone Cargo workspace** with its own lockfile, outside any root workspace (orchestrator, 2026-12-18). |
+| Tester key storage | KV holds **`tk:` + the hex SHA-256 of each key**, never the key, with the value `active` or `revoked` and the label and dates as metadata. Keys are `bmhub_tk_` plus 43 base64url characters (256 random bits), so no salt or slow hash is needed. `worker/scripts/tester-keys.py` creates, revokes and lists them. Made by the Worker lane, for the chief of staff to confirm; #14 uses the same format. |
+| Worker replies | Every reply from the Worker carries `buildmed-hub-worker: 1`, and it never sends 429. A 429 without that header is Cloudflare's daily quota error 1027, which the engine treats as "paused until 00:00 UTC". Range requests are served (206) for resumable downloads. Made by the Worker lane, for the chief of staff to confirm. |

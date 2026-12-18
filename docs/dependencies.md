@@ -25,6 +25,7 @@ The scripts need Python 3.11 or newer (`python3`, or `python`/`py` on Windows). 
 - First-party crates set `publish = false`; cargo-deny and cargo-about skip them as private.
 - Shipping members live under `apps/` (the launcher, its UI and the Hub Test App). `crates/` ships only through them. `tools/` and `worker/` never ship to players.
 - `Cargo.lock` is committed; CI runs with `--locked`.
+- **`worker/` is its own Cargo workspace** with its own `Cargo.lock` and npm `package-lock.json`, and a root workspace must leave it out (`exclude = ["worker"]`). It runs on Cloudflare and never ships, so `licences.py` and the notices file don't cover it, and its crates and npm packages follow the rule for developer tools. `scripts/ci-worker.sh` still runs `cargo deny` on it with the root `deny.toml`. A PR that changes its dependencies names their licences all the same (`worker/README.md`).
 
 ## Copyright notices
 

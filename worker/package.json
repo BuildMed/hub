@@ -1,0 +1,20 @@
+{
+  "name": "buildmed-hub-worker-dev",
+  "private": true,
+  "description": "Developer tools for the download Worker: local tests and CPU measurement. Never deployed or shipped.",
+  "license": "UNLICENSED",
+  "type": "module",
+  "scripts": {
+    "build": "worker-build --release",
+    "test": "node --test tests/*.test.mjs",
+    "cpu": "node tests/cpu.mjs",
+    "dev": "wrangler dev --local"
+  },
+  "devDependencies": {
+    "miniflare": "5.20261216.0",
+    "wrangler": "4.176.0"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

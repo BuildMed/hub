@@ -1,0 +1,34 @@
+# The download Worker (ADR 0003): checks a tester key against Workers KV and streams one R2 object per request.
+# It runs on Cloudflare, never on players' machines, so it doesn't ship with the launcher. It is its own Cargo
+# workspace with its own Cargo.lock: a root workspace must leave `worker/` out (`exclude = ["worker"]`).
+# How to build, test and measure it: worker/README.md.
+
+[package]
+name = "buildmed-hub-worker"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+# Standalone: not a member of any workspace above this folder.
+[workspace]
+
+[dependencies]
+sha2 = { version = "0.11", default-features = false }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+worker = "0.9"
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = ["Headers", "ReadableStream", "Request", "Response", "ResponseInit"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+
+[lints.rust]
+unsafe_code = "forbid"
