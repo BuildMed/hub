@@ -19,4 +19,57 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Budget | **$0 a month for now**, revisit later. Testers click through the OS warnings for unsigned apps (no code-signing certificate yet). |
 | Setup scope | This repo starts as docs and agent rules only; the hub's own chief of staff picks the stack and writes the code. |
 
-**The tension to settle first:** "testers only" and "$0" together rule out the easy free host (a public GitHub releases repo). See `docs/open-questions.md`, question 1.
+**Superseded on 2026-12-18:** the repo is now public ("Repo" above), the launcher is published on GitHub Releases, and the Security milestone covers logins (see the 2026-12-18 sections below). Hosting is settled.
+
+**The tension to settle first (settled 2026-12-18):** "testers only" and "$0" together rule out the easy free host (a public GitHub releases repo). See `docs/open-questions.md`, question 1.
+
+## 2026-12-18 (hub chief-of-staff session, grilling round 1)
+
+| Topic | Decision |
+|---|---|
+| Stack | **A Rust core with a Tauri 2 UI** (HTML, CSS, TypeScript) on all three OSes. The engine (download, verify, install, update) stays a separate Rust library, so a native shell could be added later without rewriting it. The owner weighed one native UI per OS (WinUI 3, SwiftUI, GTK) and chose not to: it means three UI codebases, a harder-to-match branded look, and GTK/Qt are LGPL. Needs a second opinion from another model family before the ADR. |
+| Installer | The Windows installer comes from Tauri's bundler (NSIS): recommended install folder, a folder picker, and an entry in Settings → Apps with Uninstall. The language doesn't matter for this. |
+| Milestone 1 | The launcher's installer, its self-update, and a small **test product** ("Hub Test App") that the launcher really installs, updates, verifies, launches and uninstalls. **MedSim shows as a "Coming soon" tile** and isn't hooked up yet. |
+| Login | **A later Security milestone** covers accounts, sign-in, OAuth and the backend. Milestone 1 has a **mock sign-in** (screens and an account slot, no real auth) so the designs are ready. |
+| Windows targets | **x64.** Tested on Windows 11 (Jedi, Andor); Windows 10 runs the same build untested. Arm64 later. macOS (Titus) and Linux build from the same code and are tested after milestone 1. |
+| Name | **"BuildMed Hub"**, publisher "BuildMed". |
+
+## 2026-12-18 (grilling round 2)
+
+| Topic | Decision |
+|---|---|
+| UI code | **"Full Rust": Tauri 2 with Leptos** (Rust compiled to WebAssembly) for the UI, and HTML/CSS for the look. No TypeScript. Keeps Tauri's NSIS installer and signed updater. |
+| Mock sign-in | **Optional.** The launcher works signed out. A Sign in button or avatar at the top right opens a sign-in screen (email and password, plus Google, Microsoft and Discord buttons) that signs into a fake test account. Real auth comes with the Security milestone. |
+| Hosting (milestone 1) | **Cloudflare R2, free tier only**, in a private bucket on BuildMed's existing Cloudflare account, reached through the Executor MCP once the owner connects it. The API token stays out of the repo. The download source is a config URL, so it can be swapped. |
+| Download format | **Chunked from day one:** a signed manifest of content-addressed chunks (FastCDC + zstd). Updates fetch only the chunks that changed, and repair refetches the bad ones. Proven on the test product first. Needs a second opinion before the ADR. |
+| Windows setup | **One-click, Riot style**, with a single branded page and an Install button. "Advanced options" opens the folder picker and the shortcut choices. **Installs per user** with no admin prompt on install or self-update, into `%LOCALAPPDATA%\Programs\BuildMed Hub` by default, and shows in Settings → Apps with Uninstall. Installer compression is zlib (NSIS's LZMA is CPL-1.0, which isn't on the licence list). Research: `docs/research/windows-install.md`. |
+| Uninstall | The hub's uninstaller asks whether to **also remove installed BuildMed products**, with the box unchecked by default. Each product can also be uninstalled from inside the hub. |
+
+## 2026-12-18 (grilling round 3)
+
+| Topic | Decision |
+|---|---|
+| Build bucket | **Cloudflare R2 bucket `buildmed-hub-builds`**, created 2026-12-18 at the owner's request on the owner's Cloudflare account (Standard class, location ENAM, free tier only). The public `r2.dev` address is off. |
+| Download access | **Tester key + Worker.** We issue each tester an access key, which they paste into the launcher once. A small Worker on the free tier, at a `workers.dev` address, checks the key and returns short-lived signed download links. Keys can be revoked one tester at a time, and this becomes the real login later. |
+| Games folder | Products install by default to **`%LOCALAPPDATA%\BuildMed\Games\<Product>`**, which the player can change. The "Install to" dialog (GOG style) shows the download size, the installed size and the auto-update choice. |
+| Look | **RSI layout with the BuildMed website's brand:** a custom dark title bar, a left rail of product tiles, full-bleed hero art with the logo, a big Install/Update/Play button at the bottom left, news cards under the hero, and the avatar at the top right. Colours come from `Buildmed/main-website` (`#07111f`, `#0c1c33`, `#2ad4f0`, wordmark `#4c9aff`→`#2ad4f0`), along with its `logo.svg`. |
+| Signing key | **Offline on the owner's signing PC**, outside the repo and password-protected, with a backup in the owner's password manager. Releases are signed on Jedi. CI signing may come later. |
+| Launcher self-update | **The player is prompted:** "Update available — Restart now / Later". |
+| Offline | Installed products **always launch offline**. Update checks and downloads wait until the PC is back online. Licences, when they come, get an offline grace period. |
+| Repo tooling | Adopt from medsim-unreal: git hooks and a licence gate (cargo-deny plus a generated third-party notices file), GitHub Actions CI on Windows, macOS and Linux, a review record and landing script, and the agent skills that apply. |
+
+## 2026-12-18 (grilling round 4)
+
+| Topic | Decision |
+|---|---|
+| Repo visibility | `BuildMed/hub` is **public** (the owner made it public). This lets us use GitHub's free features for public repos, such as unlimited Actions minutes on standard runners. |
+| Licence | **Source-available, all rights reserved.** Anyone can read the code, but nobody may reuse or redistribute it. The licence rules for dependencies don't change. |
+| Hosting split | **The launcher is hosted on this repo's GitHub Releases** (public and free): the BuildMed Hub installer and its self-updates. **Products stay private on R2** (`buildmed-hub-builds`): the test product now and MedSim later, reached only with a tester key through the Worker. Anyone can install the hub; only testers can download products. |
+
+## 2026-12-18 (after the cross-family second opinion)
+
+| Topic | Decision |
+|---|---|
+| Hard $0 cap | **The Worker streams every product download from R2 itself** and hands out no presigned links. The Worker cap alone can't guarantee $0, because storage, writes and publishing are billed separately, so `hub-publish` also enforces a budget for the whole account (ADR 0003). R2 bills once usage passes the free tier, and a reusable signed link can't be capped. The Workers Free plan stops at 100,000 requests a day instead of billing. Storage is kept under 10 GB by keeping only the builds testers need. This replaces the "short-lived signed download links" in round 3. |
+| ADRs | The second opinion (Codex GPT-6.2 Sol, high) agreed with changes on all four hard-to-reverse decisions. They are recorded in `docs/adr/0001`–`0004`. |
+| Codex routing | **The Codex Hub account uses only GPT-6.3 Astra; never GPT-6.2 Sol** (owner, 2026-12-18). The ADR second opinion ran on Sol before this rule, so the cross-family review of the ADR PR runs on Astra and re-checks the ADRs. |

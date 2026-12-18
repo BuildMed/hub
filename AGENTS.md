@@ -13,7 +13,7 @@ Duresa Kadi is the owner. The lead session is this repo's **chief of staff**: it
 
 ## Licences: what ships to players
 
-The launcher is closed-source and ships to players, so everything in it is one of:
+The repo is public but source-available, with all rights reserved (`LICENSE`). The launcher ships to players, so everything in it is one of:
 - first-party;
 - code under MIT, BSD, Apache-2.0, ISC or zlib, or the FreeType or Unicode V3 licences;
 - fonts under CC0, CC-BY, SIL OFL-1.1 or Apache-2.0; art and sounds under CC0 or CC-BY;
@@ -28,13 +28,15 @@ Copyleft (GPL, LGPL, AGPL, MPL), share-alike, non-commercial, no-derivatives and
 - `main`'s history is never rewritten; force-push only a PR's own branch, with `--force-with-lease`.
 - Secrets, tokens and signing keys are never shown or committed. An update-signing private key lives outside the repo.
 - Every branch, worktree or file whose work isn't in `main` stays.
-- Builds stay private until the owner says otherwise.
+- The launcher's own installer and updates are public on this repo's GitHub Releases (owner, 2026-12-18). Product builds (the test product, MedSim) stay private in R2 behind tester keys until the owner says otherwise.
+- The repo is public: never commit anything a stranger shouldn't read, such as tester keys, R2 or Cloudflare tokens, signing keys, or third-party screenshots.
 
 ## Routing, review and reports
 
-Model routing, effort, review tiers and account caps follow `BuildMed/medsim-unreal`'s `AGENTS.md` ("Model selection", "Sub-agents, review and worktrees") together with the owner's latest routing calls in the MedSim memory index (`C:\Users\dures\.claude\projects\E--medsim-unreal\memory\MEMORY.md`), which are newer than that file. Until the owner sets hub-specific rules:
+Model routing, effort, review tiers and account caps follow `BuildMed/medsim-unreal`'s `AGENTS.md` ("Model selection", "Sub-agents, review and worktrees") together with the owner's latest routing calls in the MedSim memory index (the `E--medsim-unreal` project's `memory/MEMORY.md` under the owner's `.claude` folder), which are newer than that file. Until the owner sets hub-specific rules:
 
 - Every non-trivial change gets one reviewer from a different model family than the writer.
+- On the Codex Hub account, use only GPT-6.3 Astra (`gpt-6.3-astra`). Never use GPT-6.2 Sol (owner, 2026-12-18).
 - Research runs as three Gemini 4 Hydrogen `high` sessions in parallel on Antigravity Blue; check their citations before using them.
 - Each launch, review or reroute is reported to the owner in chat as a table of account, model and effort.
 - Reports to the owner are plain tables. Progress is given as steps done out of total per lane, plus what each step waits on, never as dates or durations.

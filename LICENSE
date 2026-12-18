@@ -1,0 +1,14 @@
+Copyright (c) 2026 BuildMed. All rights reserved.
+
+This repository is published so that its source can be read. No licence is
+granted to copy, modify, distribute, sublicense or use this software, its
+source code or its assets, in whole or in part, except with BuildMed's prior
+written permission.
+
+This licence covers the source code and assets in this repository. Released
+binaries, such as the BuildMed Hub installer, come with their own terms.
+GitHub's terms of service separately let users view and fork public
+repositories on GitHub; that grants no other rights.
+
+Third-party components keep their own licences, listed in the third-party
+notices file that ships with the launcher.
