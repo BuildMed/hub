@@ -44,3 +44,10 @@ dist/
 !.claude/skills/wizard/
 !.claude/skills/writing-for-agents/
 __pycache__/
+
+# Tauri generated schemas
+apps/hub/src-tauri/gen/
+
+# NSIS test builds
+apps/hub/src-tauri/windows/nsis/tests/*.exe
+apps/hub/src-tauri/windows/nsis/tests/*.txt

@@ -105,6 +105,15 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Brand assets | **The BuildMed logo (`logo.svg`) and `banner-dark.svg` may be published** in this public repo under its all-rights-reserved licence. They come from the private `BuildMed/main-website`, and they ship in the public installer anyway. |
 | App identifier | **`org.buildmed.hub`**: BuildMed owns `buildmed.org`. It names app-data folders and the updater identity, so it stays fixed. |
 
+## 2026-12-18 (during issue #2, PR #39)
+
+| Topic | Decision |
+|---|---|
+| Custom install folder, for now | **Only a folder of its own directly inside Program Files or Program Files (x86)** (orchestrator, 2026-12-18, until #34 lands; narrowed from "subfolders of Program Files" after council round 2 on PR #39). A folder standard users can write to would let one of them plant code that the elevated uninstaller, or other users, later run. Program Files itself is admin-only, but folders other apps create inside it may not be (Steam's folder grants Users full control). The folder picker therefore offers only those two places for now. #34's access check lifts this limit. |
+| Uninstall app data | **The hub's uninstaller has no "Delete the application data" box, and ignores `/DELETEAPPDATA`** (Windows lane, 2026-12-18, accepted in council review on PR #39). The uninstaller runs elevated, possibly as another administrator whose credentials were typed at the UAC prompt, so it would clean that administrator's profile instead of the player's. Per-user cleanup comes with #23/#37. The machine-wide install-location key is still removed on uninstall. |
+| Images in the repo | **First-party art folders are allowed by path; screenshots are never committed** (orchestrator, 2026-12-18). `.githooks/image-paths` lists `docs/brand/` (the logo and banner, which the owner approved publishing on 2026-12-18) and `apps/hub/src-tauri/windows/nsis/` (the installer's bitmaps). PR #39's screenshots go on the pull request, not in the repo, so its branch was rewritten without `docs/screenshots/`. |
+| Settings gear | A **settings gear pinned to the bottom of the left rail** opens a placeholder Settings view (Library, Downloads, Launcher, Account, About), with Back and Esc to close it. Wiring the sections up is #36. |
+
 ## 2026-12-18 (council cap)
 
 | Topic | Decision |
