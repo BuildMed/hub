@@ -15,11 +15,12 @@ Duresa Kadi is the owner. The lead session is this repo's **chief of staff**: it
 
 The repo is public but source-available, with all rights reserved (`LICENSE`). The launcher ships to players, so everything in it is one of:
 - first-party;
-- code under MIT, BSD, Apache-2.0, ISC or zlib, or the FreeType or Unicode V3 licences;
+- code under MIT, BSD, Apache-2.0, ISC, zlib or the Boost Software Licence (BSL-1.0), or the FreeType or Unicode V3 licences;
+- crates the owner approved by name in `licenses/shipping-exceptions.toml` (so far `option-ext` under MPL-2.0, shipped unmodified with its notice and a link to its source; owner, 2026-12-18);
 - fonts under CC0, CC-BY, SIL OFL-1.1 or Apache-2.0; art and sounds under CC0 or CC-BY;
 - Unreal Engine runtime code under Epic's EULA, only if the launcher is built on Unreal (for example Epic's BuildPatchServices). Editor and Engine Tools modules, such as `BuildPatchTool.exe`, stay on build machines.
 
-Copyleft (GPL, LGPL, AGPL, MPL), share-alike, non-commercial, no-derivatives and paid licences stay out. Developer tools may use any free licence that allows commercial use, as long as they never ship. A PR that adds or upgrades a dependency names its licence and the notice it needs, and the launcher ships a generated third-party notices file. MedSim's full rules are in `BuildMed/medsim-unreal`'s `AGENTS.md` ("Licences").
+Copyleft (GPL, LGPL, AGPL, and MPL apart from the named exceptions), share-alike, non-commercial, no-derivatives and paid licences stay out. Developer tools may use any free licence that allows commercial use, as long as they never ship; build-only crates (build scripts, code generators, proc macros) count as developer tools, each named as an exception in `deny.toml` (owner, 2026-12-18). A PR that adds or upgrades a dependency names its licence and the notice it needs, and the launcher ships a generated third-party notices file. MedSim's full rules are in `BuildMed/medsim-unreal`'s `AGENTS.md` ("Licences").
 
 ## Guardrails
 

@@ -1,7 +1,8 @@
 # cargo-deny: licences, advisories and sources for the whole Cargo workspace (AGENTS.md, "Licences").
 # How to add a dependency: docs/dependencies.md. Adding a licence to `allow` is the owner's call.
 #
-# `allow` is exactly AGENTS.md's list for code that ships. `exceptions` name build-only crates (build scripts,
+# `allow` is exactly AGENTS.md's list for code that ships. Crates the owner approved by name to ship under another
+# licence are in licenses/shipping-exceptions.toml and here. `exceptions` name build-only crates (build scripts,
 # code generators, proc macros) under other free licences: AGENTS.md lets tools that never ship use any free
 # licence that allows commercial use. `python3 -I scripts/licences.py check` proves none of them ships: it checks
 # the graph that ships against `allow` alone, with no exceptions. scripts/licences.py also reads `targets`,
@@ -28,6 +29,7 @@ allow = [
     "Zlib",
     "FTL",
     "Unicode-3.0",
+    "BSL-1.0",
 ]
 confidence-threshold = 0.93
 exceptions = [
@@ -42,10 +44,8 @@ exceptions = [
     { crate = "base16", allow = ["CC0-1.0"] },
     # Root certificates for rustls-platform-verifier on targets we don't ship.
     { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
-    # NOT APPROVED: these ship and await the owner's decision (#4). They are listed in licenses/pending-owner.toml,
-    # and `scripts/licences.py check --release` refuses them, so no release ships them undecided.
+    # Ships: approved by the owner as a named exception (2026-12-18, #4), listed in licenses/shipping-exceptions.toml.
     { crate = "option-ext", allow = ["MPL-2.0"] },
-    { crate = "xxhash-rust", allow = ["BSL-1.0"] },
 ]
 
 [licenses.private]

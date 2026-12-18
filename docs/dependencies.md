@@ -13,7 +13,7 @@ The scripts need Python 3.11 or newer (`python3`, or `python`/`py` on Windows). 
 ## Steps
 
 1. **Check the licence first.** `cargo add` it in a branch, then run `python3 -I scripts/licences.py check`. If anything it pulls in fails, find who pulls it in with `cargo tree -e normal,no-proc-macro --target all -i <crate>` and look for a feature flag or another crate that avoids it.
-2. **Never widen the list yourself.** Adding a licence to `allow` is the owner's call. Copyleft (GPL, LGPL, AGPL, MPL), share-alike, non-commercial, no-derivatives and paid licences stay out of what ships.
+2. **Never widen the list yourself.** Adding a licence to `allow`, or a crate to `licenses/shipping-exceptions.toml` (the owner's named exceptions, such as `option-ext` under MPL-2.0), is the owner's call. Copyleft (GPL, LGPL, AGPL, MPL), share-alike, non-commercial, no-derivatives and paid licences stay out of what ships.
 3. **Build-only crates** (a build script, a code generator, a proc macro) may use any free licence that allows commercial use, because they never ship. Add each one to `deny.toml`'s `exceptions` by crate name, and its licence to `about.toml`'s `accepted` if cargo-about needs it. `licences.py check` fails if an excepted crate ever ships.
 4. **A crate with no `license` field:** read its licence files, then add a `[[licenses.clarify]]` entry to `deny.toml` (and a matching `clarify` to `about.toml`).
 5. **A crate awaiting the owner's decision** (only while the owner decides, with an issue): add it to `licenses/pending-owner.toml` and as a crate exception in `deny.toml` marked NOT APPROVED. CI then warns instead of failing, and a release still refuses it. Remove both entries once the owner decides.

@@ -1,0 +1,8 @@
+# Crates the owner approved by name to ship under a licence outside AGENTS.md's list. Each entry covers that crate
+# and licence only; any other crate under the same licence still needs a ruling. `licences.py check` (with or
+# without --release) accepts exactly these, and the notices give each one its licence text and a link to its source.
+
+[[exception]]
+crate = "option-ext"
+licence = "MPL-2.0"
+ruling = "owner, 2026-12-18, #4: approved as a named exception; ships unmodified, with its notice and a link to its source"

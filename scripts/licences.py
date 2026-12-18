@@ -9,7 +9,8 @@
 What ships: every crate in the normal (not build, dev or proc-macro) dependency graph of each workspace member under
 apps/, for every target in deny.toml's [graph] targets, with default features. The allow list is deny.toml's
 [licenses] allow, with no exceptions: deny.toml's exceptions cover build-only crates, and this check proves they
-don't ship. Crates in licenses/pending-owner.toml await the owner's decision: `check` warns about them, and
+don't ship. Crates in licenses/shipping-exceptions.toml are approved by name by the owner and pass. Crates in
+licenses/pending-owner.toml await the owner's decision: `check` warns about them, and
 `check --release` refuses them. Notices come from cargo-about's licence texts for exactly those crates, followed by licenses/extra/*.txt.
 How to add a dependency: docs/dependencies.md.
 """
@@ -28,6 +29,7 @@ NOTICES = ROOT / "licenses" / "THIRD-PARTY-NOTICES.txt"
 EXTRA = ROOT / "licenses" / "extra"
 ABOUT_CONFIG = ROOT / "about.toml"
 PENDING = ROOT / "licenses" / "pending-owner.toml"
+SHIPPING_EXCEPTIONS = ROOT / "licenses" / "shipping-exceptions.toml"
 SHIPPING_DIR = "apps"
 
 
@@ -169,6 +171,13 @@ def load_pending():
         return {(p["crate"], p["licence"]): p["issue"] for p in tomllib.load(handle).get("pending", [])}
 
 
+def load_shipping_exceptions():
+    if not SHIPPING_EXCEPTIONS.exists():
+        return {}
+    with open(SHIPPING_EXCEPTIONS, "rb") as handle:
+        return {e["crate"]: e["licence"] for e in tomllib.load(handle).get("exception", [])}
+
+
 def check(release):
     if not has_workspace():
         print("licences: no Cargo.toml yet, so no crate ships; nothing to check.")
@@ -176,6 +185,7 @@ def check(release):
     allowed, targets, clarified = load_deny()
     members, crates = shipping_crates(targets)
     pending = load_pending()
+    named = load_shipping_exceptions()
     problems = []
     waiting = []
     for (name, version), licence in sorted(crates.items()):
@@ -184,6 +194,8 @@ def check(release):
             problems.append(f"{name} {version}: no licence field; add a [[licenses.clarify]] entry to deny.toml")
             continue
         if licence_allowed(expression, allowed):
+            continue
+        if name in named and licence_allowed(expression, allowed | {named[name]}):
             continue
         issue = pending.get((name, expression))
         if issue is not None and not release:
@@ -253,6 +265,14 @@ def own_notice(name, version, licence_name, licence_id, template, package):
     return (title, [f"{name} {version}"], f"{header}\n\n{template}")
 
 
+def named_notice(name, version, licence_name, licence_id, text, package):
+    """A crate the owner approved by name: its licence, and where to get its unmodified source."""
+    source = package.get("repository") or package.get("homepage") or f"https://crates.io/crates/{name}"
+    header = (f"Used unmodified under {licence_id}, approved by name (licenses/shipping-exceptions.toml). "
+              f"Source code: {source} and https://crates.io/crates/{name}/{version}")
+    return (f"{licence_name} ({licence_id}): {name} {version}", [f"{name} {version}"], f"{header}\n\n{text}")
+
+
 def render(crate_sections):
     lines = [
         "BuildMed Hub: third-party notices",
@@ -281,6 +301,7 @@ def notices(check_only):
         _, crates = shipping_crates(targets)
         about = about_json(targets)
         packages = package_info()
+        named = load_shipping_exceptions()
         covered = set()
         grouped = {}
         own = {}
@@ -290,6 +311,13 @@ def notices(check_only):
                 continue
             covered.update(users)
             text = normalise(licence["text"])
+            for name, version in users:
+                if name in named and named[name] == licence["id"]:
+                    own.setdefault((name, version), named_notice(name, version, licence["name"], licence["id"], text,
+                                                                 packages[(name, version)]))
+            users = [u for u in users if not (u[0] in named and named[u[0]] == licence["id"])]
+            if not users:
+                continue
             if is_placeholder(licence["id"], text):
                 for name, version in users:
                     if (name, version) not in packages:
