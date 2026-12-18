@@ -82,3 +82,5 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Product library | **`%ProgramFiles%\BuildMed\Library\<Product>`**, replacing `%LOCALAPPDATA%\BuildMed\Games`. Setup creates the folder and gives standard users write access, so products install, update and repair with no more prompts. The owner accepted that this weakens protection compared with a normal Program Files folder; integrity is checked before launch. The machine-wide index and trust state live in `%ProgramData%\BuildMed\Hub\`. |
 | Wording | **"Library", never "Games".** BuildMed products are simulators, not games. |
 | ADR | ADR 0004 is revised to match; the cross-family review is on its PR. |
+| Brand assets | **The BuildMed logo (`logo.svg`) and `banner-dark.svg` may be published** in this public repo under its all-rights-reserved licence. They come from the private `BuildMed/main-website`, and they ship in the public installer anyway. |
+| App identifier | **`org.buildmed.hub`**: BuildMed owns `buildmed.org`. It names app-data folders and the updater identity, so it stays fixed. |
