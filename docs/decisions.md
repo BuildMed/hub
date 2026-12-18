@@ -105,6 +105,12 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Brand assets | **The BuildMed logo (`logo.svg`) and `banner-dark.svg` may be published** in this public repo under its all-rights-reserved licence. They come from the private `BuildMed/main-website`, and they ship in the public installer anyway. |
 | App identifier | **`org.buildmed.hub`**: BuildMed owns `buildmed.org`. It names app-data folders and the updater identity, so it stays fixed. |
 
+## 2026-12-18 (council cap)
+
+| Topic | Decision |
+|---|---|
+| Council length | **Capped at 4 rounds.** After round 4, a PR merges once at least 2 of the 3 seats score 9/10 or better and every blocker raised so far is fixed. The remaining findings go into one labelled ticket. PR #39 (installer, round 6) is the first case. Owner's choice, 2026-12-18. |
+
 ## 2026-12-18 (download Worker, #15)
 
 | Topic | Decision |
