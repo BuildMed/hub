@@ -199,16 +199,35 @@ fi
 [ -n "$root" ] || exit 0
 [ "$branch" != main ] || exit 0
 git -C "$root" fetch --quiet --prune origin 2>/dev/null || { echo "land: git fetch failed; clean up $branch locally later" >&2; exit 0; }
+if git -C "$root" symbolic-ref -q "refs/heads/$branch" >/dev/null; then
+    echo "Kept the local $branch: it is a symbolic ref, and deleting it could delete what it points at."
+    exit 0
+fi
 local_sha=$(git -C "$root" rev-parse -q --verify "refs/heads/$branch") || exit 0
 if [ "$local_sha" != "$sha" ]; then
     echo "Kept the local $branch: it is at ${local_sha:0:7}, not the merged ${sha:0:7}."
     exit 0
 fi
+# git branch -d refuses a branch that a bisect or rebase is using; update-ref doesn't check, so this does.
+busy=
+while IFS= read -r w; do
+    for f in BISECT_LOG rebase-merge rebase-apply; do
+        p=$(git -C "$w" rev-parse --git-path "$f" 2>/dev/null) || { busy=$w; break; }
+        case $p in /*) ;; *) p=$w/$p ;; esac
+        [ ! -e "$p" ] || { busy=$w; break; }
+    done
+    [ -z "$busy" ] || break
+done < <(git -C "$root" worktree list --porcelain | sed -n 's/^worktree //p')
+if [ -n "$busy" ]; then
+    echo "Kept the local $branch: $busy has a bisect or rebase in progress (or couldn't be read). Afterwards, run:"
+    echo "  git update-ref --no-deref -d refs/heads/$branch $sha"
+    exit 0
+fi
 worktree=$(git -C "$root" worktree list --porcelain | awk -v ref="branch refs/heads/$branch" '/^worktree /{w=substr($0, 10)} $0 == ref {print w}')
 if [ -n "$worktree" ]; then
     echo "The local $branch is merged but checked out in $worktree. When that worktree is clean, run:"
-    echo "  git worktree remove \"$worktree\" && git update-ref -d refs/heads/$branch $sha"
-elif git -C "$root" update-ref -d "refs/heads/$branch" "$sha"; then
+    echo "  git worktree remove \"$worktree\" && git update-ref --no-deref -d refs/heads/$branch $sha"
+elif git -C "$root" update-ref --no-deref -d "refs/heads/$branch" "$sha"; then
     echo "Deleted the local $branch (it was at the merged ${sha:0:7})."
 else
     echo "land: #$pr landed, but the local $branch could not be deleted; delete it by hand" >&2
