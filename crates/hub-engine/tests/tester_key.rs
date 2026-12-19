@@ -5,7 +5,7 @@
 //! refuses `bmhub_tk_` keys in commits).
 
 use hub_engine::tester_key::{
-    KeyStore, MemoryStore, SetKeyError, StoreError, StoreOp, TesterKey, TesterKeys,
+    MemoryStore, SetKeyError, StoreError, StoreOp, TesterKey, TesterKeys,
 };
 
 const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -141,6 +141,7 @@ fn other_operating_systems_have_no_store_yet() {
 #[cfg(windows)]
 mod credential_manager {
     use super::*;
+    use hub_engine::tester_key::KeyStore;
     use hub_engine::tester_key::{CREDENTIAL_TARGET, CredentialManager};
     use windows_sys::Win32::Security::Credentials::{
         CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredFree, CredReadW, CredWriteW,

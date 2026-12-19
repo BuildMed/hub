@@ -14,6 +14,7 @@ use wasm_bindgen::prelude::*;
 use crate::focus_by_id;
 
 const INPUT_ID: &str = "tester-key-input";
+const RETRY_ID: &str = "tester-key-retry";
 
 #[wasm_bindgen]
 extern "C" {
@@ -119,7 +120,14 @@ pub fn TesterKeyField() -> impl IntoView {
 
     let check = move || {
         show(State::Checking);
-        spawn_local(async move { apply(call("tester_key_status", None).await, None) });
+        spawn_local(async move {
+            apply(call("tester_key_status", None).await, None);
+            // Keep keyboard users in the section: the field, or the retry.
+            request_animation_frame(|| {
+                focus_by_id(INPUT_ID);
+                focus_by_id(RETRY_ID);
+            });
+        });
     };
     check();
 
@@ -131,10 +139,16 @@ pub fn TesterKeyField() -> impl IntoView {
 
     // Sends `key` to the engine and clears the field, whatever the answer.
     let submit = move |key: String| {
+        if busy.get_untracked() {
+            notice.set(Some(
+                "Still working on the last change. Try again in a moment.",
+            ));
+            return;
+        }
         if let Some(field) = input.get_untracked() {
             field.set_value("");
         }
-        if key.trim().is_empty() || busy.get_untracked() {
+        if key.trim().is_empty() {
             return;
         }
         let replacing = state.get_untracked() == State::Set(true);
@@ -175,6 +189,8 @@ pub fn TesterKeyField() -> impl IntoView {
         }
         if !confirming.get_untracked() {
             confirming.set(true);
+            error.set(None);
+            notice.set(Some("Press Remove again to remove the tester key."));
             return;
         }
         busy.set(true);
@@ -198,7 +214,7 @@ pub fn TesterKeyField() -> impl IntoView {
                 State::Failed(message) => {
                     view! {
                         <p class="tester-key__status">{message}</p>
-                        <button class="tester-key__button" type="button" on:click=move |_| check()>
+                        <button id=RETRY_ID class="tester-key__button" type="button" on:click=move |_| check()>
                             "Try again"
                         </button>
                     }
@@ -240,7 +256,12 @@ pub fn TesterKeyField() -> impl IntoView {
                                         type="button"
                                         aria-disabled=move || if busy.get() { "true" } else { "false" }
                                         on:click=remove
-                                        on:blur=move |_| confirming.set(false)
+                                        on:blur=move |_| {
+                                            if confirming.get_untracked() {
+                                                confirming.set(false);
+                                                notice.set(None);
+                                            }
+                                        }
                                     >
                                         {move || if confirming.get() { "Confirm remove" } else { "Remove" }}
                                     </button>
