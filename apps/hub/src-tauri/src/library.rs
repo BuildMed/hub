@@ -33,7 +33,7 @@ use hub_engine::install::fs::{Fs, FsError, OsFs};
 use hub_engine::install::{InstallError, Machine, SPACE_RESERVE};
 use hub_engine::launch::{LaunchError, Launcher, OsSpawner, Spawn, this_platform};
 use hub_engine::tester_key::{KeyStore, StoreError, TesterKeys};
-use hub_engine::trust::{AcceptedRelease, Evidence, Signed, Trust, TrustError};
+use hub_engine::trust::{AcceptedRelease, Signed, Trust, TrustError};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
@@ -622,7 +622,7 @@ impl<P: Spawn + 'static> Library<P> {
         source: &AnySource,
         track: &Track,
         options: &Options,
-    ) -> Result<(AcceptedRelease, Evidence), Failure> {
+    ) -> Result<AcceptedRelease, Failure> {
         let evidence = match download::fetch_evidence(source, track, options).await {
             Ok(evidence) => evidence,
             Err(e) => {
@@ -645,7 +645,7 @@ impl<P: Spawn + 'static> Library<P> {
                 .with("the signed record is for another product, channel or platform")
                 .into());
         }
-        Ok((accepted, evidence))
+        Ok(accepted)
     }
 
     fn learn_roots(&self, setup: &Setup, roots: &[Signed]) {
@@ -782,7 +782,7 @@ impl<P: Spawn + 'static> Library<P> {
             Failure::Download(e) => download_error(&e),
             Failure::Ui(e) => e,
         };
-        let (accepted, _) = self
+        let accepted = self
             .release(&setup, &source, &track, &self.options)
             .await
             .map_err(failure)?;
@@ -1033,7 +1033,7 @@ impl<P: Spawn + 'static> Library<P> {
         let source = Arc::new(self.source(&setup)?);
         let track = Self::track(&id)?;
         // Checked again here, against the trust state of this moment.
-        let (accepted, evidence) = self.release(&setup, &source, &track, &options).await?;
+        let accepted = self.release(&setup, &source, &track, &options).await?;
         let digest = accepted.record().descriptor().blake3();
         {
             let mut entries = self.entries();
@@ -1095,7 +1095,7 @@ impl<P: Spawn + 'static> Library<P> {
         let running = self.launcher.running().builds(&lock);
         let library_owned = library.to_owned();
         let activated = tokio::task::spawn_blocking(move || {
-            let result = machine.activate(&lock, &library_owned, &staged, &evidence, &running);
+            let result = machine.activate(&lock, &library_owned, &staged, &accepted, &running);
             drop(lock);
             result
         })
@@ -1487,9 +1487,13 @@ fn probe_library(library: &Path) -> Result<Option<u64>, UiError> {
             ErrorKind::Folder,
             "This folder, or one above it, is a link or shortcut folder, so BuildMed Hub won't install there. Choose another folder.",
         )),
+        Err(e @ FsError::Unsupported(_)) => Err(UiError::new(ErrorKind::Folder, NOT_NTFS).with(e)),
         Err(_) => Ok(None),
     }
 }
+
+const NOT_NTFS: &str =
+    "BuildMed Hub installs only on NTFS drives. Choose a folder on another drive.";
 
 /// Creates a missing custom Library through the `Fs` seam
 /// ([`crate::config::create_folders`]): a link on the way is refused, never
@@ -1501,6 +1505,7 @@ fn create_library(library: &Path) -> Result<(), UiError> {
                 "This folder, or one above it, is a link or shortcut folder, so BuildMed Hub won't install there. Choose another folder."
             }
             FsError::NotFound => "That drive isn't available.",
+            FsError::Unsupported(_) => NOT_NTFS,
             _ => "BuildMed Hub can't create this folder. Choose another one.",
         };
         UiError::new(ErrorKind::Folder, message).with(e)

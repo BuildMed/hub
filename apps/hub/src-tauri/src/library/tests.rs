@@ -81,7 +81,7 @@ impl World {
     fn new(label: &str) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, Ordering::SeqCst);
-        let temp = std::env::temp_dir().join(format!(
+        let temp = crate::config::test_temp_dir().join(format!(
             "hub-library-test-{}-{n}-{label}",
             std::process::id()
         ));

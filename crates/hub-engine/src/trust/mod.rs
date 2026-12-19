@@ -139,11 +139,19 @@ pub enum TrustError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptedRelease {
     record: ReleaseRecord,
+    /// Exactly the evidence that was checked, so activation keeps what was
+    /// accepted and nothing else (#77).
+    evidence: Evidence,
 }
 
 impl AcceptedRelease {
     pub fn record(&self) -> &ReleaseRecord {
         &self.record
+    }
+
+    /// The signed evidence this release was accepted on.
+    pub fn evidence(&self) -> &Evidence {
+        &self.evidence
     }
 }
 
@@ -190,7 +198,10 @@ impl<S: TrustStore> Trust<S> {
             .kept
             .raise_position(&track(&record), record.position());
         self.save(&mut local)?;
-        Ok(AcceptedRelease { record })
+        Ok(AcceptedRelease {
+            record,
+            evidence: evidence.clone(),
+        })
     }
 
     /// Checks an installed build's evidence and descriptor before launching.

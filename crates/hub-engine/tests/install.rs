@@ -14,11 +14,11 @@ use common::temp::TempDir;
 use common::*;
 use hub_engine::download::{FolderSource, Options, StagedBuild, stage};
 use hub_engine::id::{BuildId, ProductId};
-use hub_engine::install::fs::{DirEntry, FileMeta, Fs, FsError, OsFs};
+use hub_engine::install::fs::{DirEntry, Durability, FileMeta, Fs, FsError, OsFs};
 use hub_engine::install::{
-    Activated, HubIndex, InstallError, KeptBecause, Machine, Receipt, SkipReason,
+    Activated, HubIndex, InstallError, KeptBecause, Machine, Receipt, SPACE_RESERVE, SkipReason,
 };
-use hub_engine::trust::{Embedded, Evidence, Trust};
+use hub_engine::trust::{AcceptedRelease, Embedded, Trust};
 use serde_json::json;
 
 const PRODUCT: &str = "hub-test-app";
@@ -71,12 +71,12 @@ impl World {
     }
 
     /// Publishes `published` as build `build_id` and stages it in this Library.
-    async fn stage(&self, published: &Published, build_id: &str) -> (StagedBuild, Evidence) {
+    async fn stage(&self, published: &Published, build_id: &str) -> (StagedBuild, AcceptedRelease) {
         let source = self
             .root
             .join(format!("source-{build_id}-{}", published.descriptor_hex()));
         published.write_to(&source);
-        let (accepted, evidence) = release(published, build_id);
+        let accepted = release(published, build_id);
         // As the hub will: under the product's lock, in the staging folder
         // the engine prepares.
         let machine = self.machine();
@@ -92,15 +92,12 @@ impl World {
         )
         .await
         .unwrap();
-        (staged, evidence)
+        (staged, accepted)
     }
 }
 
 /// Signed evidence for `published` as build `build_id`, accepted by `Trust`.
-fn release(
-    published: &Published,
-    build_id: &str,
-) -> (hub_engine::trust::AcceptedRelease, Evidence) {
+fn release(published: &Published, build_id: &str) -> AcceptedRelease {
     let p = Publisher::new();
     let key = TestKey::new("release-1");
     let mut record = record_value(&key, 1, 1);
@@ -112,8 +109,7 @@ fn release(
     let evidence = p.evidence_with(&key, key_auth_json(1, 1, &key), record, 1, 1);
     let store = MemStore::default();
     let embedded = Embedded::parse(&p.embedded(1, &[], json!([]))).unwrap();
-    let accepted = Trust::new(embedded, &store).accept(&evidence, NOW).unwrap();
-    (accepted, evidence)
+    Trust::new(embedded, &store).accept(&evidence, NOW).unwrap()
 }
 
 fn product() -> ProductId {
@@ -220,10 +216,10 @@ fn links(path: &Path) -> u64 {
 }
 
 async fn activate_v1(world: &World, machine: &Machine<impl Fs>) -> Activated {
-    let (staged, evidence) = world.stage(&v1(), "v1").await;
+    let (staged, accepted) = world.stage(&v1(), "v1").await;
     let lock = machine.lock(&product()).unwrap();
     machine
-        .activate(&lock, &world.library, &staged, &evidence, &[])
+        .activate(&lock, &world.library, &staged, &accepted, &[])
         .unwrap()
 }
 
@@ -264,11 +260,11 @@ async fn unchanged_files_are_hard_linked_from_the_previous_build() {
     let world = World::new("install-link");
     let machine = world.machine();
     activate_v1(&world, &machine).await;
-    let (staged, evidence) = world.stage(&v2(), "v2").await;
+    let (staged, accepted) = world.stage(&v2(), "v2").await;
     let lock = machine.lock(&product()).unwrap();
     // v1 is still running, so it stays and its links can be counted.
     let done = machine
-        .activate(&lock, &world.library, &staged, &evidence, &[build("v1")])
+        .activate(&lock, &world.library, &staged, &accepted, &[build("v1")])
         .unwrap();
     assert_eq!(done.previous, Some(build("v1")));
     assert_eq!(done.linked_from_previous, 2, "app.exe and unchanged.txt");
@@ -290,10 +286,10 @@ async fn the_previous_build_stays_until_the_old_process_has_exited() {
     let world = World::new("install-keep");
     let machine = world.machine();
     activate_v1(&world, &machine).await;
-    let (staged, evidence) = world.stage(&v2(), "v2").await;
+    let (staged, accepted) = world.stage(&v2(), "v2").await;
     let lock = machine.lock(&product()).unwrap();
     machine
-        .activate(&lock, &world.library, &staged, &evidence, &[build("v1")])
+        .activate(&lock, &world.library, &staged, &accepted, &[build("v1")])
         .unwrap();
     assert_eq!(names(&world.product_dir().join("builds")), ["v1", "v2"]);
 
@@ -319,10 +315,10 @@ async fn a_previous_build_that_isnt_running_goes_once_the_new_one_is_committed()
     let world = World::new("install-replace");
     let machine = world.machine();
     activate_v1(&world, &machine).await;
-    let (staged, evidence) = world.stage(&v2(), "v2").await;
+    let (staged, accepted) = world.stage(&v2(), "v2").await;
     let lock = machine.lock(&product()).unwrap();
     let done = machine
-        .activate(&lock, &world.library, &staged, &evidence, &[])
+        .activate(&lock, &world.library, &staged, &accepted, &[])
         .unwrap();
     assert_eq!(done.collected.removed, ["v1"]);
     assert_eq!(names(&world.product_dir().join("builds")), ["v2"]);
@@ -334,19 +330,24 @@ async fn one_letter_names_are_linked_and_renamed() {
     // Windows refuses a link or rename buffer shorter than its structure,
     // which a one-letter name would give.
     let world = World::new("install-short");
-    let machine = world.machine();
+    let machine = world.machine_with(Faulty::new(Faults::default()));
     let short = || {
         publish(
             vec![file("x", noise("x", 2_000)), file("d/y", text("y ", 1_000))],
             16 * 1024,
         )
     };
-    let (staged, evidence) = world.stage(&short(), "1").await;
+    let (staged, accepted) = world.stage(&short(), "1").await;
     let lock = machine.lock(&product()).unwrap();
     let done = machine
-        .activate(&lock, &world.library, &staged, &evidence, &[])
+        .activate(&lock, &world.library, &staged, &accepted, &[])
         .unwrap();
     assert_eq!(done.copied, 0, "linked from staging, not copied");
+    // Linked, not moved: a move would also leave nothing copied (#77, 9a).
+    let f = machine.fs().0.lock().unwrap();
+    assert_eq!(f.linked, ["x", "y"]);
+    assert!(f.moved.is_empty(), "{:?}", f.moved);
+    drop(f);
     assert_eq!(world.receipt().build(), &build("1"));
     assert_build(&world, "1", &short());
 }
@@ -356,10 +357,10 @@ async fn the_active_build_cant_be_activated_again() {
     let world = World::new("install-again");
     let machine = world.machine();
     activate_v1(&world, &machine).await;
-    let (staged, evidence) = world.stage(&v1(), "v1").await;
+    let (staged, accepted) = world.stage(&v1(), "v1").await;
     let lock = machine.lock(&product()).unwrap();
     let err = machine
-        .activate(&lock, &world.library, &staged, &evidence, &[])
+        .activate(&lock, &world.library, &staged, &accepted, &[])
         .unwrap_err();
     assert!(matches!(err, InstallError::AlreadyActive), "{err:?}");
     assert_build(&world, "v1", &v1());
@@ -370,7 +371,7 @@ async fn evidence_for_another_release_is_refused() {
     let world = World::new("install-evidence");
     let machine = world.machine();
     let (staged, _) = world.stage(&v1(), "v1").await;
-    let (_, other) = release(&v2(), "v2");
+    let other = release(&v2(), "v2");
     let lock = machine.lock(&product()).unwrap();
     let err = machine
         .activate(&lock, &world.library, &staged, &other, &[])
@@ -383,12 +384,12 @@ async fn evidence_for_another_release_is_refused() {
 async fn a_build_staged_in_another_library_is_refused() {
     let world = World::new("install-elsewhere");
     let machine = world.machine();
-    let (staged, evidence) = world.stage(&v1(), "v1").await;
+    let (staged, accepted) = world.stage(&v1(), "v1").await;
     let other = world.root.join("Other");
     std::fs::create_dir_all(&other).unwrap();
     let lock = machine.lock(&product()).unwrap();
     let err = machine
-        .activate(&lock, &other, &staged, &evidence, &[])
+        .activate(&lock, &other, &staged, &accepted, &[])
         .unwrap_err();
     assert!(matches!(err, InstallError::StagingElsewhere), "{err:?}");
 }
@@ -399,7 +400,7 @@ async fn a_build_staged_in_another_library_is_refused() {
 async fn one_product_operation_at_a_time() {
     let world = World::new("install-lock");
     let machine = world.machine();
-    let (staged, evidence) = world.stage(&v1(), "v1").await;
+    let (staged, accepted) = world.stage(&v1(), "v1").await;
     let lock = machine.lock(&product()).unwrap();
     assert!(matches!(machine.lock(&product()), Err(InstallError::Busy)));
     // Another product isn't blocked.
@@ -411,7 +412,7 @@ async fn one_product_operation_at_a_time() {
     // Activating needs this product's lock.
     let medsim = machine.lock(&ProductId::parse("medsim").unwrap()).unwrap();
     let err = machine
-        .activate(&medsim, &world.library, &staged, &evidence, &[])
+        .activate(&medsim, &world.library, &staged, &accepted, &[])
         .unwrap_err();
     assert!(matches!(err, InstallError::WrongLock), "{err:?}");
     drop(lock);
@@ -433,10 +434,58 @@ fn the_state_folders_come_from_setup() {
 #[derive(Default)]
 struct Faults {
     links_fail: bool,
+    /// The free space reported from the `free_space_from`th call on (counting
+    /// from 0); the real figure before it.
     free_space: Option<u64>,
+    free_space_from: usize,
+    free_space_calls: usize,
     /// Fails a rename whose target has this name.
     fail_rename_to: Option<String>,
+    /// Panics at a rename whose target has this name, as if the process died
+    /// there: no undo runs.
+    panic_at_rename_to: Option<String>,
+    /// Makes a committed rename's flush fail.
+    flush_fails: bool,
+    /// Makes `sync_file` fail.
+    sync_fails: bool,
+    /// Makes `sync_dir` fail on the `builds` folder.
+    builds_sync_fails: bool,
+    /// Before each rename by handle, tries to move what is at the old name
+    /// aside, as another Library writer could, and records whether it worked.
+    try_swaps: bool,
+    swaps: Vec<(String, bool)>,
     renames: Vec<String>,
+    /// Files hard-linked and files moved, by target name.
+    linked: Vec<String>,
+    moved: Vec<String>,
+}
+
+impl Faults {
+    /// Records a rename to `to_name`, failing or "crashing" as set.
+    fn rename_to(&mut self, to_name: &str) -> Result<(), FsError> {
+        self.renames.push(to_name.to_owned());
+        if self.panic_at_rename_to.as_deref() == Some(to_name) {
+            panic!("simulated crash before renaming to {to_name}");
+        }
+        if self.fail_rename_to.as_deref() == Some(to_name) {
+            return Err(FsError::Io(std::io::Error::other("power cut")));
+        }
+        Ok(())
+    }
+
+    fn swap(&mut self, parent: &<OsFs as Fs>::Dir, name: &str) {
+        if !self.try_swaps {
+            return;
+        }
+        let dir = OsFs.path_of(parent).unwrap();
+        let aside = dir.join(format!("{name}.swapped"));
+        let moved = std::fs::rename(dir.join(name), &aside).is_ok();
+        if moved {
+            // Put it back, so the run can go on and the test can fail clearly.
+            std::fs::rename(&aside, dir.join(name)).unwrap();
+        }
+        self.swaps.push((name.to_owned(), moved));
+    }
 }
 
 struct Faulty(Mutex<Faults>);
@@ -467,6 +516,67 @@ impl Fs for Faulty {
     }
     fn open_dir_pinned(&self, parent: &Self::Dir, name: &str) -> Result<Self::Dir, FsError> {
         OsFs.open_dir_pinned(parent, name)
+    }
+    fn create_dir_pinned(&self, parent: &Self::Dir, name: &str) -> Result<Self::Dir, FsError> {
+        OsFs.create_dir_pinned(parent, name)
+    }
+    fn remove_open_dir(
+        &self,
+        dir: Self::Dir,
+        parent: &Self::Dir,
+        name: &str,
+    ) -> Result<(), FsError> {
+        OsFs.remove_open_dir(dir, parent, name)
+    }
+    fn remove_open_file(
+        &self,
+        file: std::fs::File,
+        parent: &Self::Dir,
+        name: &str,
+    ) -> Result<(), FsError> {
+        OsFs.remove_open_file(file, parent, name)
+    }
+    fn sync_file(&self, dir: &Self::Dir, name: &str) -> Result<(), FsError> {
+        if self.0.lock().unwrap().sync_fails {
+            return Err(FsError::Io(std::io::Error::other("the disk went away")));
+        }
+        OsFs.sync_file(dir, name)
+    }
+    fn rename_open_dir(
+        &self,
+        dir: &Self::Dir,
+        parent: &Self::Dir,
+        name: &str,
+        to: &Self::Dir,
+        to_name: &str,
+    ) -> Result<(), FsError> {
+        {
+            let mut f = self.0.lock().unwrap();
+            f.swap(parent, name);
+            f.rename_to(to_name)?;
+        }
+        OsFs.rename_open_dir(dir, parent, name, to, to_name)
+    }
+    fn commit_file(
+        &self,
+        file: &std::fs::File,
+        parent: &Self::Dir,
+        name: &str,
+        to: &Self::Dir,
+        to_name: &str,
+    ) -> Result<Durability, FsError> {
+        let flush_fails = {
+            let mut f = self.0.lock().unwrap();
+            f.swap(parent, name);
+            f.rename_to(to_name)?;
+            f.flush_fails
+        };
+        let done = OsFs.commit_file(file, parent, name, to, to_name)?;
+        Ok(if flush_fails {
+            Durability::Uncertain("the disk went away".into())
+        } else {
+            done
+        })
     }
     fn open_read(&self, dir: &Self::Dir, name: &str) -> Result<(std::fs::File, FileMeta), FsError> {
         OsFs.open_read(dir, name)
@@ -499,7 +609,9 @@ impl Fs for Faulty {
         if self.0.lock().unwrap().links_fail {
             return Err(FsError::Io(std::io::Error::other("too many links")));
         }
-        OsFs.hard_link(from, from_name, to, to_name)
+        OsFs.hard_link(from, from_name, to, to_name)?;
+        self.0.lock().unwrap().linked.push(to_name.to_owned());
+        Ok(())
     }
     fn rename(
         &self,
@@ -508,23 +620,28 @@ impl Fs for Faulty {
         to: &Self::Dir,
         to_name: &str,
     ) -> Result<(), FsError> {
-        let mut f = self.0.lock().unwrap();
-        f.renames.push(to_name.to_owned());
-        if f.fail_rename_to.as_deref() == Some(to_name) {
-            return Err(FsError::Io(std::io::Error::other("power cut")));
-        }
-        OsFs.rename(from, from_name, to, to_name)
+        self.0.lock().unwrap().rename_to(to_name)?;
+        OsFs.rename(from, from_name, to, to_name)?;
+        self.0.lock().unwrap().moved.push(to_name.to_owned());
+        Ok(())
     }
     fn remove(&self, dir: &Self::Dir, name: &str) -> Result<(), FsError> {
         OsFs.remove(dir, name)
     }
     fn sync_dir(&self, dir: &Self::Dir) -> Result<(), FsError> {
+        let is_builds = OsFs.path_of(dir).unwrap().file_name() == Some("builds".as_ref());
+        if is_builds && self.0.lock().unwrap().builds_sync_fails {
+            return Err(FsError::Io(std::io::Error::other("the disk went away")));
+        }
         OsFs.sync_dir(dir)
     }
     fn free_space(&self, dir: &Self::Dir) -> Result<u64, FsError> {
-        match self.0.lock().unwrap().free_space {
-            Some(n) => Ok(n),
-            None => OsFs.free_space(dir),
+        let mut f = self.0.lock().unwrap();
+        let call = f.free_space_calls;
+        f.free_space_calls += 1;
+        match f.free_space {
+            Some(n) if call >= f.free_space_from => Ok(n),
+            _ => OsFs.free_space(dir),
         }
     }
     fn volume_id(&self, dir: &Self::Dir) -> Result<String, FsError> {
@@ -543,10 +660,10 @@ async fn a_failed_link_falls_back_to_the_staged_file() {
         ..Faults::default()
     }));
     activate_v1(&world, &machine).await;
-    let (staged, evidence) = world.stage(&v2(), "v2").await;
+    let (staged, accepted) = world.stage(&v2(), "v2").await;
     let lock = machine.lock(&product()).unwrap();
     let done = machine
-        .activate(&lock, &world.library, &staged, &evidence, &[build("v1")])
+        .activate(&lock, &world.library, &staged, &accepted, &[build("v1")])
         .unwrap();
     assert_eq!(done.linked_from_previous, 0);
     assert_eq!(
@@ -563,32 +680,49 @@ async fn a_failed_link_with_nothing_staged_copies_and_checks_the_space_first() {
     let world = World::new("install-copy");
     let machine = world.machine_with(Faulty::new(Faults::default()));
     activate_v1(&world, &machine).await;
-    let (staged, evidence) = world.stage(&v2(), "v2").await;
+    let (staged, accepted) = world.stage(&v2(), "v2").await;
     // As a delta update will (#20): staging holds only what changed.
     let staged_unchanged = staged.build_root().join("data/unchanged.txt");
     std::fs::remove_file(&staged_unchanged).unwrap();
     let lock = machine.lock(&product()).unwrap();
     machine.fs().0.lock().unwrap().links_fail = true;
 
-    // Not enough room for the copy: refused before anything is switched.
-    machine.fs().0.lock().unwrap().free_space = Some(1024);
+    // Room for the evidence and the receipt (the first check), and for the
+    // copy alone, but not for both: the copy's own check refuses it, before
+    // anything is switched (#77, 5 and 9b).
+    {
+        let mut f = machine.fs().0.lock().unwrap();
+        f.free_space = Some(SPACE_RESERVE + 30_000 + 16 * 1024);
+        f.free_space_from = 1;
+        f.free_space_calls = 0;
+    }
     let err = machine
-        .activate(&lock, &world.library, &staged, &evidence, &[build("v1")])
+        .activate(&lock, &world.library, &staged, &accepted, &[build("v1")])
         .unwrap_err();
+    // The copy plus the evidence still to come, which takes at least a
+    // receipt's room.
+    let receipt_room = hub_engine::install::MAX_RECEIPT_LEN as u64;
     assert!(
-        matches!(err, InstallError::NoSpace { needed, .. } if needed >= 30_000),
+        matches!(err, InstallError::NoSpace { needed, .. } if needed >= 30_000 + receipt_room),
         "{err:?}"
+    );
+    assert_eq!(
+        machine.fs().0.lock().unwrap().free_space_calls,
+        2,
+        "the first check passed and the copy's refused"
     );
     assert_eq!(world.receipt().build(), &build("v1"));
     assert_build(&world, "v1", &v1());
     assert_eq!(names(&world.product_dir().join("builds")), ["v1"]);
 
-    // With room, the unchanged file is copied from v1.
+    // With room, the unchanged file is copied from v1. (So is any file the
+    // refused try had already moved out of staging and then removed with
+    // its unfinished folder; v1 holds those too.)
     machine.fs().0.lock().unwrap().free_space = None;
     let done = machine
-        .activate(&lock, &world.library, &staged, &evidence, &[build("v1")])
+        .activate(&lock, &world.library, &staged, &accepted, &[build("v1")])
         .unwrap();
-    assert_eq!(done.copied, 1);
+    assert!(done.copied >= 1, "{}", done.copied);
     assert_build(&world, "v2", &v2());
     assert_build(&world, "v1", &v1());
 }
@@ -598,11 +732,11 @@ async fn a_crash_before_the_receipt_switch_leaves_the_old_build_active() {
     let world = World::new("install-crash");
     let machine = world.machine_with(Faulty::new(Faults::default()));
     activate_v1(&world, &machine).await;
-    let (staged, evidence) = world.stage(&v2(), "v2").await;
+    let (staged, accepted) = world.stage(&v2(), "v2").await;
     let lock = machine.lock(&product()).unwrap();
     machine.fs().0.lock().unwrap().fail_rename_to = Some("receipt.json".into());
     let err = machine
-        .activate(&lock, &world.library, &staged, &evidence, &[])
+        .activate(&lock, &world.library, &staged, &accepted, &[])
         .unwrap_err();
     assert!(matches!(err, InstallError::Io { .. }), "{err:?}");
     assert_eq!(world.receipt().build(), &build("v1"));
@@ -613,7 +747,7 @@ async fn a_crash_before_the_receipt_switch_leaves_the_old_build_active() {
     // The next try finishes the job.
     machine.fs().0.lock().unwrap().fail_rename_to = None;
     machine
-        .activate(&lock, &world.library, &staged, &evidence, &[])
+        .activate(&lock, &world.library, &staged, &accepted, &[])
         .unwrap();
     assert_eq!(world.receipt().build(), &build("v2"));
     assert_eq!(names(&world.product_dir().join("builds")), ["v2"]);
@@ -629,11 +763,11 @@ async fn a_crash_before_the_receipt_switch_leaves_the_old_build_active() {
 async fn a_damaged_staged_file_is_never_activated() {
     let world = World::new("install-damaged");
     let machine = world.machine();
-    let (staged, evidence) = world.stage(&v1(), "v1").await;
+    let (staged, accepted) = world.stage(&v1(), "v1").await;
     std::fs::write(staged.build_root().join("data/greeting.txt"), b"tampered").unwrap();
     let lock = machine.lock(&product()).unwrap();
     let err = machine
-        .activate(&lock, &world.library, &staged, &evidence, &[])
+        .activate(&lock, &world.library, &staged, &accepted, &[])
         .unwrap_err();
     assert!(
         matches!(&err, InstallError::Missing { path } if path == "data/greeting.txt"),
@@ -641,6 +775,270 @@ async fn a_damaged_staged_file_is_never_activated() {
     );
     assert!(!world.product_dir().join("receipt.json").exists());
     assert!(names(&world.product_dir().join("builds")).is_empty());
+}
+
+/// Runs `f`, which is expected to panic as a [`Faults::panic_at_rename_to`]
+/// crash, as if the process had died there.
+fn crash(f: impl FnOnce()) {
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    let payload = crashed.expect_err("the simulated crash didn't happen");
+    let message = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        message.starts_with("simulated crash"),
+        "another panic: {message}"
+    );
+}
+
+fn temporaries(dir: &Path) -> Vec<String> {
+    names(dir).into_iter().filter(|n| n.contains('~')).collect()
+}
+
+#[tokio::test]
+async fn a_hub_killed_before_or_during_the_switch_leaves_the_old_build_and_restarts_cleanly() {
+    // #77, 9c: no undo runs, as when the process is killed or the power cut.
+    for crash_before in ["v2", "receipt.json"] {
+        let world = World::new("install-killed");
+        activate_v1(&world, &world.machine()).await;
+        let (staged, accepted) = world.stage(&v2(), "v2").await;
+        {
+            let machine = world.machine_with(Faulty::new(Faults {
+                panic_at_rename_to: Some(crash_before.into()),
+                ..Faults::default()
+            }));
+            let lock = machine.lock(&product()).unwrap();
+            crash(|| {
+                let _ = machine.activate(&lock, &world.library, &staged, &accepted, &[]);
+            });
+        }
+        // What the dead process left: the old build is still the active one,
+        // beside the new folder (renamed into place or not) and the flushed
+        // new receipt under its temporary name.
+        assert_eq!(world.receipt().build(), &build("v1"), "{crash_before}");
+        assert_build(&world, "v1", &v1());
+        let builds = world.product_dir().join("builds");
+        let left = if crash_before == "v2" { "~v2" } else { "v2" };
+        let mut want = vec!["v1".to_owned(), left.to_owned()];
+        want.sort();
+        assert_eq!(names(&builds), want, "{crash_before}");
+        let temps = temporaries(&world.product_dir());
+        assert!(
+            matches!(temps.as_slice(), [t] if t.starts_with("receipt.json~")),
+            "{temps:?}"
+        );
+
+        // A new hub finishes the job and clears what was left.
+        let machine = world.machine();
+        let lock = machine.lock(&product()).unwrap();
+        let done = machine
+            .activate(&lock, &world.library, &staged, &accepted, &[])
+            .unwrap();
+        assert_eq!(done.durability, Durability::Durable);
+        assert_eq!(world.receipt().build(), &build("v2"));
+        assert_build(&world, "v2", &v2());
+        assert_eq!(names(&builds), ["v2"], "{crash_before}");
+        assert!(temporaries(&world.product_dir()).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn an_unflushed_switch_keeps_the_previous_build() {
+    // #77, 3: the receipt was renamed but flushing it failed.
+    let world = World::new("install-unflushed");
+    let machine = world.machine_with(Faulty::new(Faults::default()));
+    activate_v1(&world, &machine).await;
+    let (staged, accepted) = world.stage(&v2(), "v2").await;
+    let lock = machine.lock(&product()).unwrap();
+    machine.fs().0.lock().unwrap().flush_fails = true;
+    let done = machine
+        .activate(&lock, &world.library, &staged, &accepted, &[])
+        .unwrap();
+    assert!(
+        matches!(done.durability, Durability::Uncertain(_)),
+        "{:?}",
+        done.durability
+    );
+    assert_eq!(
+        done.collected.kept,
+        [("v1".to_owned(), KeptBecause::DurabilityUncertain)]
+    );
+    assert!(done.collected.removed.is_empty());
+    assert!(
+        done.warnings
+            .iter()
+            .any(|w| w.contains("may not be on disk"))
+    );
+    assert_eq!(world.receipt().build(), &build("v2"));
+    assert_build(&world, "v1", &v1());
+    assert_build(&world, "v2", &v2());
+
+    // A collection that still can't flush the receipt keeps it.
+    machine.fs().0.lock().unwrap().sync_fails = true;
+    let collected = machine
+        .collect_old_builds(&lock, &world.library, &[])
+        .unwrap();
+    assert!(collected.removed.is_empty());
+    assert_eq!(
+        collected.kept,
+        [("v1".to_owned(), KeptBecause::DurabilityUncertain)]
+    );
+    assert_build(&world, "v1", &v1());
+
+    // Once the receipt flushes, a later collection (a new hub, here) removes it.
+    drop(lock);
+    let fresh = world.machine();
+    let lock = fresh.lock(&product()).unwrap();
+    let collected = fresh
+        .collect_old_builds(&lock, &world.library, &[])
+        .unwrap();
+    assert_eq!(collected.removed, ["v1"]);
+    assert_build(&world, "v2", &v2());
+}
+
+#[tokio::test]
+async fn reactivating_a_kept_build_flushes_the_receipt_before_replacing_it() {
+    // #77 round 2, finding 1: v1 was kept after an unflushed switch to v2,
+    // and v1 is published again. Its folder may only be replaced once v2's
+    // receipt is on disk.
+    let world = World::new("install-republish");
+    let machine = world.machine_with(Faulty::new(Faults::default()));
+    activate_v1(&world, &machine).await;
+    let (staged, accepted) = world.stage(&v2(), "v2").await;
+    let lock = machine.lock(&product()).unwrap();
+    machine.fs().0.lock().unwrap().flush_fails = true;
+    machine
+        .activate(&lock, &world.library, &staged, &accepted, &[])
+        .unwrap();
+    machine.fs().0.lock().unwrap().flush_fails = false;
+    drop(lock);
+
+    let (staged, accepted) = world.stage(&v1(), "v1").await;
+    let lock = machine.lock(&product()).unwrap();
+    machine.fs().0.lock().unwrap().sync_fails = true;
+    let err = machine
+        .activate(&lock, &world.library, &staged, &accepted, &[])
+        .unwrap_err();
+    assert!(matches!(err, InstallError::Io { .. }), "{err:?}");
+    assert_eq!(world.receipt().build(), &build("v2"));
+    assert_build(&world, "v1", &v1());
+
+    machine.fs().0.lock().unwrap().sync_fails = false;
+    machine
+        .activate(&lock, &world.library, &staged, &accepted, &[])
+        .unwrap();
+    assert_eq!(world.receipt().build(), &build("v1"));
+    assert_build(&world, "v1", &v1());
+}
+
+#[tokio::test]
+async fn a_failed_flush_of_the_builds_folder_stops_before_the_switch() {
+    // #77 round 2, finding 4 (it matters on Unix; the seam is the same).
+    let world = World::new("install-builds-sync");
+    let machine = world.machine_with(Faulty::new(Faults::default()));
+    activate_v1(&world, &machine).await;
+    let (staged, accepted) = world.stage(&v2(), "v2").await;
+    let lock = machine.lock(&product()).unwrap();
+    machine.fs().0.lock().unwrap().builds_sync_fails = true;
+    let err = machine
+        .activate(&lock, &world.library, &staged, &accepted, &[])
+        .unwrap_err();
+    assert!(matches!(err, InstallError::Io { .. }), "{err:?}");
+    assert_eq!(world.receipt().build(), &build("v1"));
+    assert_eq!(names(&world.product_dir().join("builds")), ["v1"]);
+    assert!(temporaries(&world.product_dir()).is_empty());
+}
+
+#[tokio::test]
+async fn a_first_install_whose_index_write_failed_is_found_at_the_next_read() {
+    // #77 round 1, finding 1: an index with no entry for the product.
+    let world = World::new("install-first-index");
+    std::fs::write(
+        world.state.join("index/index.json"),
+        br#"{"schema": 1, "libraries": [], "products": []}"#,
+    )
+    .unwrap();
+    let machine = world.machine_with(Faulty::new(Faults {
+        fail_rename_to: Some("index.json".into()),
+        ..Faults::default()
+    }));
+    let done = activate_v1(&world, &machine).await;
+    assert!(
+        done.warnings.iter().any(|w| w.contains("Hub index")),
+        "{:?}",
+        done.warnings
+    );
+
+    let loaded = world.machine().index().unwrap();
+    assert!(!loaded.rebuilt);
+    assert_eq!(loaded.index.product(&product()).unwrap().build, build("v1"));
+    let on_disk =
+        HubIndex::parse(&std::fs::read(world.state.join("index/index.json")).unwrap()).unwrap();
+    assert_eq!(on_disk.product(&product()).unwrap().build, build("v1"));
+}
+
+#[tokio::test]
+async fn a_failed_index_update_is_put_right_at_the_next_read() {
+    // #77, 4: the receipt switched, the index write after it failed.
+    let world = World::new("install-stale-index");
+    let machine = world.machine_with(Faulty::new(Faults::default()));
+    activate_v1(&world, &machine).await;
+    let (staged, accepted) = world.stage(&v2(), "v2").await;
+    let lock = machine.lock(&product()).unwrap();
+    machine.fs().0.lock().unwrap().fail_rename_to = Some("index.json".into());
+    let done = machine
+        .activate(&lock, &world.library, &staged, &accepted, &[])
+        .unwrap();
+    assert!(
+        done.warnings.iter().any(|w| w.contains("Hub index")),
+        "{:?}",
+        done.warnings
+    );
+    let on_disk =
+        HubIndex::parse(&std::fs::read(world.state.join("index/index.json")).unwrap()).unwrap();
+    assert_eq!(on_disk.product(&product()).unwrap().build, build("v1"));
+
+    let loaded = world.machine().index().unwrap();
+    assert!(!loaded.rebuilt);
+    assert_eq!(loaded.index.product(&product()).unwrap().build, build("v2"));
+    // And the correction was written back.
+    let on_disk =
+        HubIndex::parse(&std::fs::read(world.state.join("index/index.json")).unwrap()).unwrap();
+    assert_eq!(on_disk.product(&product()).unwrap().build, build("v2"));
+}
+
+#[tokio::test]
+async fn an_index_the_reader_would_refuse_is_never_written() {
+    // #77, 7: the index already lists as many Libraries as it may.
+    let world = World::new("install-full-index");
+    let libraries: Vec<String> = (0..hub_engine::install::MAX_INDEX_ENTRIES)
+        .map(|i| {
+            world
+                .root
+                .join(format!("gone-{i}"))
+                .to_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    let full = json!({ "schema": 1, "libraries": libraries, "products": [] });
+    std::fs::write(
+        world.state.join("index/index.json"),
+        serde_json::to_vec(&full).unwrap(),
+    )
+    .unwrap();
+    let machine = world.machine();
+    let done = activate_v1(&world, &machine).await;
+    assert!(
+        done.warnings.iter().any(|w| w.contains("Hub index")),
+        "{:?}",
+        done.warnings
+    );
+    // The index is as it was, not taken as lost and rebuilt.
+    let loaded = machine.index().unwrap();
+    assert!(!loaded.rebuilt);
+    assert_eq!(loaded.index.libraries().len(), libraries.len());
 }
 
 // ---- Links and reparse points are refused, never followed ----
@@ -669,13 +1067,13 @@ fn dir_link(target: &Path, link: &Path) {
 async fn a_linked_builds_folder_is_refused() {
     let world = World::new("install-junction-builds");
     let machine = world.machine();
-    let (staged, evidence) = world.stage(&v1(), "v1").await;
+    let (staged, accepted) = world.stage(&v1(), "v1").await;
     let outside = world.root.join("outside");
     std::fs::create_dir_all(&outside).unwrap();
     dir_link(&outside, &world.product_dir().join("builds"));
     let lock = machine.lock(&product()).unwrap();
     let err = machine
-        .activate(&lock, &world.library, &staged, &evidence, &[])
+        .activate(&lock, &world.library, &staged, &accepted, &[])
         .unwrap_err();
     assert!(matches!(err, InstallError::Unsafe { .. }), "{err:?}");
     assert!(
@@ -687,13 +1085,13 @@ async fn a_linked_builds_folder_is_refused() {
 #[tokio::test]
 async fn a_linked_library_path_is_refused() {
     let world = World::new("install-junction-library");
-    let (staged, evidence) = world.stage(&v1(), "v1").await;
+    let (staged, accepted) = world.stage(&v1(), "v1").await;
     let alias = world.root.join("alias");
     dir_link(&world.library, &alias);
     let machine = Machine::new(&world.state, vec![alias.clone()]);
     let lock = machine.lock(&product()).unwrap();
     let err = machine
-        .activate(&lock, &alias, &staged, &evidence, &[])
+        .activate(&lock, &alias, &staged, &accepted, &[])
         .unwrap_err();
     // The Library is opened, and refused, before anything else is checked.
     assert!(matches!(err, InstallError::Unsafe { .. }), "{err:?}");
@@ -714,10 +1112,10 @@ async fn a_link_inside_the_previous_build_is_never_followed() {
     std::fs::remove_dir_all(&data).unwrap();
     dir_link(&outside, &data);
 
-    let (staged, evidence) = world.stage(&v2(), "v2").await;
+    let (staged, accepted) = world.stage(&v2(), "v2").await;
     let lock = machine.lock(&product()).unwrap();
     let done = machine
-        .activate(&lock, &world.library, &staged, &evidence, &[])
+        .activate(&lock, &world.library, &staged, &accepted, &[])
         .unwrap();
     // Only app.exe came from v1; the rest came from staging.
     assert_eq!(done.linked_from_previous, 1);
@@ -756,12 +1154,12 @@ async fn a_linked_product_folder_is_refused() {
     let outside = world.root.join("outside");
     std::fs::create_dir_all(&outside).unwrap();
     // Staged elsewhere, then the product folder becomes a link to it.
-    let (staged, evidence) = world.stage(&v1(), "v1").await;
+    let (staged, accepted) = world.stage(&v1(), "v1").await;
     std::fs::rename(world.product_dir(), outside.join(PRODUCT)).unwrap();
     dir_link(&outside.join(PRODUCT), &world.product_dir());
     let lock = machine.lock(&product()).unwrap();
     let err = machine
-        .activate(&lock, &world.library, &staged, &evidence, &[])
+        .activate(&lock, &world.library, &staged, &accepted, &[])
         .unwrap_err();
     assert!(matches!(err, InstallError::Unsafe { .. }), "{err:?}");
     assert!(!outside.join(PRODUCT).join("receipt.json").exists());
@@ -860,11 +1258,11 @@ mod windows {
             .share_mode(1) // FILE_SHARE_READ
             .open(world.build_dir("v1").join("data/greeting.txt"))
             .unwrap();
-        let (staged, evidence) = world.stage(&v2(), "v2").await;
+        let (staged, accepted) = world.stage(&v2(), "v2").await;
         let lock = machine.lock(&product()).unwrap();
         // #13 didn't report it running, but Windows still won't delete it.
         let done = machine
-            .activate(&lock, &world.library, &staged, &evidence, &[])
+            .activate(&lock, &world.library, &staged, &accepted, &[])
             .unwrap();
         assert_eq!(world.receipt().build(), &build("v2"));
         assert!(
@@ -887,12 +1285,18 @@ mod windows {
         let machine = world.machine();
         activate_v1(&world, &machine).await;
         // std opens with FILE_SHARE_READ | WRITE | DELETE, as a reader should.
-        let reader = std::fs::File::open(world.product_dir().join("receipt.json")).unwrap();
-        let (staged, evidence) = world.stage(&v2(), "v2").await;
+        let mut reader = std::fs::File::open(world.product_dir().join("receipt.json")).unwrap();
+        let (staged, accepted) = world.stage(&v2(), "v2").await;
         let lock = machine.lock(&product()).unwrap();
         machine
-            .activate(&lock, &world.library, &staged, &evidence, &[])
+            .activate(&lock, &world.library, &staged, &accepted, &[])
             .unwrap();
+        // The open handle still reads the old receipt, a new one the new
+        // (#77, 9d).
+        let mut old = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut old).unwrap();
+        assert_eq!(Receipt::parse(&old).unwrap().build(), &build("v1"));
+        assert_eq!(world.receipt().build(), &build("v2"));
         drop(reader);
         assert_eq!(world.receipt().build(), &build("v2"));
     }
@@ -901,7 +1305,7 @@ mod windows {
     async fn a_junction_inside_staging_is_refused() {
         let world = World::new("install-win-staging");
         let machine = world.machine();
-        let (staged, evidence) = world.stage(&v1(), "v1").await;
+        let (staged, accepted) = world.stage(&v1(), "v1").await;
         let outside = world.root.join("outside");
         std::fs::create_dir_all(&outside).unwrap();
         let data = staged.build_root().join("data");
@@ -909,10 +1313,128 @@ mod windows {
         dir_link(&outside.join("data"), &data);
         let lock = machine.lock(&product()).unwrap();
         let err = machine
-            .activate(&lock, &world.library, &staged, &evidence, &[])
+            .activate(&lock, &world.library, &staged, &accepted, &[])
             .unwrap_err();
         assert!(matches!(err, InstallError::Missing { .. }), "{err:?}");
         assert!(!world.product_dir().join("receipt.json").exists());
+    }
+
+    #[test]
+    fn a_held_lock_file_cant_be_renamed_deleted_or_replaced() {
+        // #77, 1: otherwise a user could move the locked file aside, and
+        // another hub would lock a new one at its name.
+        let world = World::new("install-win-lockfile");
+        let machine = world.machine();
+        let lock = machine.lock(&product()).unwrap();
+        let path = world.state.join("locks").join("product-hub-test-app.lock");
+        let aside = world.state.join("locks").join("aside.lock");
+        assert!(std::fs::rename(&path, &aside).is_err());
+        assert!(std::fs::remove_file(&path).is_err());
+        std::fs::write(&aside, b"").unwrap();
+        assert!(std::fs::rename(&aside, &path).is_err());
+        assert!(matches!(machine.lock(&product()), Err(InstallError::Busy)));
+        // Released, it can be moved: the refusals above were the lock's.
+        drop(lock);
+        std::fs::remove_file(&aside).unwrap();
+        std::fs::rename(&path, &aside).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_new_build_and_receipt_cant_be_swapped_before_the_switch() {
+        // #77, 2: another Library writer tries to move the filled build
+        // folder and the flushed receipt aside just before each is renamed.
+        let world = World::new("install-win-swap");
+        let machine = world.machine_with(Faulty::new(Faults {
+            try_swaps: true,
+            ..Faults::default()
+        }));
+        activate_v1(&world, &machine).await;
+        let swaps = machine.fs().0.lock().unwrap().swaps.clone();
+        let tried: Vec<&str> = swaps.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(tried.contains(&"~v1"), "{swaps:?}");
+        assert!(
+            tried.iter().any(|n| n.starts_with("receipt.json~")),
+            "{swaps:?}"
+        );
+        assert!(swaps.iter().all(|(_, moved)| !moved), "{swaps:?}");
+        assert_build(&world, "v1", &v1());
+    }
+
+    #[test]
+    fn a_pinned_folder_and_a_new_file_are_renamed_by_handle() {
+        let tmp = TempDir::new("install-win-by-handle");
+        let root = OsFs
+            .open_path(&std::fs::canonicalize(tmp.path()).unwrap())
+            .unwrap();
+        let dir = OsFs.create_dir_pinned(&root, "~b").unwrap();
+        assert!(std::fs::rename(tmp.path().join("~b"), tmp.path().join("x")).is_err());
+        OsFs.rename_open_dir(&dir, &root, "~b", &root, "b").unwrap();
+        assert!(tmp.path().join("b").is_dir());
+
+        let mut file = OsFs.create_new(&root, "new~", false).unwrap();
+        std::io::Write::write_all(&mut file, b"new").unwrap();
+        assert!(std::fs::rename(tmp.path().join("new~"), tmp.path().join("x")).is_err());
+        std::fs::write(tmp.path().join("target"), b"old").unwrap();
+        let durability = OsFs
+            .commit_file(&file, &root, "new~", &root, "target")
+            .unwrap();
+        assert_eq!(durability, Durability::Durable);
+        drop(file);
+        assert_eq!(std::fs::read(tmp.path().join("target")).unwrap(), b"new");
+        assert!(!tmp.path().join("new~").exists());
+    }
+
+    #[test]
+    fn only_ntfs_drives_are_used() {
+        // #77, 8. Each fixed drive's file system, as Windows itself reports
+        // it, decides: NTFS opens, anything else (ReFS, exFAT, FAT32) is
+        // refused. The name check itself is unit-tested in `fs::windows`.
+        let out = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' } \
+                 | ForEach-Object { \"$($_.DriveLetter) $($_.FileSystem)\" }",
+            ])
+            .output()
+            .unwrap();
+        let listing = String::from_utf8_lossy(&out.stdout).into_owned();
+        let mut checked = 0;
+        for line in listing.lines() {
+            let Some((letter, fs)) = line.trim().split_once(' ') else {
+                continue;
+            };
+            let root = format!("{letter}:\\");
+            let opened = OsFs.open_path(Path::new(&root));
+            if fs == "NTFS" {
+                assert!(opened.is_ok(), "{root} ({fs}): {opened:?}");
+            } else {
+                assert!(
+                    matches!(&opened, Err(FsError::Unsupported(n)) if n == fs),
+                    "{root} ({fs}): {opened:?}"
+                );
+            }
+            checked += 1;
+        }
+        assert!(checked > 0, "no fixed drives listed: {listing}");
+    }
+
+    #[test]
+    fn an_abandoned_build_folder_is_removed_through_its_handle() {
+        let tmp = TempDir::new("install-win-remove-open");
+        let root = OsFs
+            .open_path(&std::fs::canonicalize(tmp.path()).unwrap())
+            .unwrap();
+        let dir = OsFs.create_dir_pinned(&root, "~b").unwrap();
+        let sub = OsFs.create_dir(&dir, "data").unwrap();
+        drop(OsFs.create_new(&sub, "f", false).unwrap());
+        drop(sub);
+        OsFs.remove_open_dir(dir, &root, "~b").unwrap();
+        assert!(!tmp.path().join("~b").exists());
+
+        let file = OsFs.create_new(&root, "temp~", false).unwrap();
+        OsFs.remove_open_file(file, &root, "temp~").unwrap();
+        assert!(!tmp.path().join("temp~").exists());
     }
 
     #[test]
