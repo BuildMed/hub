@@ -5,6 +5,7 @@
 
 pub mod descriptor;
 pub mod digest;
+pub mod download;
 pub mod error;
 pub mod id;
 pub mod path;
