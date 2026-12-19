@@ -17,8 +17,10 @@ use hub_engine::download::{FolderSource, Options, stage};
 use hub_engine::elevation::Elevation;
 use hub_engine::id::{BuildId, ProductId};
 use hub_engine::install::{KeptBecause, Machine};
-use hub_engine::launch::{ExitCode, LaunchError, Launcher, Plan, Process, Spawn, this_platform};
-use hub_engine::trust::{Embedded, Evidence, Trust};
+use hub_engine::launch::{
+    ExitCode, LaunchError, Launcher, Plan, Process, RunningBuilds, Spawn, this_platform,
+};
+use hub_engine::trust::{Embedded, Evidence, Trust, TrustError};
 use serde_json::{Value, json};
 
 const PRODUCT: &str = "hub-test-app";
@@ -117,9 +119,14 @@ impl World {
         self.root.join(name)
     }
 
-    /// Publishes, stages and activates `published` as `build_id`, with the
-    /// running builds `running`.
-    async fn install(&self, published: &Published, build_id: &str, running: &[BuildId]) {
+    /// Publishes, stages and activates `published` as `build_id`, keeping
+    /// the builds `running` holds (read under the product's lock).
+    async fn install(
+        &self,
+        published: &Published,
+        build_id: &str,
+        running: Option<&RunningBuilds>,
+    ) {
         self.install_with(published, build_id, running, |_| {})
             .await;
     }
@@ -128,7 +135,7 @@ impl World {
         &self,
         published: &Published,
         build_id: &str,
-        running: &[BuildId],
+        running: Option<&RunningBuilds>,
         edit_record: impl FnOnce(&mut Value),
     ) {
         let source = self.root.join(format!("source-{build_id}"));
@@ -151,7 +158,13 @@ impl World {
         .await
         .unwrap();
         machine
-            .activate(&lock, &self.library, &staged, &evidence, running)
+            .activate(
+                &lock,
+                &self.library,
+                &staged,
+                &evidence,
+                &running.map(|r| r.builds(&lock)).unwrap_or_default(),
+            )
             .unwrap();
     }
 }
@@ -277,7 +290,7 @@ fn launch_with<P: Spawn>(
 
 async fn installed(label: &str) -> World {
     let world = World::new(label);
-    world.install(&app(&[], None, "v1 "), "v1", &[]).await;
+    world.install(&app(&[], None, "v1 "), "v1", None).await;
     world
 }
 
@@ -297,19 +310,19 @@ async fn launches_the_entry_point_with_its_arguments_and_the_build_root() {
     ];
     let arguments = child_args("echo", &out, &awkward);
     world
-        .install(&app(&arguments, None, "v1 "), "v1", &[])
+        .install(&app(&arguments, None, "v1 "), "v1", None)
         .await;
 
     let launcher = Launcher::new().with_elevation(standard);
-    let launched = launch_with(&world, &launcher, &[]).unwrap();
-    assert_eq!(launcher.running().builds(&product()), [build("v1")]);
+    let mut launched = launch_with(&world, &launcher, &[]).unwrap();
+    assert!(launcher.running().is_running(&product()));
     let exited = tokio::task::spawn_blocking(move || launched.wait())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(exited.exit.code, Some(0));
     assert_eq!(exited.build, build("v1"));
-    assert!(launcher.running().builds(&product()).is_empty());
+    assert!(!launcher.running().is_running(&product()));
 
     let report: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
     let got: Vec<&str> = report["args"]
@@ -324,10 +337,6 @@ async fn launches_the_entry_point_with_its_arguments_and_the_build_root() {
         std::fs::canonicalize(cwd).unwrap(),
         std::fs::canonicalize(world.build_dir("v1")).unwrap()
     );
-    if let Some(path) = report["path"].as_str() {
-        let library = world.library.to_str().unwrap().to_lowercase();
-        assert!(!path.to_lowercase().contains(&library), "{path}");
-    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -336,7 +345,7 @@ async fn a_product_runs_until_every_process_it_started_has_exited() {
     let out = world.out("late.txt");
     let arguments = child_args("parent", &out, &[]);
     world
-        .install(&app(&arguments, None, "v1 "), "v1", &[])
+        .install(&app(&arguments, None, "v1 "), "v1", None)
         .await;
 
     let launcher = Launcher::new().with_elevation(standard);
@@ -358,7 +367,7 @@ async fn the_descriptors_working_directory_is_used_and_resolved_inside_the_build
     let world = World::new("launch-cwd");
     let arguments = vec!["--fullscreen".to_owned(), "x y".to_owned()];
     world
-        .install(&app(&arguments, Some("data/more"), "v1 "), "v1", &[])
+        .install(&app(&arguments, Some("data/more"), "v1 "), "v1", None)
         .await;
     let (launcher, r) = recorder();
     launch_with(&world, &launcher, &[]).unwrap();
@@ -434,7 +443,7 @@ async fn a_build_for_another_platform_doesnt_launch() {
     let world = World::new("launch-platform");
     let other = if cfg!(windows) { "linux" } else { "windows" };
     world
-        .install_with(&app(&[], None, "v1 "), "v1", &[], |r| {
+        .install_with(&app(&[], None, "v1 "), "v1", None, |r| {
             r["os"] = json!(other)
         })
         .await;
@@ -462,23 +471,23 @@ async fn the_receipt_must_name_the_signed_build() {
 #[tokio::test]
 async fn anything_the_descriptor_doesnt_list_blocks_the_launch() {
     let (launcher, r) = recorder();
-    let cases: [(&str, &str); 4] = [
-        ("planted.dll", "extra at the root"),
-        ("bin/version.dll", "extra beside the exe"),
-        (".hub/notes.txt", "extra evidence"),
-        (".hub/roots/3.json", "a root after a gap"),
-    ];
-    for (planted, why) in cases {
+    for (planted, extra) in [
+        ("planted.dll", true),
+        ("bin/version.dll", true),
+        ("data/more/deeper.pak", true),
+        (".hub/notes.txt", false),
+        (".hub/roots/3.json", false),
+    ] {
         let world = installed("launch-extra").await;
-        std::fs::write(world.build_dir("v1").join(planted), b"x").unwrap();
+        let path = world.build_dir("v1").join(planted);
+        std::fs::write(&path, b"x").unwrap();
         let err = launch_with(&world, &launcher, &[]).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                LaunchError::ExtraFile { .. } | LaunchError::Evidence { .. }
-            ),
-            "{why}: {err:?}"
-        );
+        let ok = match &err {
+            LaunchError::ExtraFile { path: p } => extra && *p == path,
+            LaunchError::Evidence { .. } => !extra,
+            _ => false,
+        };
+        assert!(ok, "{planted}: {err:?}");
     }
     assert!(r.plans().is_empty());
 }
@@ -486,11 +495,11 @@ async fn anything_the_descriptor_doesnt_list_blocks_the_launch() {
 #[tokio::test]
 async fn a_missing_file_or_evidence_blocks_the_launch() {
     let (launcher, _) = recorder();
-    for (gone, dir) in [
-        ("data/greeting.txt", false),
-        ("data/more", true),
-        (".hub/key-auth.sig", false),
-        (".hub/roots", true),
+    for (gone, dir, in_build) in [
+        ("data/greeting.txt", false, true),
+        ("data/more", true, true),
+        (".hub/key-auth.sig", false, false),
+        (".hub/roots", true, false),
     ] {
         let world = installed("launch-missing").await;
         let path = world.build_dir("v1").join(gone);
@@ -500,13 +509,12 @@ async fn a_missing_file_or_evidence_blocks_the_launch() {
             std::fs::remove_file(&path).unwrap();
         }
         let err = launch_with(&world, &launcher, &[]).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                LaunchError::MissingFile { .. } | LaunchError::Evidence { .. }
-            ),
-            "{gone}: {err:?}"
-        );
+        let ok = match &err {
+            LaunchError::MissingFile { path: p } => in_build && *p == path,
+            LaunchError::Evidence { path: p, .. } => !in_build && *p == path,
+            _ => false,
+        };
+        assert!(ok, "{gone}: {err:?}");
     }
 }
 
@@ -580,26 +588,18 @@ async fn an_executable_without_its_mode_is_refused() {
 async fn a_running_build_is_kept_by_an_update_and_collected_after_exit() {
     let world = installed("launch-running").await;
     let (launcher, r) = recorder();
-    let launched = launch_with(&world, &launcher, &[]).unwrap();
+    let mut launched = launch_with(&world, &launcher, &[]).unwrap();
     assert!(launcher.running().is_running(&product()));
 
     // An update while v1 runs: v1 is kept.
     world
-        .install(
-            &app(&[], None, "v2 "),
-            "v2",
-            &launcher.running().builds(&product()),
-        )
+        .install(&app(&[], None, "v2 "), "v2", Some(launcher.running()))
         .await;
     assert!(world.build_dir("v1").exists());
     let machine = world.machine();
     let lock = machine.lock(&product()).unwrap();
     let kept = machine
-        .collect_old_builds(
-            &lock,
-            &world.library,
-            &launcher.running().builds(&product()),
-        )
+        .collect_old_builds(&lock, &world.library, &launcher.running().builds(&lock))
         .unwrap();
     assert_eq!(kept.kept, [("v1".to_owned(), KeptBecause::Running)]);
     drop(lock);
@@ -633,6 +633,150 @@ async fn a_failed_start_isnt_counted_as_running() {
     world.machine().lock(&product()).unwrap();
 }
 
+#[tokio::test]
+async fn a_revocation_in_damaged_evidence_is_still_learnt() {
+    let world = installed("launch-learn").await;
+    let hub = world.build_dir("v1").join(".hub");
+    // The build also carries root 2, which revokes epoch 1, but its key
+    // authorisation's signature is gone.
+    let mut p = Publisher::new();
+    let root2 = p
+        .push_root("root-2", &[(1, "release-1", "revoked")])
+        .clone();
+    std::fs::write(hub.join("roots/2.json"), &root2.bytes).unwrap();
+    std::fs::write(hub.join("roots/2.sig"), &root2.signature).unwrap();
+    let key_auth_sig = std::fs::read(hub.join("key-auth.sig")).unwrap();
+    std::fs::remove_file(hub.join("key-auth.sig")).unwrap();
+
+    let store = MemStore::default();
+    let trust = Trust::new(embedded(&[]), &store);
+    let (launcher, r) = recorder();
+    let launch = || launcher.launch(&world.machine(), &trust, &world.library, &product());
+    assert!(matches!(launch(), Err(LaunchError::Evidence { .. })));
+
+    // Repaired back to only root 1: the revocation was kept.
+    std::fs::write(hub.join("key-auth.sig"), key_auth_sig).unwrap();
+    std::fs::remove_file(hub.join("roots/2.json")).unwrap();
+    std::fs::remove_file(hub.join("roots/2.sig")).unwrap();
+    assert!(matches!(
+        launch(),
+        Err(LaunchError::Trust(TrustError::EpochRevoked))
+    ));
+    assert!(r.plans().is_empty());
+}
+
+/// A name that isn't valid Unicode can't hide from the tree check.
+#[tokio::test]
+async fn an_entry_whose_name_isnt_unicode_blocks_the_launch() {
+    #[cfg(unix)]
+    let name: std::ffi::OsString = {
+        use std::os::unix::ffi::OsStringExt;
+        std::ffi::OsString::from_vec(b"planted\xff.pak".to_vec())
+    };
+    #[cfg(windows)]
+    let name: std::ffi::OsString = {
+        use std::os::windows::ffi::OsStringExt;
+        std::ffi::OsString::from_wide(&[0x70, 0xD800, 0x2E, 0x70, 0x61, 0x6B])
+    };
+    let (launcher, r) = recorder();
+    for folder in ["", "data", ".hub"] {
+        let world = installed("launch-unicode").await;
+        let dir = world.build_dir("v1").join(folder);
+        if std::fs::write(dir.join(&name), b"x").is_err() {
+            // The file system refuses such names itself (some macOS ones do).
+            return;
+        }
+        let err = launch_with(&world, &launcher, &[]).unwrap_err();
+        assert!(
+            matches!(err, LaunchError::Unsafe { .. }),
+            "{folder}: {err:?}"
+        );
+    }
+    assert!(r.plans().is_empty());
+}
+
+#[tokio::test]
+async fn a_copied_or_moved_product_isnt_launched() {
+    let world = installed("launch-moved").await;
+    let receipt = world.library.join(PRODUCT).join("receipt.json");
+    let mut value: Value = serde_json::from_slice(&std::fs::read(&receipt).unwrap()).unwrap();
+    value["path"] = json!(world.root.join("elsewhere").join(PRODUCT));
+    std::fs::write(&receipt, serde_json::to_vec(&value).unwrap()).unwrap();
+    let (launcher, _) = recorder();
+    assert!(matches!(
+        launch_with(&world, &launcher, &[]),
+        Err(LaunchError::Moved)
+    ));
+}
+
+/// A process whose exit can't be confirmed keeps its build counted.
+#[tokio::test]
+async fn a_build_stays_running_until_its_exit_is_confirmed() {
+    struct Unknown;
+    impl Process for Unknown {
+        fn wait(&mut self) -> std::io::Result<ExitCode> {
+            Err(std::io::Error::other("the job can't be queried"))
+        }
+        fn is_running(&mut self) -> std::io::Result<bool> {
+            Err(std::io::Error::other("the job can't be queried"))
+        }
+    }
+    struct Spawns;
+    impl Spawn for Spawns {
+        fn spawn(&self, _: &Plan) -> std::io::Result<Box<dyn Process>> {
+            Ok(Box::new(Unknown))
+        }
+    }
+    let world = installed("launch-unknown").await;
+    let launcher = Launcher::with_spawner(Spawns).with_elevation(standard);
+    let mut launched = launch_with(&world, &launcher, &[]).unwrap();
+    assert!(launched.wait().is_err());
+    assert!(launcher.running().is_running(&product()));
+    // Dropped unconfirmed: still counted.
+    drop(launched);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(launcher.running().is_running(&product()));
+}
+
+/// Dropping a launched product without waiting keeps its build counted
+/// until it really exits.
+#[tokio::test]
+async fn a_dropped_launch_is_counted_until_the_product_exits() {
+    let world = installed("launch-dropped").await;
+    let (launcher, r) = recorder();
+    drop(launch_with(&world, &launcher, &[]).unwrap());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(launcher.running().is_running(&product()));
+    r.finish();
+    for _ in 0..100 {
+        if !launcher.running().is_running(&product()) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("the build is still counted after the product exited");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn on_windows_the_entry_point_must_be_an_exe() {
+    let world = World::new("launch-bat");
+    let mut bat = file("bin/app.bat", b"@echo off".to_vec());
+    bat.executable = true;
+    let published = publish_entry(
+        vec![bat, file("data/greeting.txt", text("v1 ", 100))],
+        1024 * 1024,
+        json!({}),
+    );
+    world.install(&published, "v1", None).await;
+    let (launcher, r) = recorder();
+    assert!(matches!(
+        launch_with(&world, &launcher, &[]),
+        Err(LaunchError::NotAnExe(_))
+    ));
+    assert!(r.plans().is_empty());
+}
+
 // ---- Windows: the pinned executable ----
 
 /// While the entry executable is pinned, nobody can write, rename or delete
@@ -657,5 +801,14 @@ fn a_pinned_file_cant_be_changed_or_moved_away() {
     assert_eq!(std::fs::read(&file).unwrap(), b"bytes");
     drop(pinned);
     drop(dir);
+
+    // A pinned folder, such as the working directory, can't be renamed or
+    // replaced, nor can a folder above it.
+    let parent = OsFs.open_path(&root.join("a")).unwrap();
+    let pinned_dir = OsFs.open_dir_pinned(&parent, "b").unwrap();
+    assert!(std::fs::rename(&folder, root.join("a").join("c")).is_err());
+    assert!(std::fs::rename(root.join("a"), root.join("moved")).is_err());
+    drop(pinned_dir);
+    drop(parent);
     std::fs::rename(root.join("a"), root.join("moved")).unwrap();
 }

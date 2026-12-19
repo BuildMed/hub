@@ -59,7 +59,7 @@ use crate::digest::Blake3Digest;
 use crate::elevation::{self, Elevation};
 use crate::id::{BuildId, ProductId};
 use crate::install::fs::{EntryKind, Fs, FsError};
-use crate::install::{Collected, InstallError, Machine, read_limited};
+use crate::install::{Collected, InstallError, Machine, ProductLock, read_limited};
 use crate::record::{Arch, MAX_RECORD_LEN, Os, ReleaseRecord};
 use crate::trust::documents::MAX_TRUST_DOC_LEN;
 use crate::trust::sig::MAX_SIGNATURE_FILE_LEN;
@@ -113,6 +113,10 @@ pub enum LaunchError {
     /// names, or another descriptor.
     #[error("the build's signed record doesn't match the receipt ({0}); Repair the product")]
     WrongBuild(&'static str),
+    /// The receipt names another folder or volume: the product was copied
+    /// or moved. Reinstall or Repair it where it is.
+    #[error("the product was copied or moved here; Repair it")]
+    Moved,
     #[error("this build is for {os:?} on {arch:?}, so it can't run here")]
     WrongPlatform { os: Os, arch: Arch },
     /// A file or folder in the build that the descriptor doesn't list.
@@ -235,9 +239,15 @@ impl Spawn for OsSpawner {
 pub struct RunningBuilds(Arc<Mutex<Vec<(ProductId, BuildId)>>>);
 
 impl RunningBuilds {
-    /// The product's running builds, for [`Machine::activate`] and
-    /// [`Machine::collect_old_builds`].
-    pub fn builds(&self, product: &ProductId) -> Vec<BuildId> {
+    /// The locked product's running builds, for [`Machine::activate`] and
+    /// [`Machine::collect_old_builds`] under that same lock. Read under the
+    /// lock, the list can't go stale before it is used: a launch counts its
+    /// build as running before it releases the lock.
+    pub fn builds(&self, lock: &ProductLock) -> Vec<BuildId> {
+        self.builds_of(lock.product())
+    }
+
+    fn builds_of(&self, product: &ProductId) -> Vec<BuildId> {
         let mut builds: Vec<BuildId> = self
             .lock()
             .iter()
@@ -287,14 +297,17 @@ impl Drop for RunningGuard {
     }
 }
 
-/// A product this hub started. The build counts as running until
-/// [`Launched::wait`] returns or this is dropped.
+/// A product this hub started. Its build counts as running until the product
+/// and every process it started have exited, as [`Launched::wait`] confirms.
+/// Dropped without that, a thread waits for the exit instead; if waiting
+/// fails, the build stays counted as running for the rest of this hub's life,
+/// so it is never removed while it may be in use.
 pub struct Launched {
     product: ProductId,
     build: BuildId,
     library: PathBuf,
-    process: Box<dyn Process>,
-    _running: RunningGuard,
+    process: Option<Box<dyn Process>>,
+    running: Option<RunningGuard>,
 }
 
 impl std::fmt::Debug for Launched {
@@ -317,20 +330,59 @@ impl Launched {
     }
 
     pub fn is_running(&mut self) -> io::Result<bool> {
-        self.process.is_running()
+        match &mut self.process {
+            Some(process) if self.running.is_some() => process.is_running(),
+            _ => Ok(false),
+        }
     }
 
-    /// Blocks until the product and every process it started have exited.
-    /// If waiting fails, the build stays counted as running while `self`
-    /// lives, so it is never collected by mistake.
-    pub fn wait(mut self) -> io::Result<Exited> {
-        let exit = self.process.wait()?;
+    /// Blocks until the product and every process it started have exited,
+    /// and only then stops counting its build as running. If waiting fails,
+    /// the build is still counted, and `wait` may be called again.
+    pub fn wait(&mut self) -> io::Result<Exited> {
+        let process = self
+            .process
+            .as_mut()
+            .ok_or_else(|| io::Error::other("the product was already waited for"))?;
+        let exit = process.wait()?;
+        self.running = None;
         Ok(Exited {
-            product: self.product,
-            build: self.build,
-            library: self.library,
+            product: self.product.clone(),
+            build: self.build.clone(),
+            library: self.library.clone(),
             exit,
         })
+    }
+}
+
+impl Drop for Launched {
+    fn drop(&mut self) {
+        let (Some(mut process), Some(running)) = (self.process.take(), self.running.take()) else {
+            return;
+        };
+        // The guard waits in a slot both sides can reach: if the thread
+        // can't be started, its closure is dropped, but the guard isn't in it.
+        let slot = Arc::new(Mutex::new(Some(running)));
+        let watched = Arc::clone(&slot);
+        let take = |slot: &Mutex<Option<RunningGuard>>| {
+            slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+        };
+        let started = std::thread::Builder::new()
+            .name("buildmed-product-exit".into())
+            .spawn(move || {
+                let exited = process.wait().is_ok();
+                let guard = take(&watched);
+                if exited {
+                    drop(guard);
+                } else {
+                    // Never confirmed gone: keep counting it.
+                    std::mem::forget(guard);
+                }
+            });
+        if started.is_err() {
+            // No thread to wait with: keep counting the build.
+            std::mem::forget(take(&slot));
+        }
     }
 }
 
@@ -414,11 +466,18 @@ impl<P: Spawn> Launcher<P> {
             .open_dir(&product_dir, BUILDS)
             .map_err(at(&product_path.join(BUILDS)))?;
         let build_dir = fs
-            .open_dir(&builds, build.as_str())
+            .open_dir_pinned(&builds, build.as_str())
             .map_err(at(&build_path))?;
+        // The receipt must have been written for this folder (as the index
+        // rebuild checks): a product copied or moved here isn't launched.
+        let here = fs.path_of(&product_dir).map_err(at(&product_path))?;
+        let volume = fs.volume_id(&product_dir).map_err(at(&product_path))?;
+        if here.to_str() != Some(receipt.path()) || volume != receipt.volume() {
+            return Err(LaunchError::Moved);
+        }
 
         // Authenticate the descriptor from the build's own evidence (ADR 0004, step 1).
-        let (evidence, descriptor) = read_evidence(fs, &build_dir, &build_path)?;
+        let (evidence, descriptor) = read_evidence(fs, trust, &build_dir, &build_path)?;
         let authorised = trust
             .authorise_launch(&evidence, &descriptor)
             .map_err(LaunchError::Trust)?;
@@ -512,8 +571,8 @@ impl<P: Spawn> Launcher<P> {
             product: product.clone(),
             build,
             library: library.to_owned(),
-            process,
-            _running: running,
+            process: Some(process),
+            running: Some(running),
         })
     }
 
@@ -527,74 +586,95 @@ impl<P: Spawn> Launcher<P> {
         exited: &Exited,
     ) -> Result<Collected, LaunchError> {
         let lock = machine.lock(&exited.product)?;
-        let running = self.running.builds(&exited.product);
+        let running = self.running.builds(&lock);
         Ok(machine.collect_old_builds(&lock, &exited.library, &running)?)
     }
 }
 
 /// Reads `.hub\`: exactly ADR 0004's evidence files, and the roots `1..n`.
-fn read_evidence<F: Fs>(
+///
+/// The roots are read first. If anything else in `.hub\` is missing, too
+/// large or unexpected, they are still learnt ([`Trust::learn_roots`]) before
+/// the launch is refused, so a revocation a damaged build carries isn't lost
+/// (ADR 0004, "A newer root found at launch is kept").
+fn read_evidence<F: Fs, S: TrustStore>(
     fs: &F,
+    trust: &Trust<S>,
     build_dir: &F::Dir,
     build_path: &Path,
 ) -> Result<(Evidence, Vec<u8>), LaunchError> {
     let hub_path = build_path.join(HUB_FOLDER);
     let hub = fs.open_dir(build_dir, HUB_FOLDER).map_err(|e| match e {
-        FsError::NotFound => LaunchError::Evidence {
-            path: hub_path.clone(),
-            reason: "the build's signed evidence is missing".into(),
-        },
+        FsError::NotFound => {
+            evidence_error(hub_path.clone(), "the build's signed evidence is missing")
+        }
         other => at(&hub_path)(other),
     })?;
-    let bad = |path: PathBuf, reason: &str| LaunchError::Evidence {
+    let roots = read_roots(fs, &hub, &hub_path)?;
+    match read_signed_files(fs, &hub, &hub_path) {
+        Ok(mut files) => {
+            let mut take = |name| files.remove(name).expect("every evidence file was read");
+            let evidence = Evidence {
+                roots,
+                record: Signed {
+                    bytes: take("release.json"),
+                    signature: take("release.sig"),
+                },
+                key_auth: Signed {
+                    bytes: take("key-auth.json"),
+                    signature: take("key-auth.sig"),
+                },
+            };
+            Ok((evidence, take("descriptor.json")))
+        }
+        Err(e) => {
+            // Whatever this says, the refusal below stands.
+            let _ = trust.learn_roots(&roots);
+            Err(e)
+        }
+    }
+}
+
+fn evidence_error(path: PathBuf, reason: &str) -> LaunchError {
+    LaunchError::Evidence {
         path,
         reason: reason.to_owned(),
-    };
-    let mut seen = HashSet::new();
-    for entry in fs.list(&hub).map_err(at(&hub_path))? {
-        let path = hub_path.join(&entry.name);
-        let expected = if entry.name == ROOTS {
-            EntryKind::Dir
-        } else if EVIDENCE_FILES.iter().any(|(n, _)| *n == entry.name) {
-            EntryKind::File
-        } else {
-            return Err(bad(path, "only the signed evidence may be here"));
-        };
-        if entry.kind != expected {
-            return Err(LaunchError::Unsafe { path });
-        }
-        seen.insert(entry.name);
     }
-    let read = |dir: &F::Dir, dir_path: &Path, name: &str, max: usize| {
-        let path = dir_path.join(name);
-        let (file, _) = fs.open_read(dir, name).map_err(|e| match e {
-            FsError::NotFound => bad(path.clone(), "missing"),
-            other => at(&path)(other),
-        })?;
-        let bytes = read_limited(file, max).map_err(io_at(&path))?;
-        if bytes.len() > max {
-            return Err(bad(path, "larger than allowed"));
-        }
-        Ok(bytes)
-    };
-    let mut files = BTreeMap::new();
-    for (name, max) in EVIDENCE_FILES {
-        if !seen.contains(name) {
-            return Err(bad(hub_path.join(name), "missing"));
-        }
-        files.insert(name, read(&hub, &hub_path, name, max)?);
+}
+
+/// Reads `name` in `dir`, refusing more than `max` bytes.
+fn read_small<F: Fs>(
+    fs: &F,
+    dir: &F::Dir,
+    dir_path: &Path,
+    name: &str,
+    max: usize,
+) -> Result<Vec<u8>, LaunchError> {
+    let path = dir_path.join(name);
+    let (file, _) = fs.open_read(dir, name).map_err(|e| match e {
+        FsError::NotFound => evidence_error(path.clone(), "missing"),
+        other => at(&path)(other),
+    })?;
+    let bytes = read_limited(file, max).map_err(io_at(&path))?;
+    if bytes.len() > max {
+        return Err(evidence_error(path, "larger than allowed"));
     }
-    if !seen.contains(ROOTS) {
-        return Err(bad(hub_path.join(ROOTS), "missing"));
-    }
+    Ok(bytes)
+}
+
+/// `.hub\roots\`: `<n>.json` and `<n>.sig` for `n` from 1 with no gap.
+fn read_roots<F: Fs>(fs: &F, hub: &F::Dir, hub_path: &Path) -> Result<Vec<Signed>, LaunchError> {
     let roots_path = hub_path.join(ROOTS);
-    let roots_dir = fs.open_dir(&hub, ROOTS).map_err(at(&roots_path))?;
+    let roots_dir = fs.open_dir(hub, ROOTS).map_err(|e| match e {
+        FsError::NotFound => evidence_error(roots_path.clone(), "missing"),
+        other => at(&roots_path)(other),
+    })?;
     let mut versions = HashSet::new();
-    for entry in fs.list(&roots_dir).map_err(at(&roots_path))? {
+    for entry in fs.list_strict(&roots_dir).map_err(at(&roots_path))? {
         let path = roots_path.join(&entry.name);
         let version = root_file_version(&entry.name)
             .filter(|v| *v as usize <= MAX_ROOTS)
-            .ok_or_else(|| bad(path.clone(), "only root versions may be here"))?;
+            .ok_or_else(|| evidence_error(path.clone(), "only root versions may be here"))?;
         if entry.kind != EntryKind::File {
             return Err(LaunchError::Unsafe { path });
         }
@@ -602,41 +682,62 @@ fn read_evidence<F: Fs>(
     }
     let count = versions.len() as u64;
     if count == 0 || (1..=count).any(|v| !versions.contains(&v)) {
-        return Err(bad(
+        return Err(evidence_error(
             roots_path,
             "the root versions must run from 1 with no gap",
         ));
     }
-    let mut roots = Vec::with_capacity(count as usize);
-    for version in 1..=count {
-        roots.push(Signed {
-            bytes: read(
-                &roots_dir,
-                &roots_path,
-                &format!("{version}.json"),
-                MAX_TRUST_DOC_LEN,
-            )?,
-            signature: read(
-                &roots_dir,
-                &roots_path,
-                &format!("{version}.sig"),
-                MAX_SIGNATURE_FILE_LEN,
-            )?,
-        });
+    (1..=count)
+        .map(|version| {
+            Ok(Signed {
+                bytes: read_small(
+                    fs,
+                    &roots_dir,
+                    &roots_path,
+                    &format!("{version}.json"),
+                    MAX_TRUST_DOC_LEN,
+                )?,
+                signature: read_small(
+                    fs,
+                    &roots_dir,
+                    &roots_path,
+                    &format!("{version}.sig"),
+                    MAX_SIGNATURE_FILE_LEN,
+                )?,
+            })
+        })
+        .collect()
+}
+
+/// The rest of `.hub\`: exactly [`EVIDENCE_FILES`] beside `roots\`.
+fn read_signed_files<F: Fs>(
+    fs: &F,
+    hub: &F::Dir,
+    hub_path: &Path,
+) -> Result<BTreeMap<&'static str, Vec<u8>>, LaunchError> {
+    let mut seen = HashSet::new();
+    for entry in fs.list_strict(hub).map_err(at(hub_path))? {
+        let path = hub_path.join(&entry.name);
+        let expected = if entry.name == ROOTS {
+            EntryKind::Dir
+        } else if EVIDENCE_FILES.iter().any(|(n, _)| *n == entry.name) {
+            EntryKind::File
+        } else {
+            return Err(evidence_error(path, "only the signed evidence may be here"));
+        };
+        if entry.kind != expected {
+            return Err(LaunchError::Unsafe { path });
+        }
+        seen.insert(entry.name);
     }
-    let mut take = |name| files.remove(name).expect("every evidence file was read");
-    let evidence = Evidence {
-        roots,
-        record: Signed {
-            bytes: take("release.json"),
-            signature: take("release.sig"),
-        },
-        key_auth: Signed {
-            bytes: take("key-auth.json"),
-            signature: take("key-auth.sig"),
-        },
-    };
-    Ok((evidence, take("descriptor.json")))
+    let mut files = BTreeMap::new();
+    for (name, max) in EVIDENCE_FILES {
+        if !seen.contains(name) {
+            return Err(evidence_error(hub_path.join(name), "missing"));
+        }
+        files.insert(name, read_small(fs, hub, hub_path, name, max)?);
+    }
+    Ok(files)
 }
 
 /// `<n>.json` or `<n>.sig` with `n` a version number written plainly (no
@@ -743,7 +844,7 @@ fn walk<F: Fs>(
 ) -> Result<(), LaunchError> {
     let (subfolders, files) = &folders[rel];
     let mut found = HashSet::new();
-    for entry in fs.list(dir).map_err(at(dir_path))? {
+    for entry in fs.list_strict(dir).map_err(at(dir_path))? {
         let path = dir_path.join(&entry.name);
         if rel.is_empty() && entry.name == HUB_FOLDER {
             if entry.kind != EntryKind::Dir {
@@ -786,7 +887,9 @@ fn walk<F: Fs>(
     }
 }
 
-/// Opens each folder in turn from `root`, refusing links.
+/// Opens and pins each folder in turn from `root`, refusing links: while the
+/// handles are open, none of them can be renamed or replaced, so the path
+/// handed to the OS keeps naming the folder that was checked.
 fn open_folders<'a, F: Fs>(
     fs: &F,
     root: &F::Dir,
@@ -798,7 +901,7 @@ fn open_folders<'a, F: Fs>(
     for segment in segments {
         path.push(segment);
         let parent = dir.as_ref().unwrap_or(root);
-        dir = Some(fs.open_dir(parent, segment).map_err(at(&path))?);
+        dir = Some(fs.open_dir_pinned(parent, segment).map_err(at(&path))?);
     }
     Ok((dir.expect("at least one folder"), path))
 }
@@ -845,10 +948,14 @@ fn verify_files<F: Fs>(
     Ok(())
 }
 
-/// Every folder whose `PATH` entries are dropped: the known Libraries, the
-/// one launched from, and its canonical path.
+/// Every folder whose `PATH` entries are dropped: the Libraries known
+/// without the index and those the index lists, the one launched from, and
+/// its canonical path.
 fn forbidden_roots<F: Fs>(machine: &Machine<F>, library: &Path, lib: &F::Dir) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = machine.libraries().to_vec();
+    if let Ok(loaded) = machine.index() {
+        roots.extend(loaded.index.libraries().iter().map(PathBuf::from));
+    }
     roots.push(library.to_owned());
     if let Ok(canonical) = machine.fs().path_of(lib) {
         roots.push(canonical);
@@ -856,18 +963,49 @@ fn forbidden_roots<F: Fs>(machine: &Machine<F>, library: &Path, lib: &F::Dir) ->
     roots
 }
 
-/// The hub's `PATH` with every relative entry (resolved against the build's
-/// working directory) and every entry inside `forbidden` dropped (ADR 0004,
-/// "DLL search": no Library folders). `None` if nothing is left.
+/// The hub's `PATH` with every entry inside `forbidden` dropped (ADR 0004,
+/// "DLL search": no Library folders), and, since spellings are compared
+/// rather than resolved (resolving a network entry would touch the network),
+/// every entry whose spelling could hide where it leads: relative entries,
+/// `.` or `..` components, and on Windows anything but a plain `C:\…` path
+/// (no UNC, `\\?\` or device paths), 8.3 short names (`~`), and names
+/// ending in a dot or space. `None` if nothing is left.
 pub fn clean_path(path: Option<&OsStr>, forbidden: &[PathBuf]) -> Option<OsString> {
     let kept: Vec<PathBuf> = std::env::split_paths(path?)
-        .filter(|entry| entry.is_absolute())
+        .filter(|entry| plain_entry(entry))
         .filter(|entry| !forbidden.iter().any(|root| inside(entry, root)))
         .collect();
     if kept.is_empty() {
         return None;
     }
     std::env::join_paths(kept).ok()
+}
+
+/// Whether a `PATH` entry is spelled so plainly that comparing it names
+/// where it leads.
+fn plain_entry(entry: &Path) -> bool {
+    let Some(text) = entry.to_str() else {
+        return false;
+    };
+    if !entry.is_absolute() {
+        return false;
+    }
+    let segments = || text.split(['/', '\\']).filter(|s| !s.is_empty());
+    if segments().any(|s| s == "." || s == "..") {
+        return false;
+    }
+    if cfg!(windows) {
+        let bytes = text.as_bytes();
+        let disk = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/');
+        let odd_name = segments()
+            .skip(1)
+            .any(|s| s.ends_with(['.', ' ']) || s.contains('~'));
+        return disk && !odd_name;
+    }
+    true
 }
 
 /// Whether `path` is `root` or inside it. On Windows, paths compare without
@@ -936,11 +1074,11 @@ mod tests {
         let b = BuildId::parse("v1").unwrap();
         let first = set.add(&p, &b);
         let second = set.add(&p, &b);
-        assert_eq!(set.builds(&p), std::slice::from_ref(&b));
+        assert_eq!(set.builds_of(&p), std::slice::from_ref(&b));
         drop(first);
-        assert_eq!(set.builds(&p), std::slice::from_ref(&b));
+        assert_eq!(set.builds_of(&p), std::slice::from_ref(&b));
         drop(second);
-        assert!(set.builds(&p).is_empty());
+        assert!(set.builds_of(&p).is_empty());
         assert!(!set.is_running(&p));
     }
 

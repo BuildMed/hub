@@ -1,15 +1,20 @@
 //! The Windows command line for `CreateProcessW` (#13).
 //!
-//! A Windows program gets one string and splits it itself. Products built
-//! with MSVC's C runtime (Unreal, Rust) split it with the rules
-//! `CommandLineToArgvW` documents, so each argument is quoted to come back
-//! exactly as the descriptor gives it:
+//! A Windows program gets one string and splits it itself. Programs whose
+//! `argv` comes from MSVC's C runtime or Rust's standard library split it
+//! with the rules `CommandLineToArgvW` documents, so each argument is quoted
+//! to come back exactly as the descriptor gives it to them:
 //!
 //! - an argument with no space, tab, newline, vertical tab or `"` (and not
 //!   empty) is passed as it is;
 //! - otherwise it is wrapped in `"`; inside, a run of backslashes before a
 //!   `"` (or before the closing quote) is doubled, and each `"` becomes
 //!   `\"`; other backslashes stay as they are.
+//!
+//! **Unreal parses its own command line** (`FCommandLine`, `FParse`) from
+//! the whole string: quotes group, but `\"` is not an escape. An argument
+//! for an Unreal product that holds a `"` or ends in `\` therefore won't
+//! reach it intact; MedSim's descriptor should use neither (#13).
 //!
 //! The program name (`argv[0]`) follows simpler rules: quotes only group,
 //! backslashes are literal. It is always quoted, and a name holding `"`

@@ -389,6 +389,28 @@ fn list_raw(handle: HANDLE) -> Result<Vec<(Vec<u16>, u32)>, FsError> {
     }
 }
 
+/// A folder's entries; with `strict`, a name that isn't valid UTF-16 is
+/// [`FsError::Unsafe`] instead of being left out.
+fn list_entries(dir: &Dir, strict: bool) -> Result<Vec<DirEntry>, FsError> {
+    let mut out = Vec::new();
+    for (name, attributes) in list_raw(dir.raw())? {
+        let name = match String::from_utf16(&name) {
+            Ok(name) => name,
+            Err(_) if strict => return Err(FsError::Unsafe),
+            Err(_) => continue,
+        };
+        let kind = if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            EntryKind::Other
+        } else if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            EntryKind::Dir
+        } else {
+            EntryKind::File
+        };
+        out.push(DirEntry { name, kind });
+    }
+    Ok(out)
+}
+
 /// Only local disk volumes: not a network share, a `subst` drive or a RAM
 /// disk, whose roots aren't a volume's root (ADR 0004, "Custom install folder").
 fn check_drive(letter: u8) -> Result<(), FsError> {
@@ -490,20 +512,27 @@ impl Fs for OsFs {
     }
 
     fn list(&self, dir: &Dir) -> Result<Vec<DirEntry>, FsError> {
-        Ok(list_raw(dir.raw())?
-            .into_iter()
-            .filter_map(|(name, attributes)| {
-                let name = String::from_utf16(&name).ok()?;
-                let kind = if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                    EntryKind::Other
-                } else if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
-                    EntryKind::Dir
-                } else {
-                    EntryKind::File
-                };
-                Some(DirEntry { name, kind })
-            })
-            .collect())
+        list_entries(dir, false)
+    }
+
+    fn list_strict(&self, dir: &Dir) -> Result<Vec<DirEntry>, FsError> {
+        list_entries(dir, true)
+    }
+
+    fn open_dir_pinned(&self, parent: &Dir, name: &str) -> Result<Dir, FsError> {
+        // No FILE_SHARE_DELETE: nobody can rename or delete the folder (or
+        // replace it with a junction) while this handle is open.
+        let handle = nt_open(
+            parent.raw(),
+            &wide(name)?,
+            DIR_ACCESS,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE,
+        )?;
+        Ok(Dir {
+            handle: checked(handle, true)?.0,
+        })
     }
 
     fn open_read(&self, dir: &Dir, name: &str) -> Result<(File, FileMeta), FsError> {

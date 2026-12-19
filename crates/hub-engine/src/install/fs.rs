@@ -90,6 +90,15 @@ pub trait Fs: Send + Sync {
     /// Lists a folder, without `.` and `..`. Names that aren't valid Unicode
     /// are left out.
     fn list(&self, dir: &Self::Dir) -> Result<Vec<DirEntry>, FsError>;
+    /// Lists a folder like [`Fs::list`], but a name that isn't valid Unicode
+    /// is [`FsError::Unsafe`] rather than left out, so a check that must see
+    /// every entry (launching, #13) fails closed.
+    fn list_strict(&self, dir: &Self::Dir) -> Result<Vec<DirEntry>, FsError>;
+    /// Opens the folder `name` in `parent` and **pins** it like
+    /// [`Fs::open_pinned`]: while the handle is open nobody can rename or
+    /// delete it (on Windows, a handle that doesn't share delete), so a path
+    /// through it keeps naming the same folder. On Unix it is [`Fs::open_dir`].
+    fn open_dir_pinned(&self, parent: &Self::Dir, name: &str) -> Result<Self::Dir, FsError>;
     /// Opens the plain file `name` for reading.
     fn open_read(&self, dir: &Self::Dir, name: &str) -> Result<(File, FileMeta), FsError>;
     /// Opens the plain file `name` for reading and **pins** it: while the

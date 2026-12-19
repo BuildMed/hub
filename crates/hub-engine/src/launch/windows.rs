@@ -72,9 +72,22 @@ pub(super) fn plain_form(path: &Path) -> Option<PathBuf> {
 
 /// The plain `C:\…` form `CreateProcessW` takes, within `MAX_PATH`: the
 /// current directory of a process that isn't long-path aware can't be
-/// longer. The build's components passed ADR 0002's checks (no trailing dot
-/// or space, no reserved name), so the plain form names the same file.
+/// longer. Win32 parsing drops a trailing dot or space from a name, so a
+/// path with such a component anywhere (the Library's own folders included,
+/// not only the build's, which ADR 0002 already checks) is refused: its plain
+/// form could name another folder.
 pub(super) fn spawnable(path: &Path, directory: bool) -> Result<PathBuf, LaunchError> {
+    let trailing = path
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .split('\\')
+        .skip(1)
+        .any(|s| s.ends_with(['.', ' ']));
+    if trailing {
+        return Err(LaunchError::Unsafe {
+            path: path.to_owned(),
+        });
+    }
     let plain = plain_form(path)
         .filter(|p| {
             let w: Vec<u16> = p.as_os_str().encode_wide().take(3).collect();
@@ -292,6 +305,15 @@ mod tests {
             spawnable(Path::new(r"\\?\UNC\s\x"), false),
             Err(LaunchError::Unsafe { .. })
         ));
+        for odd in [r"\\?\D:\Shared.\Library\a.exe", r"\\?\D:\Shared \a.exe"] {
+            assert!(
+                matches!(
+                    spawnable(Path::new(odd), false),
+                    Err(LaunchError::Unsafe { .. })
+                ),
+                "{odd}"
+            );
+        }
     }
 
     #[test]
