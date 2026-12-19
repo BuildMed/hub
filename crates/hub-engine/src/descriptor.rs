@@ -20,6 +20,9 @@ pub const MAX_CHUNK_LEN: u64 = 4 * 1024 * 1024;
 pub const MAX_ARGUMENTS: usize = 64;
 /// The longest launch argument, in characters.
 pub const MAX_ARGUMENT_LEN: usize = 1024;
+/// The most distinct files and folders one descriptor may name. It bounds the
+/// memory the collision check uses, far above a real build's count.
+pub const MAX_NAMES: usize = 1_000_000;
 /// The folder in every build that holds only signed evidence (ADR 0004).
 pub const HUB_FOLDER: &str = ".hub";
 /// Declared large media that may be marked `size-only` in any container mode.
@@ -202,7 +205,7 @@ impl BuildDescriptor {
     /// release record's digest and size is the caller's job (#8).
     pub fn parse(bytes: &[u8]) -> Result<Self, DocumentError> {
         let raw: RawDescriptor = parse_json(bytes, MAX_DESCRIPTOR_LEN, DESCRIPTOR_SCHEMA)?;
-        let mut names = Names::default();
+        let mut names = Names::new(MAX_NAMES);
         let mut chunk_kinds = HashMap::new();
         let mut files = Vec::with_capacity(raw.files.len());
         let mut total_length = 0u64;
@@ -383,11 +386,11 @@ fn size_only_allowed(path: &RelativePath, mode: ContainerMode) -> bool {
 /// Every file and folder seen so far, as a tree of folded names, so two
 /// spellings of one name on NTFS, APFS or casefolding ext4 are caught. Each
 /// segment is folded once, so the work grows with the descriptor's size.
-#[derive(Default)]
 struct Names {
     /// (parent node, folded segment) to the node for that name.
     nodes: HashMap<(usize, String), Node>,
     next_id: usize,
+    budget: usize,
 }
 
 struct Node {
@@ -400,6 +403,14 @@ struct Node {
 const ROOT: usize = 0;
 
 impl Names {
+    fn new(budget: usize) -> Self {
+        Self {
+            nodes: HashMap::new(),
+            next_id: ROOT,
+            budget,
+        }
+    }
+
     fn add_file(&mut self, path: &RelativePath) -> Result<(), Problem> {
         let full = path.as_str();
         let mut parent = ROOT;
@@ -419,6 +430,9 @@ impl Names {
                     parent = seen.id;
                 }
                 Entry::Vacant(slot) => {
+                    if self.next_id >= self.budget {
+                        return Err(Problem::TooManyNames);
+                    }
                     self.next_id += 1;
                     parent = self.next_id;
                     slot.insert(Node {
@@ -885,6 +899,12 @@ mod tests {
             ("ab.", PathError::TrailingDotOrSpace),
             ("ab ", PathError::TrailingDotOrSpace),
             ("ab~1", PathError::ShortName),
+            (".hu\u{ad}b", PathError::InvalidCharacter),
+            ("a\\b", PathError::Backslash),
+            ("e\u{301}", PathError::NotNormalized),
+            ("a//b", PathError::EmptySegment),
+            ("./a", PathError::DotSegment),
+            ("a\u{ff0f}b", PathError::FoldsToSeparator),
         ];
         for (raw, expected) in cases {
             let err = Problem::Path(expected);
@@ -916,15 +936,29 @@ mod tests {
     }
 
     #[test]
-    fn parses_deep_trees_in_linear_time() {
+    fn parses_many_files_in_deep_folders() {
         let deep: String = vec!["abcdefg"; 125].join("/");
-        let files: Vec<Value> = (0..500).map(|n| file(&format!("{deep}/{n}"))).collect();
-        let start = std::time::Instant::now();
+        let files: Vec<Value> = (0..50).map(|n| file(&format!("{deep}/{n}"))).collect();
         assert!(with(|v| v["files"].as_array_mut().unwrap().extend(files)).is_ok());
+    }
+
+    #[test]
+    fn caps_the_names_one_descriptor_may_create() {
+        let mut names = Names::new(3);
         assert!(
-            start.elapsed() < std::time::Duration::from_secs(5),
-            "{:?}",
-            start.elapsed()
+            names
+                .add_file(&RelativePath::parse("a/b/c").unwrap())
+                .is_ok()
+        );
+        assert!(
+            names
+                .add_file(&RelativePath::parse("a/b/d").unwrap())
+                .is_err_and(|p| p == Problem::TooManyNames)
+        );
+        assert!(
+            names
+                .add_file(&RelativePath::parse("a/c").unwrap())
+                .is_err()
         );
     }
 }

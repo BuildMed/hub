@@ -49,6 +49,8 @@ pub enum PathError {
         "a segment looks like an NTFS 8.3 short name (`~` then a digit), which could alias another file"
     )]
     ShortName,
+    #[error("a segment folds to a `/`, a `\\`, `.` or `..` (such as a fullwidth solidus)")]
+    FoldsToSeparator,
     #[error("the path is under the reserved `.hub` folder")]
     ReservedHubFolder,
 }
@@ -102,18 +104,22 @@ impl std::fmt::Display for RelativePath {
     }
 }
 
-/// Folds case and compatibility forms: NFKD, then upper and lower case until
-/// nothing changes (so `ẞ`, `ß` and `ss` meet), then NFKC.
+/// Folds case and compatibility forms in Unicode's compatibility caseless
+/// order (the Unicode Standard, D146): NFD, case fold, NFKD, case fold, then NFKC. Case
+/// folding is upper then lower case until nothing changes, so `ẞ`, `ß` and `ss` meet.
 pub(crate) fn fold(s: &str) -> String {
-    let mut folded: String = s.nfkd().collect();
+    let once: String = case_fold(s.nfd().collect()).nfkd().collect();
+    case_fold(once).nfkc().collect()
+}
+
+fn case_fold(mut s: String) -> String {
     loop {
-        let next = folded.to_uppercase().to_lowercase();
-        if next == folded {
-            break;
+        let next = s.to_uppercase().to_lowercase();
+        if next == s {
+            return s;
         }
-        folded = next;
+        s = next;
     }
-    folded.nfkc().collect()
 }
 
 fn check_prefix(raw: &str) -> Result<(), PathError> {
@@ -161,6 +167,10 @@ fn check_segment(segment: &str) -> Result<(), PathError> {
         .any(|w| w[0] == b'~' && w[1].is_ascii_digit())
     {
         return Err(PathError::ShortName);
+    }
+    let folded = fold(segment);
+    if folded.contains(['/', '\\']) || folded == "." || folded == ".." {
+        return Err(PathError::FoldsToSeparator);
     }
     if is_reserved_device_name(segment) {
         return Err(PathError::ReservedName);
@@ -402,6 +412,7 @@ mod tests {
         assert_eq!(key("\u{fb01}le"), key("FILE"));
         assert_eq!(key("Stra\u{1e9e}e.txt"), key("Stra\u{df}e.txt"));
         assert_eq!(key("Stra\u{1e9e}e.txt"), key("strasse.TXT"));
+        assert_eq!(key("x\u{345}\u{ff9e}.txt"), key("x\u{3b9}\u{ff9e}.txt"));
         assert_ne!(key("a/b"), key("a/c"));
     }
 
@@ -463,5 +474,16 @@ mod tests {
     fn caps_a_segment_at_255_utf8_bytes() {
         assert_eq!(refused(&"\u{e9}".repeat(128)), PathError::TooLong);
         assert!(RelativePath::parse(&"\u{e9}".repeat(127)).is_ok());
+    }
+
+    #[test]
+    fn rejects_a_segment_that_folds_to_a_separator_or_dot_segment() {
+        assert_eq!(
+            refused("Windows\u{ff0f}HubTestApp.exe"),
+            PathError::FoldsToSeparator
+        );
+        assert_eq!(refused("a\u{ff3c}b"), PathError::FoldsToSeparator);
+        assert_eq!(refused("\u{ff0e}\u{ff0e}"), PathError::FoldsToSeparator);
+        assert_eq!(refused("dir/\u{ff0e}"), PathError::FoldsToSeparator);
     }
 }

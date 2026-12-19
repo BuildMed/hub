@@ -45,6 +45,8 @@ pub enum Problem {
     Collision(String),
     #[error("the same chunk digest appears with a different length or encoding")]
     ChunkMismatch,
+    #[error("the descriptor names more files and folders than the limit")]
+    TooManyNames,
     #[error("is not marked executable")]
     NotExecutable,
     #[error("is not a file in the descriptor")]
