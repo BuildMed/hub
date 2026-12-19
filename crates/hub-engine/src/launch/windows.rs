@@ -53,8 +53,8 @@ fn wide_nul(s: &std::ffi::OsStr) -> io::Result<Vec<u16>> {
 /// that is already plain comes back as it is.
 pub(super) fn plain_form(path: &Path) -> Option<PathBuf> {
     let w: Vec<u16> = path.as_os_str().encode_wide().collect();
-    let verbatim = [b'\\', b'\\', b'?', b'\\'].map(u16::from);
-    let device = [b'\\', b'\\', b'.', b'\\'].map(u16::from);
+    let verbatim = b"\\\\?\\".map(u16::from);
+    let device = b"\\\\.\\".map(u16::from);
     if w.starts_with(&verbatim) {
         let rest = &w[4..];
         let disk = rest.len() >= 2
