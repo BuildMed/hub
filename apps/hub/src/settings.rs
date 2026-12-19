@@ -1,11 +1,13 @@
 //! The settings gear at the bottom of the rail, and a placeholder Settings view.
 //!
-//! The view only lists the sections; wiring them up is issue #36.
+//! The view lists the sections; wiring them up is issue #36. Account already
+//! holds the tester key field (#14).
 
 use leptos::ev;
 use leptos::prelude::*;
 
 use crate::focus_by_id;
+use crate::tester_key::TesterKeyField;
 
 const GEAR_ID: &str = "settings-gear";
 const BACK_ID: &str = "settings-back";
@@ -149,9 +151,16 @@ pub fn SettingsView(open: RwSignal<bool>) -> impl IntoView {
                         view! {
                             <h2 class="settings__panel-title">{section.name}</h2>
                             <p class="settings__panel-summary">{section.summary}</p>
-                            <p class="settings__placeholder">
-                                "These settings arrive in a later update."
-                            </p>
+                            {if section.key == "account" {
+                                view! { <TesterKeyField /> }.into_any()
+                            } else {
+                                view! {
+                                    <p class="settings__placeholder">
+                                        "These settings arrive in a later update."
+                                    </p>
+                                }
+                                    .into_any()
+                            }}
                         }
                     }}
                 </div>

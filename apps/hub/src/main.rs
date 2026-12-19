@@ -6,6 +6,7 @@
 
 mod products;
 mod settings;
+mod tester_key;
 mod window_controls;
 
 use leptos::ev;

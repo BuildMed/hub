@@ -1,13 +1,22 @@
 fn main() {
-    // App commands, once there are any, are declared here with
-    // `tauri_build::Attributes::app_manifest` (ADR 0001), so no window can
-    // reach them unless a capability allows it.
+    // App commands are declared here (ADR 0001), so no window can reach
+    // them unless a capability allows it: the tester key commands (#14,
+    // `src/tester_key.rs`).
     //
     // The Windows manifest asks for `asInvoker` (ADR 0004, "The hub runs
     // unelevated"); `src/manifest.rs` tests what ends up in the exe.
     println!("cargo:rerun-if-changed=windows-app-manifest.xml");
     let windows = tauri_build::WindowsAttributes::new()
         .app_manifest(include_str!("windows-app-manifest.xml"));
-    tauri_build::try_build(tauri_build::Attributes::new().windows_attributes(windows))
-        .expect("tauri-build failed");
+    let commands = tauri_build::AppManifest::new().commands(&[
+        "tester_key_status",
+        "tester_key_set",
+        "tester_key_remove",
+    ]);
+    tauri_build::try_build(
+        tauri_build::Attributes::new()
+            .windows_attributes(windows)
+            .app_manifest(commands),
+    )
+    .expect("tauri-build failed");
 }
