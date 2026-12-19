@@ -944,7 +944,7 @@ impl<F: Fs> Machine<F> {
     // ---- The Hub index ----
 
     /// The Hub index, rebuilt from the receipts in the known Libraries (and
-    /// any it listed) if it is missing or unreadable.
+    /// any it listed) if it is missing, a link or unparseable; a read error is returned.
     pub fn index(&self) -> Result<LoadedIndex, InstallError> {
         let _lock = self.lock_index()?;
         match self.read_index()? {
@@ -974,7 +974,7 @@ impl<F: Fs> Machine<F> {
         self.write_index(&index)
     }
 
-    /// The index, or `None` if it is missing, a link, or unreadable.
+    /// The index, or `None` if it is missing, a link, too large or unparseable. A read error is an error.
     fn read_index(&self) -> Result<Option<HubIndex>, InstallError> {
         let dir = self.state_dir(INDEX_DIR)?;
         let bytes = match self.fs.open_read(&dir, INDEX_FILE) {

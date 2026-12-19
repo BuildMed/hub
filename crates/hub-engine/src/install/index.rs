@@ -1,6 +1,6 @@
 //! The Hub index, `state\index\index.json` (ADR 0004, "The Hub index"): every
 //! known Library and the products in them. Any user can write it, so it is a
-//! cache, never evidence: when it is lost or unreadable it is rebuilt from the
+//! cache, never evidence: when it is missing, a link or unparseable it is rebuilt from the
 //! `receipt.json` files in the known Libraries.
 
 use serde::{Deserialize, Serialize};
