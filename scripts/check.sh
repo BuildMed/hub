@@ -41,7 +41,16 @@ if [ -f Cargo.toml ]; then
     if [ ! -f apps/hub/Cargo.toml ]; then
         skip "hub-ui" "Trunk build skipped because the UI crate is absent"
     elif command -v trunk >/dev/null 2>&1; then
-        step "hub-ui Trunk release build" bash scripts/ci-rust.sh trunk
+        source scripts/trunk-versions.sh
+        installed=$(trunk --version | tr -d '\r')
+        if [ "$installed" != "trunk $HUB_TRUNK_VERSION" ]; then
+            skip "hub-ui" "Trunk build skipped, expected trunk $HUB_TRUNK_VERSION, found $installed"
+        elif [ "$(wasm-bindgen --version 2>/dev/null | tr -d '\r')" = "wasm-bindgen $HUB_WASM_BINDGEN_VERSION" ] \
+            && [ "$(wasm-opt --version 2>/dev/null | tr -d '\r')" = "wasm-opt version $HUB_WASM_OPT_VERSION (version_$HUB_WASM_OPT_VERSION)" ]; then
+            TRUNK_OFFLINE=true step "hub-ui Trunk release build" bash scripts/ci-rust.sh trunk
+        else
+            step "hub-ui Trunk release build" bash scripts/ci-rust.sh trunk
+        fi
     else
         skip "hub-ui" "Trunk build skipped because Trunk is not installed"
     fi

@@ -115,6 +115,7 @@ jobs:
         env:
           TRUNK_OFFLINE: 'true' # Fail if Trunk needs a tool we didn't verify.
         run: bash scripts/ci-rust.sh trunk
+      # On Linux, native Clippy and tests now use the real UI bundle when the UI crate exists.
       - name: cargo clippy (native)
         run: bash scripts/ci-rust.sh clippy-native
       - name: cargo test

@@ -10,6 +10,8 @@ Everything that ships to players follows the licence list in `AGENTS.md` ("Licen
 
 The scripts need Python 3.11 or newer (`python3`, or `python`/`py` on Windows). cargo-deny and cargo-about are developer tools and never ship: `cargo install --locked cargo-deny` and `cargo install --locked cargo-about --features cli`.
 
+The UI build uses Trunk (MIT or Apache-2.0), the wasm-bindgen CLI (MIT or Apache-2.0) and Binaryen’s wasm-opt (Apache-2.0). These developer tools never ship. [The CI installer](../scripts/ci-install-trunk.sh) checks each archive against its SHA-256 digest. When upgrading a tool, update [the version pins](../scripts/trunk-versions.sh) and the corresponding digest together. The wasm-bindgen CLI must match wasm-bindgen in `Cargo.lock`.
+
 ## Steps
 
 1. **Check the licence first.** `cargo add` it in a branch, then run `python3 -I scripts/licences.py check`. If anything it pulls in fails, find who pulls it in with `cargo tree -e normal,no-proc-macro --target all -i <crate>` and look for a feature flag or another crate that avoids it.
