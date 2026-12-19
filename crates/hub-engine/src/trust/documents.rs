@@ -3,7 +3,7 @@
 
 use serde::Deserialize;
 
-use crate::error::{DocumentError, Problem, invalid, parse_json};
+use crate::error::{DocumentError, Problem, Versioned, invalid, parse_json};
 use crate::id::{Channel, ProductId};
 use crate::trust::sig::PublicKey;
 
@@ -53,13 +53,18 @@ pub struct Root {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawRoot {
-    #[allow(dead_code)]
     schema: u64,
     version: u64,
     issued_at: u64,
     expires_at: u64,
     key: String,
     epochs: Vec<RawEpoch>,
+}
+
+impl Versioned for RawRoot {
+    fn schema(&self) -> u64 {
+        self.schema
+    }
 }
 
 #[derive(Deserialize)]
@@ -179,7 +184,6 @@ pub struct KeyAuthorisation {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawKeyAuth {
-    #[allow(dead_code)]
     schema: u64,
     root_version: u64,
     epoch: u64,
@@ -188,6 +192,12 @@ struct RawKeyAuth {
     channels: Vec<String>,
     issued_at: u64,
     expires_at: u64,
+}
+
+impl Versioned for RawKeyAuth {
+    fn schema(&self) -> u64 {
+        self.schema
+    }
 }
 
 impl KeyAuthorisation {

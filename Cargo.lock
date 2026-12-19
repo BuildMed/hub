@@ -1670,6 +1670,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "hub-keys"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "ct-codecs",
+ "hub-engine",
+ "hub-publish",
+ "minisign",
+ "minisign-verify",
+ "rpassword",
+ "serde_json",
+ "zeroize",
+]
+
+[[package]]
 name = "hub-publish"
 version = "0.1.0"
 dependencies = [

@@ -55,8 +55,10 @@ use crate::digest::Blake3Digest;
 use crate::download::StagedBuild;
 use crate::id::{BuildId, ProductId};
 use crate::record::ReleaseRecord;
-use crate::trust::{Evidence, state::MAX_ROOTS};
+use crate::trust::{AcceptedRelease, Evidence, state::MAX_ROOTS};
 use fs::{EntryKind, FileMeta, Fs, FsError, OsFs};
+
+pub use fs::Durability;
 
 pub use index::{HubIndex, INDEX_FILE, IndexedProduct, MAX_INDEX_ENTRIES};
 pub use receipt::{MAX_RECEIPT_LEN, RECEIPT_FILE, Receipt};
@@ -171,6 +173,10 @@ pub enum KeptBecause {
     /// open: what was removed before that stays removed, and the rest is
     /// tried again by the next collection. It is never the active build.
     Failed(String),
+    /// The receipt switch away from it may not be on disk yet
+    /// ([`Durability::Uncertain`]): a power cut could make it active again.
+    /// A later collection removes it once it has flushed the receipt.
+    DurabilityUncertain,
 }
 
 /// What [`Machine::collect_old_builds`] did, by folder name in `builds\`.
@@ -184,6 +190,11 @@ pub struct Collected {
 #[derive(Debug)]
 pub struct Activated {
     pub build: BuildId,
+    /// Whether the receipt switch is known to be on disk. When it is
+    /// [`Durability::Uncertain`], the previous build is kept
+    /// ([`KeptBecause::DurabilityUncertain`]), since a power cut could
+    /// still make it the active one.
+    pub durability: Durability,
     /// The build the receipt named before, if it named one.
     pub previous: Option<BuildId>,
     /// Files hard-linked from the previous build.
@@ -449,16 +460,16 @@ impl<F: Fs> Machine<F> {
 
     /// Makes `staged` the product's active build in `library`.
     ///
-    /// `evidence` is the signed evidence [`Trust::accept`](crate::trust::Trust::accept)
-    /// passed for this release; it is kept in the build's `.hub\` folder for
-    /// offline launches. `running` lists the builds the product is running
-    /// from: they are kept.
+    /// `accepted` is what [`Trust::accept`](crate::trust::Trust::accept)
+    /// returned for this release: its evidence, exactly as checked, is kept
+    /// in the build's `.hub\` folder for offline launches. `running` lists
+    /// the builds the product is running from: they are kept.
     pub fn activate(
         &self,
         lock: &ProductLock,
         library: &Path,
         staged: &StagedBuild,
-        evidence: &Evidence,
+        accepted: &AcceptedRelease,
         running: &[BuildId],
     ) -> Result<Activated, InstallError> {
         let record = staged.record();
@@ -466,7 +477,8 @@ impl<F: Fs> Machine<F> {
         if lock.product() != product {
             return Err(InstallError::WrongLock);
         }
-        check_evidence(staged, evidence)?;
+        check_evidence(staged, accepted)?;
+        let evidence = accepted.evidence();
         let lib = self.fs.open_path(library).map_err(at(library))?;
         let digest = record.descriptor().blake3();
         let product_path = library.join(product.as_str());
@@ -491,8 +503,20 @@ impl<F: Fs> Machine<F> {
                 build: build.clone(),
             });
         }
-        // Left by an earlier try that didn't commit: never active, so not running.
+        // Left by an earlier try that didn't commit: never active, so not
+        // running. Or kept because an earlier switch away from it wasn't known
+        // to be on disk (`KeptBecause::DurabilityUncertain`): then the receipt
+        // is flushed first, and the build stays if it can't be (#77).
         let pending = format!("{PENDING}{build}");
+        let target_exists = self.fs.open_dir(&builds, build.as_str()).is_ok();
+        if target_exists && previous.is_some() {
+            self.fs
+                .sync_file(&product_dir, RECEIPT_FILE)
+                .map_err(|e| InstallError::Io {
+                    path: product_path.join(RECEIPT_FILE),
+                    message: format!("the receipt can't be flushed, so build {build} is kept: {e}"),
+                })?;
+        }
         for name in [pending.as_str(), build.as_str()] {
             match self.fs.remove(&builds, name) {
                 Ok(()) | Err(FsError::NotFound) => {}
@@ -501,12 +525,21 @@ impl<F: Fs> Machine<F> {
         }
 
         let pending_path = builds_path.join(&pending);
+        // Pinned from here until the receipt is switched: nobody else can
+        // rename, delete or replace the build folder, and it is renamed into
+        // place through this handle, never found again by name (#77).
         let pending_dir = self
             .fs
-            .create_dir(&builds, &pending)
+            .create_dir_pinned(&builds, &pending)
             .map_err(at(&pending_path))?;
+        // Undoes everything before the commit: the folder is removed through
+        // its pinned handle, so nothing else that has come to be at its name
+        // is ever touched.
+        let undo = |pending_dir: F::Dir, name: &str| {
+            let _ = self.fs.remove_open_dir(pending_dir, &builds, name);
+        };
         let filled = self.fill(Fill {
-            target: pending_dir,
+            target: &pending_dir,
             target_path: &pending_path,
             product_dir: &product_dir,
             builds: &builds,
@@ -518,16 +551,23 @@ impl<F: Fs> Machine<F> {
         let counts = match filled {
             Ok(counts) => counts,
             Err(e) => {
-                let _ = self.fs.remove(&builds, &pending);
+                undo(pending_dir, &pending);
                 return Err(e);
             }
         };
-        // The receipt is ready before the folder is renamed, so nothing after
-        // the rename but the receipt switch can fail and leave it behind.
-        let receipt = match self.receipt_for(&product_dir, &product_path, product, build, digest) {
+        // The new receipt is written, flushed and held open before the folder
+        // is renamed, so nothing after the rename but the switch can fail.
+        let new_receipt = self
+            .receipt_for(&product_dir, &product_path, product, build, digest)
+            .and_then(|receipt| {
+                let bytes = receipt.to_bytes();
+                let file = self.write_pending(&product_dir, &product_path, RECEIPT_FILE, &bytes)?;
+                Ok((receipt, file))
+            });
+        let (receipt, new_receipt) = match new_receipt {
             Ok(r) => r,
             Err(e) => {
-                let _ = self.fs.remove(&builds, &pending);
+                undo(pending_dir, &pending);
                 return Err(e);
             }
         };
@@ -536,7 +576,11 @@ impl<F: Fs> Machine<F> {
         // file inside is waited out rather than losing the whole fill.
         let mut tries = 0;
         let renamed = loop {
-            match self.fs.rename(&builds, &pending, &builds, build.as_str()) {
+            let to = build.as_str();
+            match self
+                .fs
+                .rename_open_dir(&pending_dir, &builds, &pending, &builds, to)
+            {
                 Err(FsError::Io(_)) if tries < RENAME_RETRIES => {
                     tries += 1;
                     std::thread::sleep(RENAME_RETRY_WAIT);
@@ -545,21 +589,28 @@ impl<F: Fs> Machine<F> {
             }
         };
         if let Err(e) = renamed {
-            let _ = self.fs.remove(&builds, &pending);
+            self.discard_pending(&product_dir, new_receipt);
+            undo(pending_dir, &pending);
             return Err(at(&builds_path.join(build.as_str()))(e));
         }
-        let _ = self.fs.sync_dir(&builds);
-
-        // The commit.
-        if let Err(e) = self.replace_file(
-            &product_dir,
-            &product_path,
-            RECEIPT_FILE,
-            &receipt.to_bytes(),
-        ) {
-            let _ = self.fs.remove(&builds, build.as_str());
-            return Err(e);
+        // On Unix the folder's new name must be on disk before the receipt
+        // names it (Windows does nothing here: NTFS journals in order).
+        if let Err(e) = self.fs.sync_dir(&builds) {
+            self.discard_pending(&product_dir, new_receipt);
+            undo(pending_dir, build.as_str());
+            return Err(at(&builds_path)(e));
         }
+
+        // The commit: the new receipt, renamed over the old one by its handle.
+        let durability =
+            match self.commit_pending(&product_dir, &product_path, new_receipt, RECEIPT_FILE) {
+                Ok(d) => d,
+                Err(e) => {
+                    undo(pending_dir, build.as_str());
+                    return Err(e);
+                }
+            };
+        drop(pending_dir);
 
         // After the commit, failures are only warnings: each step is retried
         // by the next activation, collection or index read.
@@ -567,12 +618,28 @@ impl<F: Fs> Machine<F> {
         if let Err(e) = self.remove_staged(&product_dir, digest) {
             warnings.push(format!("removing staging: {e}"));
         }
-        let collected = match self.collect_in(&builds, build, running) {
-            Ok(c) => c,
-            Err(e) => {
-                warnings.push(format!("removing old builds: {e}"));
-                Collected::default()
+        let collected = match &durability {
+            // A power cut could still bring the old receipt back, so the
+            // build it names stays; the next collection removes it.
+            Durability::Uncertain(why) => {
+                warnings.push(format!(
+                    "the switch to build {build} may not be on disk yet ({why}); the previous build is kept"
+                ));
+                Collected {
+                    removed: Vec::new(),
+                    kept: previous
+                        .iter()
+                        .map(|p| (p.to_string(), KeptBecause::DurabilityUncertain))
+                        .collect(),
+                }
             }
+            Durability::Durable => match self.collect_in(&builds, build, running) {
+                Ok(c) => c,
+                Err(e) => {
+                    warnings.push(format!("removing old builds: {e}"));
+                    Collected::default()
+                }
+            },
         };
         let library_text = self
             .fs
@@ -594,6 +661,7 @@ impl<F: Fs> Machine<F> {
         }
         Ok(Activated {
             build: build.clone(),
+            durability,
             previous,
             linked_from_previous: counts.linked_from_previous,
             from_staging: counts.from_staging,
@@ -642,7 +710,7 @@ impl<F: Fs> Machine<F> {
     fn fill(&self, f: Fill<'_, F>) -> Result<Counts, InstallError> {
         let descriptor = f.staged.descriptor();
         let evidence_len = evidence_len(f.evidence, f.staged);
-        self.check_space(&f.target, f.target_path, evidence_len)?;
+        self.check_space(f.target, f.target_path, evidence_len)?;
 
         // Sources are used only where every folder down to them opens without
         // a link; a missing or unsafe source folder is simply not a source.
@@ -657,8 +725,8 @@ impl<F: Fs> Machine<F> {
             .ok();
         let mut trees = Trees {
             target: Tree::new(Some(f.target)),
-            previous: Tree::new(previous),
-            staging: Tree::new(staging),
+            previous: Tree::new(previous.as_ref()),
+            staging: Tree::new(staging.as_ref()),
         };
         let mut counts = Counts::default();
         for entry in descriptor.files() {
@@ -670,7 +738,8 @@ impl<F: Fs> Machine<F> {
             let target = trees.target.ensure(&self.fs, parents, &target_path)?;
             let previous = trees.previous.open(&self.fs, parents);
             let staging = trees.staging.open(&self.fs, parents);
-            let how = self.place(entry, name, target, &target_path, previous, staging)?;
+            let sources = Sources { previous, staging };
+            let how = self.place(entry, name, target, &target_path, sources, evidence_len)?;
             match how {
                 Placed::LinkedFromPrevious => counts.linked_from_previous += 1,
                 Placed::FromStaging => counts.from_staging += 1,
@@ -678,8 +747,7 @@ impl<F: Fs> Machine<F> {
             }
         }
 
-        let target = trees.target.root().expect("the target root is open");
-        self.write_evidence(target, f.target_path, f.staged, f.evidence)?;
+        self.write_evidence(f.target, f.target_path, f.staged, f.evidence)?;
         for dir in trees.target.all() {
             self.fs.sync_dir(dir).map_err(at(f.target_path))?;
         }
@@ -688,15 +756,18 @@ impl<F: Fs> Machine<F> {
 
     /// Puts one descriptor file at `name` in `target`, from the first source
     /// that works, and checks it where it lands.
+    /// `reserve` is what is still to be written after the files (the
+    /// evidence and the receipt), so a copy never takes their room (#77).
     fn place(
         &self,
         entry: &FileEntry,
         name: &str,
         target: &F::Dir,
         target_path: &Path,
-        previous: Option<&F::Dir>,
-        staging: Option<&F::Dir>,
+        sources: Sources<'_, F::Dir>,
+        reserve: u64,
     ) -> Result<Placed, InstallError> {
+        let Sources { previous, staging } = sources;
         let path = target_path.join(name);
         let usable = |dir: &F::Dir| {
             self.fs
@@ -741,7 +812,7 @@ impl<F: Fs> Machine<F> {
             if meta.len != entry.length() {
                 continue;
             }
-            self.check_space(target, target_path, entry.length())?;
+            self.check_space(target, target_path, entry.length().saturating_add(reserve))?;
             if self
                 .copy_verified(file, target, name, entry)
                 .map_err(at(&path))?
@@ -869,7 +940,21 @@ impl<F: Fs> Machine<F> {
         dir_path: &Path,
         name: &str,
         bytes: &[u8],
-    ) -> Result<(), InstallError> {
+    ) -> Result<Durability, InstallError> {
+        let new = self.write_pending(dir, dir_path, name, bytes)?;
+        self.commit_pending(dir, dir_path, new, name)
+    }
+
+    /// Writes and flushes the file that will replace `name`, under a
+    /// temporary name, and keeps it open: nobody else can change, rename or
+    /// replace it before [`Self::commit_pending`] renames it by its handle.
+    fn write_pending(
+        &self,
+        dir: &F::Dir,
+        dir_path: &Path,
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<PendingFile, InstallError> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -879,17 +964,37 @@ impl<F: Fs> Machine<F> {
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         );
-        self.write_new(dir, dir_path, &temp, bytes)?;
-        let path = dir_path.join(name);
-        if let Err(e) = self.fs.rename(dir, &temp, dir, name) {
-            let _ = self.fs.remove(dir, &temp);
-            return Err(at(&path)(e));
+        let path = dir_path.join(&temp);
+        let mut file = self.fs.create_new(dir, &temp, false).map_err(at(&path))?;
+        if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+            self.discard_pending(dir, PendingFile { file, temp });
+            return Err(io_at(&path)(e));
         }
-        // The file has been replaced whatever this returns, so a failure here
-        // mustn't be reported as one: for the receipt, the caller would undo
-        // a build that is already active.
-        let _ = self.fs.sync_dir(dir);
-        Ok(())
+        Ok(PendingFile { file, temp })
+    }
+
+    /// Renames a file [`Self::write_pending`] made over `name`. An error means
+    /// nothing changed; a rename whose flush failed is
+    /// [`Durability::Uncertain`], since it has happened all the same.
+    fn commit_pending(
+        &self,
+        dir: &F::Dir,
+        dir_path: &Path,
+        new: PendingFile,
+        name: &str,
+    ) -> Result<Durability, InstallError> {
+        match self.fs.commit_file(&new.file, dir, &new.temp, dir, name) {
+            Ok(durability) => Ok(durability),
+            Err(e) => {
+                self.discard_pending(dir, new);
+                Err(at(&dir_path.join(name))(e))
+            }
+        }
+    }
+
+    fn discard_pending(&self, dir: &F::Dir, new: PendingFile) {
+        // Through its handle: whatever else is at the name stays.
+        let _ = self.fs.remove_open_file(new.file, dir, &new.temp);
     }
 
     /// Removes what [`Self::replace_file`] left after a crash.
@@ -955,8 +1060,30 @@ impl<F: Fs> Machine<F> {
             Err(FsError::NotFound) => return Ok(Collected::default()),
             other => other.map_err(at(&builds_path))?,
         };
+        // An activation whose receipt flush failed kept the build before it
+        // (`KeptBecause::DurabilityUncertain`). Nothing says that flush has
+        // happened since, so the receipt is flushed now; if that fails too,
+        // every old build stays (#77).
+        if self.fs.sync_file(&product_dir, RECEIPT_FILE).is_err() {
+            return self.keep_all(&builds, &active).map_err(at(&builds_path));
+        }
         self.collect_in(&builds, &active, running)
             .map_err(at(&builds_path))
+    }
+
+    /// Every build but the active one, kept because the receipt isn't known
+    /// to be on disk.
+    fn keep_all(&self, builds: &F::Dir, active: &BuildId) -> Result<Collected, FsError> {
+        let mut entries = self.fs.list(builds)?;
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(Collected {
+            removed: Vec::new(),
+            kept: entries
+                .into_iter()
+                .filter(|e| !e.name.eq_ignore_ascii_case(active.as_str()))
+                .map(|e| (e.name, KeptBecause::DurabilityUncertain))
+                .collect(),
+        })
     }
 
     fn collect_in(
@@ -996,13 +1123,86 @@ impl<F: Fs> Machine<F> {
     pub fn index(&self) -> Result<LoadedIndex, InstallError> {
         let _lock = self.lock_index()?;
         match self.read_index()? {
-            Some(index) => Ok(LoadedIndex {
-                index,
-                rebuilt: false,
-                skipped: Vec::new(),
-            }),
+            Some(mut index) => {
+                // A failed write is tried again at the next read; what is
+                // returned is right either way.
+                if self.reconcile(&mut index) {
+                    let _ = self.write_index(&index);
+                }
+                Ok(LoadedIndex {
+                    index,
+                    rebuilt: false,
+                    skipped: Vec::new(),
+                })
+            }
             None => self.rebuild_locked(None),
         }
+    }
+
+    /// Brings the index up to date with the receipts, where a receipt is
+    /// readable and describes the folder it was found in: an index update
+    /// that failed after a commit leaves the index behind (#77). Each indexed
+    /// product is checked in its own Library, and a product missing from the
+    /// index (a first install whose index write failed) is added from the
+    /// known Libraries. Returns whether anything changed.
+    fn reconcile(&self, index: &mut HubIndex) -> bool {
+        let mut changed = false;
+        let mut libraries = self.libraries.clone();
+        for l in index.libraries() {
+            let l = PathBuf::from(l);
+            if !libraries.contains(&l) {
+                libraries.push(l);
+            }
+        }
+        let mut found = HubIndex::default();
+        let mut skipped = Vec::new();
+        for library in libraries.iter().take(MAX_INDEX_ENTRIES) {
+            self.scan_library(library, &mut found, &mut skipped);
+        }
+        for product in found.products() {
+            // Never past the reader's limits: what is returned could be written.
+            let room = index.products().len() < MAX_INDEX_ENTRIES
+                && (index.libraries().contains(&product.library)
+                    || index.libraries().len() < MAX_INDEX_ENTRIES);
+            if room && index.product(&product.product).is_none() {
+                index.set_product(product.clone());
+                changed = true;
+            }
+        }
+        for entry in index.products().to_vec() {
+            let library = Path::new(&entry.library);
+            let Some((library, receipt)) = self.receipt_in_place(library, &entry.product) else {
+                continue;
+            };
+            let current = IndexedProduct {
+                product: entry.product.clone(),
+                library,
+                build: receipt.build().clone(),
+                volume: receipt.volume().to_owned(),
+            };
+            if current != entry {
+                index.set_product(current);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// The product's valid receipt in `library`, with the Library's canonical
+    /// path, if the receipt names the folder and volume it is in.
+    fn receipt_in_place(&self, library: &Path, product: &ProductId) -> Option<(String, Receipt)> {
+        let lib = self.fs.open_path(library).ok()?;
+        let canonical = self.fs.path_of(&lib).ok()?;
+        let dir = self.fs.open_dir(&lib, product.as_str()).ok()?;
+        let path = canonical.join(product.as_str());
+        let ReceiptState::Valid(receipt) = self.read_receipt(&dir, &path, product).ok()? else {
+            return None;
+        };
+        let here = self.fs.volume_id(&dir).ok()?;
+        if here != receipt.volume() || Some(receipt.path()) != path.to_str() {
+            return None;
+        }
+        Some((text_path(&canonical).ok()?, receipt))
     }
 
     /// Rebuilds the index from the receipts, whatever it holds now.
@@ -1106,8 +1306,21 @@ impl<F: Fs> Machine<F> {
     fn write_index(&self, index: &HubIndex) -> Result<(), InstallError> {
         let dir = self.state_dir(INDEX_DIR)?;
         let path = self.state.join(INDEX_DIR);
+        // Never write an index the reader would refuse (#77): it would be
+        // taken as lost and rebuilt, losing the Libraries only it knew.
+        let bytes = index.to_bytes();
+        if bytes.len() > index::MAX_INDEX_LEN || HubIndex::parse(&bytes).is_err() {
+            return Err(InstallError::Io {
+                path: path.join(INDEX_FILE),
+                message: "the Hub index would be too large or unreadable, so it wasn't written"
+                    .into(),
+            });
+        }
         self.remove_temporaries(&dir, INDEX_FILE);
-        self.replace_file(&dir, &path, INDEX_FILE, &index.to_bytes())
+        // The index can be rebuilt from the receipts, and a stale entry is
+        // put right at the next read, so a flush that failed doesn't matter.
+        self.replace_file(&dir, &path, INDEX_FILE, &bytes)
+            .map(|_| ())
     }
 
     fn rebuild_locked(&self, old: Option<&HubIndex>) -> Result<LoadedIndex, InstallError> {
@@ -1240,7 +1453,7 @@ impl<F: Fs> Machine<F> {
 }
 
 struct Fill<'a, F: Fs> {
-    target: F::Dir,
+    target: &'a F::Dir,
     target_path: &'a Path,
     product_dir: &'a F::Dir,
     builds: &'a F::Dir,
@@ -1248,6 +1461,18 @@ struct Fill<'a, F: Fs> {
     digest: Blake3Digest,
     staged: &'a StagedBuild,
     evidence: &'a Evidence,
+}
+
+/// Where a file may come from, besides a copy.
+struct Sources<'a, D> {
+    previous: Option<&'a D>,
+    staging: Option<&'a D>,
+}
+
+/// A flushed new file under a temporary name, still open.
+struct PendingFile {
+    file: File,
+    temp: String,
 }
 
 #[derive(Default)]
@@ -1263,25 +1488,31 @@ enum Placed {
     Copied,
 }
 
-/// Open folders of one tree, by their path below its root. `None` where a
-/// folder is missing or unsafe.
-struct Tree<D> {
+/// Open folders of one tree, by their path below its root (which the caller
+/// holds). `None` where a folder is missing or unsafe.
+struct Tree<'a, D> {
+    root: Option<&'a D>,
     dirs: HashMap<String, Option<D>>,
 }
 
-impl<D> Tree<D> {
-    fn new(root: Option<D>) -> Self {
+impl<'a, D> Tree<'a, D> {
+    fn new(root: Option<&'a D>) -> Self {
         Self {
-            dirs: HashMap::from([(String::new(), root)]),
+            root,
+            dirs: HashMap::new(),
         }
     }
 
-    fn root(&self) -> Option<&D> {
-        self.dirs.get("").and_then(Option::as_ref)
+    fn get(&self, key: &str) -> Option<&D> {
+        if key.is_empty() {
+            self.root
+        } else {
+            self.dirs.get(key).and_then(Option::as_ref)
+        }
     }
 
     fn all(&self) -> impl Iterator<Item = &D> {
-        self.dirs.values().flatten()
+        self.root.into_iter().chain(self.dirs.values().flatten())
     }
 
     /// The folder at `segments`, opening each level once.
@@ -1294,14 +1525,14 @@ impl<D> Tree<D> {
                 format!("{key}/{segment}")
             };
             if !self.dirs.contains_key(&child) {
-                let opened = self.dirs[&key]
-                    .as_ref()
+                let opened = self
+                    .get(&key)
                     .and_then(|parent| fs.open_dir(parent, segment).ok());
                 self.dirs.insert(child.clone(), opened);
             }
             key = child;
         }
-        self.dirs[&key].as_ref()
+        self.get(&key)
     }
 
     /// The folder at `segments`, creating each missing level.
@@ -1319,20 +1550,20 @@ impl<D> Tree<D> {
                 format!("{key}/{segment}")
             };
             if !self.dirs.contains_key(&child) {
-                let parent = self.dirs[&key].as_ref().expect("created above");
+                let parent = self.get(&key).expect("created above");
                 let made = fs.create_dir(parent, segment).map_err(at(path))?;
                 self.dirs.insert(child.clone(), Some(made));
             }
             key = child;
         }
-        Ok(self.dirs[&key].as_ref().expect("created above"))
+        Ok(self.get(&key).expect("created above"))
     }
 }
 
-struct Trees<D> {
-    target: Tree<D>,
-    previous: Tree<D>,
-    staging: Tree<D>,
+struct Trees<'a, D> {
+    target: Tree<'a, D>,
+    previous: Tree<'a, D>,
+    staging: Tree<'a, D>,
 }
 
 /// Whether a file's length and (on Unix) mode are the descriptor entry's.
@@ -1365,13 +1596,16 @@ fn evidence_len(evidence: &Evidence, staged: &StagedBuild) -> u64 {
         + MAX_RECEIPT_LEN as u64
 }
 
-/// The evidence must be exactly what was accepted and staged.
-fn check_evidence(staged: &StagedBuild, evidence: &Evidence) -> Result<(), InstallError> {
+/// The release `Trust` accepted must be the one staged, and its evidence
+/// exactly what was checked (#77).
+fn check_evidence(staged: &StagedBuild, accepted: &AcceptedRelease) -> Result<(), InstallError> {
+    let evidence = accepted.evidence();
     let record =
         ReleaseRecord::parse(&evidence.record.bytes).map_err(|_| InstallError::EvidenceMismatch)?;
     let descriptor = staged.descriptor_bytes();
     let reference = record.descriptor();
     let ok = &record == staged.record()
+        && accepted.record() == staged.record()
         && descriptor.len() as u64 == reference.size()
         && Blake3Digest::from(*blake3::hash(descriptor).as_bytes()) == reference.blake3()
         && !evidence.roots.is_empty()

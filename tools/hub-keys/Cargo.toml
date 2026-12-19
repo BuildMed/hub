@@ -1,0 +1,28 @@
+[package]
+name = "hub-keys"
+description = "BuildMed Hub key ceremony (#17): makes the three Ed25519 key pairs offline, password-protected, and tests a restore. A developer tool; it never ships."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license-file = "../../LICENSE"
+publish.workspace = true
+repository.workspace = true
+
+# A developer tool under tools/: it never ships to players (docs/dependencies.md), and it adds no crate the
+# workspace doesn't already use. blake3 CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception, ct-codecs MIT,
+# minisign MIT (with scrypt, salsa20, pbkdf2, hmac, sha2 and getrandom, MIT OR Apache-2.0), rpassword Apache-2.0,
+# serde_json MIT OR Apache-2.0 and zeroize Apache-2.0 OR MIT, as in hub-publish and the engine.
+[dependencies]
+blake3 = "1.8.9"
+ct-codecs = "1.1.8"
+hub-engine = { path = "../../crates/hub-engine" }
+hub-publish = { path = "../hub-publish" }
+minisign = { version = "0.11.0", default-features = false }
+rpassword = "7.5.5"
+serde_json = "1.0.157"
+zeroize = "1.8.1"
+
+[dev-dependencies]
+# The verifier tauri-plugin-updater uses (a later major there; the decoding is the same), already the engine's.
+minisign-verify = "0.3.2"

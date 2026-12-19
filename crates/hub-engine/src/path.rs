@@ -3,12 +3,13 @@
 use thiserror::Error;
 use unicode_normalization::{UnicodeNormalization, is_nfc};
 
-/// The longest path segment, in UTF-16 code units (NTFS) and in UTF-8 bytes (ext4, APFS).
+/// The longest path segment: in UTF-16 code units as written (NTFS) and in
+/// NFD (HFS+, which stores names decomposed), and in UTF-8 bytes (ext4, APFS).
 pub const MAX_SEGMENT_LEN: usize = 255;
 /// The longest relative path, in UTF-16 code units.
 pub const MAX_PATH_LEN: usize = 1024;
 
-/// Why a path, product ID or build ID was refused.
+/// Why a path was refused. IDs have their own [`crate::id::IdError`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum PathError {
     #[error("the path is empty")]
@@ -41,10 +42,8 @@ pub enum PathError {
     NotNormalized,
     #[error("the path or one of its segments is too long")]
     TooLong,
-    #[error(
-        "the ID may hold only `a`-`z`, `0`-`9`, `-`, `_` and `.`, and must start with a letter or digit"
-    )]
-    IdCharacter,
+    #[error("a segment is `..namedfork`, which opens a resource fork on HFS+ and APFS")]
+    NamedFork,
     #[error(
         "a segment looks like an NTFS 8.3 short name (`~` then a digit), which could alias another file"
     )]
@@ -158,6 +157,10 @@ fn check_segment(segment: &str) -> Result<(), PathError> {
         ".." => return Err(PathError::ParentSegment),
         _ => {}
     }
+    let folded = fold(segment);
+    if folded == "..namedfork" {
+        return Err(PathError::NamedFork);
+    }
     if segment.ends_with('.') || segment.ends_with(' ') {
         return Err(PathError::TrailingDotOrSpace);
     }
@@ -168,14 +171,16 @@ fn check_segment(segment: &str) -> Result<(), PathError> {
     {
         return Err(PathError::ShortName);
     }
-    let folded = fold(segment);
     if folded.contains(['/', '\\']) || folded == "." || folded == ".." {
         return Err(PathError::FoldsToSeparator);
     }
     if is_reserved_device_name(segment) {
         return Err(PathError::ReservedName);
     }
-    if utf16_len(segment) > MAX_SEGMENT_LEN || segment.len() > MAX_SEGMENT_LEN {
+    if utf16_len(segment) > MAX_SEGMENT_LEN
+        || segment.len() > MAX_SEGMENT_LEN
+        || segment.nfd().map(char::len_utf16).sum::<usize>() > MAX_SEGMENT_LEN
+    {
         return Err(PathError::TooLong);
     }
     Ok(())
@@ -485,5 +490,31 @@ mod tests {
         assert_eq!(refused("a\u{ff3c}b"), PathError::FoldsToSeparator);
         assert_eq!(refused("\u{ff0e}\u{ff0e}"), PathError::FoldsToSeparator);
         assert_eq!(refused("dir/\u{ff0e}"), PathError::FoldsToSeparator);
+    }
+
+    #[test]
+    fn rejects_a_named_fork_segment() {
+        // `file/..namedfork/rsrc` opens a file's resource fork on HFS+ and APFS (#50).
+        assert_eq!(refused("a.app/..namedfork/rsrc"), PathError::NamedFork);
+        assert_eq!(refused("a/..NamedFork"), PathError::NamedFork);
+        assert_eq!(refused("..namedfork"), PathError::NamedFork);
+        assert!(RelativePath::parse("..namedforks").is_ok());
+    }
+
+    #[test]
+    fn caps_a_segment_at_255_utf16_units_in_nfd_for_hfs_plus() {
+        // U+01D6 is one UTF-16 unit and two UTF-8 bytes in NFC, three units in NFD (#50).
+        assert_eq!(refused(&"\u{1d6}".repeat(86)), PathError::TooLong);
+        assert!(RelativePath::parse(&"\u{1d6}".repeat(85)).is_ok());
+    }
+
+    /// `fold` mixes std's case tables with `unicode-normalization`'s. Two hub
+    /// builds on different tables could disagree on whether two names collide
+    /// (#50; `docs/decisions.md`). `Cargo.lock` pins the normalisation tables;
+    /// this fails on an upgrade until someone has read what the new version
+    /// changes and updated the decision. std's tables follow the toolchain.
+    #[test]
+    fn the_normalisation_tables_are_the_reviewed_version() {
+        assert_eq!(unicode_normalization::UNICODE_VERSION, (18, 0, 0));
     }
 }
