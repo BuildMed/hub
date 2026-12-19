@@ -9,6 +9,7 @@ pub mod error;
 pub mod id;
 pub mod path;
 pub mod record;
+pub mod trust;
 
 /// The engine's crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

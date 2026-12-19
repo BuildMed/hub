@@ -53,6 +53,14 @@ pub enum Problem {
     NotListed,
     #[error("is not a folder in the descriptor")]
     NotAFolder,
+    #[error("not a minisign Ed25519 public key in canonical base64")]
+    PublicKey,
+    #[error("not in strictly ascending order")]
+    NotAscending,
+    #[error("appears twice")]
+    Duplicate,
+    #[error("is not a root this hub can use")]
+    Root,
 }
 
 pub(crate) fn invalid(field: impl Into<String>, problem: impl Into<Problem>) -> DocumentError {

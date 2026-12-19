@@ -146,3 +146,12 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Launch authorisation | **The newest local root decides** whether an epoch and key may launch; a build's own root chain is only chain links. Roots list every epoch ever authorised, with a status that only moves forward (ADR 0003). |
 | Setup and ACLs | **Setup never re-applies ACLs by name** (no `icacls`, `SetNamedSecurityInfo` or `SetSecurityInfo`): existing folders are rewritten only through their own handle. **Setup, not Reset permissions, repairs `state\`**, and the `--reset-permissions --machine-folders` mode was dropped (council round 1 on PR #47). |
 | Existing install folder | **Refused unless it already gives untrusted principals at most read and execute**; only then does setup write its final descriptor through the handle (council round 2 on PR #47). PR #39's code applies this under #45. |
+
+## 2026-12-19 (engine trust, #8; made by the engine trust lane, for the chief of staff to confirm)
+
+| Topic | Decision |
+|---|---|
+| Signature algorithm | **Pre-hashed Ed25519 minisign only** (`ED`). Legacy unhashed Ed25519 and SLH-DSA, the default in current minisign and rsign2, are refused. The purpose is the signed trusted comment (`buildmed-hub/<root\|key-auth\|release>/1`). ADR 0005. |
+| Trust formats | Root metadata, key authorisations, evidence and the three trust state files (embedded, anchor, checkpoint) are set in **ADR 0005**, proposed with this PR and reviewed by its council. Each state source is one JSON file, so the checkpoint is replaced atomically. |
+| Stricter readings | Every root a local source holds must verify, a corrupt checkpoint is an error rather than a reset, two validly signed roots for one version stop everything, and learnt roots are saved before a release or launch is judged (ADR 0005, "Stricter readings taken"). |
+| `minisign-verify` | **Ships** (MIT), as ADR 0002 planned. `blake3` moves from a dev-dependency to a normal one (Apache-2.0 option). Test-only: `ed25519-compact` (MIT) and `blake2` (MIT or Apache-2.0) sign at run time from labels, so no key is stored. |
