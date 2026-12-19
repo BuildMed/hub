@@ -157,7 +157,8 @@ fn check_segment(segment: &str) -> Result<(), PathError> {
         ".." => return Err(PathError::ParentSegment),
         _ => {}
     }
-    if fold(segment) == "..namedfork" {
+    let folded = fold(segment);
+    if folded == "..namedfork" {
         return Err(PathError::NamedFork);
     }
     if segment.ends_with('.') || segment.ends_with(' ') {
@@ -170,7 +171,6 @@ fn check_segment(segment: &str) -> Result<(), PathError> {
     {
         return Err(PathError::ShortName);
     }
-    let folded = fold(segment);
     if folded.contains(['/', '\\']) || folded == "." || folded == ".." {
         return Err(PathError::FoldsToSeparator);
     }
