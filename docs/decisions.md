@@ -141,6 +141,12 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Opus alone for now | While Codex Hub (Astra) and every Antigravity account are out of usage, a PR merges on **Opus (OpenCode on Jedi) at 9/10 or better, every blocker fixed, CI green and the chief of staff's own check of the diff**. This waives the different-model-family rule for that time. Owner's choice, 2026-12-19. |
 | Back to normal | As soon as Codex Hub or Antigravity has usage again, new reviews use the normal council. Astra (or Gemini) then re-reviews each PR merged under this rule, and anything it finds goes into one labelled ticket per PR (chief of staff, 2026-12-19). |
 
+## 2026-12-19 (play during an update)
+
+| Topic | Decision |
+|---|---|
+| Play while an update downloads | **Players can launch the installed build while an update downloads or stages.** Only activation (switching `receipt.json` and collecting old builds) excludes a launch. #20 builds it, so the per-product lock isn't held for the whole download. Raised in PR #70's council (#71). Chief of staff, 2026-12-19. |
+
 ## 2026-12-18 (download Worker, #15)
 
 | Topic | Decision |
