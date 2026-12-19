@@ -100,6 +100,7 @@ A key is `bmhub_tk_` plus 43 base64url characters (32 random bytes). KV never ho
 ```sh
 python3 -I scripts/tester-keys.py --remote create --label "Tester name" --out ~/tester-name.key.txt
 python3 -I scripts/tester-keys.py --remote list
+python3 -I scripts/tester-keys.py --api create --label "Tester name" --out ~/tester-name.key.txt   # prints the KV entry for the API (DEPLOY.md)
 python3 -I scripts/tester-keys.py --remote revoke --id <first 12+ characters of the ID>
 ```
 
@@ -107,7 +108,7 @@ python3 -I scripts/tester-keys.py --remote revoke --id <first 12+ characters of 
 
 ## Deploying
 
-Deploying, creating the KV namespace and binding the bucket all need **the owner's go-ahead**. Run these from `worker/` in bash (Git Bash on Windows):
+Deploying, creating the KV namespace and binding the bucket all need **the owner's go-ahead** (given for #19 on 2026-12-19). [`DEPLOY.md`](DEPLOY.md) does the same deploy through the Cloudflare API, with tester keys from `tester-keys.py --api`. Or run these from `worker/` in bash (Git Bash on Windows):
 
 1. **Go-ahead:** the owner approves deploying to their Cloudflare account (Free plan; no paid feature is used).
 2. **Tools:** `npm ci`, `rustup target add wasm32-unknown-unknown`, `cargo install --locked worker-build@0.9.0`.

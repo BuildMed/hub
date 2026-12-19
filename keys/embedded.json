@@ -1,0 +1,12 @@
+{
+  "positions": [],
+  "revoked_epochs": [],
+  "root": {
+    "json": "{\n  \"epochs\": [\n    {\n      \"epoch\": 1,\n      \"key\": \"RWT1YA0hMkYKGwOt8BoQcoRb9tbLU0huU9wrv7Uhw0Al6oauNrIrM/pm\",\n      \"status\": \"authorised\"\n    }\n  ],\n  \"expires_at\": 1860783199,\n  \"issued_at\": 1797711199,\n  \"key\": \"RWTjiiUx25jDqQOxMB0Oz3yzmUmMXveBHii7YGtdW6qnM7kt10b3A/bv\",\n  \"schema\": 1,\n  \"version\": 1\n}\n",
+    "sig": "untrusted comment: signature from BuildMed Hub release key A9C398DB31258AE3\nRUTjiiUx25jDqc98pSKnx+kcBrvUMmoAZubQ2nUQ4/cWsRZc49uWD8wFXsKgXNHRDMQmtjg5G5neIYBi5kQdORCc9NUKTLPBLwQ=\ntrusted comment: buildmed-hub/root/1\nUvcXqSMYguueSw0g7LngTcUrEy/AEWMW8brXTbqEwfA1Kmh887ViDCPPL4MBMBWxnsHvd6KEdZtvc9TnvERKCQ==\n"
+  },
+  "root_history": [
+    "cfd498b164ee30846b410f91d022d391a040cc3cb01b30e66699cf730030abb4"
+  ],
+  "schema": 1
+}

@@ -576,7 +576,10 @@ impl<P: Spawn + 'static> Library<P> {
     }
 
     fn trust(setup: &Setup) -> Trust<DevTrustStore> {
-        Trust::new(setup.embedded.clone(), DevTrustStore::new(&setup.trust))
+        Trust::new(
+            setup.embedded.clone(),
+            DevTrustStore::new(&setup.trust).with_anchor(setup.anchor),
+        )
     }
 
     fn source(&self, setup: &Setup) -> Result<AnySource, UiError> {

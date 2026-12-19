@@ -1,0 +1,97 @@
+# Deploying the download Worker through the Cloudflare API (#19)
+
+The chief of staff's runbook for the first deploy, with Cloudflare access through Executor rather than `wrangler login`. It holds no secret: account IDs, namespace IDs and the `workers.dev` address aren't credentials, but keep the account ID out of the repo anyway (it's only needed in API paths). The owner gave the go-ahead for #19 on 2026-12-19 (`docs/decisions.md`, "Cloudflare"). Everything here is on the **Free** plan; nothing is bought.
+
+`worker/README.md` ("Deploying") is the same deploy with wrangler and a browser sign-in. Either way works; the smoke and CPU tests there apply to both.
+
+## What the Worker needs
+
+| Thing | Value | Made how |
+|---|---|---|
+| Worker (script) name | `buildmed-hub-worker` | Step 4 creates it |
+| Address | `https://buildmed-hub-worker.<account subdomain>.workers.dev` | Step 5 turns it on; no route, no custom domain, no preview URLs (ADR 0003) |
+| R2 binding | `BUILDS` → bucket `buildmed-hub-builds` | The bucket exists; step 1 checks it |
+| KV binding | `TESTER_KEYS` → a new namespace titled `buildmed-hub-tester-keys` | Step 2 |
+| KV entries | `tk:<hex SHA-256 of a key>` → `active` or `revoked`, metadata `{"label", "created"[, "revoked"]}` | Step 7, from `scripts/tester-keys.py --api` |
+| Secrets, variables | **None.** The Worker holds no secret: KV holds only hashes of tester keys | |
+| Compatibility date | `2026-12-01` (as `wrangler.toml`) | |
+| Observability | Workers Logs on, sampling 1 (as `wrangler.toml`) | |
+
+Free-plan limits that matter: 100,000 Worker requests a day (then error 1027, never a bill), 10 ms CPU per request, KV 100,000 reads and 1,000 writes a day. R2 bills past its free tier, so `hub-publish` checks the budget before each upload (`tools/hub-publish/README.md`).
+
+## Steps
+
+`<account>` is the account ID, from `GET /accounts`. Every path is under `https://api.cloudflare.com/client/v4`. The token Executor uses needs Workers Scripts Edit, Workers KV Storage Edit and Workers R2 Storage Edit on that account (the same as `worker/README.md`, step 3).
+
+1. **Check the bucket and the plan.**
+   - `GET /accounts/<account>/r2/buckets/buildmed-hub-builds` → `success: true`.
+   - `GET /accounts/<account>/r2/buckets/buildmed-hub-builds/domains/managed` → `enabled: false` (the public `r2.dev` address stays off).
+   - The Workers plan is Free (dashboard **Workers & Pages → Plans**, or `GET /accounts/<account>/workers/account-settings`).
+
+2. **Create the KV namespace.**
+   `POST /accounts/<account>/storage/kv/namespaces` with `{"title": "buildmed-hub-tester-keys"}`. Note `result.id` (32 hex characters). Put it in `worker/wrangler.toml`'s `[[kv_namespaces]] id` in place of the zeros, in a docs-and-config PR, so `wrangler` and the repo agree with what is deployed.
+
+3. **Build the upload.** On the Linux PC, from `worker/` (Rust with `wasm32-unknown-unknown`, `worker-build` 0.9.0, Node 22, `npm ci` done):
+
+   ```sh
+   U=$(mktemp -d)
+   npx wrangler deploy --dry-run --outdir "$U/out"   # builds and bundles; talks to nobody
+   ls "$U/out"   # index.js, <hash>-index_bg.wasm, index.js.map, README.md
+   ```
+
+   The two modules to upload are `index.js` and the one `*-index_bg.wasm`; `index.js` imports the wasm by that exact file name. The `.map` and `README.md` aren't uploaded. Run `cargo test --locked && npm test` first if the tree changed since CI.
+
+4. **Upload the script** with its bindings. Write `$U/metadata.json`, with the namespace ID from step 2:
+
+   ```json
+   {
+     "main_module": "index.js",
+     "compatibility_date": "2026-12-01",
+     "bindings": [
+       { "type": "r2_bucket", "name": "BUILDS", "bucket_name": "buildmed-hub-builds" },
+       { "type": "kv_namespace", "name": "TESTER_KEYS", "namespace_id": "<namespace id>" }
+     ],
+     "observability": { "enabled": true, "head_sampling_rate": 1 }
+   }
+   ```
+
+   Then `PUT /accounts/<account>/workers/scripts/buildmed-hub-worker` as `multipart/form-data` with three parts:
+
+   | Part name | File | Content type |
+   |---|---|---|
+   | `metadata` | `$U/metadata.json` | `application/json` |
+   | `index.js` | `$U/out/index.js` (filename `index.js`) | `application/javascript+module` |
+   | `<hash>-index_bg.wasm` | `$U/out/<hash>-index_bg.wasm` (the same filename) | `application/wasm` |
+
+   With curl and a token in the shell (never in a file), that is:
+   `curl -sS -X PUT "$API/accounts/$ACC/workers/scripts/buildmed-hub-worker" -H "Authorization: Bearer $CF_TOKEN" -F "metadata=@$U/metadata.json;type=application/json" -F "index.js=@$U/out/index.js;type=application/javascript+module" -F "$WASM=@$U/out/$WASM;filename=$WASM;type=application/wasm"`, where `WASM=$(cd "$U/out" && ls *-index_bg.wasm)`.
+   `success: true` and `result.id` mean it's in. If Executor can't send multipart bodies, use the wrangler route instead: put the namespace ID in `wrangler.toml` and run `CLOUDFLARE_ACCOUNT_ID=<account> CLOUDFLARE_API_TOKEN=<token> npx wrangler deploy` from `worker/`, with both set in the shell only.
+
+5. **Turn on the `workers.dev` address.**
+   - `GET /accounts/<account>/workers/subdomain` → `result.subdomain`. If the account has none yet, one must be chosen (`PUT` the same path with `{"subdomain": "<name>"}`); it becomes part of a public address, so ask the owner which name.
+   - `POST /accounts/<account>/workers/scripts/buildmed-hub-worker/subdomain` with `{"enabled": true, "previews_enabled": false}`.
+   - The Worker's address is `W=https://buildmed-hub-worker.<subdomain>.workers.dev`. A new address can take a minute or two to answer.
+
+6. **First check.** `curl -sSi "$W/anything"` → `401`, body `{"error":"key_missing",…}`, header `buildmed-hub-worker: 1`. A `404` page without the header means the address isn't live yet.
+
+7. **Tester keys through the API.** For each tester (the first one is the chief of staff's own, for Andor):
+
+   ```sh
+   python3 -I scripts/tester-keys.py --api create --label "Andor tracer bullet" --out ~/andor.key.txt
+   ```
+
+   It writes the key to the new file (mode 600) and prints one line of JSON: `{"name":"tk:<64 hex>","value":"active","metadata":{…}}`. No key is in it. Write it with
+   `PUT /accounts/<account>/storage/kv/namespaces/<namespace id>/bulk` and the body `[{"key": "<name>", "value": "active", "metadata": <metadata>}]`.
+   Then `printf 'Authorization: Bearer %s\n' "$(cat ~/andor.key.txt)" | curl -sS -o /dev/null -w '%{http_code}\n' -H @- "$W/smoke/none"` → `404` (the key works; the object doesn't exist). KV can take up to a minute to see a new entry; until then it's `401 key_unknown`.
+   - **List:** `GET /accounts/<account>/storage/kv/namespaces/<namespace id>/keys?prefix=tk:` (names and metadata, never keys).
+   - **Revoke:** the same bulk `PUT` with `"value": "revoked"` and the entry's metadata plus `"revoked": "<UTC time>"`. Never delete an entry: a deleted key reads as `key_unknown`, a revoked one as `key_revoked`, and the hub tells the tester which.
+   - Send the key file's contents to the tester privately, then delete your copy.
+
+8. **Smoke and CPU tests:** `worker/README.md`, "Deploying" steps 9–11 and "Measuring CPU after deploying", with `W` and `K=~/andor.key.txt`. The R2 writes there (`wrangler r2 object put … --remote`) can be done through the S3 API instead (`hub-publish`'s credentials), or skipped: the tracer bullet's own downloads exercise the same path. Record the 416 behaviour of `bytes=<size>-<size+1>` and the CPU figures in #15.
+
+9. **Give the address to the launcher build:** `BUILDMED_HUB_WORKER_URL=$W` when building the installer (`docs/tracer-bullet.md`).
+
+## Rolling back
+
+- A bad new version: `GET /accounts/<account>/workers/scripts/buildmed-hub-worker/deployments` lists them; deploy the previous version (`npx wrangler rollback` does the same).
+- Stopping all downloads at once: `POST …/workers/scripts/buildmed-hub-worker/subdomain` with `{"enabled": false}`. Deleting the script (`DELETE …/workers/scripts/buildmed-hub-worker`) also works, but the KV namespace and the bucket stay either way.

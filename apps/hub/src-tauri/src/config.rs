@@ -5,15 +5,21 @@
 //! **`state\`** folder, and the **trust values** a release is checked
 //! against (the embedded root and this user's checkpoint, ADR 0005).
 //!
-//! - **Release builds** have none of the source and trust values yet: the
-//!   real keys are #17, the Windows trust store #54 and the Worker address
-//!   #19. Until then the UI says downloads aren't set up, and nothing can be
-//!   installed from an unsigned or self-signed source.
-//! - **Debug builds** read a development config, a JSON file named by
-//!   `--dev-config <file>` or `BUILDMED_HUB_DEV_CONFIG`. It names the source
-//!   and the trust values, and may move the Library and `state\` to a test
-//!   folder, so a developer can install with throwaway keys and no admin.
-//!   Release builds ignore both.
+//! - **The built-in setup** (#19): the trust values are the key ceremony's
+//!   `keys/embedded.json` (#17), compiled in; the source is the Worker
+//!   origin named by the **build-time** environment variable
+//!   `BUILDMED_HUB_WORKER_URL`, so the address the Worker got at deploy
+//!   time goes in when the installer is built. The Library and `state\` are
+//!   the machine folders setup made, and the trust checkpoint is this user's
+//!   `%LOCALAPPDATA%\org.buildmed.hub\trust\checkpoint.json` (ADR 0005).
+//!   No machine anchor is read until #54 checks its owner, so a file a
+//!   standard user planted can't pose as one. A build made without the
+//!   variable says downloads aren't set up, and nothing can be installed.
+//! - **Debug builds** may read a development config instead, a JSON file
+//!   named by `--dev-config <file>` or `BUILDMED_HUB_DEV_CONFIG`. It names the
+//!   source and the trust values, and may move the Library and `state\` to a
+//!   test folder, so a developer can install with throwaway keys and no
+//!   admin. Release builds ignore both.
 
 use std::path::{Path, PathBuf};
 
@@ -39,9 +45,13 @@ pub struct Setup {
     /// `%ProgramData%\BuildMed\Hub\state`.
     pub state: PathBuf,
     pub embedded: Embedded,
-    /// The folder holding this user's trust checkpoint (and a machine anchor,
-    /// if any). Development only until #54's Windows store.
+    /// The folder holding this user's trust checkpoint (and, in a
+    /// development config, a machine anchor). A plain-file store until #54.
     pub trust: PathBuf,
+    /// Whether `anchor.json` in `trust` is read. Only a development config
+    /// sets it: the built-in setup reads no anchor until #54 can check who
+    /// owns one.
+    pub anchor: bool,
 }
 
 /// The hub's configuration: a setup, or why products can't be installed.
@@ -53,9 +63,16 @@ pub struct Config {
 /// Why installs are off in a build without a source and trust values.
 pub const NOT_SET_UP: &str = "Product downloads aren't set up in this build of BuildMed Hub yet.";
 
+/// The Worker origin this build was made with, if any: the build-time
+/// variable `BUILDMED_HUB_WORKER_URL` (cargo rebuilds when it changes).
+const BUILT_WORKER: Option<&str> = option_env!("BUILDMED_HUB_WORKER_URL");
+
+/// The trust values from the key ceremony (#17, ADR 0005), compiled in.
+pub const EMBEDDED: &[u8] = include_bytes!("../../../../keys/embedded.json");
+
 impl Config {
     /// The configuration for this run: the development config in a debug
-    /// build when one is named, otherwise the release defaults.
+    /// build when one is named, otherwise the built-in setup.
     pub fn load() -> Self {
         #[cfg(debug_assertions)]
         if let Some(path) = dev_config_path(std::env::args(), std::env::var_os(DEV_ENV)) {
@@ -70,9 +87,50 @@ impl Config {
             };
         }
         Config {
-            setup: Err(NOT_SET_UP.to_owned()),
+            setup: built_in_setup(
+                BUILT_WORKER,
+                EMBEDDED,
+                default_library(),
+                default_state(),
+                default_user_trust(),
+            ),
         }
     }
+}
+
+/// The setup a build carries: the Worker it was built for, the embedded
+/// trust values and the machine's folders. Without a Worker origin, or on an
+/// OS without the machine folders, installs are off ([`NOT_SET_UP`]).
+pub fn built_in_setup(
+    worker: Option<&str>,
+    embedded: &[u8],
+    library: Option<PathBuf>,
+    state: Option<PathBuf>,
+    trust: Option<PathBuf>,
+) -> Result<Setup, String> {
+    let worker = worker
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+        .ok_or(NOT_SET_UP)?;
+    let (Some(library), Some(state), Some(trust)) = (library, state, trust) else {
+        return Err(NOT_SET_UP.to_owned());
+    };
+    // A bad origin is the build's fault; say so rather than "no key" later.
+    hub_engine::download::WorkerSource::check_origin(worker)
+        .map_err(|e| format!("This build's download address can't be used: {e}"))?;
+    let embedded = Embedded::parse(embedded)
+        .map_err(|e| format!("This build's embedded trust values can't be read: {e}"))?;
+    // The trust folder is this user's; the Library and `state\` are setup's
+    // to make, with their ACLs (ADR 0004), so they are only checked when used.
+    create_folders(&trust).map_err(|e| format!("{}: {e}", trust.display()))?;
+    Ok(Setup {
+        source: SourceConfig::Worker(worker.to_owned()),
+        library,
+        state,
+        embedded,
+        trust,
+        anchor: false,
+    })
 }
 
 pub const DEV_ENV: &str = "BUILDMED_HUB_DEV_CONFIG";
@@ -176,6 +234,7 @@ impl DevConfig {
             state,
             embedded,
             trust: self.trust,
+            anchor: true,
         })
     }
 }
@@ -237,6 +296,12 @@ pub fn default_state() -> Option<PathBuf> {
     known::program_data().map(|p| p.join("BuildMed").join("Hub").join("state"))
 }
 
+/// `%LOCALAPPDATA%\org.buildmed.hub\trust`, this user's checkpoint folder
+/// (ADR 0005).
+pub fn default_user_trust() -> Option<PathBuf> {
+    known::local_app_data().map(|p| p.join("org.buildmed.hub").join("trust"))
+}
+
 #[cfg(windows)]
 mod known {
     //! Known folders from `SHGetKnownFolderPath`, never the environment (ADR 0004).
@@ -247,7 +312,8 @@ mod known {
 
     use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::UI::Shell::{
-        FOLDERID_ProgramData, FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+        FOLDERID_LocalAppData, FOLDERID_ProgramData, FOLDERID_ProgramFiles, KF_FLAG_DEFAULT,
+        SHGetKnownFolderPath,
     };
     use windows_sys::core::GUID;
 
@@ -276,6 +342,10 @@ mod known {
     pub fn program_data() -> Option<PathBuf> {
         known(&FOLDERID_ProgramData)
     }
+
+    pub fn local_app_data() -> Option<PathBuf> {
+        known(&FOLDERID_LocalAppData)
+    }
 }
 
 #[cfg(not(windows))]
@@ -290,6 +360,10 @@ mod known {
     }
 
     pub fn program_data() -> Option<PathBuf> {
+        None
+    }
+
+    pub fn local_app_data() -> Option<PathBuf> {
         None
     }
 }
@@ -355,6 +429,50 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn the_built_in_setup_needs_a_worker_address() {
+        let dir = plain(&test_temp_dir()).join(format!("hub-built-in-{}", std::process::id()));
+        let folders = || {
+            (
+                Some(dir.join("Library")),
+                Some(dir.join("state")),
+                Some(dir.join("trust")),
+            )
+        };
+        let setup = |worker| {
+            let (library, state, trust) = folders();
+            built_in_setup(worker, EMBEDDED, library, state, trust)
+        };
+        // Built without the variable, or with it empty: installs are off.
+        assert_eq!(setup(None).unwrap_err(), NOT_SET_UP);
+        assert_eq!(setup(Some("  ")).unwrap_err(), NOT_SET_UP);
+        // A path, plain http or a user name is the build's mistake.
+        for bad in [
+            "https://w.example.workers.dev/path",
+            "http://w.example.workers.dev",
+            "https://user@w.example.workers.dev",
+        ] {
+            assert!(
+                setup(Some(bad)).unwrap_err().contains("download address"),
+                "{bad}"
+            );
+        }
+        let origin = "https://buildmed-hub-worker.example.workers.dev";
+        let made = setup(Some(origin)).unwrap();
+        assert_eq!(made.source, SourceConfig::Worker(origin.to_owned()));
+        assert_eq!(made.embedded.root_version(), 1);
+        assert!(!made.anchor, "no machine anchor until #54");
+        assert!(made.trust.is_dir());
+        // The Library and state\ are setup's to make, not the hub's.
+        assert!(!made.library.exists() && !made.state.exists());
+        // No machine folders (another OS): installs are off.
+        assert_eq!(
+            built_in_setup(Some(origin), EMBEDDED, None, None, None).unwrap_err(),
+            NOT_SET_UP
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[cfg(windows)]
     #[test]
     fn the_default_folders_come_from_known_folders() {
@@ -363,6 +481,9 @@ mod tests {
         assert!(library.is_absolute());
         let state = default_state().unwrap();
         assert!(state.ends_with(r"BuildMed\Hub\state"), "{state:?}");
+        let trust = default_user_trust().unwrap();
+        assert!(trust.ends_with(r"org.buildmed.hub\trust"), "{trust:?}");
+        assert!(trust.is_absolute());
     }
 }
 

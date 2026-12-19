@@ -28,6 +28,11 @@
       "csp": "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' ipc: http://ipc.localhost"
     }
   },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEI5M0E3MkIyRDBFNzc5OTIKUldTU2VlZlFzbkk2dVNnd05TdVhVUFB1dlUvUVdHaTBnUXlGSXpCV215NVJUN25xamplK3I3cU0K"
+    }
+  },
   "bundle": {
     "active": true,
     "targets": ["nsis"],
