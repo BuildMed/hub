@@ -78,7 +78,13 @@ impl Published {
 /// Publishes `files` with chunks of at most `chunk_len` bytes.
 /// The launch entry is the first executable file; if none is marked, the
 /// first file is made executable.
-pub fn publish(mut files: Vec<TestFile>, chunk_len: usize) -> Published {
+pub fn publish(files: Vec<TestFile>, chunk_len: usize) -> Published {
+    publish_entry(files, chunk_len, json!({}))
+}
+
+/// As [`publish`], with `extra` merged into the descriptor's `entry` (its
+/// `arguments` and `working_directory`).
+pub fn publish_entry(mut files: Vec<TestFile>, chunk_len: usize, extra: Value) -> Published {
     if !files.iter().any(|f| f.executable) {
         files[0].executable = true;
     }
@@ -108,11 +114,14 @@ pub fn publish(mut files: Vec<TestFile>, chunk_len: usize) -> Published {
         }
         entries.push(entry);
     }
-    let entry = files.iter().find(|f| f.executable).unwrap().path.clone();
+    let mut entry = json!({ "executable": files.iter().find(|f| f.executable).unwrap().path });
+    for (k, v) in extra.as_object().expect("an object") {
+        entry[k] = v.clone();
+    }
     let descriptor = serde_json::to_vec_pretty(&json!({
         "schema": 1,
         "container_mode": "full-hash",
-        "entry": { "executable": entry },
+        "entry": entry,
         "files": entries,
     }))
     .unwrap();

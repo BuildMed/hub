@@ -152,6 +152,25 @@ fn list_fd(fd: RawFd, raw: bool) -> Result<Vec<Vec<u8>>, FsError> {
     Ok(names)
 }
 
+/// A folder's entries; with `strict`, a name that isn't valid UTF-8 is
+/// [`FsError::Unsafe`] instead of being left out.
+fn list_entries(dir: &Dir, strict: bool) -> Result<Vec<DirEntry>, FsError> {
+    let fd = dir.fd.as_raw_fd();
+    let mut out = Vec::new();
+    for name in list_fd(fd, strict)? {
+        let c = CString::new(name.clone()).map_err(|_| FsError::Unsafe)?;
+        let kind = match lstat_at(fd, &c) {
+            Ok(st) => kind_of(st.st_mode),
+            // Removed since it was listed.
+            Err(FsError::NotFound) => continue,
+            Err(e) => return Err(e),
+        };
+        let name = String::from_utf8(name).map_err(|_| FsError::Unsafe)?;
+        out.push(DirEntry { name, kind });
+    }
+    Ok(out)
+}
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn errno() -> *mut libc::c_int {
     unsafe { libc::__errno_location() }
@@ -202,26 +221,25 @@ impl Fs for OsFs {
     }
 
     fn list(&self, dir: &Dir) -> Result<Vec<DirEntry>, FsError> {
-        let fd = dir.fd.as_raw_fd();
-        let mut out = Vec::new();
-        for name in list_fd(fd, false)? {
-            let c = CString::new(name.clone()).map_err(|_| FsError::Unsafe)?;
-            let kind = match lstat_at(fd, &c) {
-                Ok(st) => kind_of(st.st_mode),
-                // Removed since it was listed.
-                Err(FsError::NotFound) => continue,
-                Err(e) => return Err(e),
-            };
-            let name = String::from_utf8(name).map_err(|_| FsError::Unsafe)?;
-            out.push(DirEntry { name, kind });
-        }
-        Ok(out)
+        list_entries(dir, false)
+    }
+
+    fn list_strict(&self, dir: &Dir) -> Result<Vec<DirEntry>, FsError> {
+        list_entries(dir, true)
+    }
+
+    fn open_dir_pinned(&self, parent: &Dir, name: &str) -> Result<Dir, FsError> {
+        self.open_dir(parent, name)
     }
 
     fn open_read(&self, dir: &Dir, name: &str) -> Result<(File, FileMeta), FsError> {
         let file = open_file(dir, name, libc::O_RDONLY, 0)?;
         let meta = file_meta(&fstat(file.as_raw_fd())?);
         Ok((file, meta))
+    }
+
+    fn open_pinned(&self, dir: &Dir, name: &str) -> Result<(File, FileMeta), FsError> {
+        self.open_read(dir, name)
     }
 
     fn create_new(&self, dir: &Dir, name: &str, executable: bool) -> Result<File, FsError> {

@@ -215,28 +215,51 @@ impl<S: TrustStore> Trust<S> {
         Ok(AuthorisedLaunch { record, descriptor })
     }
 
-    /// The checks both questions share. Roots learnt from the evidence are
-    /// saved before anything about the release is judged.
-    fn judge(&self, evidence: &Evidence, mode: Mode) -> Result<(ReleaseRecord, Local), TrustError> {
-        let mut local = self.load()?;
+    /// Learns a build's root chain: every root that verifies forward is kept
+    /// in the user's checkpoint. [`Trust::authorise_launch`] does this first;
+    /// call it alone when the rest of a build's evidence can't even be read,
+    /// so a revocation the build carries is still learnt (ADR 0004, "A newer
+    /// root found at launch is kept").
+    pub fn learn_roots(&self, roots: &[Signed]) -> Result<(), TrustError> {
+        self.learn(roots).map(|_| ())
+    }
 
-        // Learn the evidence's roots first, whatever the verdict (ADR 0004).
-        if evidence.roots.is_empty() || evidence.roots.len() > state::MAX_ROOTS {
+    fn learn(&self, roots: &[Signed]) -> Result<Local, TrustError> {
+        let mut local = self.load()?;
+        if roots.is_empty() || roots.len() > state::MAX_ROOTS {
             return Err(TrustError::EvidenceRoots);
         }
-        let roots = parse_roots(Source::Evidence, &evidence.roots)?;
-        let contiguous = roots
-            .iter()
-            .enumerate()
-            .all(|(i, r)| r.root.version() == i as u64 + 1);
-        if !contiguous {
-            return Err(TrustError::EvidenceRoots);
+        // A root that is malformed, out of place or fails to verify stops the
+        // walk, but the versions before it are kept: a revocation they carry
+        // is learnt either way (ADR 0004, "A newer root found at launch is kept").
+        let mut parsed = Vec::with_capacity(roots.len());
+        let mut failed = None;
+        for (i, signed) in roots.iter().enumerate() {
+            match parse_roots(Source::Evidence, std::slice::from_ref(signed)) {
+                Ok(mut one) => {
+                    let root = one.pop().expect("one root parsed");
+                    if root.root.version() != i as u64 + 1 {
+                        failed = Some(TrustError::EvidenceRoots);
+                        break;
+                    }
+                    parsed.push(root);
+                }
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
         }
-        // A root that fails stops the walk, but the versions verified before
-        // it are kept: a revocation they carry is learnt either way.
-        let added = local.chain.add(Source::Evidence, roots);
+        let added = if parsed.is_empty() {
+            Ok(())
+        } else {
+            local.chain.add(Source::Evidence, parsed)
+        };
         self.save(&mut local)?;
         added?;
+        if let Some(e) = failed {
+            return Err(e);
+        }
         // The anchor's root may be reached through the evidence's roots.
         let anchored = local
             .chain
@@ -251,6 +274,14 @@ impl<S: TrustStore> Trust<S> {
                 version: local.saved.root_version,
             });
         }
+        Ok(local)
+    }
+
+    /// The checks both questions share. Roots learnt from the evidence are
+    /// saved before anything about the release is judged.
+    fn judge(&self, evidence: &Evidence, mode: Mode) -> Result<(ReleaseRecord, Local), TrustError> {
+        // Learn the evidence's roots first, whatever the verdict (ADR 0004).
+        let local = self.learn(&evidence.roots)?;
 
         let key_auth = KeyAuthorisation::parse(&evidence.key_auth.bytes)
             .map_err(|error| doc(Source::Evidence, "key authorisation", error))?;
