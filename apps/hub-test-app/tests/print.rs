@@ -28,11 +28,23 @@ impl Staged {
     fn run(&self, args: &[&str]) -> Output {
         let exe = self.0.join(Path::new(EXE).file_name().unwrap());
         // Started from another folder, as the hub may: the app must not depend on the working directory.
-        Command::new(exe)
-            .args(args)
-            .current_dir(std::env::temp_dir())
-            .output()
-            .unwrap()
+        // Linux refuses to run a file that some process still holds open for writing (ETXTBSY). The tests run in
+        // parallel, so another test's `Command` can fork while this test's `fs::copy` still holds the copy open; the
+        // forked child keeps that write handle until it execs. Retry briefly instead of failing (#95).
+        let mut attempt = 0;
+        loop {
+            match Command::new(&exe)
+                .args(args)
+                .current_dir(std::env::temp_dir())
+                .output()
+            {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 50 => {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                result => return result.unwrap(),
+            }
+        }
     }
 }
 
