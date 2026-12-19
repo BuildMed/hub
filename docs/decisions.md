@@ -134,6 +134,13 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Standard-user test accounts | Lanes may create **two local standard Windows accounts on Jedi** (no Microsoft account) to test installs and launches as a standard user (#34, #37, #52). Their random passwords stay outside the repo and are never shown. The accounts and their profiles are deleted when the tests are done. Owner, 2026-12-19. |
 | UAC clicks for tests | **Skip elevated reruns.** Lanes test elevated behaviour in CI and unelevated on Jedi, and list any missing local elevated run in the PR's follow-up ticket. They don't wait on the owner to click a UAC prompt. One-off setup that needs admin, such as creating or deleting the test accounts, is the only exception, and goes through the orchestrator. Owner, 2026-12-19. |
 
+## 2026-12-19 (reviews while seats are out of usage)
+
+| Topic | Decision |
+|---|---|
+| Opus alone for now | While Codex Hub (Astra) and every Antigravity account are out of usage, a PR merges on **Opus (OpenCode on Jedi) at 9/10 or better, every blocker fixed, CI green and the chief of staff's own check of the diff**. This waives the different-model-family rule for that time. Owner's choice, 2026-12-19. |
+| Back to normal | As soon as Codex Hub or Antigravity has usage again, new reviews use the normal council. Astra (or Gemini) then re-reviews each PR merged under this rule, and anything it finds goes into one labelled ticket per PR (chief of staff, 2026-12-19). |
+
 ## 2026-12-18 (download Worker, #15)
 
 | Topic | Decision |
@@ -202,7 +209,19 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | TLS | **rustls on the `ring` provider with `rustls-platform-verifier`** (the OS certificate store), through reqwest 0.13 with `rustls-no-provider`; no `webpki-roots`, no aws-lc. rustls 0.23.48 deprecates ring's provider for lacking post-quantum key exchange. aws-lc-rs has it and its licences are now all on the list, but it is a large C build; moving to it is a follow-up. Integrity never rests on TLS (ADR 0003). The HTTP crates aren't built for wasm, so `webpki-root-certs` (CDLA) stays out of every graph that ships. |
 | Dependencies | **Ship:** `reqwest` (MIT or Apache-2.0), `rustls` (Apache-2.0, ISC or MIT), `rustls-platform-verifier` (MIT or Apache-2.0), `ring` (Apache-2.0 and ISC), `tokio` (MIT), `url` (MIT or Apache-2.0), `zstd` / `zstd-safe` (BSD-3-Clause) and `zstd-sys` (BSD-3-Clause and BSD-2-Clause), as ADR 0002 planned; zstd without its legacy formats. Their notices join `licenses/THIRD-PARTY-NOTICES.txt` when the launcher links the engine (#18). |
 
-## 2026-12-19 (engine activation and the Hub index, #12; made by the engine activation lane, for the chief of staff to confirm)
+## 2026-12-19 (hub-publish, #10; made by the publish lane, for the chief of staff to confirm)
+
+| Topic | Decision |
+|---|---|
+| Where it lives | **`tools/hub-publish`**, a workspace member that never ships (`docs/dependencies.md`). It still keeps to the shipping licence list: `fastcdc`, `minisign`, `ed25519-compact` and `ct-codecs` (MIT), `blake2`, `zeroize` and minisign's `scrypt` family (MIT or Apache-2.0), `rpassword` (Apache-2.0), and `zstd` (BSD-3-Clause; `zstd-sys` also BSD-2-Clause). It reuses the engine's parsers and signature check, so it writes nothing the engine would refuse. |
+| Output folder | **The engine's object keys**, so a folder can serve as a download source as it is: `chunks/<decoded BLAKE3>`, `descriptors/<BLAKE3>`, and the evidence keys left to #10: `releases/<product>/<channel>/<os>-<arch>/release.json` and `release.sig`, the names a build's `.hub\` uses (ADR 0004), plus every record published under `history/<epoch>-<sequence>.json` and `.sig`. Chunks, descriptors and history files are written to a temporary file and linked into place, never overwritten; a chunk already stored keeps its encoding once the engine's own staging check (`download::decode_chunk`, made public for this) accepts it (ADR 0002). The current record and signature are the only files replaced, by one publisher per track at a time (a `.publish.lock` file). Positions come from `history/`, so a new record needs a higher (epoch, sequence) than any ever published there, and a position already taken accepts only the same record again. A pair left half-replaced is repaired forward, to the higher of the two releases it mixes, never back. The key file may not be inside the build or the output, nor copied or linked into the build (checked by its bytes); the output may not overlap the build, be inside a Git working tree, or have linked object folders (council rounds 1 and 2). Objects are linked into place, so the output folder needs a file system with hard links (NTFS, APFS, ext4; not FAT or exFAT). Roots and key authorisations are published with the keys (#17). |
+| Deterministic signatures | **Ed25519 as RFC 8032 defines it, with no added noise.** `minisign` 0.11's signer mixes random noise into each signature, so two publishes would differ in `release.sig` and the "identical output" criterion couldn't hold. `minisign` only reads and decrypts the password-protected key file; `ed25519-compact` signs the pre-hashed (`ED`) block, and minisign and the engine both verify it in the tests. |
+| Release key handling | **A password-protected minisign Ed25519 key file, outside any Git working tree** (the tool refuses a key file with a `.git` folder above it, an empty password, and unencrypted or SLH-DSA keys). The password is asked for on the terminal; neither it nor the key is printed, logged or put in an error. Tests make throwaway keys at run time. The real key is #17's, with the owner. |
+| When compression is worth it | **zstd only if it saves at least 1/32 of the chunk** (about 3%, rounded up); otherwise raw. One frame, level 3, window at most 4 MiB, content size declared, no dictionary or checksum. |
+| Reproducibility | **The issue time is an input** (`--issued-at`, defaulting to now), files are listed in byte order of their descriptor paths, and only the entry point is marked executable, so the output doesn't depend on the clock, the OS's folder order or its file modes. |
+| End-to-end test | **On the engine's own staging** (PR #60 landed during review): the test publishes both test-app versions, `Trust::accept` takes each record (#8), and `download::stage(FolderSource::new(out), …)` stages each from the output folder; the staged files match the input byte for byte. |
+
+## 2026-12-19 (engine activation and the Hub index, #12; made by the engine activation lane, confirmed by the chief of staff, 2026-12-19)
 
 | Topic | Decision |
 |---|---|

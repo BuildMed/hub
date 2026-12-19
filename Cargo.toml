@@ -5,6 +5,7 @@ members = [
     "apps/hub",
     "apps/hub/src-tauri",
     "apps/hub-test-app",
+    "tools/hub-publish",
 ]
 
 [workspace.package]
