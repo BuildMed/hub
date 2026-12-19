@@ -309,9 +309,17 @@ fn reads_a_password_protected_key_file() {
     let key = SigningKey::from_file(&path, &password()).unwrap();
     assert_eq!(key.public_key(), public);
 
-    let err = SigningKey::from_file(&path, "not the password").unwrap_err();
+    // Assembled at run time, like every test secret.
+    let wrong = ["not", "the", "password", "either"].join("-");
+    let err = SigningKey::from_file(&path, &wrong).unwrap_err();
     assert!(matches!(err, KeyError::Key(_)), "{err}");
-    assert!(!err.to_string().contains(&password()));
+    for shown in [err.to_string(), format!("{err:?}")] {
+        assert!(
+            !shown.contains(&wrong),
+            "the wrong password leaked: {shown}"
+        );
+        assert!(!shown.contains(&password()), "the password leaked: {shown}");
+    }
 }
 
 #[test]
@@ -409,4 +417,195 @@ fn refuses_a_key_file_inside_a_git_working_tree() {
         SigningKey::from_file(&path, &password()),
         Err(KeyError::InRepo)
     ));
+}
+
+// ---- The track's history (#75) ----
+
+fn history(out: &std::path::Path) -> std::path::PathBuf {
+    release_dir(out).join("history")
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_history_file_is_refused_and_never_copied() {
+    let tmp = TempDir::new("linkedhistory");
+    stage_test_app("v1", &tmp.join("v1"));
+    stage_test_app("v2", &tmp.join("v2"));
+    let keys = tmp.join("keys");
+    fs::create_dir_all(&keys).unwrap();
+    let (key_path, _) = key_file(&keys, &password());
+    let key = SigningKey::from_file(&key_path, &password()).unwrap();
+    let out = tmp.join("out");
+    publish(&tmp.join("v1"), &out, &release("v1", 1), &launch(), &key).unwrap();
+
+    // The history's signature becomes a link to the key file, and the current
+    // signature is damaged, so a repair would copy the history's into place.
+    let sig = history(&out).join("1-1.sig");
+    fs::remove_file(&sig).unwrap();
+    std::os::unix::fs::symlink(&key_path, &sig).unwrap();
+    fs::write(release_dir(&out).join("release.sig"), b"half written").unwrap();
+
+    let err = publish(&tmp.join("v2"), &out, &release("v2", 2), &launch(), &key).unwrap_err();
+    assert!(matches!(err, PublishError::Io { .. }), "{err}");
+    assert!(err.to_string().contains("1-1.sig"), "{err}");
+    let current = fs::read(release_dir(&out).join("release.sig")).unwrap();
+    assert_eq!(current, b"half written", "nothing was repaired");
+    assert_ne!(current, fs::read(&key_path).unwrap());
+}
+
+#[test]
+fn a_history_signature_that_isnt_a_release_signature_is_refused() {
+    let tmp = TempDir::new("badhistorysig");
+    stage_test_app("v1", &tmp.join("v1"));
+    stage_test_app("v2", &tmp.join("v2"));
+    let key = throwaway_key();
+    let out = tmp.join("out");
+    publish(&tmp.join("v1"), &out, &release("v1", 1), &launch(), &key).unwrap();
+    // A regular file (a copy of, or hard link to, anything) that isn't the
+    // record's signature.
+    fs::write(history(&out).join("1-1.sig"), b"not a signature\n").unwrap();
+    fs::write(release_dir(&out).join("release.sig"), b"half written").unwrap();
+    let err = publish(&tmp.join("v2"), &out, &release("v2", 2), &launch(), &key).unwrap_err();
+    assert!(err.to_string().contains("1-1.sig"), "{err}");
+    assert_eq!(
+        fs::read(release_dir(&out).join("release.sig")).unwrap(),
+        b"half written"
+    );
+}
+
+#[test]
+fn a_renamed_history_record_doesnt_lower_the_floor() {
+    let tmp = TempDir::new("renamed");
+    stage_test_app("v1", &tmp.join("v1"));
+    stage_test_app("v2", &tmp.join("v2"));
+    let key = throwaway_key();
+    let out = tmp.join("out");
+    publish(&tmp.join("v1"), &out, &release("v1", 9), &launch(), &key).unwrap();
+    for ext in ["json", "sig"] {
+        fs::rename(
+            history(&out).join(format!("1-9.{ext}")),
+            history(&out).join(format!("1-1.{ext}")),
+        )
+        .unwrap();
+    }
+    fs::remove_file(release_dir(&out).join("release.json")).unwrap();
+    fs::remove_file(release_dir(&out).join("release.sig")).unwrap();
+    let err = publish(&tmp.join("v2"), &out, &release("v2", 2), &launch(), &key).unwrap_err();
+    assert!(err.to_string().contains("1-1.json"), "{err}");
+    assert!(!history(&out).join("1-2.json").exists());
+}
+
+#[test]
+fn a_history_record_from_another_track_is_refused() {
+    let tmp = TempDir::new("othertrack");
+    stage_test_app("v1", &tmp.join("v1"));
+    stage_test_app("v2", &tmp.join("v2"));
+    let key = throwaway_key();
+    let out = tmp.join("out");
+    let mut beta = release("v1", 1);
+    beta.channel = "beta".into();
+    publish(&tmp.join("v1"), &out, &beta, &launch(), &key).unwrap();
+    let beta_dir = out.join("releases/hub-test-app/beta/windows-x86_64/history");
+    fs::create_dir_all(history(&out)).unwrap();
+    for ext in ["json", "sig"] {
+        fs::copy(
+            beta_dir.join(format!("1-1.{ext}")),
+            history(&out).join(format!("1-1.{ext}")),
+        )
+        .unwrap();
+    }
+    let err = publish(&tmp.join("v2"), &out, &release("v2", 2), &launch(), &key).unwrap_err();
+    assert!(err.to_string().contains("1-1.json"), "{err}");
+}
+
+#[test]
+fn a_build_id_is_republished_only_with_its_descriptor() {
+    let tmp = TempDir::new("buildid");
+    stage_test_app("v1", &tmp.join("v1"));
+    stage_test_app("v2", &tmp.join("v2"));
+    let key = throwaway_key();
+    let out = tmp.join("out");
+    publish(&tmp.join("v1"), &out, &release("v1", 1), &launch(), &key).unwrap();
+    // Another build under v1's ID is refused, and nothing is installed.
+    let mut reused = release("v2", 2);
+    reused.build_id = release("v1", 1).build_id;
+    let err = publish(&tmp.join("v2"), &out, &reused, &launch(), &key).unwrap_err();
+    assert!(matches!(err, PublishError::BuildId { .. }), "{err}");
+    assert!(!history(&out).join("1-2.json").exists());
+    // The same build again at a higher position is fine.
+    publish(&tmp.join("v1"), &out, &release("v1", 2), &launch(), &key).unwrap();
+}
+
+#[test]
+fn each_epoch_has_its_own_release_key() {
+    let tmp = TempDir::new("epochkeys");
+    stage_test_app("v1", &tmp.join("v1"));
+    let (a, b) = (throwaway_key(), throwaway_key());
+    let out = tmp.join("out");
+    let at = |epoch, sequence| {
+        let mut r = release("v1", sequence);
+        r.epoch = epoch;
+        r
+    };
+    publish(&tmp.join("v1"), &out, &at(1, 1), &launch(), &a).unwrap();
+    let before = tree(&out);
+    // Another key within epoch 1.
+    let err = publish(&tmp.join("v1"), &out, &at(1, 2), &launch(), &b).unwrap_err();
+    assert!(matches!(err, PublishError::Key { .. }), "{err}");
+    // Epoch 1's key for epoch 2.
+    let err = publish(&tmp.join("v1"), &out, &at(2, 1), &launch(), &a).unwrap_err();
+    assert!(matches!(err, PublishError::Key { .. }), "{err}");
+    assert_eq!(tree(&out), before, "nothing stored");
+    // A new key for a new epoch.
+    publish(&tmp.join("v1"), &out, &at(2, 1), &launch(), &b).unwrap();
+    // And epoch 2's key can't go back to epoch 3 as epoch 1's could.
+    let err = publish(&tmp.join("v1"), &out, &at(3, 1), &launch(), &a).unwrap_err();
+    assert!(matches!(err, PublishError::Key { .. }), "{err}");
+}
+
+#[test]
+fn a_record_signed_by_another_key_with_this_keys_id_is_refused() {
+    let tmp = TempDir::new("forgedsig");
+    stage_test_app("v1", &tmp.join("v1"));
+    stage_test_app("v2", &tmp.join("v2"));
+    let key = throwaway_key();
+    let out = tmp.join("out");
+    publish(&tmp.join("v1"), &out, &release("v1", 1), &launch(), &key).unwrap();
+    // Swap the signature's bytes for those of another publish's, so it still
+    // parses and names this key but doesn't verify over this record.
+    let other = tmp.join("other");
+    publish(&tmp.join("v2"), &other, &release("v2", 1), &launch(), &key).unwrap();
+    fs::copy(
+        history(&other).join("1-1.sig"),
+        history(&out).join("1-1.sig"),
+    )
+    .unwrap();
+    let err = publish(&tmp.join("v2"), &out, &release("v2", 2), &launch(), &key).unwrap_err();
+    assert!(err.to_string().contains("1-1.sig"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_object_key_that_isnt_a_regular_file_is_refused() {
+    let tmp = TempDir::new("danglingchunk");
+    stage_test_app("v1", &tmp.join("v1"));
+    let key = throwaway_key();
+    let out = tmp.join("out");
+    publish(&tmp.join("v1"), &out, &release("v1", 1), &launch(), &key).unwrap();
+    let victim = fs::read_dir(out.join("chunks"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    // A dangling link, then a folder, where the chunk was.
+    fs::remove_file(&victim).unwrap();
+    std::os::unix::fs::symlink(tmp.join("nowhere"), &victim).unwrap();
+    let err = publish(&tmp.join("v1"), &out, &release("v1", 1), &launch(), &key).unwrap_err();
+    assert!(matches!(err, PublishError::Io { .. }), "{err}");
+    assert!(err.to_string().contains("regular file"), "{err}");
+    fs::remove_file(&victim).unwrap();
+    fs::create_dir(&victim).unwrap();
+    let err = publish(&tmp.join("v1"), &out, &release("v1", 1), &launch(), &key).unwrap_err();
+    assert!(err.to_string().contains("regular file"), "{err}");
 }

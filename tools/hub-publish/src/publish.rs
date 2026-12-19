@@ -12,6 +12,7 @@ use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
 
 use hub_engine::descriptor::{BuildDescriptor, Codec};
+use hub_engine::digest::Blake3Digest;
 use hub_engine::error::DocumentError;
 use hub_engine::record::{Arch, Os, Position, ReleaseRecord};
 use hub_engine::trust::sig::{self, Purpose};
@@ -19,7 +20,7 @@ use serde::Serialize;
 
 use crate::chunking;
 use crate::key::SigningKey;
-use crate::output::{Output, TrackLock};
+use crate::output::{Output, Track, TrackLock};
 
 /// The descriptor and record schema versions this publisher writes.
 const SCHEMA: u64 = 1;
@@ -105,6 +106,18 @@ pub enum PublishError {
         stored: Position,
         new: Position,
     },
+    /// The release key doesn't fit the track's history: each epoch has one
+    /// key, and no key serves two epochs (ADR 0005).
+    Key {
+        stored: Position,
+        why: &'static str,
+    },
+    /// The build ID is already published with another descriptor. Build IDs
+    /// are immutable (ADR 0002).
+    BuildId {
+        build_id: String,
+        stored: Position,
+    },
 }
 
 impl fmt::Display for PublishError {
@@ -122,6 +135,17 @@ impl fmt::Display for PublishError {
                 "a release at epoch {} sequence {} is already published; this one is at epoch {} sequence {}, \
                  and a new release needs a higher position",
                 stored.epoch, stored.sequence, new.epoch, new.sequence
+            ),
+            Self::Key { stored, why } => write!(
+                f,
+                "{why} (the release at epoch {} sequence {}); each epoch has its own release key",
+                stored.epoch, stored.sequence
+            ),
+            Self::BuildId { build_id, stored } => write!(
+                f,
+                "build ID {build_id} is already published, at epoch {} sequence {}, with another \
+                 descriptor; build IDs are immutable, so give this build a new one",
+                stored.epoch, stored.sequence
             ),
         }
     }
@@ -161,17 +185,40 @@ pub fn publish(
     );
     check_descriptor(&placeholder)?;
     let new = check_record(&record_json(release, key, &blake3::hash(b""), 1))?.position();
+    let public = sig::PublicKey::parse(&key.public_key()).map_err(PublishError::Signature)?;
 
-    // One publisher per track from here on, and the position checked before
-    // any object is stored.
+    // One publisher per track from here on, and the position and key checked
+    // against the track's history before any object is stored.
     let output = Output::create(out).map_err(io_at(out))?;
     let dir = output
         .track_dir(&release.product, &release.channel, release.os, release.arch)
         .map_err(io_at(out))?;
-    let track = TrackLock::acquire(&dir).map_err(io_at(&dir))?;
+    let this_track = Track {
+        product: release.product.clone(),
+        channel: release.channel.clone(),
+        os: release.os,
+        arch: release.arch,
+    };
+    let track = TrackLock::acquire(&dir, this_track, public.clone()).map_err(io_at(&dir))?;
     // The highest position in the track's history; the same position again
     // is allowed only for the same record, checked once it is built.
     let stored = track.published().map_err(io_at(&dir))?.map(|(p, _)| p);
+    let history = track.history().map_err(io_at(&dir))?;
+    for (&at, published) in &history {
+        let same_key = published.record.key_id() == public.key_id();
+        if at.epoch == new.epoch && !same_key {
+            return Err(PublishError::Key {
+                stored: at,
+                why: "this epoch was published with another release key",
+            });
+        }
+        if at.epoch != new.epoch && same_key {
+            return Err(PublishError::Key {
+                stored: at,
+                why: "this release key was used for another epoch",
+            });
+        }
+    }
     if let Some(stored) = stored
         && new < stored
     {
@@ -236,13 +283,28 @@ pub fn publish(
     let record = record_json(release, key, &digest, descriptor.len() as u64);
     check_record(&record)?;
     let signature = key.sign(&record, Purpose::Release.trusted_comment());
-    let public = sig::PublicKey::parse(&key.public_key()).map_err(PublishError::Signature)?;
     sig::verify(&public, Purpose::Release, &record, signature.as_bytes())
         .map_err(PublishError::Signature)?;
 
-    // A position already published takes only the same record again.
-    if let Some(existing) = track.record_at(new).map_err(io_at(&dir))?
-        && existing != record
+    // A build ID names one descriptor for good, and a position already
+    // published takes only the same record again.
+    let named = (
+        Blake3Digest::from(*digest.as_bytes()),
+        descriptor.len() as u64,
+    );
+    for (&at, published) in &history {
+        let theirs = published.record.descriptor();
+        if published.record.build_id().as_str() == release.build_id
+            && (theirs.blake3(), theirs.size()) != named
+        {
+            return Err(PublishError::BuildId {
+                build_id: release.build_id.clone(),
+                stored: at,
+            });
+        }
+    }
+    if let Some(existing) = history.get(&new)
+        && existing.json != record
     {
         return Err(PublishError::Position {
             stored: stored.unwrap_or(new),
@@ -489,7 +551,7 @@ struct DescriptorRefJson {
     size: u64,
 }
 
-fn record_json(
+pub(crate) fn record_json(
     release: &Release,
     key: &SigningKey,
     descriptor: &blake3::Hash,
