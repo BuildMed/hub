@@ -104,6 +104,19 @@ Var Fixtures
   ${EndIf}
 !macroend
 
+!macro Overlaps a b expect
+  Push "${a}"
+  Push "${b}"
+  Call BuildMedOverlaps
+  Pop $R0
+  ${If} $R0 = ${expect}
+    FileWrite $Results "pass  overlap ${a} | ${b}$\r$\n"
+  ${Else}
+    IntOp $Failures $Failures + 1
+    FileWrite $Results "FAIL  overlap ${a} | ${b}  got=$R0 expected=${expect}$\r$\n"
+  ${EndIf}
+!macroend
+
 !macro Canonical input expect
   StrCpy $R0 "${input}"
   Call BuildMedCanonicalPath
@@ -216,6 +229,18 @@ Section
   !insertmacro RawDir 'C:\Temp\setup.exe /S /D=C:\x' 1 'C:\x'
   !insertmacro RawDir '"C:\Temp\setup.exe" /SD=C:\x' 0 ''
 
+  ; The default Library's tree is refused in every build.
+  !insertmacro CheckDir "$PROGRAMFILES64\BuildMed" 0 ""
+  !insertmacro CheckDir "$PROGRAMFILES64\buildmed\" 0 ""
+  !insertmacro CheckDir "$PROGRAMFILES64\BuildMed\Library\${PRODUCTNAME}" 0 ""
+  !insertmacro CheckDir "$PROGRAMFILES64\BuildMed\${PRODUCTNAME}" 0 ""
+  !insertmacro Overlaps "C:\Program Files\BuildMed" "C:\Program Files\BuildMed" 1
+  !insertmacro Overlaps "C:\Program Files\BuildMed\Library" "c:\program files\buildmed" 1
+  !insertmacro Overlaps "C:\Program Files" "C:\Program Files\BuildMed" 1
+  !insertmacro Overlaps "C:\Program Files\BuildMed Hub" "C:\Program Files\BuildMed" 0
+  !insertmacro Overlaps "C:\Program Files\BuildMe" "C:\Program Files\BuildMed" 0
+  !insertmacro Overlaps "C:\Program Files\BuildMed­\x" "C:\Program Files\BuildMed" 0
+
   ; Paths compared as Windows compares names: ordinal, ignoring case.
   !insertmacro SamePath "C:\Program Files" "c:\program files" 1
   !insertmacro SamePath "C:\Program­ Files" "C:\Program Files" 0
@@ -256,6 +281,7 @@ Section
   !insertmacro CheckDir "$Fixtures\junction" 0 ""
   !insertmacro CheckDir "$Fixtures\junction\${PRODUCTNAME}" 0 ""
   !insertmacro CheckDir "$Fixtures\badhub\${PRODUCTNAME}" 0 ""
+  !insertmacro CheckDir "$PROGRAMFILES64\BuildMedX\${PRODUCTNAME}" 1 "$PROGRAMFILES64\BuildMedX\${PRODUCTNAME}"
   ; Not covered: an attribute lookup failing with access denied. Without
   ; elevation the test can't make Windows refuse it (it falls back to the
   ; parent's directory listing).

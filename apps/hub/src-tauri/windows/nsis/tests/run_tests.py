@@ -1,6 +1,8 @@
-"""Build and run the NSIS install-folder tests (Windows only, no elevation).
+"""Build and run the NSIS installer tests (Windows only, no elevation): the
+install-folder checks and the machine-wide folders.
 
-Usage: python run_tests.py [path to makensis.exe]
+Usage: python run_tests.py [--elevated] [path to makensis.exe]
+--elevated runs only the machine-wide folder tests, from an elevated prompt.
 Defaults to the NSIS that tauri-cli downloads (%LOCALAPPDATA%\\tauri\\NSIS).
 """
 
@@ -60,13 +62,34 @@ def run(makensis: Path, defines: list[str]) -> int:
     return failures
 
 
+def run_machine_folders(makensis: Path, defines: list[str]) -> int:
+    with tempfile.TemporaryDirectory() as out:
+        exe = Path(out) / "machine-folders-tests.exe"
+        args = [str(makensis), "-V2", f"-DOUTFILE={exe}", *(f"-D{d}" for d in defines)]
+        subprocess.run([*args, str(HERE / "machine-folders.nsi")], check=True)
+        code = subprocess.run([str(exe)]).returncode
+        results = (Path(out) / "machine-folders-results.txt").read_text(encoding="mbcs", errors="replace")
+        print(results, end="")
+        return code if code else sum(line.startswith("FAIL") for line in results.splitlines())
+
+
 def main() -> int:
     sys.stdout.reconfigure(errors="replace")
-    makensis = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(os.environ["LOCALAPPDATA"]) / "tauri" / "NSIS" / "makensis.exe"
+    args = sys.argv[1:]
+    elevated = "--elevated" in args
+    args = [a for a in args if a != "--elevated"]
+    makensis = Path(args[0]) if args else Path(os.environ["LOCALAPPDATA"]) / "tauri" / "NSIS" / "makensis.exe"
+    if elevated:
+        # Run from an elevated prompt: setup's own path (Administrators,
+        # backup privileges, folders owned by other accounts).
+        print("== machine-wide folders, elevated")
+        return run_machine_folders(makensis, ["ELEVATED"])
     print("== installer build (Program Files only)")
     failures = run(makensis, [])
     print("== test build (BUILDMED_TEST_ANY_FOLDER)")
     failures += run(makensis, ["BUILDMED_TEST_ANY_FOLDER"])
+    print("== machine-wide folders")
+    failures += run_machine_folders(makensis, [])
     return failures
 
 

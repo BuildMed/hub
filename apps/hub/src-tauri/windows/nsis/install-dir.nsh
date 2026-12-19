@@ -199,6 +199,8 @@ FunctionEnd
 ;   CON turn into "\\.\CON" and fail);
 ; - not be a drive root, and be on a local fixed drive;
 ; - not be inside the Windows folder;
+; - not be %ProgramFiles%\BuildMed (the default Library's tree), or inside or
+;   above it;
 ; - for now, sit directly inside Program Files or Program Files (x86): see below;
 ; - have no file and no reparse point (junction, symlink, mount point) in
 ;   any existing part of its path;
@@ -212,9 +214,12 @@ FunctionEnd
 ; Files itself is admin-only, but folders other apps create inside it may not
 ; be (a game launcher's folder often grants Users full control), so only a
 ; new "BuildMed Hub" folder directly under it is safe without an ACL check.
-; #34 adds that check and lifts this limit (decisions.md, 2026-12-18).
-; The reparse-point check here is by name, not by handle; the handle-based
-; traversal in ADR 0004's "Safe path handling" belongs to #34/#40 too.
+; #34 built the machine-wide folders but kept this limit; lifting it needs
+; the parent ACL checks in ADR 0004's "Custom install folder" (decisions.md).
+; The reparse-point check here is by name, for the message on the page;
+; `Section Install` checks the folder again by handle, one component at a
+; time from the volume root (BuildMedCheckInstallDirByHandle in
+; machine-folders.nsh), before it copies anything.
 Function BuildMedCheckInstallDir
   Push $R2
   Push $R3
@@ -308,6 +313,20 @@ Function BuildMedCheckInstallDir
       StrCpy $R1 "${PRODUCTNAME} can't be installed in $WINDIR. Choose another folder."
       Goto done
     ${EndIf}
+  ${EndIf}
+
+  ; Not the default Library's folder tree, and not holding it: setup gives
+  ; %ProgramFiles%\BuildMed\ its own ACLs and lets users write to Library\
+  ; (ADR 0004). Custom Libraries are known only from the Hub index, which
+  ; doesn't exist yet; while the hub installs only directly inside Program
+  ; Files, which users can't write to, no custom Library can overlap it.
+  Push "$R0"
+  Push "$PROGRAMFILES64\BuildMed"
+  Call BuildMedOverlaps
+  Pop $R4
+  ${If} $R4 = 1
+    StrCpy $R1 "$PROGRAMFILES64\BuildMed holds the BuildMed Library. Install ${PRODUCTNAME} in a folder of its own, such as $PROGRAMFILES64\${PRODUCTNAME}."
+    Goto done
   ${EndIf}
 
   ; Directly inside Program Files, until #34 (see above). The tests compile
@@ -479,6 +498,52 @@ Function BuildMedSamePath
   ${Else}
     StrCpy $0 0
   ${EndIf}
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
+; Stack in: two full paths, each without a trailing backslash. Stack out: 1
+; when they are the same folder or one is inside the other, as Windows
+; compares names (ordinal, ignoring case), else 0.
+Function BuildMedOverlaps
+  Exch $0 ; second path
+  Exch
+  Exch $1 ; first path
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  StrLen $2 $1
+  StrLen $3 $0
+  ${If} $2 < $3
+    ; Swap, so that $1 is the longer one.
+    StrCpy $4 $1
+    StrCpy $1 $0
+    StrCpy $0 $4
+    StrCpy $4 $2
+    StrCpy $2 $3
+    StrCpy $3 $4
+  ${EndIf}
+  StrCpy $4 $1 $3
+  Push $4
+  Push $0
+  Call BuildMedSamePath
+  Pop $5
+  StrCpy $4 $1 1 $3
+  ; Lengths, not $4 == "": NSIS's == takes a soft hyphen for nothing.
+  ${If} $5 = 1
+  ${AndIf} $2 = $3
+    StrCpy $0 1
+  ${ElseIf} $5 = 1
+  ${AndIf} $4 S== "\"
+    StrCpy $0 1
+  ${Else}
+    StrCpy $0 0
+  ${EndIf}
+  Pop $5
+  Pop $4
+  Pop $3
   Pop $2
   Pop $1
   Exch $0

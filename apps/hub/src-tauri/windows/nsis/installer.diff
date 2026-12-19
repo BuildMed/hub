@@ -56,7 +56,7 @@
  
  ; 2. License Page (if defined)
  !if "${LICENSE}" != ""
-@@ -245,8 +265,14 @@
+@@ -245,8 +265,16 @@
  Page custom PageReinstall PageLeaveReinstall
  
  ; 5. Choose install directory page
@@ -68,12 +68,14 @@
 +  !error "BuildMed: this template needs TAURIDIR (tauri-bundler 2.11.1 or later)"
 +!endif
 +!include "${TAURIDIR}\windows\nsis\setup-pages.nsh"
++; BuildMed: the machine-wide folders (Library, state\, trust\) and their ACLs
++!include "${TAURIDIR}\windows\nsis\machine-folders.nsh"
 +Page custom SetupPageShow SetupPageLeave
 +Page custom AdvancedPageShow AdvancedPageLeave
  
  ; 6. Start menu shortcut page
  !if "${STARTMENUFOLDER}" != ""
-@@ -262,22 +288,23 @@
+@@ -262,22 +290,23 @@
  
  ; 8. Finish page
  ;
@@ -104,7 +106,7 @@
  
  Function RunMainBinary
    nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
-@@ -285,9 +312,13 @@
+@@ -285,9 +314,13 @@
  
  ; Uninstaller Pages
  ; 1. Confirm uninstall page
@@ -121,7 +123,7 @@
  !define MUI_PAGE_CUSTOMFUNCTION_PRE un.SkipIfPassive
  !insertmacro MUI_UNPAGE_CONFIRM
  
-@@ -326,6 +357,11 @@
+@@ -326,6 +359,11 @@
    ${IfNot} ${Errors}
      StrCpy $UpdateMode 1
    ${EndIf}
@@ -133,7 +135,7 @@
  
    !if "${DISPLAYLANGUAGESELECTOR}" == "true"
      !insertmacro MUI_LANGDLL_DISPLAY
-@@ -358,6 +394,9 @@
+@@ -358,6 +396,9 @@
      Call RestorePreviousInstallLocation
    ${EndIf}
  
@@ -143,7 +145,7 @@
  
    !if "${INSTALLMODE}" == "both"
      !insertmacro MULTIUSER_INIT
-@@ -402,7 +441,12 @@
+@@ -402,13 +443,24 @@
  Var InstalledDirCount
  
  Section Install
@@ -156,7 +158,19 @@
  
    !ifmacrodef NSIS_HOOK_PREINSTALL
      !insertmacro NSIS_HOOK_PREINSTALL
-@@ -444,7 +488,12 @@
+   !endif
+ 
+   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
++
++  ; BuildMed: the install folder again, by handle this time, then the
++  ; machine-wide folders with their ACLs, in every mode (install, reinstall,
++  ; update). Either one failing stops setup before it copies a file.
++  Call BuildMedCheckInstallDirByHandle
++  Call BuildMedMachineFolders
+ 
+   ; Copy main executable
+   File "${MAINBINARYSRCPATH}"
+@@ -444,7 +496,12 @@
    {{/each}}
  
    ; Create uninstaller
@@ -169,7 +183,7 @@
  
    ; Save $INSTDIR in registry for future installations
    WriteRegStr SHCTX "${MANUPRODUCTKEY}" "" $INSTDIR
-@@ -487,14 +536,19 @@
+@@ -487,14 +544,19 @@
    !endif
  
    ; Create start menu shortcut
@@ -190,7 +204,7 @@
      Call CreateOrUpdateDesktopShortcut
    ${EndIf}
  
-@@ -552,6 +606,8 @@
+@@ -552,6 +614,8 @@
    ${IfNot} ${Errors}
      StrCpy $DeleteAppDataCheckboxState 1
    ${EndIf}
@@ -199,7 +213,17 @@
  FunctionEnd
  
  {{#if deep_link_protocols}}
-@@ -648,8 +704,12 @@
+@@ -608,6 +672,9 @@
+ 
+   ; Remove shortcuts if not updating
+   ${If} $UpdateMode <> 1
++    ; BuildMed: the machine trust anchor goes with the hub; state\ and the
++    ; Library stay with the products (removing them is #23's choice)
++    Call un.BuildMedRemoveTrust
+     !insertmacro DeleteAppUserModelId
+ 
+     ; Remove start menu shortcut
+@@ -648,8 +715,12 @@
    ; This ensures the program does not launch automatically after uninstallation if it exists.
    ; If it doesn't exist, it does nothing.
    ; We do this when not updating (to preserve the registry value on updates)

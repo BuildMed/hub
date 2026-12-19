@@ -13,7 +13,8 @@ Tauri's NSIS bundler builds `BuildMed Hub_<version>_x64-setup.exe` from a custom
 | `installer.diff` | The whole diff between the two, kept current by `check_template.py`. |
 | `setup-pages.nsh` | First-party: the one-page setup, "Advanced options" and the finish page colours. |
 | `install-dir.nsh` | First-party: the checks on the install folder, shared by "Advanced options" and `/D=`. |
-| `tests/` | `run_tests.py` builds `install-dir.nsi` and runs the folder checks without elevation. |
+| `machine-folders.nsh` | First-party: the machine-wide folders (the Library, `state\`, `trust\`) and their ACLs, built by handle (ADR 0004, "Machine-wide folders"). |
+| `tests/` | `run_tests.py` builds `install-dir.nsi` and `machine-folders.nsi` and runs them without elevation; `--elevated` runs the folder tests on setup's own path. |
 | `check_template.py` | Checks that `upstream/` matches the pinned tag and that `installer.diff` is current. |
 | `render_images.py` | Renders the icon source and the bitmaps below from the BuildMed logo's geometry. |
 | `header.bmp`, `sidebar.bmp`, `setup-banner.bmp` | First-party bitmaps, with no text in them (the installer draws its text with the system font). |
@@ -26,8 +27,9 @@ Tauri's NSIS bundler builds `BuildMed Hub_<version>_x64-setup.exe` from a custom
    - be a full path on a local fixed drive (no network, UNC, `\\?\` or removable drives), with `.` and `..` resolved first;
    - use no characters or names that Windows forbids (`< > " | ? * :`, `CON`, `COM1`, a name ending in a dot or a space, and so on);
    - not be a drive root or inside `%WINDIR%`;
-   - **for now, be a folder of its own directly inside Program Files or Program Files (x86).** The hub is installed for everyone, and its files run elevated (the uninstaller) and as other users. A folder that standard users can write to would let one of them plant code. That covers most folders on other drives, and some folders other apps create inside Program Files, such as Steam's. The ACL check that will allow other folders is #34;
-   - have no file and no reparse point in any existing part of its path (checked by name; the handle-based checks are #34/#40);
+   - **for now, be a folder of its own directly inside Program Files or Program Files (x86).** The hub is installed for everyone, and its files run elevated (the uninstaller) and as other users. A folder that standard users can write to would let one of them plant code. That covers most folders on other drives, and some folders other apps create inside Program Files, such as Steam's. #34 kept this limit; lifting it needs ADR 0004's parent ACL checks ("Custom install folder");
+   - not be `%ProgramFiles%\BuildMed\`, which holds the Library, or inside or above it;
+   - have no file and no reparse point in any existing part of its path (checked here by name, and again by handle in `Section Install`, see 8.);
    - be empty or new, or already hold BuildMed Hub (its exe, and `uninstall.exe` if present, as regular files), so setup never overwrites, and uninstall never deletes, another app's files;
    - stay the previous install's folder while that install exists. Moving the hub means uninstalling it first, or setup would leave a second copy behind one uninstall entry. "Advanced options" greys out the folder then.
 
@@ -36,10 +38,23 @@ Tauri's NSIS bundler builds `BuildMed Hub_<version>_x64-setup.exe` from a custom
 5. **No pause after copying files:** the progress page moves on to the finish page by itself. `MUI_FINISHPAGE_NOAUTOCLOSE` is dropped.
 6. **Brand colours** on the header strip and the finish page (`MUI_BGCOLOR`, `MUI_TEXTCOLOR`), with the header image on the right. The setup page hides Back unless the reinstall page came first.
 7. **No "Delete the application data" box when uninstalling**, and `/DELETEAPPDATA` is ignored: Tauri's `pages\uninstall-confirm.nsh` isn't included. The uninstaller runs elevated, possibly as another administrator (credentials typed at the UAC prompt), so `%APPDATA%` and HKCU would be the wrong profile. Per-user cleanup, including upstream's HKCU `Run` value, belongs to #23/#37. The machine-wide install-location key (`HKLM\Software\BuildMed\BuildMed Hub`) is removed on every real uninstall.
+8. **Machine-wide folders** (`machine-folders.nsh`, #34). In every mode (install, reinstall, update), after the running-app check and before copying a file, `Section Install`:
+   - opens the install folder again **by handle**, one component at a time from the volume root, and stops at a reparse point anywhere in its path;
+   - builds `%ProgramFiles%\BuildMed\Library\` and `%ProgramData%\BuildMed\Hub\` with `state\index\`, `state\locks\` and `trust\`, with the owner and protected DACL of ADR 0004's table. Users are named by SID (`BU`, `S-1-5-32-545`) so it works in every Windows language, and there is no CREATOR OWNER entry.
+
+   Each component is opened with `NtCreateFile` relative to its parent's handle (`OBJ_DONT_REPARSE`, `FILE_OPEN_REPARSE_POINT`), and a missing folder is created by that same call with its final security descriptor. An existing folder must not be a reparse point, must be owned by Administrators or SYSTEM, and must give untrusted principals (anyone but SYSTEM, Administrators and TrustedInstaller) no more than the table gives Users: every allow ACE type counts, generic rights are mapped, inherit-only and deny ACEs don't. Otherwise setup stops and names the folder, leaving it unchanged. A folder that passes but differs from the table is rewritten through its own handle with `NtSetSecurityObject`, so nothing propagates to existing children (no `icacls`). Then setup reads the ACLs back, and checks that the protected folders hold only what it made: no reparse points, no hard links, nothing owned by a user. When no hub runs in any session, it deletes by handle what doesn't belong in `state\index\` and `state\locks\` (reparse points, subfolders, files with their own ACL), and lists what it can't delete. Any failure stops setup.
+
+   The install folder must also not be `%ProgramFiles%\BuildMed\`, inside it or above it. The uninstaller removes `trust\` (not recursively) on a real uninstall and never in update mode; `state\` and the Library stay with the products until #23 adds "Also remove installed BuildMed products".
 
 makensis reports one warning, `choowHowToInstall`, which comes from upstream's own template.
 
 Everything else is upstream's, including the uninstall entry under the product name, the reinstall page, update mode (`/UPDATE`), the WebView2 bootstrapper and downgrade refusal (`allowDowngrades: false` in `tauri.conf.json`).
+
+## Testing
+
+`python tests/run_tests.py` runs every check without elevation. Unelevated, a folder can't be given to Administrators, so the machine-folder tests stand the current user in for them. `python tests/run_tests.py --elevated`, from an elevated prompt, runs setup's own path: owner Administrators, the backup and restore privileges, folders owned by another account, and a folder that shuts Administrators out. Both work only on folders in `%TEMP%`.
+
+Still to run by hand, with **two standard accounts** on one PC (#34): each installs, updates, repairs and uninstalls a product in the default Library with no UAC prompt; neither can write to `trust\` or the install folder, delete or rename the Library, `state\` or a parent, or create anything in `state\` but files in `index\` and `locks\`; one user's product folder can be changed by the other; and a real install, update and uninstall of the hub leaves the table's ACLs (`icacls` to read them).
 
 ## Building
 

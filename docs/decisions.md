@@ -145,3 +145,12 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Launch authorisation | **The newest local root decides** whether an epoch and key may launch; a build's own root chain is only chain links. Roots list every epoch ever authorised, with a status that only moves forward (ADR 0003). |
 | Setup and ACLs | **Setup never re-applies ACLs by name** (no `icacls`, `SetNamedSecurityInfo` or `SetSecurityInfo`): existing folders are rewritten only through their own handle. **Setup, not Reset permissions, repairs `state\`**, and the `--reset-permissions --machine-folders` mode was dropped (council round 1 on PR #47). |
 | Existing install folder | **Refused unless it already gives untrusted principals at most read and execute**; only then does setup write its final descriptor through the handle (council round 2 on PR #47). PR #39's code applies this under #45. |
+
+## 2026-12-19 (setup ACLs, #34; made by the setup-ACL lane, for the chief of staff to confirm)
+
+| Topic | Decision |
+|---|---|
+| How setup makes native calls | **Through NSIS's `System::Call`, with no plugin** (#49, finding 1). `machine-folders.nsh` wraps `NtCreateFile` (relative to a parent handle, `OBJ_DONT_REPARSE`), `NtSetSecurityObject` and `FileDispositionInfoEx` in a few small functions, and the folder tests exercise each one, unelevated and elevated. A first-party Rust plugin stays an option if the installer's native code grows. |
+| Custom install folders | **Still only a folder of its own directly inside Program Files** (orchestrator, 2026-12-19). #34 builds the machine-wide folders and checks the install folder by handle, but doesn't lift the limit; the parent ACL checks of ADR 0004's "Custom install folder" come with that later change. The install folder also may not be `%ProgramFiles%\BuildMed\`, inside it or above it. |
+| Uninstall and `trust\` | **The uninstaller removes `trust\` on a real uninstall** (ADR 0004, "Uninstall"), non-recursively, so it only goes once it's empty; `trust\` stays empty until #8 writes the anchor. `state\`, the Library and the parents stay until #23's "Also remove installed BuildMed products". Never in update mode. |
+| `state\` repair while a hub runs | **Setup checks Restart Manager for the hub's exe in any session**, after the template's running-app check, and repairs `state\index\` and `state\locks\` only if none is found. A hub started between that check and the repair can keep a file open; setup lists it and carries on (#49, finding 3, residual). |

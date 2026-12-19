@@ -271,6 +271,8 @@ Page custom PageReinstall PageLeaveReinstall
   !error "BuildMed: this template needs TAURIDIR (tauri-bundler 2.11.1 or later)"
 !endif
 !include "${TAURIDIR}\windows\nsis\setup-pages.nsh"
+; BuildMed: the machine-wide folders (Library, state\, trust\) and their ACLs
+!include "${TAURIDIR}\windows\nsis\machine-folders.nsh"
 Page custom SetupPageShow SetupPageLeave
 Page custom AdvancedPageShow AdvancedPageLeave
 
@@ -453,6 +455,12 @@ Section Install
   !endif
 
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+
+  ; BuildMed: the install folder again, by handle this time, then the
+  ; machine-wide folders with their ACLs, in every mode (install, reinstall,
+  ; update). Either one failing stops setup before it copies a file.
+  Call BuildMedCheckInstallDirByHandle
+  Call BuildMedMachineFolders
 
   ; Copy main executable
   File "${MAINBINARYSRCPATH}"
@@ -664,6 +672,9 @@ Section Uninstall
 
   ; Remove shortcuts if not updating
   ${If} $UpdateMode <> 1
+    ; BuildMed: the machine trust anchor goes with the hub; state\ and the
+    ; Library stay with the products (removing them is #23's choice)
+    Call un.BuildMedRemoveTrust
     !insertmacro DeleteAppUserModelId
 
     ; Remove start menu shortcut
