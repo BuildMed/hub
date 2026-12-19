@@ -323,6 +323,14 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | End-user terms | **Ticket #73**: a minimal tester-stage EULA in setup, carrying Microsoft's protection clause, with text the owner approves, done before builds go to testers (#19). The full terms wait for the sales model. |
 | Release builds | **On GitHub-hosted `windows-latest` runners** (the owner's choice), knowing that the Visual Studio licence's build-device clause (devices you own, hosted on Azure for you, or run by an outsourcer solely for you) may not clearly cover GitHub's shared image with Visual Studio preinstalled. |
 
+## 2026-12-19 (PR review; the owner)
+
+| Topic | Decision |
+|---|---|
+| Council | **Dropped as the default review** (owner: "You don't need to keep on doing these reviews"; asked which, "The council review"). It runs only when the owner asks. It replaces the 2026-12-18 council rule, the 2-round cap's 2-of-3 rule and "Opus alone for now". |
+| PR review | **One read-only reviewer from a different model family than the writer, at high effort**, the rule `AGENTS.md` already gave smaller changes (chief of staff on the details): Astra on Codex Hub; Gemini on Antigravity when Codex Hub is out of usage; when both are out, Opus through OpenCode on Jedi plus the chief of staff's check of the diff, with Astra re-reviewing later. The PR merges at 9/10 or better, or after round 2 once every blocker is fixed and the reviewer has confirmed the fixes; CI green; leftovers in one labelled ticket. |
+| Unchanged | Hard-to-reverse decisions (ADRs on the stack, formats, install layout, update signing) still get a second opinion from a different model family before they're recorded. |
+
 ## 2026-12-19 (activation fixes from Astra's re-review of #64, #77; made by the activation-fix lane, for the chief of staff to confirm)
 
 | Topic | Decision |

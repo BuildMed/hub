@@ -9,7 +9,7 @@ The repo's own rules live in `AGENTS.md`, never in a skill file, because an upda
 | Planning and tickets | `to-tickets`, `grilling`, `wizard`, `handoff` | mattpocock/skills |
 | Design and code | `architect`, `codebase-design`, `domain-modeling`, `prototype`, `tdd`, `diagnosing-bugs`, `principle-*` (4) | mattpocock/skills, pstack |
 | Understanding code | `how`, `why`, `research` | pstack, mattpocock/skills |
-| Review | `council` (the final three-seat review; adapted for the hub), `code-review` (standards and spec, side by side) | tstack, mattpocock/skills |
+| Review | `council` (the three-seat review, run only when the owner asks; adapted for the hub), `code-review` (standards and spec, side by side) | tstack, mattpocock/skills |
 | Writing | `writing-for-agents`, `unslop` | mattpocock/skills, pstack |
 | UI and motion | `emil-design-eng` first, then `animate`, `choreograph`, `break-ui`, `apple-design`, `review-animations`, `animation-performance`, `animation-vocabulary`, `find-animation-opportunities`, `improve-animations`, `remove-animations` | emilkowalski/skills |
 
