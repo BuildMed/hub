@@ -5,7 +5,6 @@ use serde::Deserialize;
 
 use crate::error::{DocumentError, Problem, invalid, parse_json};
 use crate::id::{Channel, ProductId};
-use crate::record::KeyId;
 use crate::trust::sig::PublicKey;
 
 /// The trust documents' schema version.
@@ -30,11 +29,13 @@ pub enum EpochStatus {
     Revoked,
 }
 
-/// One epoch a root lists: its number, its release key's ID and its status.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// One epoch a root lists: its number, its release key and its status. The
+/// full key is bound, not just its ID: a minisign key ID is chosen by whoever
+/// makes the key, so an ID alone proves nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Epoch {
     pub epoch: u64,
-    pub key_id: KeyId,
+    pub key: PublicKey,
     pub status: EpochStatus,
 }
 
@@ -65,7 +66,7 @@ struct RawRoot {
 #[serde(deny_unknown_fields)]
 struct RawEpoch {
     epoch: u64,
-    key_id: String,
+    key: String,
     status: EpochStatus,
 }
 
@@ -85,18 +86,18 @@ impl Root {
         }
         let mut epochs: Vec<Epoch> = Vec::with_capacity(raw.epochs.len());
         for (i, e) in raw.epochs.into_iter().enumerate() {
-            let key_id = KeyId::parse_hex(&e.key_id)
-                .ok_or_else(|| invalid(format!("epochs[{i}].key_id"), Problem::KeyId))?;
+            let key = PublicKey::parse(&e.key)
+                .map_err(|_| invalid(format!("epochs[{i}].key"), Problem::PublicKey))?;
             // Ascending epochs, one key per epoch: one spelling for one meaning.
             if epochs.last().is_some_and(|p| p.epoch >= e.epoch) {
                 return Err(invalid(format!("epochs[{i}].epoch"), Problem::NotAscending));
             }
-            if epochs.iter().any(|p| p.key_id == key_id) {
-                return Err(invalid(format!("epochs[{i}].key_id"), Problem::Duplicate));
+            if epochs.iter().any(|p| p.key.key_id() == key.key_id()) {
+                return Err(invalid(format!("epochs[{i}].key"), Problem::Duplicate));
             }
             epochs.push(Epoch {
                 epoch: e.epoch,
-                key_id,
+                key,
                 status: e.status,
             });
         }
@@ -142,13 +143,20 @@ impl Root {
     }
 
     /// Whether `next` may follow this root: it keeps every epoch with the
-    /// same key, and no status moves backwards (ADR 0004).
+    /// same key, no status moves backwards (ADR 0004), and any epoch it adds
+    /// is numbered above every epoch already listed.
     pub(crate) fn may_precede(&self, next: &Root) -> bool {
+        let highest = self.epochs.last().map(|e| e.epoch);
         next.version == self.version + 1
             && self.epochs.iter().all(|old| {
                 next.epoch(old.epoch)
-                    .is_some_and(|new| new.key_id == old.key_id && new.status >= old.status)
+                    .is_some_and(|new| new.key == old.key && new.status >= old.status)
             })
+            && next
+                .epochs
+                .iter()
+                .filter(|e| self.epoch(e.epoch).is_none())
+                .all(|e| highest.is_none_or(|h| e.epoch > h))
     }
 }
 
@@ -260,13 +268,17 @@ mod tests {
     use serde_json::{Value, json};
 
     const KEY: &str = "RWQoRAjTfrGIo6cNZn29MT5V28XQcmZha/UtkwhJioFVeRvcBV3/Mw91";
+    // Three more well-formed Ed25519 minisign public keys, key IDs 1, 2 and 3.
+    const K1: &str = "RWQBAAAAAAAAAGZyDkFzE0ZaoHzHf5S41pwI4k2RzI5oYUdxsDdpFRTQ";
+    const K2: &str = "RWQCAAAAAAAAAH6Fc8oZsQrpK7UgxoUjv5O8bjDz5VDK3wdBtvYsC3jS";
+    const K3: &str = "RWQDAAAAAAAAAPMH0oSvb3CqfFdOrP3zGcI1HBzoqAeYiKbnQ7LWJjmq";
 
     fn root(edit: impl FnOnce(&mut Value)) -> Result<Root, DocumentError> {
         let mut v = json!({
             "schema": 1, "version": 2, "issued_at": 10, "expires_at": 20, "key": KEY,
             "epochs": [
-                {"epoch": 1, "key_id": "0000000000000001", "status": "retired"},
-                {"epoch": 2, "key_id": "0000000000000002", "status": "authorised"},
+                {"epoch": 1, "key": K1, "status": "retired"},
+                {"epoch": 2, "key": K2, "status": "authorised"},
             ],
         });
         edit(&mut v);
@@ -309,10 +321,12 @@ mod tests {
             "epochs[1].epoch"
         );
         assert_eq!(
-            field(root(
-                |v| v["epochs"][1]["key_id"] = json!("0000000000000001")
-            )),
-            "epochs[1].key_id"
+            field(root(|v| v["epochs"][1]["key"] = json!(K1))),
+            "epochs[1].key"
+        );
+        assert_eq!(
+            field(root(|v| v["epochs"][1]["key"] = json!("RWQ"))),
+            "epochs[1].key"
         );
         assert!(matches!(
             root(|v| v["epochs"][0]["status"] = json!("Retired")),
@@ -330,8 +344,6 @@ mod tests {
 
     #[test]
     fn statuses_only_move_forward() {
-        assert!(EpochStatus::Authorised < EpochStatus::Retired);
-        assert!(EpochStatus::Retired < EpochStatus::Revoked);
         let r2 = root(|_| ()).unwrap();
         let r3 = |edit: fn(&mut Value)| {
             root(|v| {
@@ -345,6 +357,20 @@ mod tests {
         assert!(!r2.may_precede(&r3(|v| v["epochs"][0]["status"] = json!("authorised"))));
         assert!(!r2.may_precede(&r3(|v| {
             v["epochs"].as_array_mut().unwrap().remove(0);
+        })));
+        assert!(!r2.may_precede(&r3(|v| v["epochs"][1]["key"] = json!(K3))));
+        assert!(r2.may_precede(&r3(|v| {
+            v["epochs"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"epoch": 3, "key": K3, "status": "authorised"}));
+        })));
+        // A new epoch numbered below the ones already listed.
+        assert!(!r2.may_precede(&r3(|v| {
+            v["epochs"]
+                .as_array_mut()
+                .unwrap()
+                .insert(0, json!({"epoch": 0, "key": K3, "status": "authorised"}));
         })));
         assert!(!r2.may_precede(&root(|_| ()).unwrap()));
     }

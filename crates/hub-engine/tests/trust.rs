@@ -387,10 +387,10 @@ fn a_new_epoch_starts_its_own_sequence() {
     );
     let store = MemStore::default();
     let t = trust(&p, 2, &store);
-    t.accept(&p.evidence("release-1", 1, 9, 1, 1), NOW).unwrap();
+    t.accept(&p.evidence("release-1", 1, 9, 2, 2), NOW).unwrap();
     t.accept(&p.evidence("release-2", 2, 1, 2, 2), NOW).unwrap();
     assert!(matches!(
-        t.accept(&p.evidence("release-1", 1, 10, 1, 1), NOW),
+        t.accept(&p.evidence("release-1", 1, 10, 2, 2), NOW),
         Err(TrustError::BelowFloor { .. })
     ));
 }
@@ -576,18 +576,19 @@ fn the_checkpoint_carries_roots_above_the_embedded_one() {
     let mut p = Publisher::new();
     p.push_root(
         "root-2",
-        &[(1, "release-1", "revoked"), (2, "release-2", "authorised")],
+        &[(1, "release-1", "retired"), (2, "release-2", "authorised")],
     );
     let store = MemStore::default();
     trust(&p, 1, &store)
         .accept(&p.evidence("release-2", 2, 1, 2, 2), NOW)
         .unwrap();
-    // A later run with no root 2 in hand still knows epoch 1 is revoked.
+    // A later run with no root 2 in hand still knows epoch 1 is retired. Only
+    // the saved root says so: retirement isn't in any revocation list.
     let t = trust(&p, 1, &store);
     assert_eq!(
-        t.authorise_launch(&p.evidence("release-1", 1, 3, 1, 1), DESCRIPTOR)
+        t.accept(&p.evidence("release-1", 1, 3, 1, 1), NOW)
             .unwrap_err(),
-        TrustError::EpochRevoked
+        TrustError::EpochRetired
     );
 }
 
@@ -653,4 +654,183 @@ fn checkpoint(revoked: &[u64], positions: serde_json::Value) -> Vec<u8> {
         "positions": positions,
     }))
     .unwrap()
+}
+
+// ---- Council round 1 ----
+
+#[test]
+fn roots_are_learnt_even_when_the_key_authorisation_is_malformed() {
+    let mut p = Publisher::new();
+    p.push_root(
+        "root-2",
+        &[(1, "release-1", "revoked"), (2, "release-2", "authorised")],
+    );
+    let store = MemStore::default();
+    let t = trust(&p, 1, &store);
+    let mut taught = p.evidence("release-2", 2, 1, 2, 2);
+    taught.key_auth.bytes.clear();
+    assert!(matches!(
+        t.authorise_launch(&taught, DESCRIPTOR),
+        Err(TrustError::Document { .. })
+    ));
+    assert_eq!(
+        t.authorise_launch(&p.evidence("release-1", 1, 3, 1, 1), DESCRIPTOR)
+            .unwrap_err(),
+        TrustError::EpochRevoked
+    );
+}
+
+#[test]
+fn a_known_root_with_a_bad_signature_file_is_refused() {
+    let mut p = Publisher::new();
+    p.push_root("root-2", &[(1, "release-1", "authorised")]);
+    let store = MemStore::default();
+    let t = trust(&p, 1, &store);
+    t.accept(&p.evidence("release-1", 1, 3, 2, 2), NOW).unwrap();
+    // The same root 2, now cached in the checkpoint, with no signatures.
+    let mut evidence = p.evidence("release-1", 1, 3, 2, 2);
+    evidence.roots[1].signature.clear();
+    assert!(matches!(
+        t.authorise_launch(&evidence, DESCRIPTOR),
+        Err(TrustError::RootSignature {
+            from: Source::Evidence,
+            version: 2,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn a_root_signature_file_over_the_size_limit_is_refused() {
+    let mut p = Publisher::new();
+    p.push_root("root-2", &[(1, "release-1", "authorised")]);
+    let mut evidence = p.evidence("release-1", 1, 3, 2, 2);
+    let sig = String::from_utf8(evidence.roots[1].signature.clone()).unwrap();
+    let padded = sig.replacen(
+        "untrusted comment: ",
+        &format!("untrusted comment: {}", "x".repeat(8192)),
+        1,
+    );
+    evidence.roots[1].signature = padded.into_bytes();
+    let store = MemStore::default();
+    assert!(matches!(
+        trust(&p, 1, &store).accept(&evidence, NOW),
+        Err(TrustError::RootSignature {
+            error: SigError::Encoding,
+            ..
+        })
+    ));
+    assert_eq!(*store.writes.borrow(), 0);
+}
+
+#[test]
+fn an_anchor_root_can_be_reached_through_the_builds_roots() {
+    let mut p = Publisher::new();
+    p.push_root("root-2", &[(1, "release-1", "authorised")]);
+    p.push_root("root-3", &[(1, "release-1", "authorised")]);
+    let store = MemStore {
+        anchor: Some(p.anchor(3, &[], json!([]))),
+        ..MemStore::default()
+    };
+    trust(&p, 1, &store)
+        .authorise_launch(&p.evidence("release-1", 1, 3, 3, 3), DESCRIPTOR)
+        .unwrap();
+}
+
+#[test]
+fn a_key_that_only_shares_an_authorised_key_id_is_refused() {
+    let p = Publisher::new();
+    let real = TestKey::new("release-1");
+    let spoof = TestKey::spoofing("attacker", &real);
+    assert_eq!(spoof.key_id(), real.key_id());
+    // Even with a key authorisation signed by the root key itself.
+    let evidence = p.evidence_with(
+        &spoof,
+        key_auth_json(1, 1, &spoof),
+        record_value(&spoof, 1, 3),
+        1,
+        1,
+    );
+    let store = MemStore::default();
+    let t = trust(&p, 1, &store);
+    assert_eq!(
+        t.accept(&evidence, NOW).unwrap_err(),
+        TrustError::KeyNotAuthorised
+    );
+    assert_eq!(
+        t.authorise_launch(&evidence, DESCRIPTOR).unwrap_err(),
+        TrustError::KeyNotAuthorised
+    );
+}
+
+#[test]
+fn new_metadata_needs_an_authorisation_from_the_current_root_key() {
+    let mut p = Publisher::new();
+    p.push_root(
+        "root-2",
+        &[
+            (1, "release-1", "authorised"),
+            (2, "release-2", "authorised"),
+        ],
+    );
+    let store = MemStore::default();
+    let t = trust(&p, 2, &store);
+    // Signed by root 1's key, which root 2 replaced.
+    let old = p.evidence("release-1", 1, 3, 1, 1);
+    assert_eq!(
+        t.accept(&old, NOW).unwrap_err(),
+        TrustError::StaleKeyAuthorisation
+    );
+    t.authorise_launch(&old, DESCRIPTOR).unwrap();
+    t.accept(&p.evidence("release-1", 1, 3, 2, 2), NOW).unwrap();
+}
+
+#[test]
+fn a_key_authorisation_from_a_root_that_had_retired_the_epoch_is_refused() {
+    let mut p = Publisher::new();
+    p.push_root(
+        "root-2",
+        &[(1, "release-1", "retired"), (2, "release-2", "authorised")],
+    );
+    let store = MemStore::default();
+    // Root 2 signs an authorisation for epoch 1, which it lists as retired.
+    let evidence = p.evidence("release-1", 1, 3, 2, 2);
+    assert_eq!(
+        trust(&p, 2, &store)
+            .authorise_launch(&evidence, DESCRIPTOR)
+            .unwrap_err(),
+        TrustError::KeyNotAuthorised
+    );
+}
+
+#[test]
+fn a_bad_root_in_the_checkpoint_blocks_everything() {
+    let mut p = Publisher::new();
+    p.push_root("root-2", &[(1, "release-1", "authorised")]);
+    let mut root = p.roots[1].clone();
+    root.signature = p.root_keys[1].sign(&root.bytes, ROOT).into_bytes();
+    let store = MemStore::default();
+    store.checkpoint.replace(Some(
+        serde_json::to_vec(&json!({
+            "schema": 1,
+            "roots": [stored(&root)],
+            "revoked_epochs": [],
+            "positions": [],
+        }))
+        .unwrap(),
+    ));
+    let err = trust(&p, 1, &store)
+        .authorise_launch(&p.evidence("release-1", 1, 3, 1, 1), DESCRIPTOR)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TrustError::RootSignature {
+                from: Source::Checkpoint,
+                version: 2,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
 }

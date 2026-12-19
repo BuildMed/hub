@@ -5,6 +5,8 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::TrustStore;
 
@@ -50,12 +52,31 @@ impl TrustStore for FileTrustStore {
     /// renames it over the checkpoint, so a crash leaves the old or the new one.
     fn replace_checkpoint(&self, bytes: &[u8]) -> io::Result<()> {
         fs::create_dir_all(&self.user)?;
-        let temp = self.user.join(format!("{CHECKPOINT_FILE}.tmp"));
-        let mut file = fs::File::create(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, self.user.join(CHECKPOINT_FILE))?;
+        // A fresh, exclusively created name per write, so two writers never
+        // share a temporary file that one of them has already renamed.
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let temp = self.user.join(format!(
+            "{CHECKPOINT_FILE}.{}.{nanos}.{}.tmp",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let result = (|| {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temp, self.user.join(CHECKPOINT_FILE))
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        result?;
         fs::File::open(&self.user)?.sync_all()
     }
 }
@@ -74,7 +95,11 @@ mod tests {
         store.replace_checkpoint(b"first, and longer").unwrap();
         store.replace_checkpoint(b"second").unwrap();
         assert_eq!(store.read_checkpoint().unwrap().unwrap(), b"second");
-        assert!(!root.join("user").join("checkpoint.json.tmp").exists());
+        let names: Vec<_> = fs::read_dir(root.join("user"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["checkpoint.json"]);
         fs::create_dir_all(root.join("machine")).unwrap();
         fs::write(root.join("machine").join(ANCHOR_FILE), b"anchor").unwrap();
         assert_eq!(store.read_anchor().unwrap().unwrap(), b"anchor");

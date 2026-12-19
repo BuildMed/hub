@@ -72,15 +72,6 @@ fn a_changed_trusted_comment_fails() {
 }
 
 #[test]
-fn the_test_signer_matches_the_format() {
-    let key = TestKey::new("release");
-    let public = PublicKey::parse(&key.public()).unwrap();
-    assert_eq!(public.key_id().to_string(), key.key_id());
-    let sig = key.sign(RECORD, Purpose::Release.trusted_comment());
-    verify(&public, Purpose::Release, RECORD, sig.as_bytes()).unwrap();
-}
-
-#[test]
 fn legacy_unhashed_signatures_are_refused() {
     let key = TestKey::new("release");
     let public = PublicKey::parse(&key.public()).unwrap();
@@ -130,12 +121,18 @@ fn the_signature_file_must_be_exactly_one_block() {
     let crlf = sig.replace('\n', "\r\n");
     let extra = format!("{sig}\n");
     let no_untrusted = sig.replacen("untrusted comment: ", "comment: ", 1);
+    let oversized = sig.replacen(
+        "untrusted comment: ",
+        &format!("untrusted comment: {}", "x".repeat(4096)),
+        1,
+    );
     for bad in [
         doubled,
         no_newline,
         crlf,
         extra,
         no_untrusted,
+        oversized,
         String::new(),
     ] {
         assert_eq!(

@@ -27,6 +27,15 @@ impl TestKey {
         }
     }
 
+    /// A different key that claims `other`'s key ID, as anyone making a
+    /// minisign key can.
+    pub fn spoofing(label: &str, other: &TestKey) -> Self {
+        Self {
+            keynum: other.keynum,
+            ..Self::new(label)
+        }
+    }
+
     /// The public key as the second line of a minisign `.pub` file.
     pub fn public(&self) -> String {
         let mut bin = b"Ed".to_vec();
@@ -124,7 +133,7 @@ pub fn signed(bytes: impl Into<Vec<u8>>, signature: impl Into<Vec<u8>>) -> Signe
 pub fn root_json(version: u64, key: &TestKey, epochs: &[(u64, &TestKey, &str)]) -> String {
     let epochs: Vec<Value> = epochs
         .iter()
-        .map(|(epoch, k, status)| json!({"epoch": epoch, "key_id": k.key_id(), "status": status}))
+        .map(|(epoch, k, status)| json!({"epoch": epoch, "key": k.public(), "status": status}))
         .collect();
     serde_json::to_string_pretty(&json!({
         "schema": 1,

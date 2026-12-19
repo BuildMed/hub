@@ -56,7 +56,8 @@ pub struct Signed {
 /// what the hub downloads before installing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Evidence {
-    /// Root versions 1 to at least the one that signed `key_auth`, in order.
+    /// Root versions 1 to at least the one that signed `key_auth`, in order,
+    /// at most [`state::MAX_ROOTS`].
     pub roots: Vec<Signed>,
     /// The release key's authorisation (`key-auth.json`).
     pub key_auth: Signed,
@@ -114,6 +115,12 @@ pub enum TrustError {
     KeyMismatch,
     #[error("the release key may not sign for this product or channel")]
     OutOfScope,
+    #[error(
+        "the key authorisation is signed by a superseded root key; new releases need one from the current root key"
+    )]
+    StaleKeyAuthorisation,
+    #[error("the updated checkpoint would exceed the limits it is read with")]
+    CheckpointLimit,
     #[error("the release key's epoch was retired; it signs no new releases")]
     EpochRetired,
     #[error("the release key's epoch was revoked")]
@@ -127,7 +134,8 @@ pub enum TrustError {
 }
 
 /// A release record that passed every check for new metadata, and whose
-/// position has been recorded in the user's checkpoint.
+/// position has been recorded in the user's checkpoint. The caller still
+/// checks that it is the product, channel and platform it asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptedRelease {
     record: ReleaseRecord,
@@ -178,13 +186,9 @@ impl<S: TrustStore> Trust<S> {
     /// time `now`, and raises the user's floor to its position.
     pub fn accept(&self, evidence: &Evidence, now: u64) -> Result<AcceptedRelease, TrustError> {
         let (record, mut local) = self.judge(evidence, Mode::Accept { now })?;
-        let track = Track {
-            product: record.product().clone(),
-            channel: record.channel().clone(),
-            os: record.os(),
-            arch: record.arch(),
-        };
-        local.floors.raise_position(&track, record.position());
+        local
+            .kept
+            .raise_position(&track(&record), record.position());
         self.save(&local)?;
         Ok(AcceptedRelease { record })
     }
@@ -216,19 +220,30 @@ impl<S: TrustStore> Trust<S> {
     fn judge(&self, evidence: &Evidence, mode: Mode) -> Result<(ReleaseRecord, Local), TrustError> {
         let mut local = self.load()?;
 
-        let key_auth = KeyAuthorisation::parse(&evidence.key_auth.bytes)
-            .map_err(|error| doc(Source::Evidence, "key authorisation", error))?;
+        // Learn the evidence's roots first, whatever the verdict (ADR 0004).
+        if evidence.roots.is_empty() || evidence.roots.len() > state::MAX_ROOTS {
+            return Err(TrustError::EvidenceRoots);
+        }
         let roots = parse_roots(Source::Evidence, &evidence.roots)?;
         let contiguous = roots
             .iter()
             .enumerate()
             .all(|(i, r)| r.root.version() == i as u64 + 1);
-        if !contiguous || (roots.len() as u64) < key_auth.root_version() {
+        if !contiguous {
             return Err(TrustError::EvidenceRoots);
         }
         local.chain.add(Source::Evidence, roots)?;
+        // The anchor's root may be reached through the evidence's roots.
+        local
+            .chain
+            .add(Source::Anchor, std::mem::take(&mut local.anchor_roots))?;
         self.save(&local)?;
 
+        let key_auth = KeyAuthorisation::parse(&evidence.key_auth.bytes)
+            .map_err(|error| doc(Source::Evidence, "key authorisation", error))?;
+        if key_auth.root_version() > evidence.roots.len() as u64 {
+            return Err(TrustError::EvidenceRoots);
+        }
         let signer = &local.chain.roots[&key_auth.root_version()].root;
         sig::verify(
             signer.key(),
@@ -240,9 +255,9 @@ impl<S: TrustStore> Trust<S> {
             what: "key authorisation",
             error,
         })?;
-        let listed = signer.epoch(key_auth.epoch()).is_some_and(|e| {
-            e.key_id == key_auth.key().key_id() && e.status == EpochStatus::Authorised
-        });
+        let listed = signer
+            .epoch(key_auth.epoch())
+            .is_some_and(|e| e.key == *key_auth.key() && e.status == EpochStatus::Authorised);
         if !listed {
             return Err(TrustError::KeyNotAuthorised);
         }
@@ -274,7 +289,7 @@ impl<S: TrustStore> Trust<S> {
         let newest = local.chain.newest();
         let entry = newest
             .epoch(key_auth.epoch())
-            .filter(|e| e.key_id == key_auth.key().key_id())
+            .filter(|e| e.key == *key_auth.key())
             .ok_or(TrustError::KeyNotAuthorised)?;
         if entry.status == EpochStatus::Revoked || local.floors.revoked.contains(&entry.epoch) {
             return Err(TrustError::EpochRevoked);
@@ -283,6 +298,12 @@ impl<S: TrustStore> Trust<S> {
         if let Mode::Accept { now } = mode {
             if entry.status == EpochStatus::Retired {
                 return Err(TrustError::EpochRetired);
+            }
+            // New metadata needs an authorisation from the current root key,
+            // so a superseded (perhaps leaked) root key can't widen a scope or
+            // extend an expiry.
+            if signer.key() != newest.key() {
+                return Err(TrustError::StaleKeyAuthorisation);
             }
             if now >= newest.expires_at() {
                 return Err(TrustError::Expired("root"));
@@ -293,13 +314,7 @@ impl<S: TrustStore> Trust<S> {
             if now >= record.expires_at() {
                 return Err(TrustError::Expired("release record"));
             }
-            let track = Track {
-                product: record.product().clone(),
-                channel: record.channel().clone(),
-                os: record.os(),
-                arch: record.arch(),
-            };
-            if let Some(&floor) = local.floors.positions.get(&track)
+            if let Some(&floor) = local.floors.positions.get(&track(&record))
                 && record.position() < floor
             {
                 return Err(TrustError::BelowFloor {
@@ -339,34 +354,26 @@ impl<S: TrustStore> Trust<S> {
             stored(Source::Checkpoint, &checkpoint.roots)?,
         )?;
         let mut floors = self.embedded.floors.clone();
+        let mut anchor_roots = Vec::new();
         if let Some(anchor) = &anchor {
-            chain.add(
-                Source::Anchor,
-                stored(Source::Anchor, std::slice::from_ref(&anchor.root))?,
-            )?;
+            anchor_roots = stored(Source::Anchor, std::slice::from_ref(&anchor.root))?;
             floors.raise(&anchor.floors);
         }
         floors.raise(&checkpoint.floors);
         Ok(Local {
             chain,
+            anchor_roots,
             floors,
+            kept: checkpoint.floors.clone(),
             embedded_version: self.embedded.root_version(),
             saved: checkpoint,
         })
     }
 
-    /// Writes the checkpoint if `local` holds anything it doesn't.
+    /// Writes the checkpoint if this run learnt something it doesn't hold: a
+    /// root above the embedded one, or a higher position. Values already in
+    /// the embedded set or the anchor aren't copied into it.
     fn save(&self, local: &Local) -> Result<(), TrustError> {
-        let mut floors = local.floors.clone();
-        floors.revoked.extend(
-            local
-                .chain
-                .newest()
-                .epochs()
-                .iter()
-                .filter(|e| e.status == EpochStatus::Revoked)
-                .map(|e| e.epoch),
-        );
         let next = Checkpoint {
             roots: local
                 .chain
@@ -374,13 +381,18 @@ impl<S: TrustStore> Trust<S> {
                 .range(local.embedded_version + 1..)
                 .map(|(_, v)| v.stored.clone())
                 .collect(),
-            floors,
+            floors: local.kept.clone(),
         };
         if next == local.saved {
             return Ok(());
         }
+        // Never write a checkpoint the next run would refuse to read.
+        let bytes = next.to_bytes();
+        if Checkpoint::parse(&bytes).is_err() {
+            return Err(TrustError::CheckpointLimit);
+        }
         self.store
-            .replace_checkpoint(&next.to_bytes())
+            .replace_checkpoint(&bytes)
             .map_err(|e| TrustError::Store {
                 from: Source::Checkpoint,
                 message: e.to_string(),
@@ -388,10 +400,24 @@ impl<S: TrustStore> Trust<S> {
     }
 }
 
+fn track(record: &ReleaseRecord) -> Track {
+    Track {
+        product: record.product().clone(),
+        channel: record.channel().clone(),
+        os: record.os(),
+        arch: record.arch(),
+    }
+}
+
 /// Local trust state, merged from the three sources.
 struct Local {
     chain: Chain,
+    /// The anchor's root, verified once the evidence's roots are in.
+    anchor_roots: Vec<Parsed>,
+    /// Every source merged: the positions and revocations to judge by.
     floors: Floors,
+    /// The checkpoint's own floors, raised by what this run accepts.
+    kept: Floors,
     embedded_version: u64,
     /// The checkpoint as read, so an unchanged one isn't rewritten.
     saved: Checkpoint,
@@ -445,6 +471,16 @@ impl Chain {
             if let Some(have) = self.roots.get(&version)
                 && have.stored.json == p.stored.json
             {
+                // Already verified, but every copy must carry valid
+                // signatures, because evidence is copied into builds.
+                if version > self.history.len() as u64 {
+                    let previous = &self.roots[&(version - 1)].root;
+                    verify_rotation(previous, &p).map_err(|error| TrustError::RootSignature {
+                        from,
+                        version,
+                        error,
+                    })?;
+                }
                 continue;
             }
             if version <= self.history.len() as u64 {

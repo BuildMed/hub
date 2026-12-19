@@ -6,6 +6,10 @@ use thiserror::Error;
 
 use crate::record::KeyId;
 
+/// The largest signature file the hub reads, in bytes: two blocks with
+/// short comments fit many times over.
+pub const MAX_SIGNATURE_FILE_LEN: usize = 4096;
+
 /// What a signature is for. Its trusted comment must be exactly
 /// [`Purpose::trusted_comment`], so a signature for one kind of document can't
 /// be replayed as another.
@@ -115,6 +119,9 @@ pub fn verify(
 /// Splits a signature file into its minisign signature blocks: four lines
 /// each, every line ending in `\n`, with no carriage returns.
 pub(crate) fn blocks(file: &[u8]) -> Result<Vec<&str>, SigError> {
+    if file.len() > MAX_SIGNATURE_FILE_LEN {
+        return Err(SigError::Encoding);
+    }
     let text = std::str::from_utf8(file).map_err(|_| SigError::Encoding)?;
     if text.is_empty() || !text.ends_with('\n') || text.contains('\r') {
         return Err(SigError::Encoding);
