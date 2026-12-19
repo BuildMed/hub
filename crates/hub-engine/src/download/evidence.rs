@@ -68,42 +68,69 @@ fn arch_name(arch: Arch) -> &'static str {
     }
 }
 
+/// Why [`fetch_evidence`] stopped, with the roots it had fetched by then.
+///
+/// Pass `roots` to [`Trust::learn_roots`](crate::trust::Trust::learn_roots)
+/// before giving up: a revocation in a newer root must be learnt even when
+/// the rest of the evidence can't be fetched (ADR 0005, "Its roots are
+/// verified and saved before the key authorisation or the record").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvidenceError {
+    pub error: DownloadError,
+    pub roots: Vec<Signed>,
+}
+
 /// Fetches `track`'s evidence: every root from version 1 until the source has
-/// no next one (at most [`MAX_ROOTS`]), then the key authorisation and the
-/// record. Unavailable fetches are retried as [`Options`] says; cancelling
-/// [`Options::cancel`] stops at the next object.
+/// no next root JSON (at most [`MAX_ROOTS`]), then the key authorisation and
+/// the record. A root whose JSON exists but whose signature doesn't is an
+/// error, not the end of the history. Unavailable fetches are retried as
+/// [`Options`] says; cancelling [`Options::cancel`] stops at the next object.
 pub async fn fetch_evidence<S: Source>(
     source: &S,
     track: &Track,
     options: &Options,
-) -> Result<Evidence, DownloadError> {
+) -> Result<Evidence, EvidenceError> {
     let mut roots = Vec::new();
+    let failed = |error, roots: Vec<Signed>| EvidenceError { error, roots };
     for version in 1..=MAX_ROOTS {
-        let base = format!("roots/{version}");
-        match fetch_signed(source, &base, MAX_TRUST_DOC_LEN, options).await {
-            Ok(root) => roots.push(root),
+        let json = ObjectKey::parse(&format!("roots/{version}.json")).expect("a valid object key");
+        let bytes = match fetch_object(source, &json, MAX_TRUST_DOC_LEN as u64, options).await {
+            Ok(bytes) => bytes,
             Err(DownloadError::Source {
                 error: SourceError::NotFound,
                 ..
             }) if version > 1 => break,
-            Err(e) => return Err(e),
+            Err(e) => return Err(failed(e, roots)),
+        };
+        let sig = ObjectKey::parse(&format!("roots/{version}.sig")).expect("a valid object key");
+        match fetch_object(source, &sig, MAX_SIGNATURE_FILE_LEN as u64, options).await {
+            Ok(signature) => roots.push(Signed { bytes, signature }),
+            Err(e) => return Err(failed(e, roots)),
         }
     }
     let prefix = track.prefix();
-    let key_auth = fetch_signed(
+    let key_auth = match fetch_signed(
         source,
         &format!("{prefix}/key-auth"),
         MAX_TRUST_DOC_LEN,
         options,
     )
-    .await?;
-    let record = fetch_signed(
+    .await
+    {
+        Ok(signed) => signed,
+        Err(e) => return Err(failed(e, roots)),
+    };
+    let record = match fetch_signed(
         source,
         &format!("{prefix}/release"),
         MAX_RECORD_LEN,
         options,
     )
-    .await?;
+    .await
+    {
+        Ok(signed) => signed,
+        Err(e) => return Err(failed(e, roots)),
+    };
     Ok(Evidence {
         roots,
         key_auth,

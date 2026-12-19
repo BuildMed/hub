@@ -53,6 +53,8 @@ pub struct HubError {
     pub kind: String,
     pub message: String,
     pub detail: Option<String>,
+    /// For a `quota` error: when downloads resume (Unix seconds).
+    pub resume_at: Option<u64>,
 }
 
 impl HubError {
@@ -61,6 +63,7 @@ impl HubError {
             kind: kind.to_owned(),
             message: message.to_owned(),
             detail: None,
+            resume_at: None,
         }
     }
 
@@ -70,6 +73,7 @@ impl HubError {
                 kind,
                 message,
                 detail: text(value, "detail"),
+                resume_at: number(value, "resume_at"),
             },
             _ => Self::new(
                 "unavailable",
@@ -114,6 +118,8 @@ pub enum Status {
     Failed {
         error: HubError,
         folder: Option<String>,
+        /// A partial download is kept; Cancel discards it.
+        partial: bool,
     },
 }
 
@@ -155,6 +161,7 @@ impl ProductView {
             "failed" => Status::Failed {
                 error: HubError::read(&field(value, "error")),
                 folder: text(value, "folder"),
+                partial: flag(value, "partial").unwrap_or(false),
             },
             _ => return None,
         };

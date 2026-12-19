@@ -116,6 +116,8 @@ fn a_missing_record_or_first_root_is_not_found() {
     let err = rt()
         .block_on(fetch_evidence(&source, &track(), &options()))
         .unwrap_err();
+    assert!(err.roots.is_empty());
+    let err = err.error;
     assert!(
         matches!(
             &err,
@@ -136,11 +138,37 @@ fn a_missing_record_or_first_root_is_not_found() {
     let err = rt()
         .block_on(fetch_evidence(&source, &track(), &options()))
         .unwrap_err();
+    // The roots fetched before the failure come back, to be learnt.
+    assert_eq!(err.roots, evidence.roots);
+    let err = err.error;
     assert!(
         matches!(
             &err,
             DownloadError::Source { key, error: SourceError::NotFound } if key.as_str().ends_with("/release.json")
         ),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn a_root_without_its_signature_is_an_error_not_the_end() {
+    let dir = TempDir::new("evidence-root-sig");
+    let mut p = Publisher::new();
+    p.push_root("root-2", &[(1, "release-1", "authorised")]);
+    let evidence = p.evidence("release-1", 1, 1, 2, 2);
+    put(dir.path(), "roots/1", &evidence.roots[0]);
+    put(dir.path(), "roots/2", &evidence.roots[1]);
+    std::fs::remove_file(dir.path().join("roots").join("2.sig")).unwrap();
+    let err = rt()
+        .block_on(fetch_evidence(
+            &FolderSource::new(dir.path()),
+            &track(),
+            &options(),
+        ))
+        .unwrap_err();
+    assert_eq!(err.roots, evidence.roots[..1]);
+    assert!(
+        matches!(&err.error, DownloadError::Source { key, .. } if key.as_str() == "roots/2.sig"),
         "{err:?}"
     );
 }
@@ -176,5 +204,5 @@ fn a_cancelled_fetch_stops() {
             &options,
         ))
         .unwrap_err();
-    assert_eq!(err, DownloadError::Cancelled);
+    assert_eq!(err.error, DownloadError::Cancelled);
 }

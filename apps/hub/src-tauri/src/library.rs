@@ -29,15 +29,15 @@ use hub_engine::download::{
     SourceError, Track, WorkerSource,
 };
 use hub_engine::id::{Channel, ProductId};
-use hub_engine::install::fs::{Fs, OsFs};
+use hub_engine::install::fs::{Fs, FsError, OsFs};
 use hub_engine::install::{InstallError, Machine, SPACE_RESERVE};
 use hub_engine::launch::{LaunchError, Launcher, OsSpawner, Spawn, this_platform};
 use hub_engine::tester_key::{KeyStore, StoreError, TesterKeys};
-use hub_engine::trust::{AcceptedRelease, Evidence, Trust, TrustError};
+use hub_engine::trust::{AcceptedRelease, Evidence, Signed, Trust, TrustError};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 
-use crate::config::{Config, Setup, SourceConfig, plain};
+use crate::config::{Config, Setup, SourceConfig};
 use crate::trust_store::DevTrustStore;
 
 /// The products the hub can install now. MedSim is "Coming soon" and lives
@@ -90,10 +90,12 @@ pub enum ProductState {
         folder: String,
     },
     /// The last operation failed. `folder` is set if a build is still
-    /// installed there, so Play still works.
+    /// installed there, so Play still works; `partial` if a partial download
+    /// is kept, which Cancel discards.
     Failed {
         error: UiError,
         folder: Option<String>,
+        partial: bool,
     },
 }
 
@@ -134,6 +136,8 @@ pub struct UiError {
     pub kind: ErrorKind,
     pub message: String,
     pub detail: Option<String>,
+    /// For [`ErrorKind::Quota`]: when downloads resume (Unix seconds).
+    pub resume_at: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -144,6 +148,8 @@ pub enum ErrorKind {
     KeyRevoked,
     /// The source couldn't be reached through every retry.
     Offline,
+    /// Cloudflare's daily download quota is used up until `resume_at`.
+    Quota,
     DiskFull,
     /// Something failed its signature or hash check.
     Verification,
@@ -166,6 +172,7 @@ impl UiError {
             kind,
             message: message.into(),
             detail: None,
+            resume_at: None,
         }
     }
 
@@ -227,11 +234,12 @@ pub fn download_error(error: &DownloadError) -> UiError {
 }
 
 fn quota(resume_at: u64) -> UiError {
-    UiError::new(
-        ErrorKind::Offline,
-        "Today's download limit is used up. Downloads resume after midnight UTC.",
-    )
-    .with(format!("resume_at={resume_at}"))
+    let mut e = UiError::new(
+        ErrorKind::Quota,
+        "Today's download limit is used up. Downloads resume just after midnight UTC.",
+    );
+    e.resume_at = Some(resume_at);
+    e
 }
 
 pub fn trust_error(error: &TrustError) -> UiError {
@@ -362,25 +370,38 @@ type Emit = Box<dyn Fn(&ProductView) + Send + Sync>;
 #[derive(Default)]
 struct Entry {
     state: Option<ProductState>,
-    /// The running install, if any.
+    /// The running install, if any. It stays until its terminal state is
+    /// published, so no second install can start in between.
     job: Option<Job>,
-    /// The release offered in the "Install to" dialog, reused by Install.
-    offer: Option<Offer>,
     /// The Library the product is installed in, if it is.
     installed: Option<PathBuf>,
     /// The last progress seen, shown while paused.
     progress: Option<(u64, u64)>,
-    /// A paused download's Library and staging folder (its descriptor's
-    /// digest), for Resume and Cancel.
-    paused: Option<(PathBuf, Option<Blake3Digest>)>,
-    /// Bumped by every install run, so a stale quota timer does nothing.
+    /// A stopped download's Library and staging folders, for Resume and
+    /// Cancel. Kept until a new run replaces it or Cancel discards it.
+    partial: Option<Partial>,
+    /// Bumped by every install run and by Cancel, so a stale quota timer or
+    /// a superseded run publishes nothing.
     generation: u64,
+    /// Play is checking the build and starting it.
+    launching: bool,
+}
+
+#[derive(Clone, Debug)]
+struct Partial {
+    library: PathBuf,
+    /// Every staging folder (descriptor digest) this download may have left.
+    digests: Vec<Blake3Digest>,
 }
 
 struct Job {
+    generation: u64,
     cancel: Cancel,
     stop: Stop,
-    digest: Option<Blake3Digest>,
+    /// Activation has begun: it can't be stopped halfway, so Pause and
+    /// Cancel are refused from here on.
+    activating: bool,
+    digests: Vec<Blake3Digest>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -388,13 +409,6 @@ enum Stop {
     None,
     Pause,
     Cancel,
-}
-
-#[derive(Clone)]
-struct Offer {
-    library: PathBuf,
-    accepted: AcceptedRelease,
-    evidence: Evidence,
 }
 
 /// The product service behind the Tauri commands.
@@ -407,6 +421,9 @@ pub struct Library<P: Spawn = OsSpawner> {
     options: Options,
     now: fn() -> u64,
     entries: Mutex<BTreeMap<String, Entry>>,
+    /// Serialises this hub's trust-state reads and writes (accepting a
+    /// release, learning roots, authorising a launch).
+    trust_lock: Mutex<()>,
     emit: Emit,
 }
 
@@ -419,6 +436,20 @@ fn unix_now() -> u64 {
 fn display(path: &Path) -> String {
     path.display().to_string()
 }
+
+/// A path the engine reported (the index, `path_of`), in its plain `C:\…`
+/// form, without touching the filesystem.
+fn plain_text(raw: &str) -> PathBuf {
+    match raw.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
+        _ => PathBuf::from(raw),
+    }
+}
+
+const NOT_STOPPABLE: &str =
+    "BuildMed Hub is putting the files in place; this can't be stopped halfway.";
+const DISCARD_FAILED: &str =
+    "BuildMed Hub couldn't delete the partial download. Press Cancel to try again.";
 
 impl Library<OsSpawner> {
     pub fn new(
@@ -453,6 +484,7 @@ impl<P: Spawn + 'static> Library<P> {
             options: Options::default(),
             now: unix_now,
             entries: Mutex::new(BTreeMap::new()),
+            trust_lock: Mutex::new(()),
             emit,
         }
     }
@@ -470,6 +502,10 @@ impl<P: Spawn + 'static> Library<P> {
 
     fn settings(&self) -> MutexGuard<'_, Settings> {
         self.settings.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn trust_guard(&self) -> MutexGuard<'_, ()> {
+        self.trust_lock.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn setup(&self) -> Result<&Setup, UiError> {
@@ -511,14 +547,19 @@ impl<P: Spawn + 'static> Library<P> {
         }
     }
 
-    fn machine(&self, setup: &Setup) -> Machine {
+    /// The default Library and every Library the player installed into.
+    fn libraries(&self, setup: &Setup) -> Vec<PathBuf> {
         let mut libraries = vec![setup.library.clone()];
         for library in &self.settings().libraries {
-            if !libraries.contains(library) {
+            if !libraries.iter().any(|l| same_path(l, library)) {
                 libraries.push(library.clone());
             }
         }
-        Machine::new(&setup.state, libraries)
+        libraries
+    }
+
+    fn machine(&self, setup: &Setup) -> Machine {
+        Machine::new(&setup.state, self.libraries(setup))
     }
 
     fn trust(setup: &Setup) -> Trust<DevTrustStore> {
@@ -560,7 +601,8 @@ impl<P: Spawn + 'static> Library<P> {
     }
 
     /// Fetches and accepts `track`'s release, checking it is the release
-    /// asked for.
+    /// asked for. If the evidence can't all be fetched, the roots that were
+    /// are still learnt, so a revocation they carry isn't lost (ADR 0005).
     async fn release(
         &self,
         setup: &Setup,
@@ -568,10 +610,18 @@ impl<P: Spawn + 'static> Library<P> {
         track: &Track,
         options: &Options,
     ) -> Result<(AcceptedRelease, Evidence), Failure> {
-        let evidence = download::fetch_evidence(source, track, options).await?;
-        let accepted = Self::trust(setup)
-            .accept(&evidence, (self.now)())
-            .map_err(|e| trust_error(&e))?;
+        let evidence = match download::fetch_evidence(source, track, options).await {
+            Ok(evidence) => evidence,
+            Err(e) => {
+                self.learn_roots(setup, &e.roots);
+                return Err(e.error.into());
+            }
+        };
+        let accepted = {
+            let _trust = self.trust_guard();
+            Self::trust(setup).accept(&evidence, (self.now)())
+        }
+        .map_err(|e| trust_error(&e))?;
         let record = accepted.record();
         if record.product() != &track.product
             || record.channel() != &track.channel
@@ -583,6 +633,13 @@ impl<P: Spawn + 'static> Library<P> {
                 .into());
         }
         Ok((accepted, evidence))
+    }
+
+    fn learn_roots(&self, setup: &Setup, roots: &[Signed]) {
+        if !roots.is_empty() {
+            let _trust = self.trust_guard();
+            let _ = Self::trust(setup).learn_roots(roots);
+        }
     }
 
     fn emit(&self, product: &str, entries: &BTreeMap<String, Entry>) {
@@ -600,12 +657,6 @@ impl<P: Spawn + 'static> Library<P> {
         })
     }
 
-    fn set(&self, product: &str, state: ProductState) {
-        let mut entries = self.entries();
-        entries.entry(product.to_owned()).or_default().state = Some(state);
-        self.emit(product, &entries);
-    }
-
     /// The Library holding `product`'s active build, from the Hub index, if any.
     fn find_installed(
         &self,
@@ -617,8 +668,9 @@ impl<P: Spawn + 'static> Library<P> {
         let Some(entry) = loaded.index.product(product) else {
             return Ok(None);
         };
-        // The index holds the canonical path; the UI shows its plain form.
-        let library = plain(Path::new(&entry.library));
+        // The index is user-writable: its path is only a hint, which the
+        // engine opens from the volume root (refusing links) to read the receipt.
+        let library = plain_text(&entry.library);
         match machine.receipt(&library, product) {
             Ok(Some(_)) => Ok(Some(library)),
             Ok(None) => Ok(None),
@@ -638,21 +690,25 @@ impl<P: Spawn + 'static> Library<P> {
             .collect()
     }
 
+    /// Whether `refresh` must leave this entry's state as it is.
+    fn busy(entry: &Entry, force: bool) -> bool {
+        entry.job.is_some()
+            || entry.launching
+            || matches!(
+                entry.state,
+                Some(ProductState::Running { .. } | ProductState::Paused { .. })
+            )
+            || (!force && matches!(entry.state, Some(ProductState::Failed { .. })))
+    }
+
     /// Re-reads `product`'s state from disk. A running install or launch, a
     /// pause, or (unless `force`) a failure stays as it is.
     fn refresh(&self, product: &str, force: bool) {
-        let keep = {
-            let entries = self.entries();
-            entries.get(product).is_some_and(|e| {
-                e.job.is_some()
-                    || matches!(
-                        e.state,
-                        Some(ProductState::Running { .. } | ProductState::Paused { .. })
-                    )
-                    || (!force && matches!(e.state, Some(ProductState::Failed { .. })))
-            })
-        };
-        if keep {
+        if self
+            .entries()
+            .get(product)
+            .is_some_and(|e| Self::busy(e, force))
+        {
             return;
         }
         let (state, installed) = match self.setup() {
@@ -670,6 +726,7 @@ impl<P: Spawn + 'static> Library<P> {
                     ProductState::Failed {
                         error,
                         folder: None,
+                        partial: false,
                     },
                     None,
                 ),
@@ -677,6 +734,10 @@ impl<P: Spawn + 'static> Library<P> {
         };
         let mut entries = self.entries();
         let entry = entries.entry(product.to_owned()).or_default();
+        // Something may have started while the disk was read.
+        if Self::busy(entry, force) {
+            return;
+        }
         entry.installed = installed;
         if entry.state.as_ref() != Some(&state) {
             entry.state = Some(state);
@@ -687,7 +748,8 @@ impl<P: Spawn + 'static> Library<P> {
     // ---- Install to ----
 
     /// The "Install to" dialog's figures for `product` in `library` (the
-    /// default Library if `None`).
+    /// default Library if `None`). Nothing is kept: Install checks the
+    /// release again against the trust state of that moment.
     pub async fn offer(
         &self,
         product: &str,
@@ -697,15 +759,16 @@ impl<P: Spawn + 'static> Library<P> {
         let id = self.product(product)?;
         let library = match library {
             None => setup.library.clone(),
-            Some(raw) => check_library(&raw, &setup)?,
+            Some(raw) => check_library(&raw, &setup, &self.libraries(&setup))?,
         };
+        let free_bytes = probe_library(&library)?;
         let source = self.source(&setup)?;
         let track = Self::track(&id)?;
         let failure = |f: Failure| match f {
             Failure::Download(e) => download_error(&e),
             Failure::Ui(e) => e,
         };
-        let (accepted, evidence) = self
+        let (accepted, _) = self
             .release(&setup, &source, &track, &self.options)
             .await
             .map_err(failure)?;
@@ -714,13 +777,12 @@ impl<P: Spawn + 'static> Library<P> {
             .map_err(|e| download_error(&e))?;
         let download_bytes = download::download_size(&descriptor);
         let installed_bytes = descriptor.total_length();
-        let free_bytes = free_space(&library);
         // Staging holds the download, then activation moves or links it into
         // place, and the engine keeps a reserve free.
         let needed = installed_bytes
             .saturating_add(download_bytes.min(installed_bytes))
             .saturating_add(SPACE_RESERVE);
-        let offer = InstallOffer {
+        Ok(InstallOffer {
             product: product.to_owned(),
             version: accepted.record().version().to_owned(),
             library: display(&library),
@@ -730,142 +792,220 @@ impl<P: Spawn + 'static> Library<P> {
             free_bytes,
             enough_space: free_bytes.is_none_or(|free| free >= needed),
             auto_update: self.auto_update(product),
-        };
-        self.entries().entry(product.to_owned()).or_default().offer = Some(Offer {
-            library,
-            accepted,
-            evidence,
-        });
-        Ok(offer)
+        })
     }
 
     // ---- Install, pause, resume, cancel ----
 
-    /// Checks an install can start and marks it started. Run the returned
-    /// [`Library::run_install`] on the async runtime.
+    /// Checks an install can start and claims it. Run [`Library::run_install`]
+    /// with what it returns. `library` is `None` to resume where a stopped
+    /// download was, or to use the default Library.
     pub fn start_install(
         &self,
         product: &str,
         library: Option<String>,
         auto_update: Option<bool>,
-    ) -> Result<PathBuf, UiError> {
+    ) -> Result<(PathBuf, u64), UiError> {
         let setup = self.setup()?;
         self.product(product)?;
-        let library = match library {
-            None => {
-                let entries = self.entries();
-                let entry = entries.get(product);
-                entry
-                    .and_then(|e| e.paused.as_ref().map(|(library, _)| library.clone()))
-                    .or_else(|| {
-                        entry
-                            .and_then(|e| e.offer.as_ref())
-                            .map(|o| o.library.clone())
-                    })
-                    .unwrap_or_else(|| setup.library.clone())
-            }
-            Some(raw) => check_library(&raw, setup)?,
+        let typed = match library {
+            None => None,
+            Some(raw) => Some(check_library(&raw, setup, &self.libraries(setup))?),
         };
+        let claimed = self.claim(product, typed, None)?;
         if let Some(choice) = auto_update {
             self.save_settings(|s| {
                 s.auto_update.insert(product.to_owned(), choice);
             });
         }
-        let mut entries = self.entries();
-        let entry = entries.entry(product.to_owned()).or_default();
-        if entry.job.is_some() || matches!(entry.state, Some(ProductState::Running { .. })) {
-            return Err(UiError::new(ErrorKind::Busy, BUSY));
-        }
-        entry.generation += 1;
-        entry.paused = None;
-        entry.job = Some(Job {
-            cancel: Cancel::default(),
-            stop: Stop::None,
-            digest: None,
-        });
-        entry.state = Some(ProductState::Preparing);
-        self.emit(product, &entries);
-        Ok(library)
+        Ok(claimed)
     }
 
-    /// Runs an install [`Library::start_install`] started, to the end: installed,
+    /// Claims the product for an install run, all under one lock. With
+    /// `expect`, only if the product is still paused by that run (a quota
+    /// timer's resume).
+    fn claim(
+        &self,
+        product: &str,
+        library: Option<PathBuf>,
+        expect: Option<u64>,
+    ) -> Result<(PathBuf, u64), UiError> {
+        let setup = self.setup()?;
+        let mut entries = self.entries();
+        let entry = entries.entry(product.to_owned()).or_default();
+        if entry.job.is_some()
+            || entry.launching
+            || matches!(entry.state, Some(ProductState::Running { .. }))
+        {
+            return Err(UiError::new(ErrorKind::Busy, BUSY));
+        }
+        if let Some(generation) = expect
+            && (entry.generation != generation
+                || !matches!(
+                    entry.state,
+                    Some(ProductState::Paused {
+                        resume_at: Some(_),
+                        ..
+                    })
+                ))
+        {
+            return Err(UiError::new(ErrorKind::Busy, BUSY));
+        }
+        let partial = entry.partial.take();
+        let library = library
+            .or_else(|| partial.as_ref().map(|p| p.library.clone()))
+            .unwrap_or_else(|| setup.library.clone());
+        // A stopped download in another Library is left for Cancel.
+        let (digests, leftover) = match partial {
+            Some(p) if same_path(&p.library, &library) => (p.digests, None),
+            other => (Vec::new(), other),
+        };
+        entry.partial = leftover;
+        entry.generation += 1;
+        let generation = entry.generation;
+        entry.job = Some(Job {
+            generation,
+            cancel: Cancel::default(),
+            stop: Stop::None,
+            activating: false,
+            digests,
+        });
+        if entry.progress.is_some() && !matches!(entry.state, Some(ProductState::Paused { .. })) {
+            entry.progress = None;
+        }
+        entry.state = Some(ProductState::Preparing);
+        self.emit(product, &entries);
+        Ok((library, generation))
+    }
+
+    /// Runs the install claimed as `generation` to its end: installed,
     /// paused, cancelled or failed.
-    pub async fn run_install(self: Arc<Self>, product: String, library: PathBuf) {
-        let result = self.install(&product, &library).await;
-        let (stop, digest, generation, previous) = {
-            let mut entries = self.entries();
-            let entry = entries.entry(product.clone()).or_default();
-            let job = entry.job.take();
+    pub async fn run_install(self: Arc<Self>, product: String, library: PathBuf, generation: u64) {
+        let result = self.install(&product, &library, generation).await;
+        let (stop, digests, previous) = {
+            let entries = self.entries();
+            let entry = entries.get(&product);
+            let job = entry
+                .and_then(|e| e.job.as_ref())
+                .filter(|j| j.generation == generation);
             (
-                job.as_ref().map_or(Stop::None, |j| j.stop),
-                job.and_then(|j| j.digest),
-                entry.generation,
-                entry.installed.clone(),
+                job.map_or(Stop::None, |j| j.stop),
+                job.map(|j| j.digests.clone()).unwrap_or_default(),
+                entry.and_then(|e| e.installed.clone()),
             )
         };
         let previous_folder = previous.as_ref().map(|l| display(&l.join(&product)));
         let progress = self.entries().get(&product).and_then(|e| e.progress);
         let (done_bytes, total_bytes) = progress.unwrap_or((0, 0));
-        let state = match result {
+        let partial = (!digests.is_empty()).then(|| Partial {
+            library: library.clone(),
+            digests: digests.clone(),
+        });
+        let mut installed = None;
+        let mut quota_at = None;
+        let (state, keep) = match result {
             Ok(folder) => {
-                let mut entries = self.entries();
-                let entry = entries.entry(product.clone()).or_default();
-                entry.installed = Some(library.clone());
-                entry.offer = None;
-                entry.progress = None;
-                drop(entries);
-                self.save_settings(|s| {
-                    if !s.libraries.contains(&library) {
-                        s.libraries.push(library.clone());
-                    }
-                });
-                ProductState::Installed { folder }
+                installed = Some(library.clone());
+                (ProductState::Installed { folder }, None)
             }
-            Err(Failure::Download(DownloadError::Cancelled)) if stop == Stop::Pause => {
-                self.entries().entry(product.clone()).or_default().paused =
-                    Some((library.clone(), digest));
+            Err(_) if stop == Stop::Cancel => {
+                match self.discard(&product, &library, &digests).await {
+                    Ok(()) => (
+                        match previous_folder {
+                            Some(folder) => ProductState::Installed { folder },
+                            None => ProductState::NotInstalled,
+                        },
+                        None,
+                    ),
+                    Err(error) => (
+                        ProductState::Failed {
+                            error,
+                            folder: previous_folder,
+                            partial: true,
+                        },
+                        partial,
+                    ),
+                }
+            }
+            Err(Failure::Download(DownloadError::Cancelled)) if stop == Stop::Pause => (
                 ProductState::Paused {
                     done_bytes,
                     total_bytes,
                     resume_at: None,
-                }
-            }
-            Err(_) if stop == Stop::Cancel => {
-                self.discard(&product, &library, digest).await;
-                self.entries().entry(product.clone()).or_default().progress = None;
-                match previous_folder {
-                    Some(folder) => ProductState::Installed { folder },
-                    None => ProductState::NotInstalled,
-                }
-            }
-            Err(Failure::Download(DownloadError::DailyQuota { resume_at })) => {
-                self.entries().entry(product.clone()).or_default().paused =
-                    Some((library.clone(), digest));
-                self.clone()
-                    .resume_later(product.clone(), library.clone(), generation, resume_at);
-                ProductState::Paused {
-                    done_bytes,
-                    total_bytes,
-                    resume_at: Some(resume_at),
-                }
-            }
-            Err(failure) => ProductState::Failed {
-                error: match failure {
-                    Failure::Download(e) => download_error(&e),
-                    Failure::Ui(e) => e,
                 },
-                folder: previous_folder,
-            },
+                partial,
+            ),
+            Err(Failure::Download(DownloadError::DailyQuota { resume_at })) => {
+                quota_at = Some(resume_at);
+                (
+                    ProductState::Paused {
+                        done_bytes,
+                        total_bytes,
+                        resume_at: Some(resume_at),
+                    },
+                    partial,
+                )
+            }
+            Err(failure) => (
+                ProductState::Failed {
+                    error: match failure {
+                        Failure::Download(e) => download_error(&e),
+                        Failure::Ui(e) => e,
+                    },
+                    folder: previous_folder,
+                    partial: partial.is_some(),
+                },
+                partial,
+            ),
         };
-        self.set(&product, state);
+        if installed.is_some() {
+            self.save_settings(|s| {
+                if !s.libraries.iter().any(|l| same_path(l, &library)) {
+                    s.libraries.push(library.clone());
+                }
+            });
+        }
+        // Publish the outcome only if this run still owns the product.
+        {
+            let mut entries = self.entries();
+            let entry = entries.entry(product.clone()).or_default();
+            if entry
+                .job
+                .as_ref()
+                .is_none_or(|j| j.generation != generation)
+            {
+                return;
+            }
+            entry.job = None;
+            entry.partial = keep;
+            if !matches!(state, ProductState::Paused { .. }) {
+                entry.progress = None;
+            }
+            if let Some(library) = installed {
+                entry.installed = Some(library);
+            }
+            entry.state = Some(state);
+            self.emit(&product, &entries);
+        }
+        if let Some(resume_at) = quota_at {
+            self.resume_later(product, generation, resume_at);
+        }
     }
 
-    async fn install(&self, product: &str, library: &Path) -> Result<String, Failure> {
+    async fn install(
+        &self,
+        product: &str,
+        library: &Path,
+        generation: u64,
+    ) -> Result<String, Failure> {
         let setup = self.setup()?.clone();
         let id = self.product(product)?;
         let cancel = {
             let entries = self.entries();
-            let job = entries.get(product).and_then(|e| e.job.as_ref());
+            let job = entries
+                .get(product)
+                .and_then(|e| e.job.as_ref())
+                .filter(|j| j.generation == generation);
             job.map(|j| j.cancel.clone()).unwrap_or_default()
         };
         let options = Options {
@@ -874,32 +1014,25 @@ impl<P: Spawn + 'static> Library<P> {
         };
         let source = Arc::new(self.source(&setup)?);
         let track = Self::track(&id)?;
-        // The release offered in the dialog, if it is for this Library;
-        // otherwise (a resume, a retry) it is fetched and checked again.
-        let offered = self
-            .entries()
-            .get_mut(product)
-            .and_then(|e| e.offer.take())
-            .filter(|o| o.library == library);
-        let (accepted, evidence) = match offered {
-            Some(o) => (o.accepted, o.evidence),
-            None => self.release(&setup, &source, &track, &options).await?,
-        };
+        // Checked again here, against the trust state of this moment.
+        let (accepted, evidence) = self.release(&setup, &source, &track, &options).await?;
         let digest = accepted.record().descriptor().blake3();
-        if let Some(job) = self.entries().get_mut(product).and_then(|e| e.job.as_mut()) {
-            job.digest = Some(digest);
+        {
+            let mut entries = self.entries();
+            if let Some(job) = entries
+                .get_mut(product)
+                .and_then(|e| e.job.as_mut())
+                .filter(|j| j.generation == generation)
+                && !job.digests.contains(&digest)
+            {
+                job.digests.push(digest);
+            }
         }
         if options.cancel.is_cancelled() {
             return Err(DownloadError::Cancelled.into());
         }
-        if library != setup.library {
-            std::fs::create_dir_all(library).map_err(|e| {
-                UiError::new(
-                    ErrorKind::Folder,
-                    "BuildMed Hub can't create this folder. Choose another one.",
-                )
-                .with(e)
-            })?;
+        if !same_path(library, &setup.library) {
+            create_library(library)?;
         }
 
         let machine = self.machine(&setup);
@@ -912,7 +1045,7 @@ impl<P: Spawn + 'static> Library<P> {
         let staged = {
             let forward = async {
                 while let Some(event) = rx.recv().await {
-                    self.on_event(product, event);
+                    self.on_event(product, generation, event);
                 }
             };
             let stage = download::stage(source, &accepted, &staging, &options, Some(tx));
@@ -920,20 +1053,27 @@ impl<P: Spawn + 'static> Library<P> {
             staged?
         };
 
-        let (done, total) = self
-            .entries()
-            .get(product)
-            .and_then(|e| e.progress)
-            .unwrap_or((0, 0));
-        self.set(
-            product,
-            ProductState::Installing {
+        // A Pause or Cancel that arrived while the files were checked wins;
+        // otherwise activation begins and can no longer be stopped.
+        {
+            let mut entries = self.entries();
+            let entry = entries.entry(product.to_owned()).or_default();
+            let (done, total) = entry.progress.unwrap_or((0, 0));
+            let Some(job) = entry.job.as_mut().filter(|j| j.generation == generation) else {
+                return Err(DownloadError::Cancelled.into());
+            };
+            if job.stop != Stop::None {
+                return Err(DownloadError::Cancelled.into());
+            }
+            job.activating = true;
+            entry.state = Some(ProductState::Installing {
                 step: Step::Installing,
                 done_bytes: done.max(total),
                 total_bytes: total,
                 downloaded_bytes: 0,
-            },
-        );
+            });
+            self.emit(product, &entries);
+        }
         let running = self.launcher.running().builds(&lock);
         let library_owned = library.to_owned();
         let activated = tokio::task::spawn_blocking(move || {
@@ -944,12 +1084,23 @@ impl<P: Spawn + 'static> Library<P> {
         .await
         .map_err(|e| UiError::new(ErrorKind::Other, OTHER).with(e))?;
         match activated {
-            Ok(_) | Err(InstallError::AlreadyActive) => Ok(display(&library.join(product))),
+            Ok(_) | Err(InstallError::AlreadyActive) => {
+                // Activation removed the staging folder; nothing is left to discard.
+                if let Some(job) = self
+                    .entries()
+                    .get_mut(product)
+                    .and_then(|e| e.job.as_mut())
+                    .filter(|j| j.generation == generation)
+                {
+                    job.digests.retain(|d| *d != digest);
+                }
+                Ok(display(&library.join(product)))
+            }
             Err(e) => Err((&e).into()),
         }
     }
 
-    fn on_event(&self, product: &str, event: Event) {
+    fn on_event(&self, product: &str, generation: u64, event: Event) {
         match event {
             Event::Progress(Progress {
                 phase,
@@ -965,7 +1116,9 @@ impl<P: Spawn + 'static> Library<P> {
                 let mut entries = self.entries();
                 let entry = entries.entry(product.to_owned()).or_default();
                 // A pause or cancel already asked for wins over late progress.
-                if entry.job.as_ref().is_some_and(|j| j.stop != Stop::None) {
+                if entry.job.as_ref().is_none_or(|j| {
+                    j.generation != generation || j.stop != Stop::None || j.activating
+                }) {
                     return;
                 }
                 entry.progress = Some((done_bytes, total_bytes));
@@ -982,27 +1135,31 @@ impl<P: Spawn + 'static> Library<P> {
         }
     }
 
+    /// Asks the running job to stop. `Ok(false)` if there is none.
     fn stop(&self, product: &str, stop: Stop) -> Result<bool, UiError> {
         let mut entries = self.entries();
         let entry = entries.entry(product.to_owned()).or_default();
-        if let Some(job) = entry.job.as_mut() {
-            // Cancel wins over an earlier pause, never the other way round.
-            if job.stop != Stop::Cancel {
-                job.stop = stop;
-            }
-            job.cancel.cancel();
-            let (done_bytes, total_bytes) = entry.progress.unwrap_or((0, 0));
-            if stop == Stop::Pause {
-                entry.state = Some(ProductState::Paused {
-                    done_bytes,
-                    total_bytes,
-                    resume_at: None,
-                });
-                self.emit(product, &entries);
-            }
-            return Ok(true);
+        let Some(job) = entry.job.as_mut() else {
+            return Ok(false);
+        };
+        if job.activating {
+            return Err(UiError::new(ErrorKind::Busy, NOT_STOPPABLE));
         }
-        Ok(false)
+        // Cancel wins over an earlier pause, never the other way round.
+        if job.stop != Stop::Cancel {
+            job.stop = stop;
+        }
+        job.cancel.cancel();
+        if job.stop == Stop::Pause {
+            let (done_bytes, total_bytes) = entry.progress.unwrap_or((0, 0));
+            entry.state = Some(ProductState::Paused {
+                done_bytes,
+                total_bytes,
+                resume_at: None,
+            });
+            self.emit(product, &entries);
+        }
+        Ok(true)
     }
 
     /// Pauses `product`'s download; staging keeps what arrived.
@@ -1011,67 +1168,104 @@ impl<P: Spawn + 'static> Library<P> {
         self.stop(product, Stop::Pause).map(|_| ())
     }
 
-    /// Cancels `product`'s download or pause, and discards its staging. When
-    /// a download is running, [`Library::run_install`] discards it as it ends.
+    /// Cancels `product`'s download, or discards a stopped one. When a
+    /// download is running, [`Library::run_install`] discards it as it ends.
     pub async fn cancel(&self, product: &str) -> Result<(), UiError> {
         self.product(product)?;
         if self.stop(product, Stop::Cancel)? {
             return Ok(());
         }
-        let paused = {
+        let partial = {
             let mut entries = self.entries();
             let entry = entries.entry(product.to_owned()).or_default();
-            if !matches!(entry.state, Some(ProductState::Paused { .. })) {
+            let stopped = matches!(
+                entry.state,
+                Some(ProductState::Paused { .. } | ProductState::Failed { partial: true, .. })
+            );
+            if !stopped {
                 return Ok(());
             }
             // Bumping the generation stops a pending quota timer.
             entry.generation += 1;
             entry.progress = None;
-            entry.state = None;
-            entry.offer = None;
-            entry.paused.take()
+            entry.partial.take()
         };
-        if let Some((library, digest)) = paused {
-            self.discard(product, &library, digest).await;
+        let result = match &partial {
+            Some(p) => self.discard(product, &p.library, &p.digests).await,
+            None => Ok(()),
+        };
+        {
+            let mut entries = self.entries();
+            let entry = entries.entry(product.to_owned()).or_default();
+            if let Err(error) = &result {
+                entry.partial = partial;
+                let folder = entry.installed.as_ref().map(|l| display(&l.join(product)));
+                entry.state = Some(ProductState::Failed {
+                    error: error.clone(),
+                    folder,
+                    partial: true,
+                });
+                self.emit(product, &entries);
+            } else {
+                entry.state = None;
+            }
         }
-        self.refresh(product, true);
-        Ok(())
+        if result.is_ok() {
+            self.refresh(product, true);
+        }
+        result
     }
 
-    async fn discard(&self, product: &str, library: &Path, digest: Option<Blake3Digest>) {
-        let (Ok(setup), Ok(id), Some(digest)) = (self.setup(), self.product(product), digest)
-        else {
-            return;
-        };
+    /// Discards these staging folders under the product's lock, through the
+    /// `Fs` seam.
+    async fn discard(
+        &self,
+        product: &str,
+        library: &Path,
+        digests: &[Blake3Digest],
+    ) -> Result<(), UiError> {
+        if digests.is_empty() {
+            return Ok(());
+        }
+        let setup = self.setup()?;
+        let id = self.product(product)?;
         let machine = self.machine(setup);
         let library = library.to_owned();
-        let _ = tokio::task::spawn_blocking(move || {
+        let digests = digests.to_vec();
+        tokio::task::spawn_blocking(move || {
             let lock = machine.lock(&id)?;
-            machine.discard_staging(&lock, &library, digest)
+            digests
+                .iter()
+                .try_for_each(|d| machine.discard_staging(&lock, &library, *d))
         })
-        .await;
+        .await
+        .map_err(|e| UiError::new(ErrorKind::Other, DISCARD_FAILED).with(e))?
+        .map_err(|e| UiError::new(ErrorKind::Other, DISCARD_FAILED).with(e))
     }
 
-    /// Resumes a download paused by the quota once `resume_at` passes, unless
-    /// the player resumed, cancelled or restarted it first.
-    fn resume_later(
-        self: Arc<Self>,
-        product: String,
-        library: PathBuf,
-        generation: u64,
-        resume_at: u64,
-    ) {
-        let wait = Duration::from_secs(resume_at.saturating_sub((self.now)()));
+    /// Resumes a download the quota paused once `resume_at` passes, unless
+    /// the player resumed, cancelled or restarted it first. It checks the
+    /// wall clock every few minutes, so a PC that slept still resumes on time.
+    fn resume_later(self: Arc<Self>, product: String, generation: u64, resume_at: u64) {
+        const CHECK_EVERY: u64 = 300;
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(wait).await;
-            let current = self
-                .entries()
-                .get(&product)
-                .is_some_and(|e| e.generation == generation && e.job.is_none());
-            if current
-                && let Ok(library) = self.start_install(&product, Some(display(&library)), None)
-            {
-                self.run_install(product, library).await;
+            loop {
+                let now = (self.now)();
+                if now >= resume_at {
+                    break;
+                }
+                let wait = (resume_at - now).min(CHECK_EVERY);
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+                let current = self
+                    .entries()
+                    .get(&product)
+                    .is_some_and(|e| e.generation == generation);
+                if !current {
+                    return;
+                }
+            }
+            if let Ok((library, run)) = self.claim(&product, None, Some(generation)) {
+                self.run_install(product, library, run).await;
             }
         });
     }
@@ -1083,38 +1277,66 @@ impl<P: Spawn + 'static> Library<P> {
     pub fn play(self: &Arc<Self>, product: &str) -> Result<(), UiError> {
         let setup = self.setup()?.clone();
         let id = self.product(product)?;
-        let library = {
-            let entries = self.entries();
-            let entry = entries.get(product);
-            if entry.is_some_and(|e| e.job.is_some()) {
+        let known = {
+            let mut entries = self.entries();
+            let entry = entries.entry(product.to_owned()).or_default();
+            if entry.job.is_some()
+                || entry.launching
+                || matches!(entry.state, Some(ProductState::Running { .. }))
+            {
                 return Err(UiError::new(ErrorKind::Busy, BUSY));
             }
-            entry.and_then(|e| e.installed.clone())
+            entry.launching = true;
+            entry.installed.clone()
         };
-        let library = match library {
-            Some(library) => library,
-            None => self
-                .find_installed(&setup, &id)?
-                .ok_or_else(|| UiError::new(ErrorKind::Other, "This product isn't installed."))?,
-        };
-        let machine = self.machine(&setup);
-        let mut launched = self
-            .launcher
-            .launch(&machine, &Self::trust(&setup), &library, &id)
+        let launched = (|| {
+            let library = match known {
+                Some(library) => library,
+                None => self.find_installed(&setup, &id)?.ok_or_else(|| {
+                    UiError::new(ErrorKind::Other, "This product isn't installed.")
+                })?,
+            };
+            let machine = self.machine(&setup);
+            let launched = {
+                let _trust = self.trust_guard();
+                self.launcher
+                    .launch(&machine, &Self::trust(&setup), &library, &id)
+            }
             .map_err(|e| launch_error(&e))?;
-        let folder = display(&library.join(product));
-        self.set(product, ProductState::Running { folder });
+            Ok::<_, UiError>((library, machine, launched))
+        })();
+        let (machine, mut launched) = {
+            let mut entries = self.entries();
+            let entry = entries.entry(product.to_owned()).or_default();
+            entry.launching = false;
+            let (library, machine, launched) = launched?;
+            entry.state = Some(ProductState::Running {
+                folder: display(&library.join(product)),
+            });
+            self.emit(product, &entries);
+            (machine, launched)
+        };
         let this = Arc::clone(self);
         let product = product.to_owned();
         std::thread::Builder::new()
             .name("buildmed-product-wait".into())
             .spawn(move || {
-                if let Ok(exited) = launched.wait() {
-                    let _ = this.launcher.collect_after_exit(&machine, &exited);
+                match launched.wait() {
+                    Ok(exited) => {
+                        let _ = this.launcher.collect_after_exit(&machine, &exited);
+                    }
+                    // The engine keeps counting a build whose exit it couldn't
+                    // confirm, so the product stays Running.
+                    Err(_) => return,
+                }
+                if this.launcher.running().is_running(&id) {
+                    return;
                 }
                 {
                     let mut entries = this.entries();
-                    if let Some(entry) = entries.get_mut(&product) {
+                    if let Some(entry) = entries.get_mut(&product)
+                        && matches!(entry.state, Some(ProductState::Running { .. }))
+                    {
                         entry.state = None;
                     }
                 }
@@ -1125,47 +1347,159 @@ impl<P: Spawn + 'static> Library<P> {
     }
 }
 
-/// Checks a Library path the player typed: absolute, and not a machine
-/// folder. The engine refuses links and network paths when it opens it.
-fn check_library(raw: &str, setup: &Setup) -> Result<PathBuf, UiError> {
+// ---- Library folders ----
+
+/// Whether two paths name the same folder as written: compared without
+/// case on Windows, as NTFS does, and with either separator.
+fn same_path(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| {
+        let text = p.to_string_lossy().replace('/', "\\");
+        let text = text.trim_end_matches('\\').to_owned();
+        if cfg!(windows) {
+            text.to_lowercase()
+        } else {
+            text
+        }
+    };
+    norm(a) == norm(b)
+}
+
+/// Whether `inner` is `outer` or inside it, by the same comparison.
+fn within(inner: &Path, outer: &Path) -> bool {
+    let norm = |p: &Path| {
+        let text = p.to_string_lossy().replace('/', "\\");
+        let mut text = text.trim_end_matches('\\').to_owned();
+        if cfg!(windows) {
+            text = text.to_lowercase();
+        }
+        text.push('\\');
+        text
+    };
+    norm(inner).starts_with(&norm(outer))
+}
+
+/// Checks a Library path the player typed, as text, before anything opens
+/// it: a full path on a drive, no `.` or `..` components, not one of the
+/// hub's own folders, not inside a product folder or another Library, and
+/// no other Library inside it. It is never resolved here: the engine opens
+/// it from the volume root and refuses links and network paths on the way
+/// (ADR 0004).
+fn check_library(raw: &str, setup: &Setup, libraries: &[PathBuf]) -> Result<PathBuf, UiError> {
     let folder_error = |message: &str| UiError::new(ErrorKind::Folder, message);
+    let full_path = "Type a full folder path on a local drive, such as D:\\BuildMed Library.";
     let raw = raw.trim();
     if raw.is_empty() {
         return Err(folder_error("Choose a folder to install to."));
     }
-    let path = PathBuf::from(raw);
     #[cfg(windows)]
-    let absolute = {
+    let (root, rest) = {
         let bytes = raw.as_bytes();
-        bytes.len() >= 3
+        if !(bytes.len() >= 3
             && bytes[0].is_ascii_alphabetic()
             && bytes[1] == b':'
-            && matches!(bytes[2], b'\\' | b'/')
+            && matches!(bytes[2], b'\\' | b'/'))
+        {
+            return Err(folder_error(full_path));
+        }
+        (format!("{}:\\", raw[..1].to_ascii_uppercase()), &raw[3..])
     };
     #[cfg(not(windows))]
-    let absolute = path.is_absolute();
-    if !absolute || raw.contains("..") {
-        return Err(folder_error(
-            "Type a full folder path on a local drive, such as D:\\BuildMed Library.",
-        ));
+    let (root, rest) = {
+        if !raw.starts_with('/') {
+            return Err(folder_error(full_path));
+        }
+        ("/".to_owned(), &raw[1..])
+    };
+    let parts: Vec<&str> = rest
+        .split(['\\', '/'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.iter().any(|part| matches!(*part, "." | "..")) {
+        return Err(folder_error(full_path));
     }
-    let resolved = plain(&path);
-    for machine in [&setup.state, &setup.trust] {
-        if resolved.starts_with(machine) || machine.starts_with(&resolved) {
+    let mut path = PathBuf::from(root);
+    path.extend(&parts);
+    for own in [&setup.state, &setup.trust] {
+        if within(&path, own) || within(own, &path) {
             return Err(folder_error(
                 "That folder belongs to BuildMed Hub itself. Choose another one.",
             ));
         }
     }
-    Ok(resolved)
+    // A Library inside a product's folder would be removed with that
+    // product's old builds.
+    if parts
+        .iter()
+        .any(|part| INSTALLABLE.iter().any(|id| part.eq_ignore_ascii_case(id)))
+    {
+        return Err(folder_error(
+            "That folder is inside an installed product. Choose another one.",
+        ));
+    }
+    for library in libraries {
+        if same_path(&path, library) {
+            return Ok(library.clone());
+        }
+        if within(&path, library) || within(library, &path) {
+            return Err(folder_error(
+                "That folder is inside another Library, or holds one. Choose another one.",
+            ));
+        }
+    }
+    Ok(path)
 }
 
-/// Free space on the volume of `path`, or of its nearest existing parent.
-fn free_space(path: &Path) -> Option<u64> {
-    let existing = path.ancestors().find(|p| p.is_dir())?;
+/// Free space for a Library, from its nearest existing folder, opened from
+/// the volume root through the engine's `Fs` seam: a link on the way is
+/// refused here, before anything is fetched.
+fn probe_library(library: &Path) -> Result<Option<u64>, UiError> {
+    let Some(existing) = library.ancestors().find(|p| p.is_dir()) else {
+        return Ok(None);
+    };
     let fs = OsFs;
-    let dir = fs.open_path(&plain(existing)).ok()?;
-    fs.free_space(&dir).ok()
+    match fs.open_path(existing) {
+        Ok(dir) => Ok(fs.free_space(&dir).ok()),
+        Err(FsError::Unsafe) => Err(UiError::new(
+            ErrorKind::Folder,
+            "This folder, or one above it, is a link or shortcut folder, so BuildMed Hub won't install there. Choose another folder.",
+        )),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Creates a missing custom Library one folder at a time, each relative to
+/// its parent's handle, from the nearest existing folder opened from the
+/// volume root. A link anywhere on the way is refused, never written through.
+fn create_library(library: &Path) -> Result<(), UiError> {
+    let folder = |e: FsError| {
+        let message = match e {
+            FsError::Unsafe => {
+                "This folder, or one above it, is a link or shortcut folder, so BuildMed Hub won't install there. Choose another folder."
+            }
+            _ => "BuildMed Hub can't create this folder. Choose another one.",
+        };
+        UiError::new(ErrorKind::Folder, message).with(e)
+    };
+    let existing = library
+        .ancestors()
+        .find(|p| p.is_dir())
+        .ok_or_else(|| UiError::new(ErrorKind::Folder, "That drive isn't available."))?;
+    let missing: Vec<String> = library
+        .strip_prefix(existing)
+        .map_err(|_| UiError::new(ErrorKind::Folder, OTHER))?
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let fs = OsFs;
+    let mut dir = fs.open_path(existing).map_err(folder)?;
+    for name in missing {
+        dir = match fs.create_dir(&dir, &name) {
+            Ok(created) => created,
+            Err(FsError::Exists) => fs.open_dir(&dir, &name).map_err(folder)?,
+            Err(e) => return Err(folder(e)),
+        };
+    }
+    Ok(())
 }
 
 #[cfg(test)]

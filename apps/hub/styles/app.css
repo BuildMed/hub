@@ -1167,6 +1167,21 @@ button {
   margin-bottom: 16px;
 }
 
+/* Wraps the title bar only to make it inert while the dialog is open. */
+.titlebar-wrap {
+  display: contents;
+}
+
+/* Read by screen readers, not shown. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
 /* The demo switcher: plain-browser only, plain chrome. */
 
 .demo {
@@ -1225,5 +1240,12 @@ button {
 
   .hero__art {
     transform: none;
+  }
+
+  /* No endless sweep: a still, half-filled bar says "working". */
+  .action--progress.is-indeterminate .action__fill {
+    animation: none !important;
+    width: 50%;
+    opacity: 0.6;
   }
 }

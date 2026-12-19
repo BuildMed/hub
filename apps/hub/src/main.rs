@@ -49,8 +49,12 @@ fn App() -> impl IntoView {
 
     view! {
         <div class="shell">
-            <TitleBar />
-            <div class="body">
+            <div class="titlebar-wrap" inert=move || hub.dialog.get()>
+                <TitleBar />
+            </div>
+            // The rest of the window is inert while the dialog is open, so focus
+            // stays in it.
+            <div class="body" inert=move || hub.dialog.get()>
                 <Rail selected=selected settings_open=settings_open />
                 <main class="content" id="content">
                     // The product panel stays mounted while Settings is open,

@@ -80,14 +80,15 @@ impl DevKeys {
         let auth_sig = self.root.sign(&auth, KEY_AUTH);
 
         let roots = out.join("roots");
-        std::fs::create_dir_all(&roots)?;
-        std::fs::write(roots.join("1.json"), &root)?;
-        std::fs::write(roots.join("1.sig"), &root_sig)?;
-        let mut dir = out.to_owned();
-        dir.extend(track.prefix().split('/'));
-        std::fs::create_dir_all(&dir)?;
-        std::fs::write(dir.join("key-auth.json"), &auth)?;
-        std::fs::write(dir.join("key-auth.sig"), &auth_sig)?;
+        let mut track_dir = out.to_owned();
+        track_dir.extend(track.prefix().split('/'));
+        for dir in [&roots, &track_dir] {
+            create_plain_dir(out, dir)?;
+        }
+        write_new(&roots.join("1.json"), &root)?;
+        write_new(&roots.join("1.sig"), root_sig.as_bytes())?;
+        write_new(&track_dir.join("key-auth.json"), &auth)?;
+        write_new(&track_dir.join("key-auth.sig"), auth_sig.as_bytes())?;
 
         let embedded = serde_json::to_vec_pretty(&json!({
             "schema": 1,
@@ -101,4 +102,43 @@ impl DevKeys {
         }))?;
         Ok(embedded)
     }
+}
+
+/// Creates `dir` under `out`, refusing a link at `out` or anywhere below it.
+fn create_plain_dir(out: &Path, dir: &Path) -> io::Result<()> {
+    let refuse_link = |path: &Path| -> io::Result<()> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => Err(io::Error::other(format!(
+                "{} is a link; the development source refuses links",
+                path.display()
+            ))),
+            _ => Ok(()),
+        }
+    };
+    refuse_link(out)?;
+    let rest = dir.strip_prefix(out).map_err(io::Error::other)?;
+    let mut path = out.to_owned();
+    for part in rest.components() {
+        path.push(part);
+        refuse_link(&path)?;
+        match std::fs::create_dir(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_dir() => {}
+            Err(e) => return Err(e),
+        }
+        refuse_link(&path)?;
+    }
+    Ok(())
+}
+
+/// Writes a new file, never through an existing file or link: run the
+/// development source into a fresh folder.
+fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+    file.write_all(bytes)
 }

@@ -144,6 +144,7 @@ pub fn status(data: Data, state: &str) -> (Status, bool) {
     let failed = |kind, message| Status::Failed {
         error: error(kind, message, data),
         folder: None,
+        partial: false,
     };
     let resume_at = {
         let now = (js_sys::Date::now() / 1000.0) as u64;

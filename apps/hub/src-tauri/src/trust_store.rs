@@ -52,8 +52,17 @@ impl TrustStore for DevTrustStore {
 
     fn replace_checkpoint(&self, bytes: &[u8]) -> io::Result<()> {
         use std::io::Write;
-        let temp = self.dir.join("checkpoint.json.new");
-        let mut file = std::fs::File::create(&temp)?;
+        // A name of its own and `create_new`, so two writers never share a
+        // temporary file and nothing is written through an existing one.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp = self
+            .dir
+            .join(format!("checkpoint.json.{}-{n}.new", std::process::id()));
+        let mut file = std::fs::File::options()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -75,7 +84,11 @@ mod tests {
         store.replace_checkpoint(b"one").unwrap();
         store.replace_checkpoint(b"two").unwrap();
         assert_eq!(store.read_checkpoint().unwrap().unwrap(), b"two");
-        assert!(!dir.join("checkpoint.json.new").exists());
+        let leftovers = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name() != "checkpoint.json")
+            .count();
+        assert_eq!(leftovers, 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -36,9 +36,9 @@ pub fn install_start(
     folder: Option<String>,
     auto_update: Option<bool>,
 ) -> Result<(), UiError> {
-    let target = library.start_install(&product, folder, auto_update)?;
+    let (target, run) = library.start_install(&product, folder, auto_update)?;
     let library = Arc::clone(&library);
-    tauri::async_runtime::spawn(library.run_install(product, target));
+    tauri::async_runtime::spawn(library.run_install(product, target, run));
     Ok(())
 }
 

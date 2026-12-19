@@ -10,7 +10,8 @@
 //! The scratch folder (outside any Git working tree) gets `publish\` (the
 //! source), `embedded.json`, `trust\` and `dev-config.json`; with a Library
 //! path the config also moves the Library and `state\` into the scratch
-//! folder, so nothing needs admin. Start the hub with
+//! folder, so nothing needs admin. Use a fresh scratch folder each time: the
+//! keys are new on every run. Start the hub with
 //! `--dev-config <scratch>/dev-config.json`.
 
 use std::path::{Path, PathBuf};
@@ -44,6 +45,15 @@ fn run(build: &Path, scratch: &Path, library: Option<&Path>) -> Result<(), Strin
         .map_err(|e| e.to_string())?
         .as_secs();
     let out = scratch.join("publish");
+    // New throwaway roots each run: an old source or checkpoint would conflict.
+    for old in [out.clone(), scratch.join("trust")] {
+        if old.exists() {
+            return Err(format!(
+                "{} already exists; use a fresh scratch folder",
+                old.display()
+            ));
+        }
+    }
     let track = Track {
         product: ProductId::parse("hub-test-app").expect("valid"),
         channel: Channel::parse("stable").expect("valid"),

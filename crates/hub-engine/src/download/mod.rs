@@ -52,7 +52,7 @@ use chunk::{Expect, Mismatch, check};
 use staging::{Job, Staging};
 
 pub use chunk::{MAX_WINDOW_LOG, decode_chunk};
-pub use evidence::{Track, download_size, fetch_descriptor, fetch_evidence};
+pub use evidence::{EvidenceError, Track, download_size, fetch_descriptor, fetch_evidence};
 pub use key::{InvalidTesterKey, TesterKey};
 pub use source::{
     FolderSource, InvalidObjectKey, MAX_OBJECT_KEY_LEN, ObjectKey, Source, SourceError,

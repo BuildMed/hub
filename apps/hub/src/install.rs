@@ -19,6 +19,7 @@ pub const PRODUCT: &str = "hub-test-app";
 const DIALOG_INSTALL_ID: &str = "install-dialog-install";
 const DIALOG_FOLDER_ID: &str = "install-dialog-folder";
 const ACTION_ID: &str = "hero-action";
+const DIALOG_ID: &str = "install-dialog";
 
 /// The Hub Test App's state and the actions on it, shared by the hero, the
 /// dialog and the demo switcher.
@@ -36,6 +37,8 @@ pub struct Hub {
     pub demo: RwSignal<Option<(Data, String)>>,
     pub settings_open: RwSignal<bool>,
     pub settings_section: RwSignal<usize>,
+    /// The demo's progress ticker, so "Downloading" moves as a real one does.
+    ticker: StoredValue<Option<IntervalHandle>>,
 }
 
 /// The Account section's index in Settings, where the tester key lives.
@@ -52,6 +55,7 @@ impl Hub {
             demo: RwSignal::new(None),
             settings_open,
             settings_section,
+            ticker: StoredValue::new(None),
         };
         if bridge::in_tauri() {
             spawn_local(async move {
@@ -83,6 +87,25 @@ impl Hub {
 
     pub fn show_demo(&self, data: Data, state: &str) {
         let (status, dialog) = demo::status(data, state);
+        if let Some(handle) = self.ticker.get_value() {
+            handle.clear();
+        }
+        self.ticker.set_value(None);
+        if state == "downloading" {
+            // A progress event every 250 ms, as the engine sends them.
+            let hub = *self;
+            let handle = set_interval_with_handle(
+                move || {
+                    hub.status.update(|s| {
+                        if let Some(Status::Installing { done, total, .. }) = s {
+                            *done = (*done + *total / 200).min(*total - 1);
+                        }
+                    })
+                },
+                std::time::Duration::from_millis(250),
+            );
+            self.ticker.set_value(handle.ok());
+        }
         self.status.set(Some(status));
         self.dialog.set(dialog);
         self.notice.set(None);
@@ -189,79 +212,163 @@ const DOWNLOAD_ICON: &str = "M12 3v12m0 0l-5-5m5 5l5-5M4 20h16";
 const PLAY_ICON: &str = "M7 4.5v15l12-7.5z";
 const RESUME_ICON: &str = "M7 4.5v15l12-7.5z";
 
+/// The product's state without its byte counts: what decides which
+/// elements are on screen. Progress changes only text and the bar's width,
+/// so buttons, focus and a half-done click survive every progress event.
+#[derive(Clone, PartialEq)]
+enum Phase {
+    Loading,
+    Unavailable(String),
+    NotInstalled,
+    Preparing,
+    /// `activating`: the files are being put in place; nothing can stop it.
+    Installing {
+        activating: bool,
+    },
+    Paused {
+        quota: Option<u64>,
+    },
+    Installed(String),
+    Running,
+    Failed {
+        error: HubError,
+        folder: Option<String>,
+        partial: bool,
+    },
+}
+
+fn phase_of(status: Option<Status>) -> Phase {
+    match status {
+        None => Phase::Loading,
+        Some(Status::Unavailable(message)) => Phase::Unavailable(message),
+        Some(Status::NotInstalled) => Phase::NotInstalled,
+        Some(Status::Preparing) => Phase::Preparing,
+        Some(Status::Installing { step, .. }) => Phase::Installing {
+            activating: step == Step::Installing,
+        },
+        Some(Status::Paused { resume_at, .. }) => Phase::Paused { quota: resume_at },
+        Some(Status::Installed { folder }) => Phase::Installed(folder),
+        Some(Status::Running { .. }) => Phase::Running,
+        Some(Status::Failed {
+            error,
+            folder,
+            partial,
+        }) => Phase::Failed {
+            error,
+            folder,
+            partial,
+        },
+    }
+}
+
+/// What a screen reader hears when the phase changes (never per byte).
+fn announcement(phase: &Phase) -> String {
+    match phase {
+        Phase::Loading | Phase::NotInstalled => String::new(),
+        Phase::Unavailable(message) => message.clone(),
+        Phase::Preparing => "Preparing the download.".into(),
+        Phase::Installing { activating: false } => "Downloading.".into(),
+        Phase::Installing { activating: true } => "Installing.".into(),
+        Phase::Paused { quota: None } => "Download paused.".into(),
+        Phase::Paused { quota: Some(_) } => {
+            "Today's download limit is used up. The download resumes by itself.".into()
+        }
+        Phase::Installed(_) => "Installed. Ready to play.".into(),
+        Phase::Running => "Hub Test App is running.".into(),
+        Phase::Failed { error, .. } => error.message.clone(),
+    }
+}
+
 /// The big button and what goes beside it, for the Hub Test App.
 #[component]
 pub fn ActionArea(hub: Hub) -> impl IntoView {
+    let phase = Memo::new(move |_| phase_of(hub.status.get()));
+    // A notice is about one moment: it goes when the phase moves on.
+    Effect::new(move |previous: Option<Phase>| {
+        let now = phase.get();
+        if previous.is_some_and(|p| p != now) {
+            hub.notice.set(None);
+        }
+        now
+    });
+    let percent = move || match hub.status.get() {
+        Some(Status::Installing { done, total, .. }) | Some(Status::Paused { done, total, .. }) => {
+            format::percent(done, total)
+        }
+        _ => 0,
+    };
+
     let button = move || {
-        match hub.status.get() {
-        None => view! {
+        match phase.get() {
+        Phase::Loading => view! {
             <button id=ACTION_ID class="action" type="button" disabled>"Checking…"</button>
         }
         .into_any(),
-        Some(Status::Unavailable(_)) => view! {
+        Phase::Unavailable(_) => view! {
             <button id=ACTION_ID class="action action--soon" type="button" disabled>
                 {icon(DOWNLOAD_ICON)}
                 "Install"
             </button>
         }
         .into_any(),
-        Some(Status::NotInstalled) | Some(Status::Failed { folder: None, .. }) => view! {
+        Phase::NotInstalled | Phase::Failed { folder: None, .. } => view! {
             <button id=ACTION_ID class="action" type="button" on:click=move |_| hub.dialog.set(true)>
                 {icon(DOWNLOAD_ICON)}
                 "Install"
             </button>
         }
         .into_any(),
-        Some(Status::Preparing) => view! {
-            <div id=ACTION_ID class="action action--progress is-indeterminate" role="progressbar" aria-label="Preparing the download">
+        Phase::Preparing => view! {
+            <div
+                id=ACTION_ID
+                class="action action--progress is-indeterminate"
+                role="progressbar"
+                aria-label="Preparing the download"
+                tabindex="-1"
+            >
                 <span class="action__fill" aria-hidden="true"></span>
                 <span class="action__label">"Preparing…"</span>
             </div>
         }
         .into_any(),
-        Some(Status::Installing { done, total, .. }) => {
-            let p = format::percent(done, total);
-            view! {
-                <div
-                    id=ACTION_ID
-                    class="action action--progress"
-                    role="progressbar"
-                    aria-label="Install progress"
-                    aria-valuemin="0"
-                    aria-valuemax="100"
-                    aria-valuenow=p.to_string()
-                    style=format!("--p: {p}%")
-                >
-                    <span class="action__fill" aria-hidden="true"></span>
-                    <span class="action__label">{format!("{p}%")}</span>
-                </div>
-            }
-            .into_any()
+        Phase::Installing { .. } => view! {
+            <div
+                id=ACTION_ID
+                class="action action--progress"
+                role="progressbar"
+                aria-label="Install progress"
+                aria-valuemin="0"
+                aria-valuemax="100"
+                aria-valuenow=move || percent().to_string()
+                tabindex="-1"
+                style=move || format!("--p: {}%", percent())
+            >
+                <span class="action__fill" aria-hidden="true"></span>
+                <span class="action__label">{move || format!("{}%", percent())}</span>
+            </div>
         }
-        Some(Status::Paused { done, total, .. }) => {
-            let p = format::percent(done, total);
-            view! {
-                <button
-                    id=ACTION_ID
-                    class="action action--progress action--resume"
-                    type="button"
-                    style=format!("--p: {p}%")
-                    on:click=move |_| hub.install(None, None)
-                >
-                    <span class="action__fill" aria-hidden="true"></span>
-                    <span class="action__label">{icon(RESUME_ICON)} "Resume"</span>
-                </button>
-            }
-            .into_any()
+        .into_any(),
+        Phase::Paused { .. } => view! {
+            <button
+                id=ACTION_ID
+                class="action action--progress action--resume"
+                type="button"
+                style=move || format!("--p: {}%", percent())
+                on:click=move |_| hub.install(None, None)
+            >
+                <span class="action__fill" aria-hidden="true"></span>
+                <span class="action__label">{icon(RESUME_ICON)} "Resume"</span>
+            </button>
         }
-        Some(Status::Installed { .. }) | Some(Status::Failed { folder: Some(_), .. }) => view! {
+        .into_any(),
+        Phase::Installed(_) | Phase::Failed { folder: Some(_), .. } => view! {
             <button id=ACTION_ID class="action action--play" type="button" on:click=move |_| hub.play()>
                 {icon(PLAY_ICON)}
                 "Play"
             </button>
         }
         .into_any(),
-        Some(Status::Running { .. }) => view! {
+        Phase::Running => view! {
             <button id=ACTION_ID class="action action--soon" type="button" disabled>
                 "Running"
             </button>
@@ -272,119 +379,152 @@ pub fn ActionArea(hub: Hub) -> impl IntoView {
 
     view! {
         {button}
-        <div class="hero__status" aria-live="polite">
-            <StatusDetail hub=hub />
-            {move || hub.notice.get().map(|n| view! { <p class="status__notice">{n}</p> })}
+        <div class="hero__status">
+            <StatusDetail hub=hub phase=phase />
+            {move || hub.notice.get().map(|n| view! { <p class="status__notice" role="status">{n}</p> })}
         </div>
+        <span class="visually-hidden" aria-live="polite">{move || announcement(&phase.get())}</span>
     }
 }
 
-/// The text and small controls beside the big button.
+/// Pause (when it can) and Cancel, which asks once more before it discards.
+fn controls(hub: Hub, pausable: bool) -> impl IntoView {
+    view! {
+        <div class="status__controls">
+            {pausable
+                .then(|| {
+                    view! {
+                        <button class="status__button" type="button" on:click=move |_| hub.pause()>
+                            "Pause"
+                        </button>
+                    }
+                })}
+            <button
+                class="status__button status__button--cancel"
+                type="button"
+                on:click=move |_| hub.cancel()
+                on:blur=move |_| hub.confirm_cancel.set(false)
+            >
+                {move || if hub.confirm_cancel.get() { "Discard download" } else { "Cancel" }}
+            </button>
+        </div>
+        <Show when=move || hub.confirm_cancel.get()>
+            <p class="status__hint">"Press again to stop and delete what was downloaded."</p>
+        </Show>
+    }
+}
+
+/// The text and small controls beside the big button. Rebuilt only when the
+/// phase changes; the byte counts update in place.
 #[component]
-fn StatusDetail(hub: Hub) -> impl IntoView {
-    let controls = move |pausable: bool| {
-        view! {
-            <div class="status__controls">
-                {pausable
-                    .then(|| {
-                        view! {
-                            <button class="status__button" type="button" on:click=move |_| hub.pause()>
-                                "Pause"
-                            </button>
-                        }
-                    })}
-                <button
-                    class="status__button status__button--cancel"
-                    type="button"
-                    on:click=move |_| hub.cancel()
-                    on:blur=move |_| hub.confirm_cancel.set(false)
-                >
-                    {move || if hub.confirm_cancel.get() { "Discard download" } else { "Cancel" }}
-                </button>
-            </div>
-            <Show when=move || hub.confirm_cancel.get()>
-                <p class="status__hint">"Press again to stop and delete what was downloaded."</p>
-            </Show>
-        }
-    };
-    move || match hub.status.get() {
-        None => view! { <p class="hero__meta">"Windows · For testers"</p> }.into_any(),
-        Some(Status::Unavailable(message)) => {
-            view! { <p class="hero__meta">{message}</p> }.into_any()
-        }
-        Some(Status::NotInstalled) => {
-            view! { <p class="hero__meta">"Windows · For testers"</p> }.into_any()
-        }
-        Some(Status::Preparing) => {
-            view! { <p class="status__line">"Getting the release ready…"</p> }.into_any()
-        }
-        Some(Status::Installing { step, done, total }) => view! {
-            <p class="status__line">{progress_line(step, done, total)}</p>
-            // Activation is short and can't be stopped halfway, so it has no controls.
-            {(step != Step::Installing).then(|| controls(true))}
-        }
-        .into_any(),
+fn StatusDetail(hub: Hub, phase: Memo<Phase>) -> impl IntoView {
+    let line = move || match hub.status.get() {
+        Some(Status::Installing { step, done, total }) => progress_line(step, done, total),
         Some(Status::Paused {
             done,
             total,
-            resume_at,
-        }) => {
-            let line = match resume_at {
-                None => format!(
-                    "Paused · {} of {}",
-                    format::bytes(done.min(total)),
-                    format::bytes(total)
-                ),
-                Some(at) => format!(
-                    "Today's download limit is used up. The download resumes {} by itself.",
-                    format::resume_time(at)
-                ),
-            };
-            view! {
-                <p class="status__line" class:is-warning=resume_at.is_some()>{line}</p>
-                {controls(false)}
-            }
-            .into_any()
+            resume_at: None,
+        }) => format!(
+            "Paused · {} of {}",
+            format::bytes(done.min(total)),
+            format::bytes(total)
+        ),
+        _ => String::new(),
+    };
+    move || match phase.get() {
+        Phase::Loading | Phase::NotInstalled => {
+            view! { <p class="hero__meta">"Windows · For testers"</p> }.into_any()
         }
-        Some(Status::Installed { folder }) => view! {
+        Phase::Unavailable(message) => view! { <p class="hero__meta">{message}</p> }.into_any(),
+        Phase::Preparing => view! {
+            <p class="status__line">"Getting the release ready…"</p>
+            {controls(hub, true)}
+        }
+        .into_any(),
+        // Activation is short and can't be stopped halfway, so it has no controls.
+        Phase::Installing { activating } => view! {
+            <p class="status__line">{line}</p>
+            {(!activating).then(|| controls(hub, true))}
+        }
+        .into_any(),
+        Phase::Paused { quota: None } => view! {
+            <p class="status__line">{line}</p>
+            {controls(hub, false)}
+        }
+        .into_any(),
+        Phase::Paused { quota: Some(at) } => view! {
+            <p class="status__line is-warning">
+                {format!(
+                    "Today's download limit is used up. The download resumes {} by itself.",
+                    format::resume_time(at),
+                )}
+            </p>
+            {controls(hub, false)}
+        }
+        .into_any(),
+        Phase::Installed(folder) => view! {
             <p class="hero__meta">"Installed in"</p>
             <p class="status__folder" title=folder.clone()>{folder.clone()}</p>
         }
         .into_any(),
-        Some(Status::Running { .. }) => {
+        Phase::Running => {
             view! { <p class="status__line">"Hub Test App is running."</p> }.into_any()
         }
-        Some(Status::Failed { error, folder }) => {
-            view! { <ErrorBox hub=hub error=error installed=folder.is_some() /> }.into_any()
-        }
+        Phase::Failed {
+            error,
+            folder,
+            partial,
+        } => view! { <ErrorBox hub=hub error=error installed=folder.is_some() partial=partial /> }
+            .into_any(),
     }
 }
 
-#[component]
-fn ErrorBox(hub: Hub, error: HubError, installed: bool) -> impl IntoView {
-    let needs_key = matches!(error.kind.as_str(), "no_key" | "key_revoked");
-    let title = match error.kind.as_str() {
+fn error_title(kind: &str, installed: bool) -> &'static str {
+    match kind {
         "no_key" => "Tester key needed",
         "key_revoked" => "Tester key revoked",
         "offline" => "Can't reach the download service",
+        "quota" => "Download limit reached",
         "disk_full" => "Not enough space",
         "verification" => "Security check failed",
         "not_found" => "Not available",
         "busy" => "Busy",
         "folder" => "Can't use this folder",
         "setup" => "Setup needs repairing",
-        _ => {
-            if installed {
-                "Couldn't start"
-            } else {
-                "Couldn't install"
-            }
+        _ if installed => "Couldn't start",
+        _ => "Couldn't install",
+    }
+}
+
+/// The error's sentence; a quota error gets its resume time in local time.
+fn error_text(error: &HubError) -> String {
+    match (error.kind.as_str(), error.resume_at) {
+        ("quota", Some(at)) => format!(
+            "Today's download limit is used up. Downloads resume {}.",
+            format::resume_time(at)
+        ),
+        _ => error.message.clone(),
+    }
+}
+
+fn details(detail: Option<String>) -> impl IntoView {
+    detail.map(|detail| {
+        view! {
+            <details class="status__details">
+                <summary>"Details"</summary>
+                <p>{detail}</p>
+            </details>
         }
-    };
+    })
+}
+
+#[component]
+fn ErrorBox(hub: Hub, error: HubError, installed: bool, partial: bool) -> impl IntoView {
+    let needs_key = matches!(error.kind.as_str(), "no_key" | "key_revoked");
     view! {
         <div class="status__error" role="alert">
-            <p class="status__error-title">{title}</p>
-            <p class="status__error-text">{error.message.clone()}</p>
+            <p class="status__error-title">{error_title(&error.kind, installed)}</p>
+            <p class="status__error-text">{error_text(&error)}</p>
             <div class="status__controls">
                 {needs_key
                     .then(|| {
@@ -394,7 +534,7 @@ fn ErrorBox(hub: Hub, error: HubError, installed: bool) -> impl IntoView {
                             </button>
                         }
                     })}
-                {(!installed)
+                {(!installed && !partial)
                     .then(|| {
                         view! {
                             <button class="status__button" type="button" on:click=move |_| hub.dialog.set(true)>
@@ -402,18 +542,17 @@ fn ErrorBox(hub: Hub, error: HubError, installed: bool) -> impl IntoView {
                             </button>
                         }
                     })}
+                {partial
+                    .then(|| {
+                        view! {
+                            <button class="status__button" type="button" on:click=move |_| hub.install(None, None)>
+                                "Resume"
+                            </button>
+                        }
+                    })}
             </div>
-            {error
-                .detail
-                .clone()
-                .map(|detail| {
-                    view! {
-                        <details class="status__details">
-                            <summary>"Details"</summary>
-                            <p>{detail}</p>
-                        </details>
-                    }
-                })}
+            {partial.then(|| controls(hub, false))}
+            {details(error.detail.clone())}
         </div>
     }
 }
@@ -435,34 +574,65 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
     let editing = RwSignal::new(false);
     let typed = RwSignal::new(String::new());
     let auto_update = RwSignal::new(true);
+    // The player's own choice stands once made, whatever the next answer says.
+    let touched = RwSignal::new(false);
+    // The folder last asked about, for Try again.
+    let asked = RwSignal::new(None::<String>);
+    // Only the newest request's answer is shown.
+    let request = StoredValue::new(0u64);
+
+    let focus_first = move || {
+        request_animation_frame(move || {
+            let install_ready =
+                matches!(offer.get_untracked(), OfferState::Ready(o) if o.enough_space);
+            if install_ready && !editing.get_untracked() {
+                focus_by_id(DIALOG_INSTALL_ID);
+            } else {
+                focus_by_id(DIALOG_ID);
+            }
+        });
+    };
 
     let load = move |folder: Option<String>| {
         offer.set(OfferState::Loading);
+        asked.set(folder.clone());
+        let this = request.get_value() + 1;
+        request.set_value(this);
+        let show = move |o: Offer| {
+            if !touched.get_untracked() {
+                auto_update.set(o.auto_update);
+            }
+            offer.set(OfferState::Ready(o));
+            editing.set(false);
+            focus_first();
+        };
         if let Some(data) = hub.demo_data() {
             let no_space = hub
                 .demo
                 .get_untracked()
                 .is_some_and(|(_, state)| state == "dialog-full");
-            let o = demo::offer(data, no_space);
-            auto_update.set(o.auto_update);
-            offer.set(OfferState::Ready(o));
+            show(demo::offer(data, no_space));
             return;
         }
         spawn_local(async move {
-            match bridge::offer(PRODUCT, folder).await {
-                Ok(o) => {
-                    auto_update.set(o.auto_update);
-                    offer.set(OfferState::Ready(o));
-                    editing.set(false);
-                    request_animation_frame(|| focus_by_id(DIALOG_INSTALL_ID));
+            let answer = bridge::offer(PRODUCT, folder).await;
+            // A closed dialog, or a newer request, ignores this answer.
+            if request.get_value() != this || !hub.dialog.get_untracked() {
+                return;
+            }
+            match answer {
+                Ok(o) => show(o),
+                Err(e) => {
+                    offer.set(OfferState::Failed(e));
+                    focus_first();
                 }
-                Err(e) => offer.set(OfferState::Failed(e)),
             }
         });
     };
 
     let close = move || {
         hub.dialog.set(false);
+        request.set_value(request.get_value() + 1);
         request_animation_frame(|| focus_by_id(ACTION_ID));
     };
 
@@ -470,8 +640,9 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
     Effect::new(move |_| {
         if hub.dialog.get() {
             editing.set(false);
+            touched.set(false);
             load(None);
-            request_animation_frame(|| focus_by_id(DIALOG_INSTALL_ID));
+            focus_first();
         }
     });
 
@@ -483,16 +654,17 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
     });
     on_cleanup(move || handle.remove());
 
-    let check_folder = move || {
-        let folder = typed.get_untracked();
-        load(Some(folder));
-    };
+    let check_folder = move || load(Some(typed.get_untracked()));
 
     let confirm = move |_| {
+        if editing.get_untracked() {
+            return;
+        }
         if let OfferState::Ready(o) = offer.get_untracked()
             && o.enough_space
         {
             hub.install(Some(o.library), Some(auto_update.get_untracked()));
+            request_animation_frame(|| focus_by_id(ACTION_ID));
         }
     };
 
@@ -500,10 +672,12 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
         <Show when=move || hub.dialog.get()>
             <div class="dialog-backdrop" on:click=move |_| close()>
                 <div
+                    id=DIALOG_ID
                     class="dialog"
                     role="dialog"
                     aria-modal="true"
                     aria-labelledby="install-dialog-title"
+                    tabindex="-1"
                     on:click=|ev| ev.stop_propagation()
                 >
                     <h2 id="install-dialog-title" class="dialog__title">
@@ -512,20 +686,33 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
                     </h2>
                     {move || match offer.get() {
                         OfferState::Loading => {
-                            view! { <p class="dialog__loading">"Checking the release…"</p> }.into_any()
+                            view! { <p class="dialog__loading" role="status">"Checking the release…"</p> }.into_any()
                         }
-                        OfferState::Failed(error) => view! {
-                            <div class="status__error dialog__error" role="alert">
-                                <p class="status__error-text">{error.message.clone()}</p>
-                                {error.detail.clone().map(|d| view! {
-                                    <details class="status__details">
-                                        <summary>"Details"</summary>
-                                        <p>{d}</p>
-                                    </details>
-                                })}
-                            </div>
+                        OfferState::Failed(error) => {
+                            let needs_key = matches!(error.kind.as_str(), "no_key" | "key_revoked");
+                            view! {
+                                <div class="status__error dialog__error" role="alert">
+                                    <p class="status__error-title">{error_title(&error.kind, false)}</p>
+                                    <p class="status__error-text">{error_text(&error)}</p>
+                                    {needs_key.then(|| view! {
+                                        <div class="status__controls">
+                                            <button
+                                                class="status__button"
+                                                type="button"
+                                                on:click=move |_| {
+                                                    close();
+                                                    hub.open_account();
+                                                }
+                                            >
+                                                "Open Settings"
+                                            </button>
+                                        </div>
+                                    })}
+                                    {details(error.detail.clone())}
+                                </div>
+                            }
+                            .into_any()
                         }
-                        .into_any(),
                         OfferState::Ready(o) => {
                             let library = o.library.clone();
                             view! {
@@ -577,7 +764,7 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
                                             <button class="status__button" type="submit">"Use folder"</button>
                                         </form>
                                         <p class="dialog__hint">
-                                            "A Library folder on a local drive. The product goes in a hub-test-app folder inside it."
+                                            "A Library folder on a local drive. The product goes in a hub-test-app folder inside it. Press Use folder to check it."
                                         </p>
                                     </Show>
                                 </div>
@@ -609,7 +796,10 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
                                     <input
                                         type="checkbox"
                                         prop:checked=move || auto_update.get()
-                                        on:change=move |ev| auto_update.set(event_target_checked(&ev))
+                                        on:change=move |ev| {
+                                            touched.set(true);
+                                            auto_update.set(event_target_checked(&ev));
+                                        }
                                     />
                                     <span>"Keep it up to date automatically"</span>
                                 </label>
@@ -627,7 +817,7 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
                                     id=DIALOG_INSTALL_ID
                                     class="dialog__primary"
                                     type="button"
-                                    on:click=move |_| load(None)
+                                    on:click=move |_| load(asked.get_untracked())
                                 >
                                     "Try again"
                                 </button>
@@ -640,7 +830,8 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
                                         id=DIALOG_INSTALL_ID
                                         class="dialog__primary"
                                         type="button"
-                                        disabled=!ready
+                                        // While a new folder is typed, Install waits for it to be checked.
+                                        disabled=move || !ready || editing.get()
                                         on:click=confirm
                                     >
                                         "Install"
