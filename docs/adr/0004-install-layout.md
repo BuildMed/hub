@@ -267,7 +267,7 @@ Anything else under `.hub\` blocks the launch. Every Windows user can launch off
 Until MedSim shows that it fails closed, its descriptor doesn't declare `iostore-runtime-verified`.
 
 **DLL search:**
-- The engine starts the product with its working directory inside the build: the folder the descriptor names (ADR 0002), or the build root when it names none, opened and pinned by handle until the process has started. It gets a cleaned `PATH` (no Library folders in it). (Amended 2026-12-19 by the engine launch lane, #13: any folder inside the build is covered by the same signed descriptor.)
+- The engine starts the product with its working directory inside the build: the folder the descriptor names (ADR 0002), or the build root when it names none, opened and pinned by handle until `CreateProcessW` has returned (the loader's later lookups by path are the residual risk below). It gets a cleaned `PATH` (no Library folders in it). (Amended 2026-12-19 by the engine launch lane, #13: any folder inside the build is covered by the same signed descriptor.)
 - It doesn't load any DLL from the Library itself.
 
 **Residual risk, documented:**

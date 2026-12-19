@@ -345,6 +345,7 @@ impl Launched {
             .as_mut()
             .ok_or_else(|| io::Error::other("the product was already waited for"))?;
         let exit = process.wait()?;
+        self.process = None;
         self.running = None;
         Ok(Exited {
             product: self.product.clone(),
@@ -549,10 +550,8 @@ impl<P: Spawn> Launcher<P> {
             program: spawnable(program, false)?,
             arguments: entry.arguments().to_vec(),
             working_directory: spawnable(working_directory, true)?,
-            path: clean_path(
-                std::env::var_os("PATH").as_deref(),
-                &forbidden_roots(machine, library, &lib),
-            ),
+            path: forbidden_roots(machine, library, &lib)
+                .and_then(|forbidden| clean_path(std::env::var_os("PATH").as_deref(), &forbidden)),
         };
         #[cfg(windows)]
         command_line(&plan.program.to_string_lossy(), &plan.arguments)
@@ -610,8 +609,12 @@ fn read_evidence<F: Fs, S: TrustStore>(
         }
         other => at(&hub_path)(other),
     })?;
-    let roots = read_roots(fs, &hub, &hub_path)?;
-    match read_signed_files(fs, &hub, &hub_path) {
+    let (roots, problem) = read_roots(fs, &hub, &hub_path);
+    let files = match problem {
+        Some(e) => Err(e),
+        None => read_signed_files(fs, &hub, &hub_path),
+    };
+    match files {
         Ok(mut files) => {
             let mut take = |name| files.remove(name).expect("every evidence file was read");
             let evidence = Evidence {
@@ -629,7 +632,9 @@ fn read_evidence<F: Fs, S: TrustStore>(
         }
         Err(e) => {
             // Whatever this says, the refusal below stands.
-            let _ = trust.learn_roots(&roots);
+            if !roots.is_empty() {
+                let _ = trust.learn_roots(&roots);
+            }
             Err(e)
         }
     }
@@ -663,50 +668,93 @@ fn read_small<F: Fs>(
 }
 
 /// `.hub\roots\`: `<n>.json` and `<n>.sig` for `n` from 1 with no gap.
-fn read_roots<F: Fs>(fs: &F, hub: &F::Dir, hub_path: &Path) -> Result<Vec<Signed>, LaunchError> {
+///
+/// Returns the readable prefix `1..k` whatever else is wrong, with the first
+/// problem found, so the caller can still learn a revocation in the prefix.
+fn read_roots<F: Fs>(fs: &F, hub: &F::Dir, hub_path: &Path) -> (Vec<Signed>, Option<LaunchError>) {
     let roots_path = hub_path.join(ROOTS);
-    let roots_dir = fs.open_dir(hub, ROOTS).map_err(|e| match e {
-        FsError::NotFound => evidence_error(roots_path.clone(), "missing"),
-        other => at(&roots_path)(other),
-    })?;
-    let mut versions = HashSet::new();
-    for entry in fs.list_strict(&roots_dir).map_err(at(&roots_path))? {
-        let path = roots_path.join(&entry.name);
-        let version = root_file_version(&entry.name)
-            .filter(|v| *v as usize <= MAX_ROOTS)
-            .ok_or_else(|| evidence_error(path.clone(), "only root versions may be here"))?;
-        if entry.kind != EntryKind::File {
-            return Err(LaunchError::Unsafe { path });
+    let roots_dir = match fs.open_dir(hub, ROOTS) {
+        Ok(dir) => dir,
+        Err(FsError::NotFound) => {
+            return (Vec::new(), Some(evidence_error(roots_path, "missing")));
         }
-        versions.insert(version);
+        Err(e) => return (Vec::new(), Some(at(&roots_path)(e))),
+    };
+    let mut problem = None;
+    let mut listed = HashSet::new();
+    match fs.list_strict(&roots_dir) {
+        Err(e) => problem = Some(at(&roots_path)(e)),
+        Ok(entries) => {
+            for entry in entries {
+                let path = roots_path.join(&entry.name);
+                match root_file_version(&entry.name).filter(|v| *v as usize <= MAX_ROOTS) {
+                    None => {
+                        problem
+                            .get_or_insert(evidence_error(path, "only root versions may be here"));
+                    }
+                    Some(_) if entry.kind != EntryKind::File => {
+                        problem.get_or_insert(LaunchError::Unsafe { path });
+                    }
+                    Some(version) => {
+                        listed.insert(version);
+                    }
+                }
+            }
+        }
     }
-    let count = versions.len() as u64;
-    if count == 0 || (1..=count).any(|v| !versions.contains(&v)) {
-        return Err(evidence_error(
+    // Read by name from version 1 up, until one is missing or unreadable.
+    let read = |name: &str, max: usize| -> Result<Option<Vec<u8>>, LaunchError> {
+        let path = roots_path.join(name);
+        let file = match fs.open_read(&roots_dir, name) {
+            Ok((file, _)) => file,
+            Err(FsError::NotFound) => return Ok(None),
+            Err(e) => return Err(at(&path)(e)),
+        };
+        let bytes = read_limited(file, max).map_err(io_at(&path))?;
+        if bytes.len() > max {
+            return Err(evidence_error(path, "larger than allowed"));
+        }
+        Ok(Some(bytes))
+    };
+    let mut roots = Vec::new();
+    for version in 1..=MAX_ROOTS as u64 {
+        let json = match read(&format!("{version}.json"), MAX_TRUST_DOC_LEN) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => break,
+            Err(e) => {
+                problem.get_or_insert(e);
+                break;
+            }
+        };
+        let signature = match read(&format!("{version}.sig"), MAX_SIGNATURE_FILE_LEN) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                problem.get_or_insert(evidence_error(
+                    roots_path.join(format!("{version}.sig")),
+                    "missing",
+                ));
+                break;
+            }
+            Err(e) => {
+                problem.get_or_insert(e);
+                break;
+            }
+        };
+        roots.push(Signed {
+            bytes: json,
+            signature,
+        });
+    }
+    let count = roots.len() as u64;
+    let complete =
+        count > 0 && listed.len() as u64 == count && (1..=count).all(|v| listed.contains(&v));
+    if !complete {
+        problem.get_or_insert(evidence_error(
             roots_path,
             "the root versions must run from 1 with no gap",
         ));
     }
-    (1..=count)
-        .map(|version| {
-            Ok(Signed {
-                bytes: read_small(
-                    fs,
-                    &roots_dir,
-                    &roots_path,
-                    &format!("{version}.json"),
-                    MAX_TRUST_DOC_LEN,
-                )?,
-                signature: read_small(
-                    fs,
-                    &roots_dir,
-                    &roots_path,
-                    &format!("{version}.sig"),
-                    MAX_SIGNATURE_FILE_LEN,
-                )?,
-            })
-        })
-        .collect()
+    (roots, problem)
 }
 
 /// The rest of `.hub\`: exactly [`EVIDENCE_FILES`] beside `roots\`.
@@ -950,17 +998,25 @@ fn verify_files<F: Fs>(
 
 /// Every folder whose `PATH` entries are dropped: the Libraries known
 /// without the index and those the index lists, the one launched from, and
-/// its canonical path.
-fn forbidden_roots<F: Fs>(machine: &Machine<F>, library: &Path, lib: &F::Dir) -> Vec<PathBuf> {
+/// its canonical path. `None` if the index can't be read, so the list would
+/// be incomplete.
+fn forbidden_roots<F: Fs>(
+    machine: &Machine<F>,
+    library: &Path,
+    lib: &F::Dir,
+) -> Option<Vec<PathBuf>> {
     let mut roots: Vec<PathBuf> = machine.libraries().to_vec();
-    if let Ok(loaded) = machine.index() {
-        roots.extend(loaded.index.libraries().iter().map(PathBuf::from));
+    match machine.index() {
+        Ok(loaded) => roots.extend(loaded.index.libraries().iter().map(PathBuf::from)),
+        // Without the full list, no entry can be shown to be outside every
+        // Library: the product gets no `PATH` at all.
+        Err(_) => return None,
     }
     roots.push(library.to_owned());
     if let Ok(canonical) = machine.fs().path_of(lib) {
         roots.push(canonical);
     }
-    roots
+    Some(roots)
 }
 
 /// The hub's `PATH` with every entry inside `forbidden` dropped (ADR 0004,
@@ -1085,8 +1141,9 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn path_loses_relative_entries_and_libraries() {
-        let path =
-            OsString::from("/usr/bin:.:bin:/lib/Library/app:/lib/Library:/lib/Libraryx:/opt");
+        let path = OsString::from(
+            "/usr/bin:.:bin:/lib/Library/app:/lib/Library:/lib/Libraryx:/opt:/usr/../lib/Library:/usr/./bin",
+        );
         let cleaned = clean_path(Some(&path), &[PathBuf::from("/lib/Library/")]).unwrap();
         assert_eq!(cleaned, "/usr/bin:/lib/Libraryx:/opt");
         assert_eq!(clean_path(Some(OsStr::new(".")), &[]), None);
@@ -1097,7 +1154,7 @@ mod tests {
     #[test]
     fn path_loses_relative_entries_and_libraries() {
         let path = OsString::from(
-            r"C:\Windows\system32;.;bin;C:\Program Files\BuildMed\Library\app;c:\program files\buildmed\library;C:\Tools",
+            r"C:\Windows\system32;.;bin;C:\Program Files\BuildMed\Library\app;c:\program files\buildmed\library;C:\Tools;C:\Tools\..\Program Files\BuildMed\Library;C:\PROGRA~1\BuildMed\Library;C:\Shared.\bin;C:\Shared \bin;\\server\share\bin;\\?\C:\Program Files\BuildMed\Library;\\.\C:\x",
         );
         let cleaned = clean_path(
             Some(&path),

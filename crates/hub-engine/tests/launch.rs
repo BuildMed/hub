@@ -665,6 +665,63 @@ async fn a_revocation_in_damaged_evidence_is_still_learnt() {
     assert!(r.plans().is_empty());
 }
 
+/// A revocation is learnt from the readable roots even when a later root
+/// in `roots\` is malformed or follows a gap.
+#[tokio::test]
+async fn a_revocation_before_a_damaged_root_is_still_learnt() {
+    let mut p = Publisher::new();
+    let root2 = p
+        .push_root("root-2", &[(1, "release-1", "revoked")])
+        .clone();
+    for damage in ["malformed", "gap"] {
+        let world = installed("launch-learn-prefix").await;
+        let roots = world.build_dir("v1").join(".hub").join("roots");
+        std::fs::write(roots.join("2.json"), &root2.bytes).unwrap();
+        std::fs::write(roots.join("2.sig"), &root2.signature).unwrap();
+        let next = if damage == "gap" { "4" } else { "3" };
+        std::fs::write(roots.join(format!("{next}.json")), b"{ not json").unwrap();
+        std::fs::write(roots.join(format!("{next}.sig")), b"x").unwrap();
+
+        let store = MemStore::default();
+        let trust = Trust::new(embedded(&[]), &store);
+        let (launcher, _) = recorder();
+        let launch = || launcher.launch(&world.machine(), &trust, &world.library, &product());
+        let first = launch().unwrap_err();
+        assert!(
+            matches!(first, LaunchError::Evidence { .. } | LaunchError::Trust(_)),
+            "{damage}: {first:?}"
+        );
+        for name in [
+            "2.json",
+            "2.sig",
+            &format!("{next}.json"),
+            &format!("{next}.sig"),
+        ] {
+            std::fs::remove_file(roots.join(name)).unwrap();
+        }
+        assert!(
+            matches!(launch(), Err(LaunchError::Trust(TrustError::EpochRevoked))),
+            "{damage}"
+        );
+    }
+}
+
+/// Without the index's list of Libraries, `PATH` can't be cleaned, so the
+/// product gets none.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unreadable_index_leaves_the_product_without_path() {
+    use std::os::unix::fs::PermissionsExt;
+    let world = installed("launch-no-index").await;
+    let index = world.state.join("index");
+    std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let (launcher, r) = recorder();
+    let launched = launch_with(&world, &launcher, &[]);
+    std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o755)).unwrap();
+    launched.unwrap();
+    assert_eq!(r.plans()[0].path, None);
+}
+
 /// A name that isn't valid Unicode can't hide from the tree check.
 #[tokio::test]
 async fn an_entry_whose_name_isnt_unicode_blocks_the_launch() {
