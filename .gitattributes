@@ -5,3 +5,6 @@
 licenses/** text eol=lf
 # Test vectors are hashed byte for byte (ADR 0002): never convert their line endings.
 crates/hub-engine/tests/vectors/** -text
+# The Hub Test App's build files are published byte for byte (#9): never convert their line endings.
+apps/hub-test-app/builds/** -text
+apps/hub-test-app/THIRD-PARTY-NOTICES.txt text eol=lf

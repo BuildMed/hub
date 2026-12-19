@@ -1,0 +1,1 @@
+Hello from version 2 of the Hub Test App.

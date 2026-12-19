@@ -1,0 +1,1 @@
+Version 2 adds this file, so an update must create it.
