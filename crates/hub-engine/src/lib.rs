@@ -10,6 +10,7 @@ pub mod error;
 pub mod id;
 pub mod path;
 pub mod record;
+pub mod tester_key;
 pub mod trust;
 
 /// The engine's crate version.

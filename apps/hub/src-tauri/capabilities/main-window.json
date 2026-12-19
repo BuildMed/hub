@@ -1,13 +1,16 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main-window",
-  "description": "The packaged main window. Only the window controls behind the custom title bar (internal-toggle-maximize is the drag region's double-click).",
+  "description": "The packaged main window. Only the window controls behind the custom title bar (internal-toggle-maximize is the drag region's double-click), and the tester key commands, which answer only whether a key is set (#14).",
   "windows": ["main"],
   "permissions": [
     "core:window:allow-start-dragging",
     "core:window:allow-minimize",
     "core:window:allow-toggle-maximize",
     "core:window:allow-internal-toggle-maximize",
-    "core:window:allow-close"
+    "core:window:allow-close",
+    "allow-tester-key-status",
+    "allow-tester-key-set",
+    "allow-tester-key-remove"
   ]
 }

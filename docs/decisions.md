@@ -220,3 +220,16 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | When compression is worth it | **zstd only if it saves at least 1/32 of the chunk** (about 3%, rounded up); otherwise raw. One frame, level 3, window at most 4 MiB, content size declared, no dictionary or checksum. |
 | Reproducibility | **The issue time is an input** (`--issued-at`, defaulting to now), files are listed in byte order of their descriptor paths, and only the entry point is marked executable, so the output doesn't depend on the clock, the OS's folder order or its file modes. |
 | End-to-end test | **On the engine's own staging** (PR #60 landed during review): the test publishes both test-app versions, `Trust::accept` takes each record (#8), and `download::stage(FolderSource::new(out), …)` stages each from the output folder; the staged files match the input byte for byte. |
+
+## 2026-12-19 (tester key store, #14; made by the tester-key lane, for the chief of staff to confirm)
+
+| Topic | Decision |
+|---|---|
+| Key format | **Settled: `bmhub_tk_` plus 43 base64url characters**, the Worker's format (2026-12-18, "Tester key storage"). The guard's existing pattern (`bmhub_tk_` and 16 or more such characters) already blocks one from commits, so it is unchanged. |
+| Where it lives | **A generic credential in the user's Windows Credential Manager**, named `org.buildmed.hub/tester-key`, holding the key as UTF-8, persisted `CRED_PERSIST_LOCAL_MACHINE` (this PC only, it doesn't roam). Per user by construction, and saving it needs no administrator rights. Called through `windows-sys` (`CredWriteW`, `CredReadW`, `CredDeleteW`), which already ships, so no credential crate was added. |
+| The seam | **`hub_engine::tester_key::KeyStore`**, with `MemoryStore` for tests on every OS. macOS and Linux have no store yet: `os_store()` answers "unsupported" there, and the UI says so. The Keychain and the Secret Service go behind the same trait when those OSes are in scope. |
+| What the webview gets | **Three commands: `tester_key_status`, `tester_key_set` (which also replaces) and `tester_key_remove`.** Each answers only whether a key is set now, or a fixed `{kind, message}` error that never holds the key. They are declared in `build.rs`'s app manifest and allowed only to the main window. |
+| Paste | **The pasted text goes straight to the engine; the field never shows it**, and it is cleared after any submit. Surrounding whitespace from a copy is ignored; anything else malformed is refused with a message that says what a key looks like, and changes nothing. |
+| A damaged credential | **Reads as "damaged", never as "no key"**, and the UI offers Remove, so a stray value under the hub's name can't silently pass for an unset key. |
+| Logging | **The engine logs through `log`** (already in the shipped graph): "saved" and "removed", never the key. A test captures every log line while every operation and failure runs, and fails on any 12-character run of the key. |
+| The launcher links the engine | **From this PR, not #18**: the commands need it, so the engine's shipped crates (reqwest, rustls, ring and the rest, all already approved in "engine download, #11") join `licenses/THIRD-PARTY-NOTICES.txt` now. |

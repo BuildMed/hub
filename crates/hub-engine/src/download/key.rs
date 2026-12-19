@@ -12,10 +12,9 @@ const BODY_LEN: usize = 43;
 
 /// A tester key in the Worker's format. Its `Debug` output is redacted, it
 /// has no `Display`, and nothing in the engine writes it anywhere but the
-/// `Authorization` header of a request to the configured Worker origin.
-/// Storing it (the OS credential store) is #14's job; this is what #14 hands
-/// the engine.
-#[derive(Clone)]
+/// OS credential store (`crate::tester_key`, #14) and the `Authorization`
+/// header of a request to the configured Worker origin.
+#[derive(Clone, PartialEq, Eq)]
 pub struct TesterKey(Box<str>);
 
 /// The text isn't a tester key. It never repeats the text it was given.

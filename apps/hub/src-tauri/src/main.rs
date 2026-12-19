@@ -5,6 +5,7 @@
 
 mod elevation;
 mod manifest;
+mod tester_key;
 
 fn main() {
     // ADR 0004's elevation check: the hub runs with the player's normal
@@ -15,6 +16,12 @@ fn main() {
     }
 
     tauri::Builder::default()
+        .manage(tester_key::KeyState::from_os())
+        .invoke_handler(tauri::generate_handler![
+            tester_key::tester_key_status,
+            tester_key::tester_key_set,
+            tester_key::tester_key_remove,
+        ])
         .run(tauri::generate_context!())
         .expect("BuildMed Hub failed to start");
 }
