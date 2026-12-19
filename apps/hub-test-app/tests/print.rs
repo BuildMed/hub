@@ -84,13 +84,20 @@ fn print_writes_what_the_box_shows() {
 
 #[test]
 fn a_broken_build_fails_on_stderr_without_a_dialog() {
-    let staged = Staged::new("v1", "broken");
-    fs::remove_file(staged.0.join("version.txt")).unwrap();
-    for args in [&["--print-version"][..], &["--print"]] {
-        let output = staged.run(args);
-        assert_eq!(output.status.code(), Some(1));
-        assert!(output.stdout.is_empty());
-        assert!(text(&output.stderr).contains("version.txt"), "{args:?}");
+    // A broken greeting fails `--print-version` too: it checks the whole build, not only `version.txt`.
+    for (file, name) in [
+        ("version.txt", "broken-version"),
+        ("data/greeting.txt", "broken-greeting"),
+    ] {
+        let staged = Staged::new("v1", name);
+        fs::remove_file(staged.0.join(file)).unwrap();
+        let shown = Path::new(file).file_name().unwrap().to_str().unwrap();
+        for args in [&["--print-version"][..], &["--print"]] {
+            let output = staged.run(args);
+            assert_eq!(output.status.code(), Some(1), "{file} {args:?}");
+            assert!(output.stdout.is_empty());
+            assert!(text(&output.stderr).contains(shown), "{file} {args:?}");
+        }
     }
 }
 

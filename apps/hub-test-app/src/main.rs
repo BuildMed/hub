@@ -9,8 +9,8 @@
 //! so it works however the hub launches it (#50, "Working directory").
 //!
 //! For unattended checks (#19) it takes one optional argument and then shows no dialog: `--print-version` writes
-//! the version alone to stdout, and `--print` writes what the box would show. Each exits with code 0, or writes the
-//! problem to stderr and exits with code 1 if the build is broken. An unknown argument exits with code 2. On Windows
+//! the version alone to stdout, and `--print` writes what the box would show. Both check the whole build first:
+//! each exits with code 0, or writes the problem to stderr and exits with code 1 if the build is broken. An unknown argument exits with code 2. On Windows
 //! the app has no console, so the caller captures stdout (a pipe or a file); nothing shows in a console window.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
@@ -90,10 +90,11 @@ fn print(mode: &Mode) -> ExitCode {
         Ok(root) => root,
         Err(problem) => return print_problem(&problem),
     };
-    let text = match mode {
+    // The whole build is checked in both modes, so `--print-version` never passes a build a launch would fail on.
+    let text = describe(&root).and_then(|description| match mode {
         Mode::PrintVersion => read_version(&root.join(VERSION_FILE)),
-        _ => describe(&root),
-    };
+        _ => Ok(description),
+    });
     match text {
         Ok(text) => {
             let mut out = std::io::stdout().lock();

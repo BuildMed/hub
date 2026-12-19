@@ -6,7 +6,8 @@
 //!
 //! The manifest makes the app per-monitor DPI aware, so its message box is sharp on high-DPI screens. MSVC's linker
 //! embeds it (`/MANIFEST:EMBED`), so no resource compiler or extra crate is needed, and the same input gives the same
-//! manifest resource on every build. It goes into the app's executable only, not the test binaries. `/Brepro` keeps
+//! manifest resource on every build. `rustc-link-arg-bins` gives it to the app's executable and to the unit-test
+//! build of `main.rs` (harmless there), not to the integration tests or the launcher. `/Brepro` keeps
 //! timestamps out of the executable, so a rebuild of the same source in the same folder gives the same bytes.
 
 fn main() {

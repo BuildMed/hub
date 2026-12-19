@@ -7,6 +7,7 @@
   python3 -I scripts/licences.py notices          regenerate the third-party notices files
   python3 -I scripts/licences.py notices --check  fail if a committed notices file is out of date
   python3 -I scripts/licences.py rust-std         regenerate licenses/rust-std.txt from the local Rust toolchain
+  python3 -I scripts/licences.py rust-std --check fail if it differs from what this toolchain generates
 
 What ships: every crate in the normal (not build, dev or proc-macro) dependency graph of each workspace member under
 apps/, for every target in deny.toml's [graph] targets, with default features. The allow list is deny.toml's
@@ -22,12 +23,14 @@ its own (the Hub Test App) names its product in Cargo.toml, and gets THIRD-PARTY
 Every Rust executable also contains the Rust standard library and the crates built into it, so every notices file
 carries licenses/rust-std.txt. `rust-std` generates that file from the toolchain's COPYRIGHT-library.html (the
 in-tree files), the standard library's own dependency graph and its crates' sources in the rust-src component
-(library/vendor/, and compiler-builtins' LICENSE.txt). `check` fails
-without it, warns when it came from another toolchain than the local one, and `check --release` refuses that.
+(library/vendor/, and the compiler-builtins and libm LICENSE.txt files). It names its toolchain and targets and
+carries a digest of itself. `check` fails without it or with a wrong digest, and warns when it came from another
+toolchain or target list than the local ones; `check --release` refuses that, and regenerates it to compare.
 How to add a dependency: docs/dependencies.md.
 """
 
 import functools
+import hashlib
 import html
 import json
 import os
@@ -257,8 +260,8 @@ def check(release):
         print("licences: no Cargo.toml yet, so no crate ships; nothing to check.")
         return 0
     allowed, targets, clarified = load_deny()
-    _, std_toolchain = load_rust_std()
-    local_toolchain = rustc_version()
+    _, std_toolchain, std_targets = load_rust_std()
+    local = (rustc_version(), ", ".join(targets))
     members, crates = shipping_crates(targets)
     pending = load_pending()
     named = load_shipping_exceptions()
@@ -283,11 +286,11 @@ def check(release):
         print("licences: WARNING: these ship with a licence awaiting the owner's decision; a release refuses them:")
         for line in waiting:
             print(f"  {line}")
-    std_stale = std_toolchain != local_toolchain
+    std_stale = (std_toolchain, std_targets) != local
     if std_stale:
-        print(f"licences: {'' if release else 'WARNING: '}licenses/rust-std.txt is from {std_toolchain}, but this "
-              f"build uses {local_toolchain}. Run: python3 -I scripts/licences.py rust-std"
-              f"{'' if release else ' (a release refuses this)'}")
+        print(f"licences: {'' if release else 'WARNING: '}licenses/rust-std.txt is for {std_toolchain} and "
+              f"{std_targets}, but this build uses {local[0]} and {local[1]}. "
+              f"Run: python3 -I scripts/licences.py rust-std{'' if release else ' (a release refuses this)'}")
     if problems:
         print("licences: these crates ship with a licence outside AGENTS.md's list (deny.toml [licenses] allow):")
         for problem in problems:
@@ -296,6 +299,8 @@ def check(release):
         print("Adding a licence to the list is the owner's call (docs/dependencies.md).")
         return 1
     if release and std_stale:
+        return 1
+    if release and rust_std(True):
         return 1
     if release:
         _, unresolved = build_sections()
@@ -471,7 +476,7 @@ def build_sections(only=None, about=None):
 
 
 def notices(check_only):
-    rust_std_text, _ = load_rust_std()
+    rust_std_text = load_rust_std()[0]
     if has_workspace():
         files = notice_files(workspace_metadata())
         about = about_json(load_deny()[1])
@@ -509,6 +514,8 @@ def notices(check_only):
 # superset of what any one target links, which is the safe side for notices.
 STD_FEATURES = "backtrace,panic-unwind,compiler-builtins-c"
 STD_TOOLCHAIN = re.compile(r"^Toolchain: (.+)$", re.MULTILINE)
+STD_TARGETS = re.compile(r"^Targets: (.+)$", re.MULTILINE)
+STD_DIGEST = re.compile(r"^Digest: sha256:([0-9a-f]{64})\n", re.MULTILINE)
 STD_CRATE = re.compile(r"^Crate: (\S+) (\S+)$", re.MULTILINE)
 SECTION = "=" * 100
 RULE = "-" * 100
@@ -555,8 +562,8 @@ def parse_copyright_html(text):
                 stack.pop()
         elif token.group(1) is not None:
             part = html.unescape(token.group(1)).strip()
-            parents = [e[0] for e in stack[:-1] if e is not None]
-            path = "/".join(p for p in [*parents, part] if p != ".") or "."
+            parent = next((e[0] for e in reversed(stack[:-1]) if e is not None), ".")
+            path = "/".join(p for p in [parent, part] if p != ".") or "."
             entry = [path, "", []]
             entries.append(entry)
             if stack:
@@ -586,12 +593,21 @@ def vendored_crate(library, name, version, licence):
             "notices": [(p.name, normalise(p.read_text(encoding="utf-8", errors="replace"))) for p in files]}
 
 
-def render_rust_std(toolchain, commit, in_tree_crates, entries, licence_texts, builtins, crates):
-    """licenses/rust-std.txt: the Rust standard library's notices, as notices sections."""
+def rust_std_digest(text):
+    """The SHA-256 of licenses/rust-std.txt with its Digest line's value left out."""
+    blank = re.sub(r"^Digest: sha256:[0-9a-f]*\n", "Digest: sha256:\n", text, count=1, flags=re.MULTILINE)
+    return hashlib.sha256(blank.encode("utf-8")).hexdigest()
+
+
+def render_rust_std(toolchain, targets, commit, in_tree_crates, entries, licence_texts, builtins, crates):
+    """licenses/rust-std.txt: the Rust standard library's notices, as notices sections. `builtins` is
+    (name, version, [(file, text)]) for compiler_builtins and the libm sources it compiles in."""
     source = f"https://github.com/rust-lang/rust/tree/{commit}/library"
     lines = [
         "The Rust standard library",
         f"Toolchain: {toolchain}",
+        f"Targets: {', '.join(targets)}",
+        "Digest: sha256:",
         "Used by:",
         "  every Rust executable in this product",
         RULE,
@@ -605,17 +621,23 @@ def render_rust_std(toolchain, commit, in_tree_crates, entries, licence_texts, b
         "",
         "Crates of the Rust source tree it is built from:",
     ]
-    lines += [f"  {name} {version} ({licence or "no licence field: the tree's licence, below"})" for (name, version), licence in in_tree_crates]
+    unlicensed = "no licence field: the tree's licence, below"
+    lines += [f"  {name} {version} ({licence or unlicensed})" for (name, version), licence in in_tree_crates]
     lines += ["", "Files and folders of the Rust source tree, with their licences and copyright notices:"]
     for path, licence, copyrights in entries:
         lines.append(f"  {path}: {licence}")
         lines += [f"    Copyright: {c}" for c in copyrights]
+    if licence_texts:
+        lines += ["", "The licence texts below name no copyright holder of their own: the holders are the ones listed "
+                  "for each file", "and folder above."]
     for licence_id, text in licence_texts:
         lines += ["", f"[{licence_id}]", text]
-    name, version, text = builtins
-    lines += ["", SECTION, f"{name} {version} (in the Rust source tree), with LLVM's compiler-rt",
-              f"Crate: {name} {version}", "Used by:", "  the Rust standard library", RULE,
-              f"Source code: {source}/compiler-builtins", "", text]
+    name, version, files = builtins
+    lines += ["", SECTION, f"{name} {version} (in the Rust source tree), with LLVM's compiler-rt and the libm crate's "
+              "math code", f"Crate: {name} {version}", "Used by:", "  the Rust standard library", RULE,
+              f"Source code: {source}/compiler-builtins"]
+    for file, text in files:
+        lines += ["", f"[{file}]", text]
     for (crate, crate_version), info in sorted(crates.items()):
         lines += ["", SECTION, f"{info['licence']}: {crate} {crate_version}", f"Crate: {crate} {crate_version}",
                   "Used by:", "  the Rust standard library", RULE,
@@ -624,11 +646,12 @@ def render_rust_std(toolchain, commit, in_tree_crates, entries, licence_texts, b
             lines.append(f"Authors: {info['authors']}")
         for file, notice in info["notices"]:
             lines += ["", f"[{file}]", notice]
-    return "\n".join(lines).rstrip("\n") + "\n"
+    text = "\n".join(lines).rstrip("\n") + "\n"
+    return text.replace("Digest: sha256:\n", f"Digest: sha256:{rust_std_digest(text)}\n", 1)
 
 
-def rust_std():
-    """Regenerate licenses/rust-std.txt from the local toolchain."""
+def generate_rust_std():
+    """licenses/rust-std.txt as the local toolchain gives it, and how many third-party crates std is built from."""
     _, targets, _ = load_deny()
     sysroot = Path(run(["rustc", "--print", "sysroot"]).strip())
     library = sysroot / "lib" / "rustlib" / "src" / "rust" / "library"
@@ -647,9 +670,14 @@ def rust_std():
     builtins = [crate for crate, _ in in_tree if crate[0] == "compiler_builtins"]
     if len(builtins) != 1:
         raise GateError("the standard library's graph has no single compiler_builtins crate")
-    builtins_licence = library / "compiler-builtins" / "LICENSE.txt"
-    if not builtins_licence.is_file():
-        raise GateError(f"{builtins_licence} doesn't exist")
+    # compiler_builtins compiles libm's math code in by path (src/math/mod.rs), so libm never shows in the graph; its
+    # LICENSE.txt holds the copyrights compiler-builtins' own licence refers to.
+    builtins_files = []
+    for relative in ["compiler-builtins/LICENSE.txt", "compiler-builtins/libm/LICENSE.txt"]:
+        path = library / relative
+        if not path.is_file():
+            raise GateError(f"{path} doesn't exist")
+        builtins_files.append((f"library/{relative}", normalise(path.read_text(encoding="utf-8"))))
     ids = sorted({part for _, licence, _ in entries for part in re.findall(r"[A-Za-z0-9.+-]+", licence)
                   if part not in ("AND", "OR", "WITH")})
     texts = []
@@ -658,25 +686,51 @@ def rust_std():
         if not path.is_file():
             raise GateError(f"the toolchain's licenses folder has no {licence_id}.txt")
         texts.append((licence_id, normalise(path.read_text(encoding="utf-8"))))
-    output = render_rust_std(rustc_version(), commit.group(1), in_tree, entries, texts,
-                             (*builtins[0], normalise(builtins_licence.read_text(encoding="utf-8"))), shipped)
-    RUST_STD.write_text(output, encoding="utf-8", newline="\n")
-    print(f"licences: wrote {RUST_STD.relative_to(ROOT).as_posix()} ({len(shipped)} crates built into std).")
+    output = render_rust_std(rustc_version(), targets, commit.group(1), in_tree, entries, texts,
+                             (*builtins[0], builtins_files), shipped)
+    return output, len(shipped)
+
+
+def rust_std(check_only):
+    """Regenerate licenses/rust-std.txt from the local toolchain, or with `check_only` compare it with the committed
+    file: a difference fails when the file names this toolchain and deny.toml's targets, and only warns otherwise,
+    since another toolchain gives other notices."""
+    output, count = generate_rust_std()
+    if not check_only:
+        RUST_STD.write_text(output, encoding="utf-8", newline="\n")
+        print(f"licences: wrote {label(RUST_STD, ROOT)} ({count} crates built into std).")
+        return 0
+    _, toolchain, targets = load_rust_std()
+    current = (rustc_version(), ", ".join(load_deny()[1]))
+    if (toolchain, targets) != current:
+        print(f"licences: WARNING: {label(RUST_STD, ROOT)} is for {toolchain} and {targets}, not {current[0]} and "
+              f"{current[1]}, so it can't be compared here. Run: python3 -I scripts/licences.py rust-std")
+        return 0
+    if RUST_STD.read_text(encoding="utf-8").replace("\r\n", "\n") != output:
+        print(f"licences: {label(RUST_STD, ROOT)} differs from what this toolchain generates. "
+              "Run: python3 -I scripts/licences.py rust-std")
+        return 1
+    print(f"licences: {label(RUST_STD, ROOT)} matches what this toolchain generates.")
     return 0
 
 
 def load_rust_std():
-    """licenses/rust-std.txt and the toolchain it came from. Every notices file needs it."""
+    """licenses/rust-std.txt, the toolchain and the targets it came from. Every notices file needs it, and its digest
+    must match, so a hand edit or a damaged file fails."""
     shown = label(RUST_STD, ROOT)
     if not RUST_STD.is_file():
         raise GateError(f"{shown} is missing, so no notices file would cover the Rust standard library. "
                         "Run: python3 -I scripts/licences.py rust-std")
-    text = normalise(RUST_STD.read_text(encoding="utf-8"))
-    toolchain = STD_TOOLCHAIN.search(text)
-    if not toolchain or not STD_CRATE.search(text):
+    raw = RUST_STD.read_text(encoding="utf-8").replace("\r\n", "\n")
+    text = normalise(raw)
+    toolchain, targets, digest = STD_TOOLCHAIN.search(text), STD_TARGETS.search(text), STD_DIGEST.search(raw)
+    if not toolchain or not targets or not digest or not STD_CRATE.search(text):
         raise GateError(f"{shown} isn't what `licences.py rust-std` writes. "
                         "Run: python3 -I scripts/licences.py rust-std")
-    return text, toolchain.group(1)
+    if digest.group(1) != rust_std_digest(raw):
+        raise GateError(f"{shown} was edited by hand or damaged: its digest doesn't match. "
+                        "Run: python3 -I scripts/licences.py rust-std")
+    return text, toolchain.group(1), targets.group(1)
 
 
 def main(argv):
@@ -690,7 +744,9 @@ def main(argv):
         if argv == ["notices", "--check"]:
             return notices(True)
         if argv == ["rust-std"]:
-            return rust_std()
+            return rust_std(False)
+        if argv == ["rust-std", "--check"]:
+            return rust_std(True)
     except GateError as error:
         print(f"licences: {error}", file=sys.stderr)
         return 2

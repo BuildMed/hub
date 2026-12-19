@@ -46,6 +46,12 @@ else
     skip "Rust checks" "no Cargo.toml yet"
 fi
 step "third-party notices" "$py" -I scripts/licences.py notices --check
+if [ -f Cargo.toml ] && rustup component list --installed 2>/dev/null | grep -q '^rust-src' \
+    && rustup component list --installed 2>/dev/null | grep -q '^rust-docs'; then
+    step "Rust standard library notices" "$py" -I scripts/licences.py rust-std --check
+else
+    skip "Rust standard library notices" "needs rustup's rust-src and rust-docs components"
+fi
 # The download Worker is its own Cargo workspace (worker/README.md); it never ships to players.
 if command -v cargo >/dev/null 2>&1 && rustup target list --installed 2>/dev/null | grep -qx wasm32-unknown-unknown; then
     step "worker: Rust checks and tests" bash scripts/ci-worker.sh rust
