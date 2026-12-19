@@ -786,6 +786,11 @@ button {
   color: #ff8a96;
 }
 
+.tester-key__message .is-error + .tester-key__notice {
+  display: block;
+  margin-top: 4px;
+}
+
 /* Narrow windows: tighter hero and a single news column. */
 @media (max-width: 1100px) {
   .hero__scrim {

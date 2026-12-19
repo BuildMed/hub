@@ -118,18 +118,21 @@ pub fn TesterKeyField() -> impl IntoView {
         }
     };
 
-    let check = move || {
+    // `refocus` only after "Try again": on first load, focus stays where
+    // the user is (the section list).
+    let check = move |refocus: bool| {
         show(State::Checking);
         spawn_local(async move {
             apply(call("tester_key_status", None).await, None);
-            // Keep keyboard users in the section: the field, or the retry.
-            request_animation_frame(|| {
-                focus_by_id(INPUT_ID);
-                focus_by_id(RETRY_ID);
-            });
+            if refocus {
+                request_animation_frame(|| {
+                    focus_by_id(INPUT_ID);
+                    focus_by_id(RETRY_ID);
+                });
+            }
         });
     };
-    check();
+    check(false);
 
     // Back to the field once an operation ends, for keyboard users.
     let finish = move || {
@@ -189,7 +192,6 @@ pub fn TesterKeyField() -> impl IntoView {
         }
         if !confirming.get_untracked() {
             confirming.set(true);
-            error.set(None);
             notice.set(Some("Press Remove again to remove the tester key."));
             return;
         }
@@ -214,7 +216,7 @@ pub fn TesterKeyField() -> impl IntoView {
                 State::Failed(message) => {
                     view! {
                         <p class="tester-key__status">{message}</p>
-                        <button id=RETRY_ID class="tester-key__button" type="button" on:click=move |_| check()>
+                        <button id=RETRY_ID class="tester-key__button" type="button" on:click=move |_| check(true)>
                             "Try again"
                         </button>
                     }
@@ -273,10 +275,11 @@ pub fn TesterKeyField() -> impl IntoView {
                 }
             }}
             <p id="tester-key-message" class="tester-key__message" role="status" aria-live="polite">
-                {move || match (error.get(), notice.get()) {
-                    (Some(message), _) => view! { <span class="is-error">{message}</span> }.into_any(),
-                    (None, Some(done)) => view! { <span>{done}</span> }.into_any(),
-                    (None, None) => ().into_any(),
+                // An error and a notice can both stand (a damaged key, then
+                // "press Remove again"), so neither hides the other.
+                {move || error.get().map(|message| view! { <span class="is-error">{message}</span> })}
+                {move || {
+                    notice.get().map(|done| view! { <span class="tester-key__notice">{done}</span> })
                 }}
             </p>
         </div>
