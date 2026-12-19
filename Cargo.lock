@@ -1622,6 +1622,7 @@ dependencies = [
  "blake2",
  "blake3",
  "ed25519-compact",
+ "libc",
  "minisign-verify",
  "reqwest",
  "rustls",
@@ -1632,6 +1633,7 @@ dependencies = [
  "tokio",
  "unicode-normalization",
  "url",
+ "windows-sys 0.61.2",
  "zstd",
 ]
 
