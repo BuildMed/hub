@@ -62,6 +62,7 @@ if [ -f Cargo.toml ]; then
 else
     skip "Rust checks" "no Cargo.toml yet"
 fi
+step "tester licence copy" "$py" -I scripts/eula.py --check
 step "third-party notices" "$py" -I scripts/licences.py notices --check
 if [ -f Cargo.toml ] && rustup component list --installed 2>/dev/null | grep -q '^rust-src' \
     && rustup component list --installed 2>/dev/null | grep -q '^rust-docs'; then
