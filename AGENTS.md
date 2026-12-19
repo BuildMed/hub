@@ -17,6 +17,8 @@ The repo is public but source-available, with all rights reserved (`LICENSE`). T
 - first-party;
 - code under MIT, BSD, Apache-2.0, ISC, zlib or the Boost Software Licence (BSL-1.0), or the FreeType or Unicode V3 licences;
 - crates the owner approved by name in `licenses/shipping-exceptions.toml` (so far `option-ext` under MPL-2.0, shipped unmodified with its notice and a link to its source; owner, 2026-12-18);
+- the Rust standard library and its built-in crates as the Rust toolchain ships them, including LLVM compiler-rt under Apache-2.0 WITH LLVM-exception in `compiler_builtins`. Their notices come from `licenses/rust-std.txt` (owner, 2026-12-19);
+- the static Microsoft VC runtime (`libcmt`, `libvcruntime`), linked into a Windows executable by `tauri-build` or `static_vcruntime`, under the Visual Studio licence terms of the edition that builds the release (Visual Studio Community), meeting its Distribution Requirements: significant primary functionality; end-user terms that protect Microsoft's code at least as much as those terms (#73); and indemnifying Microsoft. Only the linker's output ships, never a `.lib`, a debug runtime (`debug_nonredist`) or a preview toolset. The Universal CRT is linked dynamically and comes with Windows. No notice is required, so the notices file doesn't list it. A security fix in the VC runtime means rebuilding and re-releasing the launcher and the products that link it (owner, 2026-12-19);
 - fonts under CC0, CC-BY, SIL OFL-1.1 or Apache-2.0; art and sounds under CC0 or CC-BY;
 - Unreal Engine runtime code under Epic's EULA, only if the launcher is built on Unreal (for example Epic's BuildPatchServices). Editor and Engine Tools modules, such as `BuildPatchTool.exe`, stay on build machines.
 
