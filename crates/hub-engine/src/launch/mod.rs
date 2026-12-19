@@ -23,9 +23,14 @@
 //! 6. opens the working directory and the entry executable folder by folder
 //!    from the build's handle, and **pins** the executable
 //!    ([`Fs::open_pinned`]) while it is hashed against the descriptor and
-//!    until the process has started. Hashing every other file is #35's
-//!    ([`verify_files`] is where it goes);
-//! 7. starts the process with the descriptor's arguments, its working
+//!    until the process has started;
+//! 7. checks every other file the descriptor lists (#35, [`integrity`]): its
+//!    length and Unix mode, and its BLAKE3 unless it is `size-only`, in
+//!    parallel, each pinned on Windows until the process has started; then
+//!    lists the tree again, so a file planted while the build was hashed is
+//!    refused too. A mismatch is an error whose [`LaunchError::needs_repair`]
+//!    is true: the hub offers Repair;
+//! 8. starts the process with the descriptor's arguments, its working
 //!    directory (the build root when it names none) and a `PATH` with no
 //!    relative entries and no Library folders in it, and records the build as
 //!    running before the lock is released.
@@ -38,6 +43,7 @@
 //! [`Launcher::collect_after_exit`] collects the builds it no longer holds.
 
 mod cmdline;
+mod integrity;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -48,7 +54,7 @@ pub use cmdline::{CommandLineError, MAX_COMMAND_LINE, command_line};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -99,6 +105,14 @@ pub enum LaunchError {
     /// Reading the receipt, taking the lock or reaching the Library failed.
     #[error(transparent)]
     Install(InstallError),
+    /// The Library, the product's folder or its receipt is a link or reparse
+    /// point, or the Library or product folder can't be opened once the
+    /// receipt was read: nothing in the build is at fault, so Repair
+    /// wouldn't help. (A Library already missing, such as an unplugged
+    /// drive, fails reading the receipt: [`LaunchError::Install`], also not
+    /// repairable.)
+    #[error("{path:?} can't be reached safely ({message})")]
+    Unreachable { path: PathBuf, message: String },
     /// A link, reparse point or unexpected kind of entry in the build or on
     /// the way to it.
     #[error("{path:?} is a link, a reparse point or an unexpected entry, so the launch is refused")]
@@ -143,6 +157,81 @@ pub enum LaunchError {
     Spawn(String),
 }
 
+impl LaunchError {
+    /// Whether the build itself is damaged or isn't what was signed, so the
+    /// hub offers Repair (#21) instead of Play (ADR 0004, "Before every
+    /// launch", step 4). Nothing was launched. True for a changed, missing
+    /// or extra file, a link inside the build, damaged `.hub\` evidence or
+    /// evidence the trust rules refuse (a revoked epoch included: repairing
+    /// installs the channel's current release), a damaged receipt or one
+    /// that doesn't match the build, and a product copied or moved here.
+    /// False when the build isn't at fault: an elevated hub, another
+    /// operation holding the product, the hub's own trust state or `state\`
+    /// failing, an unreachable Library, a build for another platform, or a
+    /// failure to read or start.
+    pub fn needs_repair(&self) -> bool {
+        match self {
+            Self::Unsafe { .. }
+            | Self::Evidence { .. }
+            | Self::WrongBuild(_)
+            | Self::Moved
+            | Self::ExtraFile { .. }
+            | Self::MissingFile { .. }
+            | Self::Tampered { .. } => true,
+            Self::Trust(e) => trust_needs_repair(e),
+            Self::Install(e) => matches!(e, InstallError::BadReceipt { .. }),
+            Self::Elevated
+            | Self::ElevationUnknown(_)
+            | Self::Busy
+            | Self::NotInstalled
+            | Self::Unreachable { .. }
+            | Self::WrongPlatform { .. }
+            | Self::NotAnExe(_)
+            | Self::PathTooLong { .. }
+            | Self::CommandLine(_)
+            | Self::Io { .. }
+            | Self::Spawn(_) => false,
+        }
+    }
+}
+
+/// Whether a trust refusal is the build's evidence's fault. The hub's own
+/// state (the embedded roots, the machine anchor, the user's checkpoint)
+/// failing isn't something repairing a product fixes.
+fn trust_needs_repair(e: &TrustError) -> bool {
+    use crate::trust::Source;
+    match e {
+        TrustError::Document { from, .. }
+        | TrustError::RootNotInHistory { from, .. }
+        | TrustError::RootSignature { from, .. }
+        | TrustError::RootTransition { from, .. }
+        | TrustError::RootUnverified { from, .. } => *from == Source::Evidence,
+        TrustError::Signature { .. }
+        | TrustError::EvidenceRoots
+        | TrustError::KeyNotAuthorised
+        | TrustError::KeyMismatch
+        | TrustError::OutOfScope
+        | TrustError::StaleKeyAuthorisation
+        | TrustError::EpochRetired
+        | TrustError::EpochRevoked
+        | TrustError::Expired(_)
+        | TrustError::BelowFloor { .. }
+        | TrustError::DescriptorMismatch => true,
+        TrustError::Store { .. }
+        | TrustError::CheckpointLimit
+        | TrustError::RootConflict { .. } => false,
+    }
+}
+
+/// Maps an error reaching the Library or the product's folder (above the
+/// build) to [`LaunchError::Unreachable`].
+fn unreachable(path: &Path) -> impl Fn(FsError) -> LaunchError + '_ {
+    move |e| LaunchError::Unreachable {
+        path: path.to_owned(),
+        message: e.to_string(),
+    }
+}
+
 fn at(path: &Path) -> impl Fn(FsError) -> LaunchError + '_ {
     move |e| match e {
         FsError::Unsafe => LaunchError::Unsafe {
@@ -169,7 +258,12 @@ impl From<InstallError> for LaunchError {
     fn from(e: InstallError) -> Self {
         match e {
             InstallError::Busy => Self::Busy,
-            InstallError::Unsafe { path } => Self::Unsafe { path },
+            // A link at the Library, the product folder, `receipt.json` or
+            // `state\`: above the build, so Repair wouldn't remove it.
+            InstallError::Unsafe { path } => Self::Unreachable {
+                path,
+                message: "a link, reparse point or unexpected entry".into(),
+            },
             other => Self::Install(other),
         }
     }
@@ -459,10 +553,10 @@ impl<P: Spawn> Launcher<P> {
 
         let product_path = library.join(product.as_str());
         let build_path = product_path.join(BUILDS).join(build.as_str());
-        let lib = fs.open_path(library).map_err(at(library))?;
+        let lib = fs.open_path(library).map_err(unreachable(library))?;
         let product_dir = fs
             .open_dir(&lib, product.as_str())
-            .map_err(at(&product_path))?;
+            .map_err(unreachable(&product_path))?;
         let builds = fs
             .open_dir(&product_dir, BUILDS)
             .map_err(at(&product_path.join(BUILDS)))?;
@@ -535,7 +629,11 @@ impl<P: Spawn> Launcher<P> {
             .open_pinned(parent_dir, exe_name)
             .map_err(at(&exe_path))?;
         verify_entry(&pinned, exe_entry, &exe_path)?;
-        verify_files(fs, &build_dir, &build_path, descriptor)?;
+        let pins =
+            integrity::verify_files(fs, &build_dir, &build_path, descriptor, Some(exe_entry))?;
+        // Hashing a large build takes a while: list the tree again, so a file
+        // planted meanwhile (a DLL beside the executable) is still refused.
+        check_tree(fs, &build_dir, &build_path, descriptor)?;
         let program = fs
             .path_of(parent_dir)
             .map_err(at(&parent_path))?
@@ -564,6 +662,7 @@ impl<P: Spawn> Launcher<P> {
             .spawner
             .spawn(&plan)
             .map_err(|e| LaunchError::Spawn(e.to_string()))?;
+        drop(pins);
         drop(pinned);
         drop(lock);
         Ok(Launched {
@@ -963,37 +1062,7 @@ fn verify_entry(
     path: &Path,
 ) -> Result<(), LaunchError> {
     let (file, meta) = pinned;
-    let tampered = || LaunchError::Tampered {
-        path: path.to_owned(),
-    };
-    if meta.len != entry.length() || meta.mode.is_some_and(|m| m != 0o755) {
-        return Err(tampered());
-    }
-    let mut hasher = blake3::Hasher::new();
-    let read = io::copy(
-        &mut file.take(entry.length().saturating_add(1)),
-        &mut hasher,
-    )
-    .map_err(io_at(path))?;
-    if read != entry.length() || Blake3Digest::from(*hasher.finalize().as_bytes()) != entry.blake3()
-    {
-        return Err(tampered());
-    }
-    Ok(())
-}
-
-/// **#35's hook.** ADR 0004 ("Before every launch", step 3) hashes every
-/// descriptor file except those marked `size-only` before each launch. #13
-/// verifies only the entry executable ([`verify_entry`]); #35 fills this in
-/// with the full, parallel check, measured on a MedSim-sized build, and
-/// leaves the entry's own check where it is (it reads the pinned handle).
-fn verify_files<F: Fs>(
-    _fs: &F,
-    _build_dir: &F::Dir,
-    _build_path: &Path,
-    _descriptor: &BuildDescriptor,
-) -> Result<(), LaunchError> {
-    Ok(())
+    integrity::check_file(file, meta, entry, path, &mut vec![0u8; 1024 * 1024])
 }
 
 /// Every folder whose `PATH` entries are dropped: the Libraries known
@@ -1120,6 +1189,50 @@ mod tests {
             "99999.json",
         ] {
             assert_eq!(root_file_version(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_the_builds_own_faults_need_repair() {
+        use crate::trust::Source;
+        let path = || PathBuf::from("x");
+        for yes in [
+            LaunchError::Tampered { path: path() },
+            LaunchError::ExtraFile { path: path() },
+            LaunchError::Trust(TrustError::EpochRevoked),
+            LaunchError::Trust(TrustError::RootUnverified {
+                from: Source::Evidence,
+                version: 2,
+            }),
+            LaunchError::Install(InstallError::BadReceipt {
+                path: path(),
+                message: String::new(),
+            }),
+        ] {
+            assert!(yes.needs_repair(), "{yes:?}");
+        }
+        for no in [
+            LaunchError::Busy,
+            LaunchError::Elevated,
+            LaunchError::Unreachable {
+                path: path(),
+                message: String::new(),
+            },
+            LaunchError::Trust(TrustError::Store {
+                from: Source::Checkpoint,
+                message: String::new(),
+            }),
+            LaunchError::Trust(TrustError::RootUnverified {
+                from: Source::Checkpoint,
+                version: 2,
+            }),
+            LaunchError::from(InstallError::Unsafe { path: path() }),
+            LaunchError::Io {
+                path: path(),
+                message: String::new(),
+            },
+        ] {
+            assert!(!no.needs_repair(), "{no:?}");
         }
     }
 
