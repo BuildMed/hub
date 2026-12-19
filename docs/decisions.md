@@ -183,6 +183,12 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Two versions | **The executable is the same in both**; the versions differ in the data beside it, from `apps/hub-test-app/builds/v1` and `v2`: `version.txt` and `data/greeting.txt` change, `data/unchanged.txt` stays, `data/removed-in-v2.txt` is dropped and `data/added-in-v2.txt` is added. `scripts/stage-test-app.sh` assembles a build folder (the executable, one version's files and the notices) for the publish tool (#16). Git keeps these files' bytes exact (`.gitattributes`). |
 | Launch path (#50) | **The stricter reading:** the executable sits at the build root, takes no arguments, and finds its files next to its own executable rather than through the working directory. So it works whether the descriptor names the build root as the working directory (ADR 0004) or names none. No `size-only` file: ADR 0002 limits the flag to media and IoStore files, which the test app doesn't need. |
 
+## 2026-12-19 (Run the hub unelevated, #37)
+
+| Topic | Decision |
+|---|---|
+| Hub relaunch after setup | **Setup starts the hub with a first-party launch, not `nsis_tauri_utils::RunAsUser`** (Windows lane, 2026-12-19, from the council on PR #58: GPT-6.3 Astra's blocker, also raised by Claude Opus 5.5). The plugin (0.6.1) retries through `ShellExecuteW`, elevated, when `CreateProcessWithTokenW` fails with `ERROR_ELEVATION_REQUIRED`, and treats a failed query of setup's own token as unelevated, so setup couldn't promise never to start the hub elevated. `run-as-user.nsh` uses the sequence ADR 0004 already gave the uninstall cleanup, through NSIS's `System` plugin (zlib), so nothing new ships; any failed step shows the Start-menu message. ADR 0004's "The hub runs unelevated" is amended to match. |
+
 ## 2026-12-19 (engine download, #11; made by the engine download lane, for the chief of staff to confirm)
 
 | Topic | Decision |

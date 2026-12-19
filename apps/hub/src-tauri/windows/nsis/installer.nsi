@@ -273,6 +273,8 @@ Page custom PageReinstall PageLeaveReinstall
 !include "${TAURIDIR}\windows\nsis\setup-pages.nsh"
 ; BuildMed: the machine-wide folders (Library, state\, trust\) and their ACLs
 !include "${TAURIDIR}\windows\nsis\machine-folders.nsh"
+; BuildMed: start the hub as the desktop user and check that it started (#37)
+!include "${TAURIDIR}\windows\nsis\run-as-user.nsh"
 Page custom SetupPageShow SetupPageLeave
 Page custom AdvancedPageShow AdvancedPageLeave
 
@@ -307,9 +309,14 @@ Page custom AdvancedPageShow AdvancedPageLeave
 !insertmacro MUI_PAGE_FINISH
 ; BuildMed: the finish page's show function, which needs the page's variables
 !insertmacro BuildMedFinishPageFunctions
+; BuildMed: and its "Run" function, which checks that the hub started
+!insertmacro BuildMedFinishPageRunFunctions
 
 Function RunMainBinary
-  nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
+  ; BuildMed: check RunAsUser's result; on failure, say on the finish page to
+  ; start the hub from the Start menu, never start it elevated (#37)
+  Push "$INSTDIR\${MAINBINARYNAME}.exe"
+  Call BuildMedFinishPageRunHub
 FunctionEnd
 
 ; Uninstaller Pages
@@ -583,7 +590,15 @@ Function .onInstSuccess
     ${GetOptions} $InstallerArgs "/R" $LaunchArgs
     ${IfNot} ${Errors}
       ${GetOptions} $InstallerArgs "/ARGS" $LaunchArgs
-      nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "$LaunchArgs"
+      ; BuildMed: check RunAsUser's result; on failure, a message box naming
+      ; the Start menu, never an elevated start (#37)
+      Push $R0
+      Push $R1
+      StrCpy $R0 "$INSTDIR\${MAINBINARYNAME}.exe"
+      StrCpy $R1 $LaunchArgs
+      Call BuildMedRunHubOrSay
+      Pop $R1
+      Pop $R0
     ${EndIf}
   ${EndIf}
 FunctionEnd

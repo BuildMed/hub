@@ -86,6 +86,9 @@ if git -C "$repo" commit -q -m pw16 >/dev/null 2>&1; then bad "commit should be 
     ok "commit refused: password in a UTF-16 file"; git -C "$repo" reset -q --hard HEAD; git -C "$repo" clean -qfd; fi
 expect_commit pass "clipboard icon in an art folder" apps/hub/assets/icons/clipboard-copy.svg $'<svg/>\n'
 expect_commit pass "token read from an environment variable" ci.yml $'token: "${{ secrets.GITHUB_TOKEN }}"\n'
+expect_commit pass "Common Controls public key token in a Windows manifest" app.manifest $'  publicKeyToken="6595b64144ccf1df"\n'
+expect_commit refuse "another value named publicKeyToken" other.manifest "  publicKeyToken=\"$(printf 'c%.0s' {1..12})42ab\""$'\n'
+expect_commit refuse "a secret beside the Common Controls token" both.manifest "  publicKeyToken=\"6595b64144ccf1df\" token=\"$(printf 'd%.0s' {1..12})42ab\""$'\n'
 utf16_file=$work/utf16.txt
 { printf '\377\376'; printf 'key %s\n' "$gh_token" | iconv -f UTF-8 -t UTF-16LE; } > "$utf16_file"
 cp "$utf16_file" "$repo/settings.ps1"

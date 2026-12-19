@@ -4,6 +4,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod elevation;
+mod manifest;
 
 fn main() {
     // ADR 0004's elevation check: the hub runs with the player's normal
