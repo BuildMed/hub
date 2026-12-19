@@ -29,6 +29,7 @@ Three read-only delegates, run in parallel, each on a different model family at 
 
 - Verify each seat's findings against the code as results arrive, but don't edit files until every seat has finished the round.
 - Fix the real issues, push, and run a fresh round on the new head until **every seat scores 9/10 or better** (or says it is satisfied).
+- **Cap: 2 rounds** (owner, 2026-12-19). After round 2, the PR merges once at least 2 of the 3 seats score 9/10 or better and every blocker raised so far is fixed. The remaining findings go into one labelled ticket. If fewer than 2 seats reach 9/10 by then, stop and ask the chief of staff.
 - A seat whose model is out: tell the chief of staff which seat and model, and use the stand-in on its row; never fall back to GPT-6.2 Sol.
 - Fight scope creep: don't add tests or helpers just to chase nits or higher scores. Findings that aren't blockers become one follow-up checklist issue. If the PR starts to grow meaningfully from review changes, stop and check with the chief of staff.
 
