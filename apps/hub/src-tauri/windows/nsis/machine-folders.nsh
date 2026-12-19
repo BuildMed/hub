@@ -27,8 +27,12 @@
 ; only: nothing propagates to existing children by name (no icacls, no
 ; SetNamedSecurityInfo, no SetSecurityInfo).
 ;
-; The folders are opened without FILE_SHARE_DELETE and stay open until the end,
-; so none of them can be renamed or replaced while setup works on them.
+; Setup's folder handles carry only rights that Windows doesn't check sharing
+; for, so a user holding a folder open can't make setup fail to open it; the
+; price is that those handles don't stop a rename either. What stops one is
+; the ACLs: every managed folder and its parent is checked to give untrusted
+; principals no DELETE or FILE_DELETE_CHILD, and setup does all its work
+; through the handles, never by name again.
 
 !define BM_READ_CONTROL 0x20000
 !define BM_FILE_LIST_DIRECTORY 0x1
@@ -604,7 +608,7 @@ Function BuildMedMachineFolder
   StrCpy $BMNtParent $BMFParent
   StrCpy $BMNtName $BMFName
   StrCpy $BMNtAccess ${BM_FOLDER_ACCESS}
-  StrCpy $BMNtShare 3 ; read and write, never delete: nobody renames it meanwhile
+  StrCpy $BMNtShare 7 ; no right that sharing checks, so share everything
   StrCpy $BMNtDisp ${BM_FILE_CREATE}
   IntOp $BMNtOpts ${BM_OPT_DIR_NOFOLLOW} | $BuildMedIntent
   StrCpy $BMNtSD $BMFSD
@@ -971,7 +975,14 @@ Function BuildMedCheckChildren
   GetFunctionAddress $BMLCallback BuildMedCheckChild
   Call BuildMedForEachChild
   ${If} ${Errors}
-    StrCpy $0 "Setup can't list $BMCPath."
+    ; The status of the failed listing open, if that is what failed.
+    ${If} $BMNtStatus <> 0
+      Push $BMCPath
+      Call BuildMedOpenError
+      Pop $0
+    ${Else}
+      StrCpy $0 "Setup can't list $BMCPath."
+    ${EndIf}
   ${Else}
     StrCpy $0 $BMLStop
   ${EndIf}
@@ -1447,8 +1458,10 @@ Function un.BuildMedRemoveTrust
   StrCpy $R0 "$R0\BuildMed\Hub"
   Call un.BuildMedOpenPath
   ${If} $R1 != ""
-    ; Nothing there (never installed, or already gone) is fine.
-    ${IfNot} ${FileExists} "$R0\*.*"
+    ; Nothing there (never installed, or already gone) is fine. Told by the
+    ; failed open's status, never by looking the path up again by name.
+    ${If} $BMNtStatus = 0xC0000034 ; STATUS_OBJECT_NAME_NOT_FOUND
+    ${OrIf} $BMNtStatus = 0xC000003A ; STATUS_OBJECT_PATH_NOT_FOUND
       Goto trust_done
     ${EndIf}
     DetailPrint "Left in place: $0. $R1"
@@ -1485,11 +1498,12 @@ Function un.BuildMedRemoveTrust
     ; empty refuses (STATUS_DIRECTORY_NOT_EMPTY).
     System::Call '*(i 0x3)p.R1'
     System::Call 'kernel32::SetFileInformationByHandle(p r1, i 21, p R1, i 4)i.R0 ?e'
-    Pop $BMNtStatus
-    System::Free $R1
+    Exch $R1 ; $R1: the Windows error; the buffer's address on the stack
     ${If} $R0 = 0
-      DetailPrint "Left in place: $0 (error $BMNtStatus; it isn't empty, or is in use)."
+      DetailPrint "Left in place: $0 (error $R1; it isn't empty, or is in use)."
     ${EndIf}
+    Pop $R1
+    System::Free $R1
   ${EndIf}
   System::Call 'ntdll::NtClose(p r1)'
   trust_done:

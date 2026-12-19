@@ -570,8 +570,21 @@ Section
   !insertmacro RunSetup 1
   ; GENERIC_READ, share 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS.
   System::Call 'kernel32::CreateFileW(w "$PF\BuildMed\Library", i 0x80000000, i 0, p 0, i 3, i 0x02000000, p 0)p.R6'
+  ${If} $R6 = -1
+    IntOp $Failures $Failures + 1
+    FileWrite $Results "FAIL  fixture: can't hold Library open$\r$\n"
+  ${EndIf}
   !insertmacro RunSetup 1
   !insertmacro ExpectOk "Library held open with no sharing" 0
+  System::Call 'kernel32::CloseHandle(p R6)'
+  ; A protected folder setup must list still stops it, and says why.
+  System::Call 'kernel32::CreateFileW(w "$PD\BuildMed\Hub\trust", i 0x80000000, i 0, p 0, i 3, i 0x02000000, p 0)p.R6'
+  ${If} $R6 = -1
+    IntOp $Failures $Failures + 1
+    FileWrite $Results "FAIL  fixture: can't hold trust open$\r$\n"
+  ${EndIf}
+  !insertmacro RunSetup 1
+  !insertmacro ExpectStop "trust held open with no sharing" "another program has it open"
   System::Call 'kernel32::CloseHandle(p R6)'
 
   RMDir /r $Fixtures
