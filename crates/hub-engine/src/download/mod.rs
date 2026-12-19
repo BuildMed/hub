@@ -50,7 +50,7 @@ use crate::trust::AcceptedRelease;
 use chunk::{Expect, Mismatch, check};
 use staging::{Job, Staging};
 
-pub use chunk::MAX_WINDOW_LOG;
+pub use chunk::{MAX_WINDOW_LOG, decode_chunk};
 pub use key::{InvalidTesterKey, TesterKey};
 pub use source::{
     FolderSource, InvalidObjectKey, MAX_OBJECT_KEY_LEN, ObjectKey, Source, SourceError,
