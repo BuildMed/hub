@@ -37,7 +37,15 @@ if [ -f Cargo.toml ]; then
     step "Cargo.lock is committed" bash scripts/ci-rust.sh lockfile
     step "placeholder frontend" bash scripts/ci-prepare-frontend.sh
     step "cargo fmt" bash scripts/ci-rust.sh fmt
-    step "cargo clippy" bash scripts/ci-rust.sh clippy
+    step "cargo clippy (wasm32)" bash scripts/ci-rust.sh clippy-wasm
+    if [ ! -f apps/hub/Cargo.toml ]; then
+        skip "hub-ui" "Trunk build skipped because the UI crate is absent"
+    elif command -v trunk >/dev/null 2>&1; then
+        step "hub-ui Trunk release build" bash scripts/ci-rust.sh trunk
+    else
+        skip "hub-ui" "Trunk build skipped because Trunk is not installed"
+    fi
+    step "cargo clippy (native)" bash scripts/ci-rust.sh clippy-native
     step "cargo test" bash scripts/ci-rust.sh test
     if command -v cargo-deny >/dev/null 2>&1; then step "cargo deny" cargo deny --locked check; else
         step "cargo deny (install: cargo install --locked cargo-deny)" false; fi
