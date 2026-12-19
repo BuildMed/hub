@@ -102,6 +102,12 @@ impl WorkerSource {
             authorization,
         })
     }
+
+    /// Checks `origin` as [`WorkerSource::new`] does, without a key, so a
+    /// build's configured address can be refused before anyone types one.
+    pub fn check_origin(origin: &str) -> Result<(), WorkerConfigError> {
+        parse_origin(origin).map(drop)
+    }
 }
 
 fn parse_origin(raw: &str) -> Result<Url, WorkerConfigError> {

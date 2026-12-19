@@ -1,0 +1,14 @@
+{
+  "epochs": [
+    {
+      "epoch": 1,
+      "key": "RWT1YA0hMkYKGwOt8BoQcoRb9tbLU0huU9wrv7Uhw0Al6oauNrIrM/pm",
+      "status": "authorised"
+    }
+  ],
+  "expires_at": 1860783199,
+  "issued_at": 1797711199,
+  "key": "RWTjiiUx25jDqQOxMB0Oz3yzmUmMXveBHii7YGtdW6qnM7kt10b3A/bv",
+  "schema": 1,
+  "version": 1
+}

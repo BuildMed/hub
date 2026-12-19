@@ -1,0 +1,15 @@
+{
+  "channels": [
+    "stable"
+  ],
+  "epoch": 1,
+  "expires_at": 1860783199,
+  "issued_at": 1797711199,
+  "key": "RWT1YA0hMkYKGwOt8BoQcoRb9tbLU0huU9wrv7Uhw0Al6oauNrIrM/pm",
+  "products": [
+    "hub-test-app",
+    "medsim"
+  ],
+  "root_version": 1,
+  "schema": 1
+}
