@@ -281,6 +281,20 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Running builds | **`RunningBuilds`, in the hub's memory**: a build counts as running while its job (on Unix, its process group) has a process. Callers pass `RunningBuilds::builds(&lock)`, read under the product's lock, to `activate` and `collect_old_builds`; a build stops counting only once its exit is confirmed (a dropped `Launched` hands the wait to a thread, and a failed wait keeps it counted); `Launcher::collect_after_exit` collects once the product has exited. Launching holds the product's lock while it checks, so **Play during an update or repair is `Busy`**. A product another Windows user started, or one started before the hub restarted, isn't known yet (#69). |
 | Dependencies | **No new crates.** `windows-sys` gains the `Win32_System_JobObjects` and `Win32_System_Threading` features. |
 
+## 2026-12-19 (launch integrity, #35; made by the launch-integrity lane, for the chief of staff to confirm)
+
+| Topic | Decision |
+|---|---|
+| What is hashed | **ADR 0004 wins over #35's body**, which predates PR #47: before every launch, **every file the descriptor lists** has its length and Unix mode checked and is fully hashed (BLAKE3), except files marked `size-only`, which get the length and mode check only. The issue's "loadable files hashed, content size-checked" split no longer applies. The descriptor's parser already enforces ADR 0002's closed `size-only` list. |
+| Pins | **The stricter reading:** every checked file stays open through `Fs::open_pinned` (shares read only) from its hash until `CreateProcessW` has returned, not only the entry executable and the working directory. On Unix a pin holds nothing, so each file is closed once checked, which also keeps a build of thousands of files inside the file-descriptor limit. |
+| A file planted while hashing | **The build tree is listed a second time after hashing**, just before the start: a file added during the seconds the hash takes (a DLL beside the executable) is refused too. A file added after that listing is ADR 0004's residual risk. |
+| Unix mode | **A non-executable file must be exactly `0o644`** and an executable one `0o755`, the modes install writes, as #13 already required of the entry executable. |
+| Parallel hashing | **Up to 8 readers** (`std::thread::scope`, no new crate), largest files first, each reading 1 MiB at a time. On the Linux PC (8 cores, VM disk), a synthetic 4.07 GiB build of 4,037 files took 2.43 s with 1 reader and 0.72 s with 8 (5.66 GiB/s); the cache drop didn't reach past the VM host's cache, so these are CPU-bound upper limits. On a real disk, the disk's read speed is the limit. |
+| "Needs repair" | **`LaunchError::needs_repair()`** tells the UI to offer Repair rather than Play: a changed, missing or extra file, a link inside the build, damaged or refused evidence (a revoked epoch included), a receipt that doesn't match, or a moved product. Elevation, `Busy`, another platform and I/O or start failures are not the build's fault and return false. |
+| DLL search | **No change to the child's environment beyond #13's.** ADR 0004 asks the hub to load no DLL from the Library and the product to call `SetDefaultDllDirectories` itself (MedSim's launch contract); it asks nothing of the child's creation flags. A loader mitigation such as `PreferSystem32` could break products that ship their own copy of a system DLL, so it isn't set. Every folder the child searches by default (the build, its working directory) is covered by the signed descriptor and the extra-file rule, and `PATH` has no Library folder. |
+| Weekly verify | **Not built here.** ADR 0004 hashes `size-only` files in full on repair (#21), after updates (#20) and in a weekly background verify, which had no ticket: #78. |
+| Dependencies | **No new crates.** |
+
 ## 2026-12-19 (toolchain runtime code that ships, #59; the owner's decisions on PR #72's proposal)
 
 | Topic | Decision |

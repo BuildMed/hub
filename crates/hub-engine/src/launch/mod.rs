@@ -23,9 +23,14 @@
 //! 6. opens the working directory and the entry executable folder by folder
 //!    from the build's handle, and **pins** the executable
 //!    ([`Fs::open_pinned`]) while it is hashed against the descriptor and
-//!    until the process has started. Hashing every other file is #35's
-//!    ([`verify_files`] is where it goes);
-//! 7. starts the process with the descriptor's arguments, its working
+//!    until the process has started;
+//! 7. checks every other file the descriptor lists (#35, [`integrity`]): its
+//!    length and Unix mode, and its BLAKE3 unless it is `size-only`, in
+//!    parallel, each pinned on Windows until the process has started; then
+//!    lists the tree again, so a file planted while the build was hashed is
+//!    refused too. A mismatch is an error whose [`LaunchError::needs_repair`]
+//!    is true: the hub offers Repair;
+//! 8. starts the process with the descriptor's arguments, its working
 //!    directory (the build root when it names none) and a `PATH` with no
 //!    relative entries and no Library folders in it, and records the build as
 //!    running before the lock is released.
@@ -38,6 +43,7 @@
 //! [`Launcher::collect_after_exit`] collects the builds it no longer holds.
 
 mod cmdline;
+mod integrity;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
@@ -48,7 +54,7 @@ pub use cmdline::{CommandLineError, MAX_COMMAND_LINE, command_line};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -141,6 +147,41 @@ pub enum LaunchError {
     Io { path: PathBuf, message: String },
     #[error("the product couldn't be started: {0}")]
     Spawn(String),
+}
+
+impl LaunchError {
+    /// Whether the build itself is damaged or not what was signed, so the
+    /// hub offers Repair (#21) instead of Play (ADR 0004, "Before every
+    /// launch", step 4): a changed, missing or extra file, a link inside the
+    /// build, damaged or refused `.hub\` evidence (a revoked epoch included:
+    /// repairing installs the channel's current release), a receipt that
+    /// doesn't match it, or a product copied or moved here. Nothing was
+    /// launched. The other errors aren't the build's fault: an elevated hub,
+    /// another operation holding the product, a build for another platform,
+    /// or a failure to read or start.
+    pub fn needs_repair(&self) -> bool {
+        match self {
+            Self::Unsafe { .. }
+            | Self::Evidence { .. }
+            | Self::Trust(_)
+            | Self::WrongBuild(_)
+            | Self::Moved
+            | Self::ExtraFile { .. }
+            | Self::MissingFile { .. }
+            | Self::Tampered { .. } => true,
+            Self::Elevated
+            | Self::ElevationUnknown(_)
+            | Self::Busy
+            | Self::NotInstalled
+            | Self::Install(_)
+            | Self::WrongPlatform { .. }
+            | Self::NotAnExe(_)
+            | Self::PathTooLong { .. }
+            | Self::CommandLine(_)
+            | Self::Io { .. }
+            | Self::Spawn(_) => false,
+        }
+    }
 }
 
 fn at(path: &Path) -> impl Fn(FsError) -> LaunchError + '_ {
@@ -535,7 +576,11 @@ impl<P: Spawn> Launcher<P> {
             .open_pinned(parent_dir, exe_name)
             .map_err(at(&exe_path))?;
         verify_entry(&pinned, exe_entry, &exe_path)?;
-        verify_files(fs, &build_dir, &build_path, descriptor)?;
+        let pins =
+            integrity::verify_files(fs, &build_dir, &build_path, descriptor, Some(exe_entry))?;
+        // Hashing a large build takes a while: list the tree again, so a file
+        // planted meanwhile (a DLL beside the executable) is still refused.
+        check_tree(fs, &build_dir, &build_path, descriptor)?;
         let program = fs
             .path_of(parent_dir)
             .map_err(at(&parent_path))?
@@ -564,6 +609,7 @@ impl<P: Spawn> Launcher<P> {
             .spawner
             .spawn(&plan)
             .map_err(|e| LaunchError::Spawn(e.to_string()))?;
+        drop(pins);
         drop(pinned);
         drop(lock);
         Ok(Launched {
@@ -963,37 +1009,7 @@ fn verify_entry(
     path: &Path,
 ) -> Result<(), LaunchError> {
     let (file, meta) = pinned;
-    let tampered = || LaunchError::Tampered {
-        path: path.to_owned(),
-    };
-    if meta.len != entry.length() || meta.mode.is_some_and(|m| m != 0o755) {
-        return Err(tampered());
-    }
-    let mut hasher = blake3::Hasher::new();
-    let read = io::copy(
-        &mut file.take(entry.length().saturating_add(1)),
-        &mut hasher,
-    )
-    .map_err(io_at(path))?;
-    if read != entry.length() || Blake3Digest::from(*hasher.finalize().as_bytes()) != entry.blake3()
-    {
-        return Err(tampered());
-    }
-    Ok(())
-}
-
-/// **#35's hook.** ADR 0004 ("Before every launch", step 3) hashes every
-/// descriptor file except those marked `size-only` before each launch. #13
-/// verifies only the entry executable ([`verify_entry`]); #35 fills this in
-/// with the full, parallel check, measured on a MedSim-sized build, and
-/// leaves the entry's own check where it is (it reads the pinned handle).
-fn verify_files<F: Fs>(
-    _fs: &F,
-    _build_dir: &F::Dir,
-    _build_path: &Path,
-    _descriptor: &BuildDescriptor,
-) -> Result<(), LaunchError> {
-    Ok(())
+    integrity::check_file(file, meta, entry, path, &mut vec![0u8; 1024 * 1024])
 }
 
 /// Every folder whose `PATH` entries are dropped: the Libraries known

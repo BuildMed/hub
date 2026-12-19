@@ -16,6 +16,8 @@ pub struct TestFile {
     pub path: String,
     pub bytes: Vec<u8>,
     pub executable: bool,
+    /// ADR 0002's `size-only` flag (declared large media).
+    pub size_only: bool,
 }
 
 pub fn file(path: &str, bytes: Vec<u8>) -> TestFile {
@@ -23,6 +25,7 @@ pub fn file(path: &str, bytes: Vec<u8>) -> TestFile {
         path: path.to_owned(),
         bytes,
         executable: false,
+        size_only: false,
     }
 }
 
@@ -111,6 +114,9 @@ pub fn publish_entry(mut files: Vec<TestFile>, chunk_len: usize, extra: Value) -
         });
         if f.executable {
             entry["executable"] = json!(true);
+        }
+        if f.size_only {
+            entry["size_only"] = json!(true);
         }
         entries.push(entry);
     }
