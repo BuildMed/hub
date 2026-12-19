@@ -10,12 +10,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use common::publish::{Published, file, publish_entry, text};
+use common::publish::{Published, TestFile, file, noise, publish_entry, text};
 use common::temp::TempDir;
 use common::*;
 use hub_engine::download::{FolderSource, Options, stage};
 use hub_engine::elevation::Elevation;
 use hub_engine::id::{BuildId, ProductId};
+use hub_engine::install::fs::{DirEntry, FileMeta, Fs, FsError, OsFs};
 use hub_engine::install::{KeptBecause, Machine};
 use hub_engine::launch::{
     ExitCode, LaunchError, Launcher, Plan, Process, RunningBuilds, Spawn, this_platform,
@@ -199,6 +200,16 @@ fn build(id: &str) -> BuildId {
 
 /// A build whose executable is this test binary, started with `arguments`.
 fn app(arguments: &[String], working_directory: Option<&str>, greeting: &str) -> Published {
+    app_with(arguments, working_directory, greeting, Vec::new())
+}
+
+/// [`app`], with `more` files besides.
+fn app_with(
+    arguments: &[String],
+    working_directory: Option<&str>,
+    greeting: &str,
+    more: Vec<TestFile>,
+) -> Published {
     let mut exe = file(
         EXE,
         std::fs::read(std::env::current_exe().unwrap()).unwrap(),
@@ -208,15 +219,13 @@ fn app(arguments: &[String], working_directory: Option<&str>, greeting: &str) ->
     if let Some(dir) = working_directory {
         entry["working_directory"] = json!(dir);
     }
-    publish_entry(
-        vec![
-            exe,
-            file("data/greeting.txt", text(greeting, 100)),
-            file("data/more/deep.txt", text("deep ", 100)),
-        ],
-        1024 * 1024,
-        entry,
-    )
+    let mut files = vec![
+        exe,
+        file("data/greeting.txt", text(greeting, 100)),
+        file("data/more/deep.txt", text("deep ", 100)),
+    ];
+    files.extend(more);
+    publish_entry(files, 1024 * 1024, entry)
 }
 
 fn standard() -> std::io::Result<Elevation> {
@@ -431,10 +440,8 @@ async fn a_product_being_updated_is_busy_and_one_not_installed_is_reported() {
 async fn a_revoked_epoch_doesnt_launch() {
     let world = installed("launch-revoked").await;
     let (launcher, r) = recorder();
-    assert!(matches!(
-        launch_with(&world, &launcher, &[1]),
-        Err(LaunchError::Trust(_))
-    ));
+    let got = launch_with(&world, &launcher, &[1]);
+    assert!(matches!(got, Err(LaunchError::Trust(_))), "{got:?}");
     assert!(r.plans().is_empty());
 }
 
@@ -539,6 +546,411 @@ async fn a_changed_executable_blocks_the_launch() {
         Err(LaunchError::Tampered { .. })
     ));
     assert!(r.plans().is_empty());
+}
+
+// ---- Integrity before launch (#35; ADR 0004, "Before every launch") ----
+
+/// Replaces `rel` in build v1 with `bytes` as a new file, keeping its Unix
+/// mode, as an attacker without the engine's handles would.
+fn replace(world: &World, rel: &str, bytes: &[u8]) -> PathBuf {
+    let path = world.build_dir("v1").join(rel);
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(&path).unwrap().permissions().mode()
+    };
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+    path
+}
+
+#[tokio::test]
+async fn every_changed_file_blocks_the_launch_and_needs_repair() {
+    let (launcher, r) = recorder();
+    let same_length = {
+        let mut b = text("v1 ", 100);
+        b[50] ^= 1;
+        b
+    };
+    for (rel, bytes) in [
+        ("data/greeting.txt", same_length),
+        ("data/more/deep.txt", text("deep ", 99)),
+        ("data/more/deep.txt", text("deep ", 101)),
+    ] {
+        let world = installed("launch-content").await;
+        let path = replace(&world, rel, &bytes);
+        let err = launch_with(&world, &launcher, &[]).unwrap_err();
+        assert!(
+            matches!(&err, LaunchError::Tampered { path: p } if *p == path),
+            "{rel}: {err:?}"
+        );
+        assert!(err.needs_repair(), "{err:?}");
+    }
+    assert!(r.plans().is_empty());
+}
+
+#[tokio::test]
+async fn size_only_media_is_checked_by_its_length_only() {
+    let media = || {
+        let mut f = file("media/intro.bk2", noise("intro", 3000));
+        f.size_only = true;
+        f
+    };
+    let (launcher, r) = recorder();
+
+    // The same length with other bytes: only a full hash would see it, and
+    // `size-only` files are hashed on repair, after updates and weekly.
+    let world = World::new("launch-size-only");
+    world
+        .install(&app_with(&[], None, "v1 ", vec![media()]), "v1", None)
+        .await;
+    replace(&world, "media/intro.bk2", &noise("other", 3000));
+    launch_with(&world, &launcher, &[]).unwrap();
+    assert_eq!(r.plans().len(), 1);
+
+    // Another length is a mismatch.
+    let world = World::new("launch-size-only-length");
+    world
+        .install(&app_with(&[], None, "v1 ", vec![media()]), "v1", None)
+        .await;
+    let path = replace(&world, "media/intro.bk2", &noise("intro", 2999));
+    let err = launch_with(&world, &launcher, &[]).unwrap_err();
+    assert!(
+        matches!(&err, LaunchError::Tampered { path: p } if *p == path),
+        "{err:?}"
+    );
+    assert_eq!(r.plans().len(), 1);
+}
+
+#[tokio::test]
+async fn a_media_file_not_marked_size_only_is_fully_hashed() {
+    let world = World::new("launch-media-hashed");
+    let media = file("media/intro.bk2", noise("intro", 3000));
+    world
+        .install(&app_with(&[], None, "v1 ", vec![media]), "v1", None)
+        .await;
+    let path = replace(&world, "media/intro.bk2", &noise("other", 3000));
+    let (launcher, r) = recorder();
+    let err = launch_with(&world, &launcher, &[]).unwrap_err();
+    assert!(
+        matches!(&err, LaunchError::Tampered { path: p } if *p == path),
+        "{err:?}"
+    );
+    assert!(r.plans().is_empty());
+}
+
+#[tokio::test]
+async fn a_build_with_many_files_launches_when_all_match() {
+    let world = World::new("launch-many");
+    let more: Vec<TestFile> = (0..200)
+        .map(|i| {
+            file(
+                &format!("Content/Paks/p{}/f{i}.pak", i % 7),
+                noise(&format!("f{i}"), 1 + i * 997),
+            )
+        })
+        .collect();
+    world
+        .install(&app_with(&[], None, "v1 ", more), "v1", None)
+        .await;
+    let (launcher, r) = recorder();
+    launch_with(&world, &launcher, &[]).unwrap();
+    assert_eq!(r.plans().len(), 1);
+
+    // The smallest file, checked last, is still found.
+    let path = replace(&world, "Content/Paks/p0/f0.pak", &noise("x", 1));
+    let err = launch_with(&world, &launcher, &[]).unwrap_err();
+    assert!(
+        matches!(&err, LaunchError::Tampered { path: p } if *p == path),
+        "{err:?}"
+    );
+    // With two changed files, the one first in the descriptor is reported,
+    // though the larger one, later in it, is read first.
+    let first = replace(&world, "data/greeting.txt", &text("v2 ", 100));
+    replace(
+        &world,
+        "Content/Paks/p3/f199.pak",
+        &noise("x", 1 + 199 * 997),
+    );
+    for _ in 0..5 {
+        let err = launch_with(&world, &launcher, &[]).unwrap_err();
+        assert!(
+            matches!(&err, LaunchError::Tampered { path: p } if *p == first),
+            "{err:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_data_file_made_executable_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let world = installed("launch-data-mode").await;
+    let path = world.build_dir("v1").join("data/greeting.txt");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let (launcher, _) = recorder();
+    let err = launch_with(&world, &launcher, &[]).unwrap_err();
+    assert!(
+        matches!(&err, LaunchError::Tampered { path: p } if *p == path),
+        "{err:?}"
+    );
+}
+
+/// The real filesystem, except that opening `trigger` for the check also
+/// plants a DLL at `plant` (a file added while the build is being hashed),
+/// or, with `remove`, deletes the file at `plant` first.
+struct Planting {
+    trigger: &'static str,
+    plant: PathBuf,
+    remove: bool,
+}
+
+impl Fs for Planting {
+    type Dir = <OsFs as Fs>::Dir;
+
+    fn open_path(&self, path: &Path) -> Result<Self::Dir, FsError> {
+        OsFs.open_path(path)
+    }
+    fn open_dir(&self, parent: &Self::Dir, name: &str) -> Result<Self::Dir, FsError> {
+        OsFs.open_dir(parent, name)
+    }
+    fn create_dir(&self, parent: &Self::Dir, name: &str) -> Result<Self::Dir, FsError> {
+        OsFs.create_dir(parent, name)
+    }
+    fn list(&self, dir: &Self::Dir) -> Result<Vec<DirEntry>, FsError> {
+        OsFs.list(dir)
+    }
+    fn list_strict(&self, dir: &Self::Dir) -> Result<Vec<DirEntry>, FsError> {
+        OsFs.list_strict(dir)
+    }
+    fn open_dir_pinned(&self, parent: &Self::Dir, name: &str) -> Result<Self::Dir, FsError> {
+        OsFs.open_dir_pinned(parent, name)
+    }
+    fn open_read(&self, dir: &Self::Dir, name: &str) -> Result<(std::fs::File, FileMeta), FsError> {
+        OsFs.open_read(dir, name)
+    }
+    fn open_pinned(
+        &self,
+        dir: &Self::Dir,
+        name: &str,
+    ) -> Result<(std::fs::File, FileMeta), FsError> {
+        if name == self.trigger {
+            if self.remove {
+                let _ = std::fs::remove_file(&self.plant);
+            } else if !self.plant.exists() {
+                std::fs::write(&self.plant, b"MZ").unwrap();
+            }
+        }
+        OsFs.open_pinned(dir, name)
+    }
+    fn create_new(
+        &self,
+        dir: &Self::Dir,
+        name: &str,
+        executable: bool,
+    ) -> Result<std::fs::File, FsError> {
+        OsFs.create_new(dir, name, executable)
+    }
+    fn open_lock_file(&self, dir: &Self::Dir, name: &str) -> Result<std::fs::File, FsError> {
+        OsFs.open_lock_file(dir, name)
+    }
+    fn hard_link(
+        &self,
+        from: &Self::Dir,
+        from_name: &str,
+        to: &Self::Dir,
+        to_name: &str,
+    ) -> Result<(), FsError> {
+        OsFs.hard_link(from, from_name, to, to_name)
+    }
+    fn rename(
+        &self,
+        from: &Self::Dir,
+        from_name: &str,
+        to: &Self::Dir,
+        to_name: &str,
+    ) -> Result<(), FsError> {
+        OsFs.rename(from, from_name, to, to_name)
+    }
+    fn remove(&self, dir: &Self::Dir, name: &str) -> Result<(), FsError> {
+        OsFs.remove(dir, name)
+    }
+    fn sync_dir(&self, dir: &Self::Dir) -> Result<(), FsError> {
+        OsFs.sync_dir(dir)
+    }
+    fn free_space(&self, dir: &Self::Dir) -> Result<u64, FsError> {
+        OsFs.free_space(dir)
+    }
+    fn volume_id(&self, dir: &Self::Dir) -> Result<String, FsError> {
+        OsFs.volume_id(dir)
+    }
+    fn path_of(&self, dir: &Self::Dir) -> Result<PathBuf, FsError> {
+        OsFs.path_of(dir)
+    }
+}
+
+#[tokio::test]
+async fn a_file_planted_while_the_build_is_hashed_blocks_the_launch() {
+    let world = installed("launch-planted-late").await;
+    let plant = world.build_dir("v1").join("bin").join("version.dll");
+    let machine = Machine::with_fs(
+        Planting {
+            trigger: "deep.txt",
+            plant: plant.clone(),
+            remove: false,
+        },
+        &world.state,
+        vec![world.library.clone()],
+    );
+    let (launcher, r) = recorder();
+    let store = MemStore::default();
+    let err = launcher
+        .launch(
+            &machine,
+            &Trust::new(embedded(&[]), &store),
+            &world.library,
+            &product(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&err, LaunchError::ExtraFile { path } if *path == plant),
+        "{err:?}"
+    );
+    assert!(err.needs_repair());
+    assert!(r.plans().is_empty());
+}
+
+#[tokio::test]
+async fn a_file_removed_while_the_build_is_checked_blocks_the_launch() {
+    let world = installed("launch-removed-late").await;
+    let gone = world.build_dir("v1").join("data/more/deep.txt");
+    let machine = Machine::with_fs(
+        Planting {
+            trigger: "deep.txt",
+            plant: gone.clone(),
+            remove: true,
+        },
+        &world.state,
+        vec![world.library.clone()],
+    );
+    let (launcher, r) = recorder();
+    let store = MemStore::default();
+    let err = launcher
+        .launch(
+            &machine,
+            &Trust::new(embedded(&[]), &store),
+            &world.library,
+            &product(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&err, LaunchError::MissingFile { path } if *path == gone),
+        "{err:?}"
+    );
+    assert!(err.needs_repair());
+    assert!(r.plans().is_empty());
+}
+
+/// While the product starts, every file of the build that was checked is
+/// still pinned (nobody can write, replace or rename it), and so is every
+/// folder of the build (nobody can rename it and put another in its place).
+/// Once it has started, the pins are gone.
+#[cfg(windows)]
+#[tokio::test]
+async fn every_checked_file_and_folder_stays_pinned_until_the_process_has_started() {
+    /// `ERROR_SHARING_VIOLATION`.
+    const SHARING: i32 = 32;
+    /// (path, write refused with, rename refused with)
+    type Probed = (PathBuf, Option<i32>, Option<i32>);
+    struct Probe {
+        files: Vec<PathBuf>,
+        folders: Vec<PathBuf>,
+        held: Arc<Mutex<Vec<Probed>>>,
+    }
+    fn try_rename(from: &Path) -> Option<i32> {
+        let to = from.with_extension("moved");
+        match std::fs::rename(from, &to) {
+            Ok(()) => {
+                std::fs::rename(&to, from).unwrap();
+                None
+            }
+            Err(e) => e.raw_os_error(),
+        }
+    }
+    impl Spawn for Probe {
+        fn spawn(&self, _plan: &Plan) -> std::io::Result<Box<dyn Process>> {
+            let mut held = self.held.lock().unwrap();
+            for f in &self.files {
+                let write = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(f)
+                    .err()
+                    .and_then(|e| e.raw_os_error());
+                held.push((f.clone(), write, try_rename(f)));
+            }
+            for d in &self.folders {
+                held.push((d.clone(), None, try_rename(d)));
+            }
+            Ok(Box::new(Recorded(Arc::new((
+                Mutex::new(true),
+                Condvar::new(),
+            )))))
+        }
+    }
+    let world = World::new("launch-pins");
+    let mut media = file("media/intro.bk2", noise("intro", 3000));
+    media.size_only = true;
+    world
+        .install(&app_with(&[], None, "v1 ", vec![media]), "v1", None)
+        .await;
+    let build = world.build_dir("v1");
+    let files: Vec<PathBuf> = [
+        EXE,
+        "data/greeting.txt",
+        "data/more/deep.txt",
+        "media/intro.bk2",
+    ]
+    .iter()
+    .map(|f| build.join(f))
+    .collect();
+    // `media` holds one pinned file; `data` holds only a pinned folder and
+    // a file, so it is refused both ways.
+    let folders: Vec<PathBuf> = ["data/more", "data", "media"]
+        .iter()
+        .map(|f| build.join(f))
+        .collect();
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let launcher = Launcher::with_spawner(Probe {
+        files: files.clone(),
+        folders: folders.clone(),
+        held: held.clone(),
+    })
+    .with_elevation(standard);
+    let mut launched = launch_with(&world, &launcher, &[]).unwrap();
+    let held = held.lock().unwrap().clone();
+    assert_eq!(held.len(), files.len() + folders.len());
+    for (path, write, rename) in &held {
+        if files.contains(path) {
+            assert_eq!(*write, Some(SHARING), "{path:?} could be written");
+        }
+        // A folder's own pin gives a sharing violation; a folder held only
+        // by pinned files below it would give access denied.
+        assert_eq!(*rename, Some(SHARING), "{path:?} could be renamed");
+    }
+    launched.wait().unwrap();
+    drop(launched);
+    // The pins went with the start.
+    for f in &files {
+        std::fs::OpenOptions::new().write(true).open(f).unwrap();
+    }
+    for d in &folders {
+        assert_eq!(try_rename(d), None, "{d:?}");
+    }
 }
 
 #[cfg(unix)]
@@ -652,16 +1064,18 @@ async fn a_revocation_in_damaged_evidence_is_still_learnt() {
     let trust = Trust::new(embedded(&[]), &store);
     let (launcher, r) = recorder();
     let launch = || launcher.launch(&world.machine(), &trust, &world.library, &product());
-    assert!(matches!(launch(), Err(LaunchError::Evidence { .. })));
+    let got = launch();
+    assert!(matches!(got, Err(LaunchError::Evidence { .. })), "{got:?}");
 
     // Repaired back to only root 1: the revocation was kept.
     std::fs::write(hub.join("key-auth.sig"), key_auth_sig).unwrap();
     std::fs::remove_file(hub.join("roots/2.json")).unwrap();
     std::fs::remove_file(hub.join("roots/2.sig")).unwrap();
-    assert!(matches!(
-        launch(),
-        Err(LaunchError::Trust(TrustError::EpochRevoked))
-    ));
+    let got = launch();
+    assert!(
+        matches!(got, Err(LaunchError::Trust(TrustError::EpochRevoked))),
+        "{got:?}"
+    );
     assert!(r.plans().is_empty());
 }
 
