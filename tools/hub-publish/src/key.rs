@@ -64,6 +64,8 @@ pub struct SigningKey {
     secret: SecretKey,
     /// The key file it was read from, resolved, if it came from one.
     source: Option<PathBuf>,
+    /// That file's length and BLAKE3 digest, to spot copies and links of it.
+    fingerprint: Option<(u64, blake3::Hash)>,
 }
 
 impl fmt::Debug for SigningKey {
@@ -72,8 +74,9 @@ impl fmt::Debug for SigningKey {
     }
 }
 
-/// Whether `path` (absolute, links resolved) is inside a Git working tree:
-/// a `.git` folder or file in it or any folder above it. An error reading
+/// Whether the folder `path` (absolute, links resolved) is inside a Git
+/// working tree: a `.git` folder or file in it or any folder above it. Pass
+/// a folder: below a file, the probe fails as "not a directory" on Unix. An error reading
 /// one counts as an error, not as "no".
 pub fn in_git_tree(path: &Path) -> std::io::Result<bool> {
     for dir in path.ancestors() {
@@ -92,10 +95,12 @@ impl SigningKey {
             return Err(KeyError::EmptyPassword);
         }
         let full = std::fs::canonicalize(path).map_err(KeyError::Io)?;
-        if in_git_tree(&full).map_err(KeyError::Io)? {
+        let folder = full.parent().unwrap_or(&full);
+        if in_git_tree(folder).map_err(KeyError::Io)? {
             return Err(KeyError::InRepo);
         }
         let mut text = std::fs::read(&full).map_err(KeyError::Io)?;
+        let fingerprint = (text.len() as u64, blake3::hash(&text));
         let parsed = std::str::from_utf8(&text)
             .map_err(|_| KeyError::Key("not a minisign secret key file".into()))
             .and_then(|s| {
@@ -107,7 +112,13 @@ impl SigningKey {
             .map_err(|e| KeyError::Key(e.to_string()))?;
         let mut key = Self::from_minisign(&key)?;
         key.source = Some(full);
+        key.fingerprint = Some(fingerprint);
         Ok(key)
+    }
+
+    /// The key file's length and BLAKE3 digest, if it came from one.
+    pub fn source_fingerprint(&self) -> Option<(u64, blake3::Hash)> {
+        self.fingerprint
     }
 
     /// The key file this key was read from, resolved, if any.
@@ -137,6 +148,7 @@ impl SigningKey {
                     keynum,
                     secret,
                     source: None,
+                    fingerprint: None,
                 })
                 .ok_or_else(|| KeyError::Key("corrupted secret key".into()))
         };

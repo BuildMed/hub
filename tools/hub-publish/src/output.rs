@@ -25,7 +25,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use hub_engine::descriptor::Codec;
-use hub_engine::record::{Arch, Os};
+use hub_engine::record::{Arch, Os, Position};
 
 use crate::encode::{self, Stored};
 
@@ -45,13 +45,36 @@ pub struct Output {
 }
 
 impl Output {
-    /// The folder at `root`, created if it doesn't exist.
+    /// The folder at `root`, created if it doesn't exist. Its object folders
+    /// must be plain folders, not links or junctions that would send objects
+    /// somewhere the location checks never saw.
     pub fn create(root: &Path) -> io::Result<Self> {
-        fs::create_dir_all(root.join("chunks"))?;
-        fs::create_dir_all(root.join("descriptors"))?;
+        for name in ["chunks", "descriptors", "releases"] {
+            fs::create_dir_all(root.join(name))?;
+            plain_folder(&root.join(name))?;
+        }
         Ok(Self {
             root: root.to_owned(),
         })
+    }
+
+    /// Creates a track's folder under `releases/`, refusing any link on the way.
+    pub fn track_dir(
+        &self,
+        product: &str,
+        channel: &str,
+        os: Os,
+        arch: Arch,
+    ) -> io::Result<PathBuf> {
+        let mut dir = self.root.join("releases");
+        let platform = format!("{}-{}", json_name(&os), json_name(&arch));
+        for part in [product, channel, platform.as_str(), "history"] {
+            dir.push(part);
+            fs::create_dir_all(&dir)?;
+            plain_folder(&dir)?;
+        }
+        dir.pop();
+        Ok(dir)
     }
 
     pub fn root(&self) -> &Path {
@@ -64,15 +87,6 @@ impl Output {
 
     pub fn descriptor_path(&self, digest: &blake3::Hash) -> PathBuf {
         self.root.join("descriptors").join(digest.to_hex().as_str())
-    }
-
-    /// The folder holding one track's release records.
-    pub fn release_dir(&self, product: &str, channel: &str, os: Os, arch: Arch) -> PathBuf {
-        self.root
-            .join("releases")
-            .join(product)
-            .join(channel)
-            .join(format!("{}-{}", json_name(&os), json_name(&arch)))
     }
 
     /// Stores `chunk`, whose decoded digest is `digest`, unless an object is
@@ -92,12 +106,18 @@ impl Output {
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let Stored { codec, bytes } = encode::encode(chunk)?;
-                write_new(&path, &bytes)?;
-                Ok(StoredChunk {
-                    codec,
-                    encoded_length: bytes.len() as u64,
-                    written: true,
-                })
+                match write_new(&path, &bytes) {
+                    Ok(()) => Ok(StoredChunk {
+                        codec,
+                        encoded_length: bytes.len() as u64,
+                        written: true,
+                    }),
+                    // Another publish to this folder stored it first.
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                        self.put_chunk(digest, chunk)
+                    }
+                    Err(e) => Err(e),
+                }
             }
             Err(e) => Err(e),
         }
@@ -114,10 +134,11 @@ impl Output {
                 &path,
                 "differs from the descriptor it is named for",
             )),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                write_new(&path, bytes)?;
-                Ok(digest)
-            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => match write_new(&path, bytes) {
+                Ok(()) => Ok(digest),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => self.put_descriptor(bytes),
+                Err(e) => Err(e),
+            },
             Err(e) => Err(e),
         }
     }
@@ -133,6 +154,20 @@ fn classify(existing: &[u8], digest: &blake3::Hash, chunk: &[u8]) -> Option<Code
     encode::decode(Codec::Zstd, existing, chunk.len(), digest)
         .filter(|decoded| decoded == chunk)
         .map(|_| Codec::Zstd)
+}
+
+/// Refuses a folder that is a link, junction or other reparse point.
+fn plain_folder(path: &Path) -> io::Result<()> {
+    if crate::publish::is_link(&fs::symlink_metadata(path)?) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{} is a link; output folders must be plain folders",
+                path.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn corrupt(path: &Path, what: &str) -> io::Error {
@@ -234,64 +269,80 @@ impl TrackLock {
         self.dir.join("release.sig")
     }
 
-    /// Every published pair, by `<epoch>-<sequence>`.
-    fn history(&self) -> io::Result<BTreeMap<String, Pair>> {
+    /// Every published pair, by position, from `history/<epoch>-<sequence>`.
+    fn history(&self) -> io::Result<BTreeMap<Position, Pair>> {
         let mut out = BTreeMap::new();
         for entry in fs::read_dir(self.dir.join("history"))? {
             let path = entry?.path();
             let name = path.file_name().unwrap_or_default().to_string_lossy();
-            if let Some(stem) = name.strip_suffix(".json") {
-                let sig = fs::read(path.with_extension("sig"))?;
-                out.insert(stem.to_owned(), (fs::read(&path)?, sig));
-            }
+            let Some(stem) = name.strip_suffix(".json") else {
+                continue;
+            };
+            let position = stem
+                .split_once('-')
+                .and_then(|(e, q)| {
+                    Some(Position {
+                        epoch: e.parse().ok()?,
+                        sequence: q.parse().ok()?,
+                    })
+                })
+                .ok_or_else(|| corrupt(&path, "isn't named <epoch>-<sequence>.json"))?;
+            let sig = fs::read(path.with_extension("sig"))?;
+            out.insert(position, (fs::read(&path)?, sig));
         }
         Ok(out)
     }
 
-    /// The current record, after completing a replacement an earlier run left
-    /// half done: the current pair must be a published pair, or its signature
-    /// must be (the record wasn't replaced yet), or its record must be (the
-    /// signature wasn't).
-    pub fn current(&self) -> io::Result<Option<Vec<u8>>> {
+    /// The highest position published on this track and its record, after
+    /// repairing the current pair forward. A replacement an earlier run left
+    /// half done leaves one file of the current pair from one published
+    /// release and the other from another; the pair is set to whichever of
+    /// the two is higher, never lower. A current file that matches nothing
+    /// published is an error. The history, not the current pair, says which
+    /// positions are taken, so deleting the current pair can't reopen one.
+    pub fn published(&self) -> io::Result<Option<(Position, Vec<u8>)>> {
         let read = |path: PathBuf| match fs::read(path) {
             Ok(bytes) => Ok(Some(bytes)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),
         };
         let (record, signature) = (read(self.record_path())?, read(self.signature_path())?);
-        if record.is_none() && signature.is_none() {
-            return Ok(None);
-        }
         let history = self.history()?;
-        // An exact pair first, then the signature (installed first, so it
-        // names the newer release), and only then the record.
-        let pairs = || history.values();
-        if let Some((json, _)) =
-            pairs().find(|(j, s)| record.as_ref() == Some(j) && signature.as_ref() == Some(s))
-        {
-            return Ok(Some(json.clone()));
+        if record.is_some() || signature.is_some() {
+            let newest = history
+                .iter()
+                .rev()
+                .find(|(_, (j, s))| record.as_ref() == Some(j) || signature.as_ref() == Some(s))
+                .ok_or_else(|| {
+                    corrupt(
+                        &self.record_path(),
+                        "and its signature match no record in history/",
+                    )
+                })?;
+            let (json, sig) = newest.1;
+            if signature.as_ref() != Some(sig) {
+                replace(&self.signature_path(), sig)?;
+            }
+            if record.as_ref() != Some(json) {
+                replace(&self.record_path(), json)?;
+            }
         }
-        if let Some((json, _)) = pairs().find(|(_, s)| signature.as_ref() == Some(s)) {
-            replace(&self.record_path(), json)?;
-            return Ok(Some(json.clone()));
-        }
-        if let Some((json, sig)) = pairs().find(|(j, _)| record.as_ref() == Some(j)) {
-            replace(&self.signature_path(), sig)?;
-            return Ok(Some(json.clone()));
-        }
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "{} and its signature match no record in history/; check them by hand",
-                self.record_path().display()
-            ),
-        ))
+        Ok(history
+            .into_iter()
+            .next_back()
+            .map(|(position, (json, _))| (position, json)))
+    }
+
+    /// The record published at `position`, if any.
+    pub fn record_at(&self, position: Position) -> io::Result<Option<Vec<u8>>> {
+        Ok(self.history()?.remove(&position).map(|(json, _)| json))
     }
 
     /// Publishes a record and its signature as `<epoch>-<sequence>`: first
     /// into the history (immutable), then the signature, then the record.
-    pub fn install(&self, name: &str, record: &[u8], signature: &[u8]) -> io::Result<()> {
+    pub fn install(&self, position: Position, record: &[u8], signature: &[u8]) -> io::Result<()> {
         let history = self.dir.join("history");
+        let name = format!("{}-{}", position.epoch, position.sequence);
         for (path, bytes) in [
             (history.join(format!("{name}.sig")), signature),
             (history.join(format!("{name}.json")), record),
@@ -361,24 +412,46 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    fn pos(sequence: u64) -> Position {
+        Position { epoch: 1, sequence }
+    }
+
     #[test]
-    fn a_half_replaced_pair_is_completed_from_the_history() {
+    fn a_half_replaced_pair_is_repaired_forward_only() {
         let dir = temp("pair");
         let lock = TrackLock::acquire(&dir).unwrap();
-        lock.install("1-1", b"record 1", b"sig 1").unwrap();
-        lock.install("1-2", b"record 2", b"sig 2").unwrap();
-        assert_eq!(lock.current().unwrap().as_deref(), Some(&b"record 2"[..]));
+        lock.install(pos(1), b"record 1", b"sig 1").unwrap();
+        lock.install(pos(3), b"record 3", b"sig 3").unwrap();
+        let current = || {
+            (
+                fs::read(lock.record_path()).unwrap(),
+                fs::read(lock.signature_path()).unwrap(),
+            )
+        };
+        let newest = (b"record 3".to_vec(), b"sig 3".to_vec());
+        assert_eq!(
+            lock.published().unwrap(),
+            Some((pos(3), b"record 3".to_vec()))
+        );
 
-        // Interrupted after the signature: the record is still the old one.
-        // The newer signature wins, never the older record.
-        fs::write(lock.record_path(), b"record 1").unwrap();
-        assert_eq!(lock.current().unwrap().as_deref(), Some(&b"record 2"[..]));
-        assert_eq!(fs::read(lock.record_path()).unwrap(), b"record 2");
+        // New signature, old record (the usual interruption), and the other
+        // way round: either way the pair moves to the newer release.
+        for (record, sig) in [(&b"record 1"[..], &b"sig 3"[..]), (b"record 3", b"sig 1")] {
+            fs::write(lock.record_path(), record).unwrap();
+            fs::write(lock.signature_path(), sig).unwrap();
+            assert_eq!(lock.published().unwrap().unwrap().0, pos(3));
+            assert_eq!(current(), newest);
+        }
+
+        // The history keeps the highest position even with no current pair.
+        fs::remove_file(lock.record_path()).unwrap();
+        fs::remove_file(lock.signature_path()).unwrap();
+        assert_eq!(lock.published().unwrap().unwrap().0, pos(3));
 
         // A pair that matches nothing published is an error, not a guess.
         fs::write(lock.record_path(), b"forged").unwrap();
         fs::write(lock.signature_path(), b"forged").unwrap();
-        assert!(lock.current().is_err());
+        assert!(lock.published().is_err());
         drop(lock);
         fs::remove_dir_all(&dir).unwrap();
     }

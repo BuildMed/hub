@@ -57,7 +57,9 @@ pub(crate) fn check(expect: &Expect, stored: Vec<u8>) -> Result<Vec<u8>, Mismatc
 
 /// Decodes a stored chunk exactly as staging checks it: `stored` must be
 /// the chunk's encoding under `codec`, decode with at most a 4 MiB window to
-/// `length` bytes (1 to the maximum chunk length), and hash to `blake3`.
+/// `length` bytes (1 to the maximum chunk length), and hash to `blake3`;
+/// and its stored length must be one a descriptor allows (a zstd chunk no
+/// longer than the chunk itself).
 /// Returns the decoded bytes, or `None` if staging would refuse the object.
 /// The publisher (#10) uses this before it reuses a stored chunk.
 pub fn decode_chunk(
@@ -66,7 +68,13 @@ pub fn decode_chunk(
     length: u64,
     blake3: Blake3Digest,
 ) -> Option<Vec<u8>> {
-    if length == 0 || length > MAX_CHUNK_LEN {
+    // The same bounds a descriptor puts on a chunk (descriptor.rs).
+    let encoded = stored.len() as u64;
+    let bounded = match codec {
+        Codec::Raw => encoded == length,
+        Codec::Zstd => encoded > 0 && encoded <= length,
+    };
+    if length == 0 || length > MAX_CHUNK_LEN || !bounded {
         return None;
     }
     let chunk = ChunkRef::new(blake3, length, codec, stored.len() as u64);
@@ -131,6 +139,28 @@ fn frame_window(frame: &[u8]) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decode_chunk_applies_the_descriptor_bounds() {
+        let chunk = vec![b'z'; 64];
+        let digest = Blake3Digest::from(*blake3::hash(&chunk).as_bytes());
+        let frame = zstd::bulk::compress(&chunk, 3).unwrap();
+        assert_eq!(
+            decode_chunk(Codec::Zstd, frame.clone(), 64, digest).as_deref(),
+            Some(&chunk[..])
+        );
+        assert_eq!(
+            decode_chunk(Codec::Raw, chunk.clone(), 64, digest).as_deref(),
+            Some(&chunk[..])
+        );
+        assert_eq!(decode_chunk(Codec::Raw, chunk.clone(), 0, digest), None);
+        // A frame longer than its chunk, which no descriptor may name.
+        let tiny = vec![b'z'; 4];
+        let tiny_digest = Blake3Digest::from(*blake3::hash(&tiny).as_bytes());
+        let long_frame = zstd::bulk::compress(&tiny, 3).unwrap();
+        assert!(long_frame.len() > tiny.len());
+        assert_eq!(decode_chunk(Codec::Zstd, long_frame, 4, tiny_digest), None);
+    }
 
     #[test]
     fn frame_windows_are_read_from_the_header() {

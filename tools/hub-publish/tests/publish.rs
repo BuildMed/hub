@@ -182,6 +182,11 @@ fn a_release_needs_a_higher_position_than_the_published_one() {
             assert_eq!(chunks(), before, "a lower position stores nothing");
         }
     }
+    // Deleting the current pair doesn't reopen a lower position.
+    fs::remove_file(release_dir(&out).join("release.json")).unwrap();
+    fs::remove_file(release_dir(&out).join("release.sig")).unwrap();
+    let err = publish(&tmp.join("v2"), &out, &release("v2", 4), &launch(), &key).unwrap_err();
+    assert!(matches!(err, PublishError::Position { .. }), "{err}");
     // The same record again is fine (a repeat run), and a higher one replaces it.
     publish(&tmp.join("v1"), &out, &release("v1", 5), &launch(), &key).unwrap();
     publish(&tmp.join("v2"), &out, &release("v2", 6), &launch(), &key).unwrap();
@@ -320,21 +325,48 @@ fn refuses_an_empty_password() {
 }
 
 #[test]
-fn refuses_a_key_inside_the_build_or_an_output_overlapping_it() {
-    let tmp = TempDir::new("overlap");
+fn refuses_a_key_inside_the_build_or_output_and_copies_of_it() {
+    let tmp = TempDir::new("keyplace");
     let build = tmp.join("build");
     stage_test_app("v1", &build);
-    let (path, _) = key_file(&build, &password());
-    let key = SigningKey::from_file(&path, &password()).unwrap();
-    let err = publish(&build, &tmp.join("out"), &release("v1", 1), &launch(), &key).unwrap_err();
-    assert!(matches!(err, PublishError::Overlap(_)), "{err}");
-    fs::remove_file(&path).unwrap();
+    let out = tmp.join("out");
+    let overlap = |key: &SigningKey| {
+        let err = publish(&build, &out, &release("v1", 1), &launch(), key).unwrap_err();
+        assert!(matches!(err, PublishError::Overlap(_)), "{err}");
+    };
 
+    // The key file in the build, or in the output folder.
+    let (path, _) = key_file(&build, &password());
+    overlap(&SigningKey::from_file(&path, &password()).unwrap());
+    fs::remove_file(&path).unwrap();
+    fs::create_dir_all(&out).unwrap();
+    let (path, _) = key_file(&out, &password());
+    overlap(&SigningKey::from_file(&path, &password()).unwrap());
+    fs::remove_dir_all(&out).unwrap();
+
+    // Outside both, but hard-linked (or copied) into the build.
+    let keys = tmp.join("keys");
+    fs::create_dir_all(&keys).unwrap();
+    let (path, _) = key_file(&keys, &password());
+    let key = SigningKey::from_file(&path, &password()).unwrap();
+    fs::hard_link(&path, build.join("data/notes.txt")).unwrap();
+    overlap(&key);
+    fs::remove_file(build.join("data/notes.txt")).unwrap();
+    assert!(!out.exists(), "nothing written");
+    publish(&build, &out, &release("v1", 1), &launch(), &key).unwrap();
+}
+
+#[test]
+fn refuses_an_output_folder_overlapping_the_build() {
+    let tmp = TempDir::new("outoverlap");
+    let build = tmp.join("build");
+    stage_test_app("v1", &build);
+    let key = throwaway_key(); // not from a file, so only the folders can overlap
     for out in [build.join("out"), tmp.path().to_owned()] {
         let err = publish(&build, &out, &release("v1", 1), &launch(), &key).unwrap_err();
         assert!(matches!(err, PublishError::Overlap(_)), "{err}");
     }
-    assert!(!tmp.join("out").exists() && !build.join("out").exists());
+    assert!(!build.join("out").exists());
 }
 
 #[test]

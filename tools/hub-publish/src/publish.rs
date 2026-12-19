@@ -146,6 +146,7 @@ pub fn publish(
 ) -> Result<Summary, PublishError> {
     check_locations(build, out, key)?;
     let files = list_files(build)?;
+    refuse_key_copies(&files, key)?;
     // Check every path, the launch entry and the record's fields before
     // storing anything, using placeholder lengths and digests.
     let placeholder = descriptor_json(
@@ -164,20 +165,13 @@ pub fn publish(
     // One publisher per track from here on, and the position checked before
     // any object is stored.
     let output = Output::create(out).map_err(io_at(out))?;
-    let dir = output.release_dir(&release.product, &release.channel, release.os, release.arch);
+    let dir = output
+        .track_dir(&release.product, &release.channel, release.os, release.arch)
+        .map_err(io_at(out))?;
     let track = TrackLock::acquire(&dir).map_err(io_at(&dir))?;
-    let current = track.current().map_err(io_at(&dir))?;
-    let stored = match &current {
-        Some(bytes) => Some(
-            ReleaseRecord::parse(bytes)
-                .map_err(|error| PublishError::Document {
-                    what: "stored release record",
-                    error,
-                })?
-                .position(),
-        ),
-        None => None,
-    };
+    // The highest position in the track's history; the same position again
+    // is allowed only for the same record, checked once it is built.
+    let stored = track.published().map_err(io_at(&dir))?.map(|(p, _)| p);
     if let Some(stored) = stored
         && new < stored
     {
@@ -246,16 +240,17 @@ pub fn publish(
     sig::verify(&public, Purpose::Release, &record, signature.as_bytes())
         .map_err(PublishError::Signature)?;
 
-    // The same position again is only a repeat of the same record.
-    if let Some(stored) = stored
-        && new == stored
-        && current.as_deref() != Some(&record[..])
+    // A position already published takes only the same record again.
+    if let Some(existing) = track.record_at(new).map_err(io_at(&dir))?
+        && existing != record
     {
-        return Err(PublishError::Position { stored, new });
+        return Err(PublishError::Position {
+            stored: stored.unwrap_or(new),
+            new,
+        });
     }
-    let name = format!("{}-{}", new.epoch, new.sequence);
     track
-        .install(&name, &record, signature.as_bytes())
+        .install(new, &record, signature.as_bytes())
         .map_err(io_at(&dir))?;
     Ok(summary)
 }
@@ -268,10 +263,10 @@ fn check_locations(build: &Path, out: &Path, key: &SigningKey) -> Result<(), Pub
     let build = resolve(build).map_err(io_at(build))?;
     let out = resolve(out).map_err(io_at(out))?;
     if let Some(source) = key.source()
-        && source.starts_with(&build)
+        && (source.starts_with(&build) || source.starts_with(&out))
     {
         return Err(PublishError::Overlap(
-            "the release key file is inside the build folder; keep it outside, or it would be published",
+            "the release key file is inside the build or output folder; keep it outside, or it would be published",
         ));
     }
     if out.starts_with(&build) || build.starts_with(&out) {
@@ -283,6 +278,26 @@ fn check_locations(build: &Path, out: &Path, key: &SigningKey) -> Result<(), Pub
         return Err(PublishError::Overlap(
             "the output folder is inside a Git working tree; product objects stay out of the repo",
         ));
+    }
+    Ok(())
+}
+
+/// Refuses a build file with the key file's exact bytes: a hard link to it,
+/// or a copy, that the path checks can't see.
+fn refuse_key_copies(files: &[SourceFile], key: &SigningKey) -> Result<(), PublishError> {
+    let Some((len, digest)) = key.source_fingerprint() else {
+        return Ok(());
+    };
+    for file in files {
+        let meta = fs::metadata(&file.path).map_err(io_at(&file.path))?;
+        if meta.len() == len {
+            let bytes = fs::read(&file.path).map_err(io_at(&file.path))?;
+            if blake3::hash(&bytes) == digest {
+                return Err(PublishError::Overlap(
+                    "a build file is a copy of or link to the release key file; remove it from the build",
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -377,7 +392,7 @@ fn list_files(root: &Path) -> Result<Vec<SourceFile>, PublishError> {
     Ok(out)
 }
 
-fn is_link(meta: &fs::Metadata) -> bool {
+pub(crate) fn is_link(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
