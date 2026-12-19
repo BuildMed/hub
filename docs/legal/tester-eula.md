@@ -5,7 +5,8 @@
 - **Version:** `tester-1`. Setup stores the version a user accepted and shows the licence again only when this changes. Any change to the text between the markers below needs a new version and the owner's approval.
 - **Covers:** BuildMed Hub and the pre-release builds testers install through it (the Hub Test App now, MedSim later). The full commercial terms wait for the owner's sales-model decision.
 - **Why it exists:** every Windows build links Microsoft's static VC runtime under the Visual Studio Community 2026 licence. Its Distribution Requirements say we must "require distributors and external end users to agree to terms that protect the Distributable Code at least as much as these license terms" (`AGENTS.md`, "Licences"; `docs/decisions.md`, 2026-12-19). Section 5 does that; the table at the end maps it to Microsoft's terms.
-- **Plain-text copy:** `apps/hub/src-tauri/windows/nsis/tester-eula.txt` is generated from the text between the markers by `python3 -I scripts/eula.py`, and `scripts/check.sh` fails if the two differ. The text stays ASCII so the setup page shows it correctly.
+- **In setup:** the NSIS setup shows it with an "I accept" button and stores the accepted version (`apps/hub/src-tauri/windows/nsis/README.md`, change 10).
+- **Plain-text copy:** `apps/hub/src-tauri/windows/nsis/tester-eula.txt` is generated from the text between the markers by `python3 -I scripts/eula.py`, and `scripts/check.sh` fails if the two differ or if the text isn't the one approved for its version (`APPROVED` in `scripts/eula.py`). The text stays ASCII so the setup page shows it correctly.
 
 <!-- eula:start -->
 BUILDMED TESTER LICENCE AGREEMENT

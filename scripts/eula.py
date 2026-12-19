@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Writes the setup's plain-text copy of the tester licence from docs/legal/tester-eula.md (#73).
+"""Writes the setup's plain-text copy of the tester licence from docs/legal/tester-eula.md (#73),
+and checks that the setup page's version (tester-eula.nsh) matches the text's.
 
     python3 -I scripts/eula.py           # write the copy
     python3 -I scripts/eula.py --check   # fail if the copy differs
@@ -9,12 +10,22 @@ endings for the NSIS licence page. The text must be ASCII, so the page shows it
 the same on every code page.
 """
 
+import hashlib
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "docs" / "legal" / "tester-eula.md"
-COPY = ROOT / "apps" / "hub" / "src-tauri" / "windows" / "nsis" / "tester-eula.txt"
+NSIS = ROOT / "apps" / "hub" / "src-tauri" / "windows" / "nsis"
+COPY = NSIS / "tester-eula.txt"
+# The setup compares this version with the one a player accepted (#73).
+PAGE = NSIS / "tester-eula.nsh"
+# Each version the owner approved, with the SHA-256 of its plain-text copy.
+# Setup shows the licence again only when the version changes, so changed text
+# needs a new version, the owner's approval, and a new line here.
+APPROVED = {
+    "tester-1": "dfad0a9cd25be79c5f371c9c4c596a634f76f03438bd09a21139d732ac8895eb",  # owner, 2026-12-19
+}
 START, END = "<!-- eula:start -->", "<!-- eula:end -->"
 
 
@@ -25,11 +36,20 @@ def render(markdown: str) -> bytes:
     body = lines[lines.index(START) + 1 : lines.index(END)]
     if not body or any(line != line.rstrip() for line in body):
         raise ValueError("the licence text is empty or has trailing spaces")
+    versions = [line[len("Version ") :] for line in body if line.startswith("Version ")]
+    if len(versions) != 1:
+        raise ValueError("the licence text needs exactly one 'Version <version>' line")
+    page = f'!define BUILDMED_EULA_VERSION "{versions[0]}"'
+    if PAGE.read_text(encoding="utf-8").replace("\r\n", "\n").split("\n").count(page) != 1:
+        raise ValueError(f"{PAGE.relative_to(ROOT)} must say {page}, as the licence text does")
     text = "\r\n".join(body) + "\r\n"
     try:
-        return text.encode("ascii")
+        copy = text.encode("ascii")
     except UnicodeEncodeError as error:
         raise ValueError(f"the licence text must be ASCII: {error}") from None
+    if APPROVED.get(versions[0]) != hashlib.sha256(copy).hexdigest():
+        raise ValueError(f"version {versions[0]} isn't the text the owner approved: changed text needs a new version and approval")
+    return copy
 
 
 def main(argv: list[str]) -> int:

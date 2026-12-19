@@ -46,7 +46,7 @@
  ; Installer header image
  !if "${HEADERIMAGE}" != ""
    !define MUI_HEADERIMAGE_BITMAP "${HEADERIMAGE}"
-@@ -224,8 +245,7 @@
+@@ -224,14 +245,24 @@
  
  ; Installer pages, must be ordered as they appear
  ; 1. Welcome Page
@@ -56,7 +56,24 @@
  
  ; 2. License Page (if defined)
  !if "${LICENSE}" != ""
-@@ -245,8 +265,18 @@
+   !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
+   !insertmacro MUI_PAGE_LICENSE "${LICENSE}"
+ !endif
++; BuildMed: the tester licence (#73), shown before anything is installed, in
++; passive mode too, and skipped once this version is accepted. The accepted
++; version lives in the install-location key, which a real uninstall deletes.
++!ifndef TAURIDIR
++  !error "BuildMed: this template needs TAURIDIR (tauri-bundler 2.11.1 or later)"
++!endif
++!define BUILDMED_EULA_ROOT SHCTX
++!define BUILDMED_EULA_KEY "${MANUPRODUCTKEY}"
++!define BUILDMED_EULA_FILE "${TAURIDIR}\windows\nsis\tester-eula.txt"
++!include "${TAURIDIR}\windows\nsis\tester-eula.nsh"
++!insertmacro BuildMedEulaPage
+ 
+ ; 3. Install mode (if it is set to `both`)
+ !if "${INSTALLMODE}" == "both"
+@@ -245,8 +276,18 @@
  Page custom PageReinstall PageLeaveReinstall
  
  ; 5. Choose install directory page
@@ -77,7 +94,7 @@
  
  ; 6. Start menu shortcut page
  !if "${STARTMENUFOLDER}" != ""
-@@ -262,32 +292,42 @@
+@@ -262,32 +303,42 @@
  
  ; 8. Finish page
  ;
@@ -131,7 +148,7 @@
  !define MUI_PAGE_CUSTOMFUNCTION_PRE un.SkipIfPassive
  !insertmacro MUI_UNPAGE_CONFIRM
  
-@@ -326,6 +366,11 @@
+@@ -326,6 +377,11 @@
    ${IfNot} ${Errors}
      StrCpy $UpdateMode 1
    ${EndIf}
@@ -143,17 +160,20 @@
  
    !if "${DISPLAYLANGUAGESELECTOR}" == "true"
      !insertmacro MUI_LANGDLL_DISPLAY
-@@ -358,6 +403,9 @@
+@@ -358,6 +414,12 @@
      Call RestorePreviousInstallLocation
    ${EndIf}
  
 +  ; BuildMed: check the folder in every mode (default, previous install, `/D=`,
 +  ; update), like one chosen in "Advanced options"
 +  Call BuildMedCheckInitInstallDir
++
++  ; BuildMed: read the accepted licence version; a silent setup without it stops
++  Call BuildMedEulaInit
  
    !if "${INSTALLMODE}" == "both"
      !insertmacro MULTIUSER_INIT
-@@ -402,13 +450,24 @@
+@@ -402,13 +464,24 @@
  Var InstalledDirCount
  
  Section Install
@@ -178,7 +198,7 @@
  
    ; Copy main executable
    File "${MAINBINARYSRCPATH}"
-@@ -444,7 +503,12 @@
+@@ -444,10 +517,17 @@
    {{/each}}
  
    ; Create uninstaller
@@ -191,7 +211,12 @@
  
    ; Save $INSTDIR in registry for future installations
    WriteRegStr SHCTX "${MANUPRODUCTKEY}" "" $INSTDIR
-@@ -487,14 +551,19 @@
++  ; BuildMed: and the licence version the player accepted (#73)
++  Call BuildMedEulaRecord
+ 
+   !if "${INSTALLMODE}" == "both"
+     ; Save install mode to be selected by default for the next installation such as updating
+@@ -487,14 +567,19 @@
    !endif
  
    ; Create start menu shortcut
@@ -212,7 +237,7 @@
      Call CreateOrUpdateDesktopShortcut
    ${EndIf}
  
-@@ -521,7 +590,15 @@
+@@ -521,7 +606,15 @@
      ${GetOptions} $InstallerArgs "/R" $LaunchArgs
      ${IfNot} ${Errors}
        ${GetOptions} $InstallerArgs "/ARGS" $LaunchArgs
@@ -229,7 +254,7 @@
      ${EndIf}
    ${EndIf}
  FunctionEnd
-@@ -552,6 +629,8 @@
+@@ -552,6 +645,8 @@
    ${IfNot} ${Errors}
      StrCpy $DeleteAppDataCheckboxState 1
    ${EndIf}
@@ -238,7 +263,7 @@
  FunctionEnd
  
  {{#if deep_link_protocols}}
-@@ -608,6 +687,9 @@
+@@ -608,6 +703,9 @@
  
    ; Remove shortcuts if not updating
    ${If} $UpdateMode <> 1
@@ -248,7 +273,7 @@
      !insertmacro DeleteAppUserModelId
  
      ; Remove start menu shortcut
-@@ -648,8 +730,12 @@
+@@ -648,8 +746,12 @@
    ; This ensures the program does not launch automatically after uninstallation if it exists.
    ; If it doesn't exist, it does nothing.
    ; We do this when not updating (to preserve the registry value on updates)
