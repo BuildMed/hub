@@ -330,6 +330,28 @@ async fn a_previous_build_that_isnt_running_goes_once_the_new_one_is_committed()
 }
 
 #[tokio::test]
+async fn one_letter_names_are_linked_and_renamed() {
+    // Windows refuses a link or rename buffer shorter than its structure,
+    // which a one-letter name would give.
+    let world = World::new("install-short");
+    let machine = world.machine();
+    let short = || {
+        publish(
+            vec![file("x", noise("x", 2_000)), file("d/y", text("y ", 1_000))],
+            16 * 1024,
+        )
+    };
+    let (staged, evidence) = world.stage(&short(), "1").await;
+    let lock = machine.lock(&product()).unwrap();
+    let done = machine
+        .activate(&lock, &world.library, &staged, &evidence, &[])
+        .unwrap();
+    assert_eq!(done.copied, 0, "linked from staging, not copied");
+    assert_eq!(world.receipt().build(), &build("1"));
+    assert_build(&world, "1", &short());
+}
+
+#[tokio::test]
 async fn the_active_build_cant_be_activated_again() {
     let world = World::new("install-again");
     let machine = world.machine();
@@ -660,14 +682,8 @@ async fn a_linked_library_path_is_refused() {
     let err = machine
         .activate(&lock, &alias, &staged, &evidence, &[])
         .unwrap_err();
-    // Refused as unsafe, or because the staging folder isn't under that path.
-    assert!(
-        matches!(
-            err,
-            InstallError::Unsafe { .. } | InstallError::StagingElsewhere
-        ),
-        "{err:?}"
-    );
+    // The Library is opened, and refused, before anything else is checked.
+    assert!(matches!(err, InstallError::Unsafe { .. }), "{err:?}");
     assert!(!world.product_dir().join("receipt.json").exists());
 }
 
@@ -887,7 +903,7 @@ mod windows {
     }
 
     #[test]
-    fn a_subst_or_unc_library_path_is_refused() {
+    fn a_unc_or_relative_library_path_is_refused() {
         for path in [
             r"\\server\share\Library",
             r"\\?\UNC\server\share\Library",

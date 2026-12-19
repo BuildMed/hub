@@ -250,7 +250,10 @@ fn set_rename(
         offset_of!(FILE_RENAME_INFO, FileNameLength),
         name,
     );
-    let len = offset_of!(FILE_RENAME_INFO, FileName) + name.len() * 2;
+    // Never less than the whole structure: NtSetInformationFile refuses a
+    // shorter length (STATUS_INFO_LENGTH_MISMATCH), as for a one-letter name.
+    let len = (offset_of!(FILE_RENAME_INFO, FileName) + name.len() * 2)
+        .max(size_of::<FILE_RENAME_INFO>());
     let mut iosb = IO_STATUS_BLOCK::default();
     // SAFETY: a valid handle and a buffer holding a whole FILE_RENAME_INFORMATION.
     let status = unsafe {
@@ -401,7 +404,9 @@ fn check_drive(letter: u8) -> Result<(), FsError> {
     }
     let first = target.iter().position(|&c| c == 0).unwrap_or(0);
     let target = String::from_utf16_lossy(&target[..first]);
-    if target.starts_with(r"\Device\HarddiskVolume") {
+    // Exactly a volume (`\Device\HarddiskVolume<n>`), not a folder on one.
+    let volume = target.strip_prefix(r"\Device\HarddiskVolume");
+    if volume.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
         Ok(())
     } else {
         Err(FsError::Unsafe)
@@ -559,7 +564,10 @@ impl Fs for OsFs {
             offset_of!(FILE_LINK_INFORMATION, FileNameLength),
             &wide(to_name)?,
         );
-        let len = offset_of!(FILE_LINK_INFORMATION, FileName) + to_name.encode_utf16().count() * 2;
+        // Never less than the whole structure (see `set_rename`).
+        let len = (offset_of!(FILE_LINK_INFORMATION, FileName)
+            + to_name.encode_utf16().count() * 2)
+            .max(size_of::<FILE_LINK_INFORMATION>());
         let mut iosb = IO_STATUS_BLOCK::default();
         // SAFETY: a valid handle and a buffer holding a whole FILE_LINK_INFORMATION.
         let status = unsafe {

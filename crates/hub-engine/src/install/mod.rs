@@ -74,6 +74,10 @@ const INDEX_LOCK: &str = "index.lock";
 const PENDING: char = '~';
 /// Free space kept back beyond what a copy needs.
 pub const SPACE_RESERVE: u64 = 64 * 1024 * 1024;
+/// How often, and how long apart, the finished build folder's rename is
+/// tried again (an antivirus scan may hold a file in it for a moment).
+const RENAME_RETRIES: u32 = 10;
+const RENAME_RETRY_WAIT: Duration = Duration::from_millis(100);
 /// How long to wait for another hub to finish with the index.
 const INDEX_LOCK_WAIT: Duration = Duration::from_secs(10);
 
@@ -156,7 +160,9 @@ impl ProductLock {
 pub enum KeptBecause {
     /// The product is running from it.
     Running,
-    /// Removing it failed, for example because Windows holds a file open.
+    /// Removing it failed part-way, for example because Windows holds a file
+    /// open: what was removed before that stays removed, and the rest is
+    /// tried again by the next collection. It is never the active build.
     Failed(String),
 }
 
@@ -468,26 +474,35 @@ impl<F: Fs> Machine<F> {
                 return Err(e);
             }
         };
+        // The receipt is ready before the folder is renamed, so nothing after
+        // the rename but the receipt switch can fail and leave it behind.
+        let receipt = match self.receipt_for(&product_dir, &product_path, product, build, digest) {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = self.fs.remove(&builds, &pending);
+                return Err(e);
+            }
+        };
         // Every handle inside the new build is closed by now: Windows won't
-        // rename a folder with files open in it.
-        if let Err(e) = self
-            .fs
-            .rename(&builds, &pending, &builds, build.as_str())
-            .and_then(|()| self.fs.sync_dir(&builds))
-        {
+        // rename a folder with files open in it. A scanner briefly holding a
+        // file inside is waited out rather than losing the whole fill.
+        let mut tries = 0;
+        let renamed = loop {
+            match self.fs.rename(&builds, &pending, &builds, build.as_str()) {
+                Err(FsError::Io(_)) if tries < RENAME_RETRIES => {
+                    tries += 1;
+                    std::thread::sleep(RENAME_RETRY_WAIT);
+                }
+                other => break other,
+            }
+        };
+        if let Err(e) = renamed {
             let _ = self.fs.remove(&builds, &pending);
             return Err(at(&builds_path.join(build.as_str()))(e));
         }
+        let _ = self.fs.sync_dir(&builds);
 
         // The commit.
-        let canonical = self.fs.path_of(&product_dir).map_err(at(&product_path))?;
-        let receipt = Receipt::new(
-            product.clone(),
-            text_path(&canonical)?,
-            self.fs.volume_id(&product_dir).map_err(at(&product_path))?,
-            build.clone(),
-            digest,
-        );
         if let Err(e) = self.replace_file(
             &product_dir,
             &product_path,
@@ -538,6 +553,24 @@ impl<F: Fs> Machine<F> {
             collected,
             warnings,
         })
+    }
+
+    fn receipt_for(
+        &self,
+        product_dir: &F::Dir,
+        product_path: &Path,
+        product: &ProductId,
+        build: &BuildId,
+        digest: Blake3Digest,
+    ) -> Result<Receipt, InstallError> {
+        let canonical = self.fs.path_of(product_dir).map_err(at(product_path))?;
+        Ok(Receipt::new(
+            product.clone(),
+            text_path(&canonical)?,
+            self.fs.volume_id(product_dir).map_err(at(product_path))?,
+            build.clone(),
+            digest,
+        ))
     }
 
     fn open_or_create(
@@ -945,7 +978,12 @@ impl<F: Fs> Machine<F> {
     fn read_index(&self) -> Result<Option<HubIndex>, InstallError> {
         let dir = self.state_dir(INDEX_DIR)?;
         let bytes = match self.fs.open_read(&dir, INDEX_FILE) {
-            Ok((file, _)) => read_limited(file, index::MAX_INDEX_LEN).ok(),
+            // A read error isn't a lost index: rebuilding would drop the
+            // Libraries only it knew.
+            Ok((file, _)) => Some(
+                read_limited(file, index::MAX_INDEX_LEN)
+                    .map_err(io_at(&self.state.join(INDEX_DIR).join(INDEX_FILE)))?,
+            ),
             Err(FsError::NotFound | FsError::Unsafe) => None,
             Err(e) => return Err(at(&self.state.join(INDEX_DIR).join(INDEX_FILE))(e)),
         };
@@ -1006,6 +1044,11 @@ impl<F: Fs> Machine<F> {
         let Ok(library_text) = text_path(&canonical) else {
             return;
         };
+        // The same Library under two spellings (as given, and as the old
+        // index had it) is scanned once.
+        if index.libraries().contains(&library_text) {
+            return;
+        }
         index.add_library(&library_text);
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         for entry in entries {
