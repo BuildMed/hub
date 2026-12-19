@@ -18,14 +18,21 @@
 //! own staging check accepts it as this chunk. The current record and its
 //! signature are the only files replaced, by one publisher at a time (a lock
 //! per track), and a pair left half-replaced is completed from the history.
+//!
+//! Nothing in the folder is trusted for being there. Every object and history
+//! file must be a regular file, not a link, and each history pair must hold a
+//! record for this track at the position its name gives, with a release
+//! signature naming the record's key (#75).
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+use ct_codecs::{Base64, Decoder};
 use hub_engine::descriptor::Codec;
-use hub_engine::record::{Arch, Os, Position};
+use hub_engine::record::{Arch, KeyId, MAX_RECORD_LEN, Os, Position, ReleaseRecord};
+use hub_engine::trust::sig::{self, MAX_SIGNATURE_FILE_LEN, Purpose};
 
 use crate::encode::{self, Stored};
 
@@ -77,6 +84,52 @@ impl Output {
         Ok(dir)
     }
 
+    /// Every track folder under `releases/`, with the track its path names,
+    /// refusing links and anything else that isn't a track's folder.
+    pub fn tracks(&self) -> io::Result<Vec<(PathBuf, Track)>> {
+        let subfolders = |dir: &Path| -> io::Result<Vec<(PathBuf, String)>> {
+            let mut out = Vec::new();
+            for entry in fs::read_dir(dir)? {
+                let path = entry?.path();
+                plain_folder(&path)?;
+                if !path.is_dir() {
+                    return Err(corrupt(
+                        &path,
+                        "isn't a folder, and only track folders belong here",
+                    ));
+                }
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or_else(|| corrupt(&path, "isn't named in Unicode"))?
+                    .to_owned();
+                out.push((path, name));
+            }
+            Ok(out)
+        };
+        let mut out = Vec::new();
+        for (product_dir, product) in subfolders(&self.root.join("releases"))? {
+            for (channel_dir, channel) in subfolders(&product_dir)? {
+                for (dir, platform) in subfolders(&channel_dir)? {
+                    let (os, arch) = platform
+                        .split_once('-')
+                        .and_then(|(os, arch)| Some((from_name(os)?, from_name(arch)?)))
+                        .ok_or_else(|| corrupt(&dir, "isn't named <os>-<arch>"))?;
+                    out.push((
+                        dir,
+                        Track {
+                            product: product.clone(),
+                            channel: channel.clone(),
+                            os,
+                            arch,
+                        },
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -94,33 +147,33 @@ impl Output {
     /// once it is shown to decode to exactly this chunk.
     pub fn put_chunk(&self, digest: &blake3::Hash, chunk: &[u8]) -> io::Result<StoredChunk> {
         let path = self.chunk_path(digest);
-        match fs::read(&path) {
-            Ok(existing) => {
+        // A zstd frame is never much longer than its input.
+        let limit = chunk.len() + chunk.len() / 8 + 4096;
+        // Twice at most: a second publish to this folder can store it first.
+        for _ in 0..2 {
+            if let Some(existing) = read_plain(&path, limit)? {
                 let codec = classify(&existing, digest, chunk)
                     .ok_or_else(|| corrupt(&path, "doesn't decode to the chunk it is named for"))?;
-                Ok(StoredChunk {
+                return Ok(StoredChunk {
                     codec,
                     encoded_length: existing.len() as u64,
                     written: false,
-                })
+                });
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let Stored { codec, bytes } = encode::encode(chunk)?;
-                match write_new(&path, &bytes) {
-                    Ok(()) => Ok(StoredChunk {
+            let Stored { codec, bytes } = encode::encode(chunk)?;
+            match write_new(&path, &bytes) {
+                Ok(()) => {
+                    return Ok(StoredChunk {
                         codec,
                         encoded_length: bytes.len() as u64,
                         written: true,
-                    }),
-                    // Another publish to this folder stored it first.
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                        self.put_chunk(digest, chunk)
-                    }
-                    Err(e) => Err(e),
+                    });
                 }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
             }
-            Err(e) => Err(e),
         }
+        Err(vanishing(&path))
     }
 
     /// Stores a build descriptor under its digest. One already stored must
@@ -128,19 +181,23 @@ impl Output {
     pub fn put_descriptor(&self, bytes: &[u8]) -> io::Result<blake3::Hash> {
         let digest = blake3::hash(bytes);
         let path = self.descriptor_path(&digest);
-        match fs::read(&path) {
-            Ok(existing) if existing == bytes => Ok(digest),
-            Ok(_) => Err(corrupt(
-                &path,
-                "differs from the descriptor it is named for",
-            )),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => match write_new(&path, bytes) {
-                Ok(()) => Ok(digest),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => self.put_descriptor(bytes),
-                Err(e) => Err(e),
-            },
-            Err(e) => Err(e),
+        for _ in 0..2 {
+            match read_plain(&path, bytes.len())? {
+                Some(existing) if existing == bytes => return Ok(digest),
+                Some(_) => {
+                    return Err(corrupt(
+                        &path,
+                        "differs from the descriptor it is named for",
+                    ));
+                }
+                None => match write_new(&path, bytes) {
+                    Ok(()) => return Ok(digest),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                },
+            }
         }
+        Err(vanishing(&path))
     }
 }
 
@@ -178,6 +235,57 @@ fn corrupt(path: &Path, what: &str) -> io::Error {
             path.display()
         ),
     )
+}
+
+/// An object that existed when it was written and was gone when read back.
+fn vanishing(path: &Path) -> io::Error {
+    io::Error::other(format!(
+        "{} keeps appearing and disappearing; is something else writing to the output folder?",
+        path.display()
+    ))
+}
+
+/// The bytes of the regular file at `path`, or `None` if nothing is there.
+/// A link, junction, folder or other non-regular file is refused rather than
+/// followed, and so is a file longer than `limit`, which is read no further.
+fn read_plain(path: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> {
+    let not_plain = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} isn't a regular file (a link, folder or device); \
+                 the publisher never follows one, so check it and remove it by hand",
+                path.display()
+            ),
+        )
+    };
+    let seen = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if crate::publish::is_link(&seen) || !seen.is_file() {
+        return Err(not_plain());
+    }
+    let file = File::open(path)?;
+    let opened = file.metadata()?;
+    if !opened.is_file() {
+        return Err(not_plain());
+    }
+    // The file opened must be the one checked, not a link swapped in since.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (opened.dev(), opened.ino()) != (seen.dev(), seen.ino()) {
+            return Err(not_plain());
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(corrupt(path, "is longer than any object of its kind"));
+    }
+    Ok(Some(bytes))
 }
 
 /// Creates `path` with `bytes`, failing if it exists. The bytes are written
@@ -234,8 +342,36 @@ fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     renamed
 }
 
-/// A record's bytes and its signature's bytes.
-type Pair = (Vec<u8>, Vec<u8>);
+/// The track a lock holds: what every record in its history must name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Track {
+    pub product: String,
+    pub channel: String,
+    pub os: Os,
+    pub arch: Arch,
+}
+
+impl Track {
+    /// Whether `record` is for this track.
+    pub fn names(&self, record: &ReleaseRecord) -> bool {
+        record.product().as_str() == self.product
+            && record.channel().as_str() == self.channel
+            && record.os() == self.os
+            && record.arch() == self.arch
+    }
+}
+
+/// One published release from a track's history, checked: both files are
+/// regular files, the record parses, names this track and the position its
+/// file name gives, and the signature is one release signature by the key
+/// the record names. A record naming the publisher's own key is verified
+/// with it; others are verified by the hub when it downloads them.
+#[derive(Debug, Clone)]
+pub struct Published {
+    pub record: ReleaseRecord,
+    pub json: Vec<u8>,
+    pub sig: Vec<u8>,
+}
 
 /// One track's release records, held by one publisher at a time. The lock is
 /// a file created exclusively and removed when this is dropped; a crash can
@@ -244,10 +380,14 @@ type Pair = (Vec<u8>, Vec<u8>);
 pub struct TrackLock {
     dir: PathBuf,
     lock: PathBuf,
+    track: Track,
+    key: sig::PublicKey,
 }
 
 impl TrackLock {
-    pub fn acquire(dir: &Path) -> io::Result<Self> {
+    /// Locks the track in `dir`, whose history must hold only `track`'s
+    /// records. `key` is the publisher's release key.
+    pub fn acquire(dir: &Path, track: Track, key: sig::PublicKey) -> io::Result<Self> {
         fs::create_dir_all(dir.join("history"))?;
         let lock = dir.join(".publish.lock");
         match OpenOptions::new().write(true).create_new(true).open(&lock) {
@@ -269,6 +409,8 @@ impl TrackLock {
         Ok(Self {
             dir: dir.to_owned(),
             lock,
+            track,
+            key,
         })
     }
 
@@ -280,30 +422,9 @@ impl TrackLock {
         self.dir.join("release.sig")
     }
 
-    /// Every published pair, by position, from `history/<epoch>-<sequence>`.
-    fn history(&self) -> io::Result<BTreeMap<Position, Pair>> {
-        let mut out = BTreeMap::new();
-        for entry in fs::read_dir(self.dir.join("history"))? {
-            let path = entry?.path();
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let Some(stem) = name.strip_suffix(".json") else {
-                continue;
-            };
-            let position = stem
-                .split_once('-')
-                .and_then(|(e, q)| {
-                    Some(Position {
-                        epoch: e.parse().ok()?,
-                        sequence: q.parse().ok()?,
-                    })
-                })
-                // Exactly as the tool names them, so `01-1` can't shadow `1-1`.
-                .filter(|p| format!("{}-{}", p.epoch, p.sequence) == stem)
-                .ok_or_else(|| corrupt(&path, "isn't named <epoch>-<sequence>.json"))?;
-            let sig = fs::read(path.with_extension("sig"))?;
-            out.insert(position, (fs::read(&path)?, sig));
-        }
-        Ok(out)
+    /// Every published release on this track, by position; see [`read_history`].
+    pub fn history(&self) -> io::Result<BTreeMap<Position, Published>> {
+        read_history(&self.dir, &self.track, &self.key)
     }
 
     /// The highest position published on this track and its record, after
@@ -313,42 +434,48 @@ impl TrackLock {
     /// the two is higher, never lower. A current file that matches nothing
     /// published is an error. The history, not the current pair, says which
     /// positions are taken, so deleting the current pair can't reopen one.
+    /// The history is checked in full before anything is repaired from it.
     pub fn published(&self) -> io::Result<Option<(Position, Vec<u8>)>> {
-        let read = |path: PathBuf| match fs::read(path) {
-            Ok(bytes) => Ok(Some(bytes)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        };
-        let (record, signature) = (read(self.record_path())?, read(self.signature_path())?);
+        let record = read_plain(&self.record_path(), MAX_RECORD_LEN)?;
+        // Read with the record's limit, so a damaged signature longer than
+        // any signature is still replaced when the record matches.
+        let signature = read_plain(&self.signature_path(), MAX_RECORD_LEN)?;
+        // Checked in full, every pair, before anything is repaired from it.
         let history = self.history()?;
         if record.is_some() || signature.is_some() {
             let newest = history
-                .iter()
+                .values()
                 .rev()
-                .find(|(_, (j, s))| record.as_ref() == Some(j) || signature.as_ref() == Some(s))
+                .find(|p| record.as_ref() == Some(&p.json) || signature.as_ref() == Some(&p.sig))
                 .ok_or_else(|| {
                     corrupt(
                         &self.record_path(),
                         "and its signature match no record in history/",
                     )
                 })?;
-            let (json, sig) = newest.1;
-            if signature.as_ref() != Some(sig) {
-                replace(&self.signature_path(), sig)?;
+            let intact =
+                signature.as_ref() == Some(&newest.sig) && record.as_ref() == Some(&newest.json);
+            // Only a pair this key verified is copied into the current pair; a
+            // structural check alone never authorises a write.
+            if !intact && newest.record.key_id() != self.key.key_id() {
+                return Err(corrupt(
+                    &self.record_path(),
+                    "and its signature are half replaced, and the release to repair them from \
+                     was signed by another key, which this publisher can't verify; restore the \
+                     pair from history/ by hand",
+                ));
             }
-            if record.as_ref() != Some(json) {
-                replace(&self.record_path(), json)?;
+            if signature.as_ref() != Some(&newest.sig) {
+                replace(&self.signature_path(), &newest.sig)?;
+            }
+            if record.as_ref() != Some(&newest.json) {
+                replace(&self.record_path(), &newest.json)?;
             }
         }
         Ok(history
             .into_iter()
             .next_back()
-            .map(|(position, (json, _))| (position, json)))
-    }
-
-    /// The record published at `position`, if any.
-    pub fn record_at(&self, position: Position) -> io::Result<Option<Vec<u8>>> {
-        Ok(self.history()?.remove(&position).map(|(json, _)| json))
+            .map(|(position, p)| (position, p.json)))
     }
 
     /// Publishes a record and its signature as `<epoch>-<sequence>`: first
@@ -360,11 +487,10 @@ impl TrackLock {
             (history.join(format!("{name}.sig")), signature),
             (history.join(format!("{name}.json")), record),
         ] {
-            match fs::read(&path) {
-                Ok(existing) if existing == bytes => {}
-                Ok(_) => return Err(corrupt(&path, "already holds another release")),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => write_new(&path, bytes)?,
-                Err(e) => return Err(e),
+            match read_plain(&path, bytes.len())? {
+                Some(existing) if existing == bytes => {}
+                Some(_) => return Err(corrupt(&path, "already holds another release")),
+                None => write_new(&path, bytes)?,
             }
         }
         replace(&self.signature_path(), signature)?;
@@ -372,10 +498,204 @@ impl TrackLock {
     }
 }
 
+/// Every published release in the track folder `dir`, by position, from
+/// `history/<epoch>-<sequence>.json` and `.sig`, each checked as
+/// [`Published`] says. `key` is the publisher's release key. Every name in
+/// `history/` must be exactly as the tool writes it (a temporary file aside),
+/// so no record can hide behind another spelling, such as `1-9.JSON`. Across
+/// the history, each epoch has one key ID and no key ID serves two epochs
+/// (ADR 0005). Anything else is an error, never skipped: the history sets
+/// the rollback floor and repairs the current pair.
+pub fn read_history(
+    dir: &Path,
+    track: &Track,
+    key: &sig::PublicKey,
+) -> io::Result<BTreeMap<Position, Published>> {
+    let mut out = BTreeMap::new();
+    let mut epoch_keys: BTreeMap<u64, (KeyId, PathBuf)> = BTreeMap::new();
+    let folder = dir.join("history");
+    // A current pair with no history behind it means the history was lost
+    // or moved, and the floor it set can't be known.
+    let current = ["release.json", "release.sig"]
+        .iter()
+        .find(|name| fs::symlink_metadata(dir.join(name)).is_ok());
+    let lost = |why: &str| corrupt(&dir.join(current.expect("a current file")), why);
+    match fs::symlink_metadata(&folder) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return match current {
+                Some(_) => Err(lost("is published but history/ is missing")),
+                None => Ok(out),
+            };
+        }
+        Err(e) => return Err(e),
+        Ok(_) => plain_folder(&folder)?,
+    }
+    for entry in fs::read_dir(&folder)? {
+        let path = entry?.path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        // Only a killed run leaves a temporary file here, and one could hide a
+        // record under its name, so it is never skipped silently.
+        if name.starts_with('.') && name.ends_with(".tmp") {
+            return Err(corrupt(
+                &path,
+                "is a temporary file an interrupted publish left; if no publish is running, \
+                 check that every <epoch>-<sequence>.json it might have held is still in \
+                 history/, then delete it",
+            ));
+        }
+        let (stem, is_record) = match (name.strip_suffix(".json"), name.strip_suffix(".sig")) {
+            (Some(stem), _) => (stem, true),
+            (_, Some(stem)) => (stem, false),
+            _ => ("", false),
+        };
+        let position = stem
+            .split_once('-')
+            .and_then(|(e, q)| {
+                Some(Position {
+                    epoch: e.parse().ok()?,
+                    sequence: q.parse().ok()?,
+                })
+            })
+            // Exactly as the tool names them, so `01-1` can't shadow `1-1`.
+            .filter(|p| format!("{}-{}", p.epoch, p.sequence) == stem)
+            .ok_or_else(|| {
+                corrupt(
+                    &path,
+                    "isn't named <epoch>-<sequence>.json or .sig, as the publisher names history files",
+                )
+            })?;
+        // A signature is read with its record; one alone is a publish that
+        // stopped between the two, which installing that release again completes.
+        if !is_record {
+            read_plain(&path, MAX_SIGNATURE_FILE_LEN)?;
+            continue;
+        }
+        let sig_path = path.with_extension("sig");
+        let json = read_plain(&path, MAX_RECORD_LEN)?
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        let sig = read_plain(&sig_path, MAX_SIGNATURE_FILE_LEN)?
+            .ok_or_else(|| corrupt(&sig_path, "is missing beside its record"))?;
+        let record = ReleaseRecord::parse(&json)
+            .map_err(|e| corrupt(&path, &format!("isn't a release record ({e})")))?;
+        if record.position() != position {
+            return Err(corrupt(
+                &path,
+                "is signed for another position than its name gives",
+            ));
+        }
+        if !track.names(&record) {
+            return Err(corrupt(&path, "is a record for another track"));
+        }
+        check_signature(key, &record, &json, &sig, &sig_path)?;
+        match epoch_keys.get(&position.epoch) {
+            Some((id, other)) if *id != record.key_id() => {
+                return Err(corrupt(
+                    &path,
+                    &format!(
+                        "names another key than {} for the same epoch; each epoch has one key",
+                        other.display()
+                    ),
+                ));
+            }
+            Some(_) => {}
+            None => {
+                if let Some((_, (_, other))) = epoch_keys
+                    .iter()
+                    .find(|(_, (id, _))| *id == record.key_id())
+                {
+                    return Err(corrupt(
+                        &path,
+                        &format!(
+                            "names the same key as {} in another epoch; each epoch has its own key",
+                            other.display()
+                        ),
+                    ));
+                }
+                epoch_keys.insert(position.epoch, (record.key_id(), path.clone()));
+            }
+        }
+        out.insert(position, Published { record, json, sig });
+    }
+    if out.is_empty() && current.is_some() {
+        return Err(lost("is published but history/ holds no record"));
+    }
+    Ok(out)
+}
+
+/// Checks that `sig` is one release signature block by the key `record`
+/// names, and, when that is the publisher's key, that it verifies.
+fn check_signature(
+    key: &sig::PublicKey,
+    record: &ReleaseRecord,
+    json: &[u8],
+    sig: &[u8],
+    path: &Path,
+) -> io::Result<()> {
+    if record.key_id() == key.key_id() {
+        return sig::verify(key, Purpose::Release, json, sig).map_err(|e| {
+            corrupt(
+                path,
+                &format!("isn't this record's signature by its key ({e})"),
+            )
+        });
+    }
+    if signature_key(sig) != Some(record.key_id()) {
+        return Err(corrupt(
+            path,
+            "isn't one release signature by the key its record names",
+        ));
+    }
+    Ok(())
+}
+
+/// The key ID of a file holding exactly one pre-hashed Ed25519 (`ED`)
+/// signature block whose trusted comment declares a release record, or
+/// `None` for anything else. The engine's verifier checks the rest when the
+/// hub downloads it.
+fn signature_key(file: &[u8]) -> Option<KeyId> {
+    if file.len() > MAX_SIGNATURE_FILE_LEN {
+        return None;
+    }
+    let text = std::str::from_utf8(file).ok()?;
+    if text.contains('\r') {
+        return None;
+    }
+    let lines: Vec<&str> = text.strip_suffix('\n')?.split('\n').collect();
+    let [untrusted, signature, trusted, global] = lines.as_slice() else {
+        return None;
+    };
+    let comment = format!("trusted comment: {}", Purpose::Release.trusted_comment());
+    if !untrusted.starts_with("untrusted comment: ") || *trusted != comment {
+        return None;
+    }
+    // The global signature is a bare 64-byte Ed25519 signature.
+    let mut global_bin = [0u8; 64];
+    if Base64::decode(&mut global_bin, global, None).ok()?.len() != 64 {
+        return None;
+    }
+    let mut bin = [0u8; 74];
+    let bin = Base64::decode(&mut bin, signature, None).ok()?;
+    if bin.len() != 74 || bin[..2] != *b"ED" {
+        return None;
+    }
+    // Minisign stores the key number little-endian and displays it reversed.
+    let hex: String = bin[2..10]
+        .iter()
+        .rev()
+        .map(|b| format!("{b:02X}"))
+        .collect();
+    KeyId::parse_hex(&hex)
+}
+
 impl Drop for TrackLock {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.lock);
     }
+}
+
+/// The OS or architecture the record's lowercase `name` stands for.
+fn from_name<T: serde::de::DeserializeOwned>(name: &str) -> Option<T> {
+    serde_json::from_value(serde_json::Value::String(name.to_owned())).ok()
 }
 
 /// The lowercase name the record uses for an OS or architecture.
@@ -414,14 +734,56 @@ mod tests {
         dir
     }
 
+    fn track() -> Track {
+        Track {
+            product: "hub-test-app".into(),
+            channel: "stable".into(),
+            os: Os::Windows,
+            arch: Arch::X86_64,
+        }
+    }
+
+    fn throwaway_key() -> crate::key::SigningKey {
+        let pair = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519)
+            .unwrap();
+        crate::key::SigningKey::from_minisign(&pair.sk).unwrap()
+    }
+
+    fn public(key: &crate::key::SigningKey) -> sig::PublicKey {
+        sig::PublicKey::parse(&key.public_key()).unwrap()
+    }
+
+    /// A signed record for `track()` at epoch 1, `sequence`.
+    fn signed(key: &crate::key::SigningKey, sequence: u64) -> Pair {
+        let release = crate::publish::Release {
+            product: "hub-test-app".into(),
+            channel: "stable".into(),
+            os: Os::Windows,
+            arch: Arch::X86_64,
+            build_id: format!("b{sequence}"),
+            version: "1.0.0".into(),
+            epoch: 1,
+            sequence,
+            issued_at: 1_797_000_000,
+            expires_at: 1_798_000_000,
+            min_hub_version: "0.1.0".into(),
+        };
+        let json = crate::publish::record_json(&release, key, &blake3::hash(b"d"), 1);
+        let sig = key.sign(&json, Purpose::Release.trusted_comment());
+        (json, sig.into_bytes())
+    }
+
+    type Pair = (Vec<u8>, Vec<u8>);
+
     #[test]
     fn only_one_publisher_holds_a_track() {
         let dir = temp("lock");
-        let first = TrackLock::acquire(&dir).unwrap();
-        let err = TrackLock::acquire(&dir).unwrap_err();
+        let key = public(&throwaway_key());
+        let first = TrackLock::acquire(&dir, track(), key.clone()).unwrap();
+        let err = TrackLock::acquire(&dir, track(), key.clone()).unwrap_err();
         assert!(err.to_string().contains(".publish.lock"), "{err}");
         drop(first);
-        TrackLock::acquire(&dir).unwrap();
+        TrackLock::acquire(&dir, track(), key).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -432,28 +794,26 @@ mod tests {
     #[test]
     fn a_half_replaced_pair_is_repaired_forward_only() {
         let dir = temp("pair");
-        let lock = TrackLock::acquire(&dir).unwrap();
-        lock.install(pos(1), b"record 1", b"sig 1").unwrap();
-        lock.install(pos(3), b"record 3", b"sig 3").unwrap();
+        let key = throwaway_key();
+        let lock = TrackLock::acquire(&dir, track(), public(&key)).unwrap();
+        let (one, three) = (signed(&key, 1), signed(&key, 3));
+        lock.install(pos(1), &one.0, &one.1).unwrap();
+        lock.install(pos(3), &three.0, &three.1).unwrap();
         let current = || {
             (
                 fs::read(lock.record_path()).unwrap(),
                 fs::read(lock.signature_path()).unwrap(),
             )
         };
-        let newest = (b"record 3".to_vec(), b"sig 3".to_vec());
-        assert_eq!(
-            lock.published().unwrap(),
-            Some((pos(3), b"record 3".to_vec()))
-        );
+        assert_eq!(lock.published().unwrap(), Some((pos(3), three.0.clone())));
 
         // New signature, old record (the usual interruption), and the other
         // way round: either way the pair moves to the newer release.
-        for (record, sig) in [(&b"record 1"[..], &b"sig 3"[..]), (b"record 3", b"sig 1")] {
+        for (record, sig) in [(&one.0, &three.1), (&three.0, &one.1)] {
             fs::write(lock.record_path(), record).unwrap();
             fs::write(lock.signature_path(), sig).unwrap();
             assert_eq!(lock.published().unwrap().unwrap().0, pos(3));
-            assert_eq!(current(), newest);
+            assert_eq!(current(), three);
         }
 
         // The history keeps the highest position even with no current pair.
@@ -466,6 +826,43 @@ mod tests {
         fs::write(lock.signature_path(), b"forged").unwrap();
         assert!(lock.published().is_err());
         drop(lock);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reads_the_key_id_of_a_release_signature_only() {
+        let key = throwaway_key();
+        let (json, sig) = signed(&key, 1);
+        let id = ReleaseRecord::parse(&json).unwrap().key_id();
+        assert_eq!(signature_key(&sig), Some(id));
+        let text = String::from_utf8(sig.clone()).unwrap();
+        for bad in [
+            text.replace("buildmed-hub/release/1", "buildmed-hub/root/1"),
+            text.replace('\n', "\r\n"),
+            text.trim_end().to_owned(),
+            format!("{text}{text}"),
+            text.replacen("untrusted comment: ", "comment: ", 1),
+            // A global signature that isn't 64 bytes.
+            {
+                let mut lines: Vec<&str> = text.lines().collect();
+                lines[3] = "AAAA";
+                format!("{}\n", lines.join("\n"))
+            },
+        ] {
+            assert_eq!(signature_key(bad.as_bytes()), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_folder_at_an_object_key_is_refused() {
+        // A folder at the key is an error, not something to retry or follow.
+        let dir = temp("objects");
+        let output = Output::create(&dir).unwrap();
+        let chunk = vec![b'x'; 1000];
+        let digest = blake3::hash(&chunk);
+        fs::create_dir(output.chunk_path(&digest)).unwrap();
+        let err = output.put_chunk(&digest, &chunk).unwrap_err();
+        assert!(err.to_string().contains("regular file"), "{err}");
         fs::remove_dir_all(&dir).unwrap();
     }
 

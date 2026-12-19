@@ -294,6 +294,23 @@ mod known {
     }
 }
 
+/// The temp folder for tests that put a Library or `state\` in it: on
+/// Windows, if `TEMP` isn't on NTFS (the engine refuses other file systems;
+/// a developer may point it at a ReFS Dev Drive), `%LOCALAPPDATA%\Temp`.
+#[cfg(test)]
+pub(crate) fn test_temp_dir() -> PathBuf {
+    let temp = std::env::temp_dir();
+    #[cfg(windows)]
+    {
+        let canonical = std::fs::canonicalize(&temp).unwrap_or_else(|_| temp.clone());
+        if let Err(FsError::Unsupported(_)) = OsFs.open_path(&canonical) {
+            let local = std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA is set");
+            return PathBuf::from(local).join("Temp");
+        }
+    }
+    temp
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,23 +364,6 @@ mod tests {
         let state = default_state().unwrap();
         assert!(state.ends_with(r"BuildMed\Hub\state"), "{state:?}");
     }
-}
-
-/// The temp folder for tests that put a Library or `state\` in it: on
-/// Windows, if `TEMP` isn't on NTFS (the engine refuses other file systems;
-/// a developer may point it at a ReFS Dev Drive), `%LOCALAPPDATA%\Temp`.
-#[cfg(test)]
-pub(crate) fn test_temp_dir() -> PathBuf {
-    let temp = std::env::temp_dir();
-    #[cfg(windows)]
-    {
-        let canonical = std::fs::canonicalize(&temp).unwrap_or_else(|_| temp.clone());
-        if let Err(FsError::Unsupported(_)) = OsFs.open_path(&canonical) {
-            let local = std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA is set");
-            return PathBuf::from(local).join("Temp");
-        }
-    }
-    temp
 }
 
 #[cfg(all(test, windows))]
