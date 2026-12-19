@@ -60,6 +60,49 @@ class NoticeTextTest(unittest.TestCase):
         self.assertFalse(licences.is_placeholder("Apache-2.0", "Copyright [yyyy] [name of copyright owner]"))
 
 
+def package(name, folder, buildmed=None):
+    manifest = licences.ROOT / folder / "Cargo.toml"
+    return {"name": name, "manifest_path": str(manifest), "metadata": {"buildmed": buildmed} if buildmed else None}
+
+
+class NoticeFilesTest(unittest.TestCase):
+    def test_products_get_their_own_file_and_the_rest_is_the_launcher(self):
+        files = licences.notice_files([
+            package("buildmed-hub", "apps/hub/src-tauri"),
+            package("hub-ui", "apps/hub"),
+            package("hub-engine", "crates/hub-engine"),
+            package("hub-test-app", "apps/hub-test-app", {"product": "Hub Test App", "notices": "NOTICES.txt"}),
+        ])
+        self.assertEqual(files, {
+            licences.NOTICES: ("BuildMed Hub", ["buildmed-hub", "hub-ui"], True),
+            licences.ROOT / "apps/hub-test-app/NOTICES.txt": ("Hub Test App", ["hub-test-app"], False),
+        })
+
+    def test_bad_product_entries_are_refused(self):
+        hub = package("buildmed-hub", "apps/hub/src-tauri")
+        for buildmed in [{"product": "Hub Test App"}, {"notices": "NOTICES.txt"}, {"product": " ", "notices": "N"},
+                         {"product": "Hub Test App", "notices": "../NOTICES.txt"}]:
+            with self.assertRaises(licences.GateError, msg=buildmed):
+                licences.notice_files([hub, package("app", "apps/app", buildmed)])
+        same = {"product": "App", "notices": "NOTICES.txt"}
+        with self.assertRaises(licences.GateError):
+            licences.notice_files([hub, package("a", "apps/a", same), package("b", "apps/a", same)])
+        with self.assertRaises(licences.GateError):
+            licences.notice_files([package("app", "apps/app", same)])
+
+    def test_a_product_with_no_third_party_code_says_so(self):
+        text = licences.render("Hub Test App", [], False)
+        self.assertTrue(text.startswith("Hub Test App: third-party notices\n\nHub Test App has no third-party"))
+        self.assertNotIn("=" * 100, text)
+
+    def test_only_the_launcher_carries_the_extra_notices(self):
+        extra = sorted(licences.EXTRA.glob("*.txt"))
+        self.assertTrue(extra)
+        first = licences.normalise(extra[0].read_text(encoding="utf-8"))
+        self.assertIn(first, licences.render("BuildMed Hub", [], True))
+        self.assertNotIn(first, licences.render("Hub Test App", [("MIT", ["a 1.0.0"], "text")], False))
+
+
 class CargoOutputTest(unittest.TestCase):
     def test_cargo_runs_without_colour(self):
         seen = {}

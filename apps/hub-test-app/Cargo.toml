@@ -1,0 +1,20 @@
+[package]
+name = "hub-test-app"
+description = "Hub Test App: the tiny product milestone 1 installs, updates, verifies, launches and uninstalls."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license-file = "../../LICENSE"
+publish.workspace = true
+repository.workspace = true
+
+# The test app ships to testers on its own, so it gets its own notices file (scripts/licences.py).
+[package.metadata.buildmed]
+product = "Hub Test App"
+notices = "THIRD-PARTY-NOTICES.txt"
+
+# No [dependencies]: the app uses only the standard library and user32.dll, so no third-party code ships in it.
+
+[dev-dependencies]
+hub-engine = { path = "../../crates/hub-engine" }

@@ -4,6 +4,7 @@ members = [
     "crates/hub-engine",
     "apps/hub",
     "apps/hub/src-tauri",
+    "apps/hub-test-app",
 ]
 
 [workspace.package]

@@ -1,0 +1,316 @@
+//! Hub Test App: the tiny product milestone 1 installs, updates, verifies, launches and uninstalls (#9).
+//!
+//! The executable is the same in every version. What changes between versions is the data next to it, from
+//! `builds/v<N>/` in this crate: `version.txt` and the files under `data/`. When launched, the app shows its
+//! version, its greeting and the files in its `data` folder, so a tester can see that an update replaced, added
+//! and removed the right files. On Windows it shows them in a message box; elsewhere it prints them.
+//!
+//! The app finds its files next to its own executable, never through the working directory or its arguments,
+//! so it works however the hub launches it (#50, "Working directory").
+
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+/// The app's name, shown as the window title.
+const NAME: &str = "Hub Test App";
+/// The file that holds the build's version, at the build root.
+const VERSION_FILE: &str = "version.txt";
+/// The folder of data files whose set changes between versions.
+const DATA_DIR: &str = "data";
+/// The data file whose text changes between versions.
+const GREETING_FILE: &str = "greeting.txt";
+/// The longest version string the app accepts.
+const MAX_VERSION_LEN: usize = 64;
+/// The largest greeting the app shows, in bytes.
+const MAX_GREETING_LEN: u64 = 4096;
+
+fn main() -> ExitCode {
+    match build_root().and_then(|root| describe(&root)) {
+        Ok(text) => {
+            show(NAME, &text, false);
+            ExitCode::SUCCESS
+        }
+        Err(problem) => {
+            show(
+                &format!("{NAME}: broken build"),
+                &format!("{NAME} can't start: {problem}"),
+                true,
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The folder that holds the running executable: the root of the installed build.
+fn build_root() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("can't find its own executable: {e}"))?;
+    exe.parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| format!("its executable {} has no parent folder", exe.display()))
+}
+
+/// What the app shows for the build at `root`, or why the build is broken.
+fn describe(root: &Path) -> Result<String, String> {
+    let version = read_version(&root.join(VERSION_FILE))?;
+    let data = root.join(DATA_DIR);
+    let greeting = read_small_text(&data.join(GREETING_FILE), MAX_GREETING_LEN)?;
+    let files = data_files(&data)?;
+    let mut text = format!(
+        "{NAME}\nVersion {version}\n\n{}\n\nFiles in {DATA_DIR}:",
+        greeting.trim_end()
+    );
+    for file in files {
+        text.push_str("\n  ");
+        text.push_str(&file);
+    }
+    Ok(text)
+}
+
+/// Reads `version.txt`: one line of printable ASCII, at most [`MAX_VERSION_LEN`] characters.
+fn read_version(path: &Path) -> Result<String, String> {
+    let text = read_small_text(path, MAX_VERSION_LEN as u64 + 2)?;
+    let version = text.strip_suffix('\n').unwrap_or(&text);
+    let valid = !version.is_empty()
+        && version.len() <= MAX_VERSION_LEN
+        && version.bytes().all(|b| b.is_ascii_graphic());
+    if valid {
+        Ok(version.to_owned())
+    } else {
+        Err(format!(
+            "{} must hold one version of printable ASCII and nothing else",
+            path.display()
+        ))
+    }
+}
+
+/// Reads a UTF-8 text file of at most `max_len` bytes.
+fn read_small_text(path: &Path, max_len: u64) -> Result<String, String> {
+    let fail = |e: &dyn std::fmt::Display| format!("can't read {}: {e}", path.display());
+    let length = fs::metadata(path).map_err(|e| fail(&e))?.len();
+    if length > max_len {
+        return Err(fail(&format!("it is {length} bytes, more than {max_len}")));
+    }
+    let bytes = fs::read(path).map_err(|e| fail(&e))?;
+    String::from_utf8(bytes).map_err(|e| fail(&e))
+}
+
+/// The names of the entries in the data folder, sorted. Folders end in `/`.
+fn data_files(data: &Path) -> Result<Vec<String>, String> {
+    let fail = |e: std::io::Error| format!("can't list {}: {e}", data.display());
+    let mut names = Vec::new();
+    for entry in fs::read_dir(data).map_err(fail)? {
+        let entry = entry.map_err(fail)?;
+        let mut name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type().map_err(fail)?.is_dir() {
+            name.push('/');
+        }
+        names.push(name);
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Shows `text` in a message box with an OK button.
+#[cfg(windows)]
+fn show(title: &str, text: &str, error: bool) {
+    use std::ffi::c_void;
+
+    const MB_OK: u32 = 0x0000_0000;
+    const MB_ICONERROR: u32 = 0x0000_0010;
+    const MB_ICONINFORMATION: u32 = 0x0000_0040;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(hwnd: *mut c_void, text: *const u16, caption: *const u16, kind: u32) -> i32;
+    }
+
+    // NUL ends a Windows string, so drop any inside the text rather than cut it short.
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16()
+            .filter(|&unit| unit != 0)
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    let (text, title) = (wide(text), wide(title));
+    let icon = if error {
+        MB_ICONERROR
+    } else {
+        MB_ICONINFORMATION
+    };
+    // SAFETY: both strings are NUL-terminated UTF-16 buffers that live until the call returns, and a null owner
+    // window is allowed.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            title.as_ptr(),
+            MB_OK | icon,
+        );
+    }
+}
+
+/// Prints `text`: to stdout, or to stderr for an error.
+#[cfg(not(windows))]
+fn show(title: &str, text: &str, error: bool) {
+    if error {
+        eprintln!("{title}\n\n{text}");
+    } else {
+        println!("{text}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hub_engine::path::RelativePath;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    /// The data files of one version, from `builds/<version>/` in this crate.
+    fn build(version: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("builds")
+            .join(version)
+    }
+
+    /// Every file under `root`, by its `/`-separated path relative to `root`, with its bytes.
+    fn files(root: &Path) -> BTreeMap<String, Vec<u8>> {
+        fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(root, &path, out);
+                } else {
+                    let relative = path.strip_prefix(root).unwrap();
+                    let parts: Vec<_> = relative.iter().map(|p| p.to_str().unwrap()).collect();
+                    out.insert(parts.join("/"), fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    /// A scratch folder holding a copy of `builds/<version>/`, removed when dropped.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn copy_of(version: &str, name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("hub-test-app-{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            for (path, bytes) in files(&build(version)) {
+                let target = dir.join(&path);
+                fs::create_dir_all(target.parent().unwrap()).unwrap();
+                fs::write(target, bytes).unwrap();
+            }
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn shows_version_greeting_and_data_files() {
+        assert_eq!(
+            describe(&build("v1")).unwrap(),
+            "Hub Test App\nVersion 1.0.0\n\nHello from version 1 of the Hub Test App.\n\nFiles in data:\n  \
+             greeting.txt\n  removed-in-v2.txt\n  unchanged.txt"
+        );
+        assert_eq!(
+            describe(&build("v2")).unwrap(),
+            "Hub Test App\nVersion 2.0.0\n\nHello from version 2 of the Hub Test App.\n\nFiles in data:\n  \
+             added-in-v2.txt\n  greeting.txt\n  unchanged.txt"
+        );
+    }
+
+    #[test]
+    fn a_missing_or_malformed_version_is_a_broken_build() {
+        let scratch = Scratch::copy_of("v1", "version");
+        let version = scratch.0.join(VERSION_FILE);
+        for bad in [
+            "",
+            "\n",
+            "1.0.0\n\n",
+            "1.0 beta\n",
+            "1.0.0\r\n",
+            "\u{e9}\n",
+            &"9".repeat(MAX_VERSION_LEN + 1),
+        ] {
+            fs::write(&version, bad).unwrap();
+            assert!(describe(&scratch.0).is_err(), "{bad:?}");
+        }
+        fs::write(&version, "1.0.0").unwrap();
+        assert!(describe(&scratch.0).unwrap().contains("Version 1.0.0\n"));
+        fs::remove_file(&version).unwrap();
+        assert!(describe(&scratch.0).unwrap_err().contains(VERSION_FILE));
+    }
+
+    #[test]
+    fn a_missing_or_oversized_greeting_is_a_broken_build() {
+        let scratch = Scratch::copy_of("v1", "greeting");
+        let greeting = scratch.0.join(DATA_DIR).join(GREETING_FILE);
+        fs::write(&greeting, vec![b'a'; MAX_GREETING_LEN as usize + 1]).unwrap();
+        assert!(describe(&scratch.0).unwrap_err().contains("more than"));
+        fs::remove_file(&greeting).unwrap();
+        assert!(describe(&scratch.0).unwrap_err().contains(GREETING_FILE));
+    }
+
+    /// The two versions give the tracer bullet (#19) an update that keeps, changes, adds and removes files.
+    #[test]
+    fn version_2_changes_adds_and_drops_files() {
+        let (v1, v2) = (files(&build("v1")), files(&build("v2")));
+        let unchanged: Vec<_> = v1.keys().filter(|k| v2.get(*k) == Some(&v1[*k])).collect();
+        let changed: Vec<_> = v1
+            .keys()
+            .filter(|k| v2.get(*k).is_some_and(|b| *b != v1[*k]))
+            .collect();
+        let dropped: Vec<_> = v1.keys().filter(|k| !v2.contains_key(*k)).collect();
+        let added: Vec<_> = v2.keys().filter(|k| !v1.contains_key(*k)).collect();
+        assert_eq!(unchanged, ["data/unchanged.txt"]);
+        assert_eq!(changed, ["data/greeting.txt", "version.txt"]);
+        assert_eq!(dropped, ["data/removed-in-v2.txt"]);
+        assert_eq!(added, ["data/added-in-v2.txt"]);
+    }
+
+    /// Every file passes the descriptor's path rules (ADR 0002), and none collides with what staging adds.
+    #[test]
+    fn build_files_are_valid_descriptor_paths() {
+        for version in ["v1", "v2"] {
+            let mut folded = BTreeSet::new();
+            for (path, bytes) in files(&build(version)) {
+                let parsed =
+                    RelativePath::parse(&path).unwrap_or_else(|e| panic!("{version}/{path}: {e}"));
+                assert!(
+                    folded.insert(parsed.folded()),
+                    "{version}/{path} collides with another file"
+                );
+                assert_ne!(parsed.segments().next(), Some(".hub"), "{version}/{path}");
+                let whole = parsed.folded();
+                for staged in [
+                    "hub-test-app",
+                    "hub-test-app.exe",
+                    "third-party-notices.txt",
+                ] {
+                    assert_ne!(
+                        whole, staged,
+                        "{version}/{path} collides with a file staging adds"
+                    );
+                }
+                // Line endings must not depend on the checkout (.gitattributes), or the builds aren't repeatable.
+                assert!(
+                    !bytes.contains(&b'\r'),
+                    "{version}/{path} has a carriage return"
+                );
+            }
+        }
+    }
+}

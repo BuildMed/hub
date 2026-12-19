@@ -1608,6 +1608,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hub-test-app"
+version = "0.1.0"
+dependencies = [
+ "hub-engine",
+]
+
+[[package]]
 name = "hub-ui"
 version = "0.1.0"
 dependencies = [
