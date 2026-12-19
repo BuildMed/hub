@@ -135,3 +135,13 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Tester key storage | KV holds **`tk:` + the hex SHA-256 of each key**, never the key, with the value `active` or `revoked` and the label and dates as metadata. Keys are `bmhub_tk_` plus 43 base64url characters (256 random bits), so no salt or slow hash is needed. `worker/scripts/tester-keys.py` creates, revokes and lists them. Made by the Worker lane, for the chief of staff to confirm; #14 uses the same format. |
 | Worker replies | Every reply from the Worker carries `buildmed-hub-worker: 1`, and it never sends 429. A 429 without that header is Cloudflare's daily quota error 1027, which the engine treats as "paused until 00:00 UTC". Range requests are served (206) for resumable downloads. Made by the Worker lane, for the chief of staff to confirm. |
 | Worker deploy | **Not yet** (owner, 2026-12-18). The download Worker (PR #43) stays undeployed until the engine can download from it, for the tracer bullet (#19). Then the owner is asked again. |
+
+## 2026-12-18 (ADR 0004 round 3 findings, #40; made by the ADR lane, for the chief of staff to confirm)
+
+| Topic | Decision |
+|---|---|
+| Reset permissions | **The default Library only.** The elevated `--reset-permissions <ProductId>` builds its one target from `FOLDERID_ProgramFiles` and the product ID, re-ACLs directories only and deletes files with the wrong ACL (Repair restores them), so a hard link can't redirect a DACL write. It is the only command exempt from the refusal to run elevated. A trusted registration for custom Libraries is #46. |
+| Custom install folder | **A static DACL check over every untrusted principal** (anyone but SYSTEM, Administrators and TrustedInstaller) replaces the one-token access check, for #34. Until #34 the installer accepts only a folder directly inside Program Files (PR #39). |
+| Launch authorisation | **The newest local root decides** whether an epoch and key may launch; a build's own root chain is only chain links. Roots list every epoch ever authorised, with a status that only moves forward (ADR 0003). |
+| Setup and ACLs | **Setup never re-applies ACLs by name** (no `icacls`, `SetNamedSecurityInfo` or `SetSecurityInfo`): existing folders are rewritten only through their own handle. **Setup, not Reset permissions, repairs `state\`**, and the `--reset-permissions --machine-folders` mode was dropped (council round 1 on PR #47). |
+| Existing install folder | **Refused unless it already gives untrusted principals at most read and execute**; only then does setup write its final descriptor through the handle (council round 2 on PR #47). PR #39's code applies this under #45. |
