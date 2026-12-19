@@ -5,7 +5,7 @@ Please read this agreement before you install the software. By selecting "I acce
 
 1. WHO GRANTS THIS LICENCE
 
-This agreement is between you and [Duresa Kadi, trading as BuildMed] ("BuildMed", "we"). It covers BuildMed Hub and any pre-release BuildMed software you install through it or receive from us for testing, including updates (together, the "software").
+This agreement is between you and BuildMed ("BuildMed", "we"). It covers BuildMed Hub and any pre-release BuildMed software you install through it or receive from us for testing, including updates (together, the "software").
 
 2. YOUR LICENCE
 
@@ -43,7 +43,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITH ALL FAULTS AND WITHOUT WARRANTY OF ANY KI
 
 9. LIMITATION OF LIABILITY
 
-TO THE FULLEST EXTENT THE LAW ALLOWS, NEITHER BUILDMED NOR ITS SUPPLIERS (INCLUDING MICROSOFT) ARE LIABLE FOR ANY INDIRECT, INCIDENTAL, SPECIAL, CONSEQUENTIAL OR PUNITIVE DAMAGES, OR FOR LOST PROFITS, DATA OR GOODWILL, ARISING FROM THE SOFTWARE OR THIS AGREEMENT, EVEN IF WE KNEW THEY WERE POSSIBLE. OUR TOTAL LIABILITY FOR ALL CLAIMS IS LIMITED TO DIRECT DAMAGES OF [AMOUNT, FOR EXAMPLE USD 5]. Nothing in this agreement limits liability that the law does not allow to be limited, such as for death or personal injury caused by negligence, or for fraud.
+TO THE FULLEST EXTENT THE LAW ALLOWS, NEITHER BUILDMED NOR ITS SUPPLIERS (INCLUDING MICROSOFT) ARE LIABLE FOR ANY INDIRECT, INCIDENTAL, SPECIAL, CONSEQUENTIAL OR PUNITIVE DAMAGES, OR FOR LOST PROFITS, DATA OR GOODWILL, ARISING FROM THE SOFTWARE OR THIS AGREEMENT, EVEN IF WE KNEW THEY WERE POSSIBLE. OUR TOTAL LIABILITY FOR ALL CLAIMS IS LIMITED TO DIRECT DAMAGES OF USD 5. Nothing in this agreement limits liability that the law does not allow to be limited, such as for death or personal injury caused by negligence, or for fraud.
 
 10. ENDING THIS AGREEMENT
 
@@ -55,6 +55,6 @@ You may have rights as a consumer under the laws of where you live that this agr
 
 12. GENERAL
 
-This agreement is governed by the laws of [GOVERNING LAW - TO BE CHOSEN BY THE OWNER], and the courts of [PLACE] have jurisdiction, except where the law where you live requires otherwise. If any part of it can't be enforced, the rest still applies. This is the whole agreement between you and us about the software, and it replaces any earlier one. We may offer a new version of it with an update; the update asks you to accept it before installing.
+If any part of it can't be enforced, the rest still applies. This is the whole agreement between you and us about the software, and it replaces any earlier one. We may offer a new version of it with an update; the update asks you to accept it before installing.
 
-Questions about this agreement: [CONTACT ADDRESS].
+Questions about this agreement: https://github.com/BuildMed/hub/issues

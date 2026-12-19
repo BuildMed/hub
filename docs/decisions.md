@@ -330,3 +330,15 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Council | **Dropped as the default review** (owner: "You don't need to keep on doing these reviews"; asked which, "The council review"). It runs only when the owner asks. It replaces the 2026-12-18 council rule, the 2-round cap's 2-of-3 rule and "Opus alone for now". |
 | PR review | **One read-only reviewer from a different model family than the writer, at high effort**, the rule `AGENTS.md` already gave smaller changes (chief of staff on the details): Astra on Codex Hub; Gemini on Antigravity when Codex Hub is out of usage; when both are out, Opus through OpenCode on Jedi plus the chief of staff's check of the diff, with Astra re-reviewing later. The PR merges at 9/10 or better, or after round 2 once every blocker is fixed and the reviewer has confirmed the fixes; CI green; leftovers in one labelled ticket. |
 | Unchanged | Hard-to-reverse decisions (ADRs on the stack, formats, install layout, update signing) still get a second opinion from a different model family before they're recorded. |
+
+## 2026-12-19 (tester end-user licence, #73; the owner)
+
+| Topic | Decision |
+|---|---|
+| Text | **Approved**: `docs/legal/tester-eula.md`, version `tester-1`, as drafted in PR #86 with the owner's edits below. Any later change to the text needs the owner's approval and a new version, which setup shows again before an update installs. |
+| Grantor | **"BuildMed"** (section 1). |
+| Governing law | **Left out for now**: no governing-law or courts sentence. A governing-law clause comes with the full sales terms. |
+| Contact | **https://github.com/BuildMed/hub/issues**. |
+| Liability cap | **USD 5** for direct damages, as Microsoft's terms set. |
+| Confidentiality and feedback | **Kept** (sections 6 and 7). |
+| Scope | The Hub and pre-release builds installed through it (the Hub Test App now, MedSim later). Prices, sales and accounts wait for the sales model. |

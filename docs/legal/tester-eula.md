@@ -1,12 +1,11 @@
 # Tester end-user licence (#73)
 
-**Status: draft, waiting for the owner's approval. It must not be used in setup until the owner approves this exact text.**
+**Status: approved by the owner on 2026-12-19 (`docs/decisions.md`). Any change to the text between the markers needs the owner's approval and a new version.**
 
 - **Version:** `tester-1`. Setup stores the version a user accepted and shows the licence again only when this changes. Any change to the text between the markers below needs a new version and the owner's approval.
 - **Covers:** BuildMed Hub and the pre-release builds testers install through it (the Hub Test App now, MedSim later). The full commercial terms wait for the owner's sales-model decision.
 - **Why it exists:** every Windows build links Microsoft's static VC runtime under the Visual Studio Community 2026 licence. Its Distribution Requirements say we must "require distributors and external end users to agree to terms that protect the Distributable Code at least as much as these license terms" (`AGENTS.md`, "Licences"; `docs/decisions.md`, 2026-12-19). Section 5 does that; the table at the end maps it to Microsoft's terms.
 - **Plain-text copy:** `apps/hub/src-tauri/windows/nsis/tester-eula.txt` is generated from the text between the markers by `python3 -I scripts/eula.py`, and `scripts/check.sh` fails if the two differ. The text stays ASCII so the setup page shows it correctly.
-- **Placeholders** the owner fills in before approval are in `[SQUARE BRACKETS]`.
 
 <!-- eula:start -->
 BUILDMED TESTER LICENCE AGREEMENT
@@ -16,7 +15,7 @@ Please read this agreement before you install the software. By selecting "I acce
 
 1. WHO GRANTS THIS LICENCE
 
-This agreement is between you and [Duresa Kadi, trading as BuildMed] ("BuildMed", "we"). It covers BuildMed Hub and any pre-release BuildMed software you install through it or receive from us for testing, including updates (together, the "software").
+This agreement is between you and BuildMed ("BuildMed", "we"). It covers BuildMed Hub and any pre-release BuildMed software you install through it or receive from us for testing, including updates (together, the "software").
 
 2. YOUR LICENCE
 
@@ -54,7 +53,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITH ALL FAULTS AND WITHOUT WARRANTY OF ANY KI
 
 9. LIMITATION OF LIABILITY
 
-TO THE FULLEST EXTENT THE LAW ALLOWS, NEITHER BUILDMED NOR ITS SUPPLIERS (INCLUDING MICROSOFT) ARE LIABLE FOR ANY INDIRECT, INCIDENTAL, SPECIAL, CONSEQUENTIAL OR PUNITIVE DAMAGES, OR FOR LOST PROFITS, DATA OR GOODWILL, ARISING FROM THE SOFTWARE OR THIS AGREEMENT, EVEN IF WE KNEW THEY WERE POSSIBLE. OUR TOTAL LIABILITY FOR ALL CLAIMS IS LIMITED TO DIRECT DAMAGES OF [AMOUNT, FOR EXAMPLE USD 5]. Nothing in this agreement limits liability that the law does not allow to be limited, such as for death or personal injury caused by negligence, or for fraud.
+TO THE FULLEST EXTENT THE LAW ALLOWS, NEITHER BUILDMED NOR ITS SUPPLIERS (INCLUDING MICROSOFT) ARE LIABLE FOR ANY INDIRECT, INCIDENTAL, SPECIAL, CONSEQUENTIAL OR PUNITIVE DAMAGES, OR FOR LOST PROFITS, DATA OR GOODWILL, ARISING FROM THE SOFTWARE OR THIS AGREEMENT, EVEN IF WE KNEW THEY WERE POSSIBLE. OUR TOTAL LIABILITY FOR ALL CLAIMS IS LIMITED TO DIRECT DAMAGES OF USD 5. Nothing in this agreement limits liability that the law does not allow to be limited, such as for death or personal injury caused by negligence, or for fraud.
 
 10. ENDING THIS AGREEMENT
 
@@ -66,9 +65,9 @@ You may have rights as a consumer under the laws of where you live that this agr
 
 12. GENERAL
 
-This agreement is governed by the laws of [GOVERNING LAW - TO BE CHOSEN BY THE OWNER], and the courts of [PLACE] have jurisdiction, except where the law where you live requires otherwise. If any part of it can't be enforced, the rest still applies. This is the whole agreement between you and us about the software, and it replaces any earlier one. We may offer a new version of it with an update; the update asks you to accept it before installing.
+If any part of it can't be enforced, the rest still applies. This is the whole agreement between you and us about the software, and it replaces any earlier one. We may offer a new version of it with an update; the update asks you to accept it before installing.
 
-Questions about this agreement: [CONTACT ADDRESS].
+Questions about this agreement: https://github.com/BuildMed/hub/issues
 <!-- eula:end -->
 
 ## How section 5 matches Microsoft's terms
