@@ -27,15 +27,14 @@ fn the_record_vector_parses_to_its_fields() {
     assert_eq!(record.issued_at(), 1_797_552_000);
     assert_eq!(record.expires_at(), 1_798_156_800);
     assert_eq!(record.min_hub_version().to_string(), "0.1.0");
-    assert_eq!(record.descriptor().size, 1615);
 }
 
 #[test]
 fn the_record_names_the_descriptor_vector_by_digest_and_size() {
     let record = ReleaseRecord::parse(RECORD).unwrap();
-    assert_eq!(record.descriptor().size, DESCRIPTOR.len() as u64);
+    assert_eq!(record.descriptor().size(), DESCRIPTOR.len() as u64);
     assert_eq!(
-        record.descriptor().blake3.to_string(),
+        record.descriptor().blake3().to_string(),
         blake3::hash(DESCRIPTOR).to_hex().as_str()
     );
 }

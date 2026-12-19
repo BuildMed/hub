@@ -203,10 +203,11 @@ impl BuildDescriptor {
     pub fn parse(bytes: &[u8]) -> Result<Self, DocumentError> {
         let raw: RawDescriptor = parse_json(bytes, MAX_DESCRIPTOR_LEN, DESCRIPTOR_SCHEMA)?;
         let mut names = Names::default();
+        let mut chunk_kinds = HashMap::new();
         let mut files = Vec::with_capacity(raw.files.len());
         let mut total_length = 0u64;
         for (i, file) in raw.files.into_iter().enumerate() {
-            let file = check_file(file, i, raw.container_mode, &mut names)?;
+            let file = check_file(file, i, raw.container_mode, &mut names, &mut chunk_kinds)?;
             total_length = total_length
                 .checked_add(file.length)
                 .ok_or_else(|| invalid(format!("files[{i}].length"), Problem::OutOfRange))?;
@@ -240,11 +241,16 @@ impl BuildDescriptor {
     }
 }
 
+/// What one stored object is: its decoded length, codec and encoded length.
+/// ADR 0002 makes an object's first encoding permanent, so one digest has one.
+type ChunkKind = (u64, Codec, u64);
+
 fn check_file(
     raw: RawFile,
     i: usize,
     mode: ContainerMode,
     names: &mut Names,
+    chunk_kinds: &mut HashMap<Blake3Digest, ChunkKind>,
 ) -> Result<FileEntry, DocumentError> {
     let field = |name: &str| format!("files[{i}].{name}");
     let path = parse_build_path(&raw.path).map_err(|e| invalid(field("path"), e))?;
@@ -273,6 +279,13 @@ fn check_file(
                 return Err(invalid(field("encoded_length"), Problem::ZstdLength));
             }
             _ => {}
+        }
+        let kind = (chunk.length, chunk.codec, chunk.encoded_length);
+        if *chunk_kinds.entry(blake3).or_insert(kind) != kind {
+            return Err(invalid(
+                format!("files[{i}].chunks[{j}]"),
+                Problem::ChunkMismatch,
+            ));
         }
         chunks.push(ChunkRef {
             blake3,
@@ -316,6 +329,9 @@ fn check_entry(
         .ok_or_else(|| invalid("entry.executable", Problem::NotListed))?;
     if listed.size_only {
         return Err(invalid("entry.executable", Problem::SizeOnlyNotAllowed));
+    }
+    if !listed.executable {
+        return Err(invalid("entry.executable", Problem::NotExecutable));
     }
     if raw.arguments.len() > MAX_ARGUMENTS {
         return Err(invalid("entry.arguments", Problem::OutOfRange));
@@ -364,28 +380,52 @@ fn size_only_allowed(path: &RelativePath, mode: ContainerMode) -> bool {
             || (extension == "ucas" && mode == ContainerMode::IostoreRuntimeVerified))
 }
 
-/// Every file and folder name seen so far, keyed by its folded form, so two
-/// spellings of one name on NTFS or APFS are caught.
+/// Every file and folder seen so far, as a tree of folded names, so two
+/// spellings of one name on NTFS, APFS or casefolding ext4 are caught. Each
+/// segment is folded once, so the work grows with the descriptor's size.
 #[derive(Default)]
-struct Names(HashMap<String, (String, bool)>);
+struct Names {
+    /// (parent node, folded segment) to the node for that name.
+    nodes: HashMap<(usize, String), Node>,
+    next_id: usize,
+}
+
+struct Node {
+    id: usize,
+    spelling: String,
+    is_file: bool,
+}
+
+/// The node every top-level name hangs from.
+const ROOT: usize = 0;
 
 impl Names {
     fn add_file(&mut self, path: &RelativePath) -> Result<(), Problem> {
         let full = path.as_str();
+        let mut parent = ROOT;
         let mut end = 0;
-        for segment in path.segments() {
+        let count = path.segments().count();
+        for (n, segment) in path.segments().enumerate() {
             end += segment.len();
-            let spelling = &full[..end];
-            let is_file = end == full.len();
-            match self.0.entry(fold(spelling)) {
+            let is_file = n + 1 == count;
+            match self.nodes.entry((parent, fold(segment))) {
                 Entry::Occupied(seen) => {
-                    let (seen_spelling, seen_is_file) = seen.get();
-                    if is_file || *seen_is_file || seen_spelling != spelling {
-                        return Err(Problem::Collision(seen_spelling.clone()));
+                    let seen = seen.get();
+                    if is_file || seen.is_file || seen.spelling != segment {
+                        return Err(Problem::Collision(
+                            full[..end - segment.len()].to_owned() + &seen.spelling,
+                        ));
                     }
+                    parent = seen.id;
                 }
                 Entry::Vacant(slot) => {
-                    slot.insert((spelling.to_owned(), is_file));
+                    self.next_id += 1;
+                    parent = self.next_id;
+                    slot.insert(Node {
+                        id: parent,
+                        spelling: segment.to_owned(),
+                        is_file,
+                    });
                 }
             }
             end += 1;
@@ -393,10 +433,16 @@ impl Names {
         Ok(())
     }
 
+    /// Whether `path` is a folder in the tree, spelled exactly as listed.
     fn is_folder(&self, path: &RelativePath) -> bool {
-        self.0
-            .get(&fold(path.as_str()))
-            .is_some_and(|(spelling, is_file)| !is_file && spelling == path.as_str())
+        let mut parent = ROOT;
+        for segment in path.segments() {
+            match self.nodes.get(&(parent, fold(segment))) {
+                Some(node) if !node.is_file && node.spelling == segment => parent = node.id,
+                _ => return false,
+            }
+        }
+        true
     }
 }
 
@@ -766,6 +812,119 @@ mod tests {
         assert_eq!(
             problem("entry.arguments", |v| v["entry"]["arguments"] = json!(many)),
             Problem::OutOfRange
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_fields() {
+        let doc = String::from_utf8(VECTOR.to_vec()).unwrap().replacen(
+            "\"container_mode\": \"full-hash\",",
+            "\"container_mode\": \"full-hash\", \"container_mode\": \"full-hash\",",
+            1,
+        );
+        assert!(matches!(
+            BuildDescriptor::parse(doc.as_bytes()),
+            Err(DocumentError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn one_chunk_digest_has_one_length_and_encoding() {
+        let reused = "f9e8d7c6b5a4938271605f4e3d2c1b0af9e8d7c6b5a4938271605f4e3d2c1b0a";
+        assert_eq!(
+            problem(
+                "files[1].chunks[0]",
+                |v| v["files"][1]["chunks"][0]["blake3"] = json!(reused)
+            ),
+            Problem::ChunkMismatch
+        );
+        let mut same = file("Other.bin");
+        same["length"] = json!(262_144);
+        same["chunks"] = json!([{ "blake3": reused, "length": 262_144, "codec": "zstd", "encoded_length": 1000 }]);
+        assert_eq!(
+            problem("files[3].chunks[0]", |v| push(v, same)),
+            Problem::ChunkMismatch
+        );
+        let mut identical = file("Copy.bin");
+        identical["length"] = json!(262_144);
+        identical["chunks"] = json!([{ "blake3": reused, "length": 262_144, "codec": "raw", "encoded_length": 262_144 }]);
+        assert!(with(|v| push(v, identical)).is_ok());
+    }
+
+    #[test]
+    fn the_launch_file_must_be_marked_executable() {
+        assert_eq!(
+            problem("entry.executable", |v| v["files"][0]["executable"] =
+                json!(false)),
+            Problem::NotExecutable
+        );
+    }
+
+    #[test]
+    fn rejects_launch_arguments_with_bidi_controls() {
+        assert_eq!(
+            problem("entry.arguments[0]", |v| v["entry"]["arguments"] =
+                json!(["a\u{2066}b"])),
+            Problem::Text
+        );
+    }
+
+    /// Every path the rules refuse is refused the same way as a file path, a
+    /// launch path, a working directory and a product ID.
+    #[test]
+    fn every_entry_point_refuses_every_bad_path() {
+        let cases = [
+            ("/abs", PathError::Absolute),
+            ("C:x", PathError::Drive),
+            ("\\\\srv\\share", PathError::Unc),
+            ("\\\\?\\C:\\x", PathError::DeviceNamespace),
+            ("..", PathError::ParentSegment),
+            ("con", PathError::ReservedName),
+            ("nul.txt", PathError::ReservedName),
+            ("ab:c", PathError::Colon),
+            ("ab.", PathError::TrailingDotOrSpace),
+            ("ab ", PathError::TrailingDotOrSpace),
+            ("ab~1", PathError::ShortName),
+        ];
+        for (raw, expected) in cases {
+            let err = Problem::Path(expected);
+            assert_eq!(
+                problem("files[3].path", |v| push(v, file(raw))),
+                err,
+                "file {raw:?}"
+            );
+            assert_eq!(
+                problem("entry.executable", |v| v["entry"]["executable"] =
+                    json!(raw)),
+                err,
+                "exe {raw:?}"
+            );
+            assert_eq!(
+                problem(
+                    "entry.working_directory",
+                    |v| v["entry"]["working_directory"] = json!(raw)
+                ),
+                err,
+                "dir {raw:?}"
+            );
+            assert_eq!(
+                crate::id::ProductId::parse(raw),
+                Err(expected),
+                "id {raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_deep_trees_in_linear_time() {
+        let deep: String = vec!["abcdefg"; 125].join("/");
+        let files: Vec<Value> = (0..500).map(|n| file(&format!("{deep}/{n}"))).collect();
+        let start = std::time::Instant::now();
+        assert!(with(|v| v["files"].as_array_mut().unwrap().extend(files)).is_ok());
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
         );
     }
 }

@@ -3,7 +3,7 @@
 use thiserror::Error;
 use unicode_normalization::{UnicodeNormalization, is_nfc};
 
-/// The longest path segment, in UTF-16 code units (NTFS's limit for one name).
+/// The longest path segment, in UTF-16 code units (NTFS) and in UTF-8 bytes (ext4, APFS).
 pub const MAX_SEGMENT_LEN: usize = 255;
 /// The longest relative path, in UTF-16 code units.
 pub const MAX_PATH_LEN: usize = 1024;
@@ -102,11 +102,18 @@ impl std::fmt::Display for RelativePath {
     }
 }
 
-/// Folds case and compatibility forms: NFKD, then upper then lower case (so
-/// `ß` meets `ss`), then NFKC.
+/// Folds case and compatibility forms: NFKD, then upper and lower case until
+/// nothing changes (so `ẞ`, `ß` and `ss` meet), then NFKC.
 pub(crate) fn fold(s: &str) -> String {
-    let decomposed: String = s.nfkd().collect();
-    decomposed.to_uppercase().to_lowercase().nfkc().collect()
+    let mut folded: String = s.nfkd().collect();
+    loop {
+        let next = folded.to_uppercase().to_lowercase();
+        if next == folded {
+            break;
+        }
+        folded = next;
+    }
+    folded.nfkc().collect()
 }
 
 fn check_prefix(raw: &str) -> Result<(), PathError> {
@@ -158,7 +165,7 @@ fn check_segment(segment: &str) -> Result<(), PathError> {
     if is_reserved_device_name(segment) {
         return Err(PathError::ReservedName);
     }
-    if utf16_len(segment) > MAX_SEGMENT_LEN {
+    if utf16_len(segment) > MAX_SEGMENT_LEN || segment.len() > MAX_SEGMENT_LEN {
         return Err(PathError::TooLong);
     }
     Ok(())
@@ -191,17 +198,36 @@ fn is_reserved_device_name(segment: &str) -> bool {
     }
 }
 
-/// Control characters, the characters Windows can't store, and the invisible
-/// code points HFS+ ignores in names (so `a\u{200c}b` would open `ab`).
+/// Control characters, the characters Windows can't store, and invisible code points.
 fn is_forbidden_char(c: char) -> bool {
+    is_invisible(c) || matches!(c, '<' | '>' | '"' | '|' | '?' | '*')
+}
+
+/// Control characters (category Cc), bidi and line separators, and every
+/// Unicode default-ignorable code point. HFS+ and casefolding ext4 drop the
+/// ignorable ones from names (so `.hu\u{ad}b` would open `.hub`), and in text
+/// shown to people they can disguise what it says.
+pub(crate) fn is_invisible(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '<' | '>' | '"' | '|' | '?' | '*'
+            '\u{ad}'
+                | '\u{34f}'
+                | '\u{61c}'
+                | '\u{115f}'..='\u{1160}'
+                | '\u{17b4}'..='\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
                 | '\u{200b}'..='\u{200f}'
-                | '\u{202a}'..='\u{202e}'
+                | '\u{2028}'..='\u{202e}'
                 | '\u{2060}'..='\u{206f}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
                 | '\u{feff}'
+                | '\u{ffa0}'
+                | '\u{fff0}'..='\u{fffb}'
+                | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d173}'..='\u{1d17a}'
+                | '\u{e0000}'..='\u{e0fff}'
         )
 }
 
@@ -374,6 +400,8 @@ mod tests {
         assert_eq!(key("\u{ff21}\u{ff22}c.txt"), key("abc.TXT"));
         assert_eq!(key("\u{e5}ngstr\u{f6}m"), key("\u{c5}NGSTR\u{d6}M"));
         assert_eq!(key("\u{fb01}le"), key("FILE"));
+        assert_eq!(key("Stra\u{1e9e}e.txt"), key("Stra\u{df}e.txt"));
+        assert_eq!(key("Stra\u{1e9e}e.txt"), key("strasse.TXT"));
         assert_ne!(key("a/b"), key("a/c"));
     }
 
@@ -407,5 +435,42 @@ mod tests {
         ] {
             assert_eq!(refused(bad), PathError::InvalidCharacter, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn folding_twice_changes_nothing() {
+        for raw in [
+            "Stra\u{1e9e}e",
+            "Stra\u{df}e",
+            "\u{fb01}le",
+            "\u{ff21}b",
+            "\u{3a3}\u{3c2}",
+            "I\u{130}i\u{131}",
+        ] {
+            let once = RelativePath::parse(raw).unwrap().folded();
+            assert_eq!(fold(&once), once, "{raw}");
+        }
+    }
+
+    #[test]
+    fn rejects_default_ignorable_code_points() {
+        for bad in [
+            ".hu\u{ad}b",
+            "a\u{34f}b",
+            "a\u{61c}b",
+            "a\u{180e}b",
+            "a\u{2066}b",
+            "a\u{fe0f}b",
+            "a\u{e0001}b",
+            "a\u{1d173}b",
+        ] {
+            assert_eq!(refused(bad), PathError::InvalidCharacter, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn caps_a_segment_at_255_utf8_bytes() {
+        assert_eq!(refused(&"\u{e9}".repeat(128)), PathError::TooLong);
+        assert!(RelativePath::parse(&"\u{e9}".repeat(127)).is_ok());
     }
 }

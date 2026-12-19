@@ -53,7 +53,9 @@ impl KeyId {
         decode_hex::<8>(hex, true).map(Self)
     }
 
-    /// The ID's bytes, in the order written.
+    /// The ID's bytes in the order the hex is written. Minisign displays its
+    /// little-endian key number reversed, so these are the bytes of a `.pub` or
+    /// `.sig` key ID field in reverse order.
     pub fn as_bytes(&self) -> &[u8; 8] {
         &self.0
     }
@@ -100,9 +102,20 @@ impl fmt::Display for HubVersion {
 /// The build descriptor a record names: its digest and exact size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DescriptorRef {
-    pub blake3: Blake3Digest,
-    /// From 1 to [`MAX_DESCRIPTOR_LEN`] bytes.
-    pub size: u64,
+    blake3: Blake3Digest,
+    size: u64,
+}
+
+impl DescriptorRef {
+    /// The BLAKE3 digest of the descriptor's exact bytes.
+    pub fn blake3(&self) -> Blake3Digest {
+        self.blake3
+    }
+
+    /// The descriptor's exact size, from 1 to [`MAX_DESCRIPTOR_LEN`] bytes.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
 }
 
 /// A release record whose every field passed its check. Its signature is
@@ -403,7 +416,13 @@ mod tests {
 
     #[test]
     fn rejects_a_display_version_that_is_empty_too_long_or_has_controls() {
-        for bad in [String::new(), "x".repeat(129), "1.0\n2".to_owned()] {
+        for bad in [
+            String::new(),
+            "x".repeat(129),
+            "1.0\n2".to_owned(),
+            "1.0\u{202e}2".to_owned(),
+            "1.0\u{2028}".to_owned(),
+        ] {
             assert_eq!(
                 problem("version", |v| v["version"] = json!(bad)),
                 Problem::Text
@@ -424,7 +443,6 @@ mod tests {
         let p = |epoch, sequence| Position { epoch, sequence };
         assert!(p(2, 1) > p(1, 99));
         assert!(p(1, 4) > p(1, 3));
-        assert_eq!(p(1, 3), p(1, 3));
     }
 
     #[test]

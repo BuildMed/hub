@@ -3,7 +3,7 @@
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
-use crate::path::PathError;
+use crate::path::{PathError, is_invisible};
 
 /// A document that failed a check. Nothing from it may be used.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -29,7 +29,7 @@ pub enum Problem {
     KeyId,
     #[error("not a version in the form MAJOR.MINOR.PATCH")]
     Version,
-    #[error("empty, too long, or holding a control character")]
+    #[error("empty, too long, or holding a control or invisible character")]
     Text,
     #[error("out of range")]
     OutOfRange,
@@ -43,6 +43,10 @@ pub enum Problem {
     SizeOnlyNotAllowed,
     #[error("collides with `{0}` after case folding and Unicode normalisation")]
     Collision(String),
+    #[error("the same chunk digest appears with a different length or encoding")]
+    ChunkMismatch,
+    #[error("is not marked executable")]
+    NotExecutable,
     #[error("is not a file in the descriptor")]
     NotListed,
     #[error("is not a folder in the descriptor")]
@@ -85,10 +89,10 @@ fn malformed(err: serde_json::Error) -> DocumentError {
     DocumentError::Malformed(err.to_string())
 }
 
-/// Text shown to people: 1 to `max` characters, no control characters.
+/// Text shown to people: 1 to `max` characters, with no control, bidi or other invisible characters.
 pub(crate) fn check_text(field: &str, text: &str, max: usize) -> Result<(), DocumentError> {
     let len = text.chars().count();
-    if len == 0 || len > max || text.chars().any(char::is_control) {
+    if len == 0 || len > max || text.chars().any(is_invisible) {
         return Err(invalid(field, Problem::Text));
     }
     Ok(())
