@@ -23,13 +23,15 @@ use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_CREATE, FILE_DIRECTORY_FILE, FILE_LINK_INFORMATION, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
     FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, FileFsFullSizeInformation,
-    FileLinkInformation, NtCreateFile, NtQueryVolumeInformationFile, NtSetInformationFile,
+    FileLinkInformation, FileRenameInformation, FileRenameInformationEx, NtCreateFile,
+    NtQueryVolumeInformationFile, NtSetInformationFile,
 };
 use windows_sys::Wdk::System::SystemServices::FILE_FS_FULL_SIZE_INFORMATION;
 use windows_sys::Win32::Foundation::{
     ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, GetLastError, HANDLE,
     INVALID_HANDLE_VALUE, NTSTATUS, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError,
-    STATUS_FILE_IS_A_DIRECTORY, STATUS_NOT_A_DIRECTORY, STATUS_REPARSE_POINT_ENCOUNTERED,
+    STATUS_FILE_IS_A_DIRECTORY, STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER,
+    STATUS_NOT_A_DIRECTORY, STATUS_NOT_SUPPORTED, STATUS_REPARSE_POINT_ENCOUNTERED,
     STATUS_STOPPED_ON_SYMLINK, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -42,7 +44,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FileDispositionInfo,
     FileDispositionInfoEx, FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileIdInfo,
-    FileRenameInfoEx, FlushFileBuffers, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    FlushFileBuffers, GetFileInformationByHandle, GetFileInformationByHandleEx,
     GetFinalPathNameByHandleW, OPEN_EXISTING, QueryDosDeviceW, SYNCHRONIZE,
     SetFileInformationByHandle, VOLUME_NAME_DOS,
 };
@@ -209,6 +211,66 @@ fn with_name_buffer<T>(head: T, name_offset: usize, len_offset: usize, name: &[u
         std::ptr::copy_nonoverlapping(name.as_ptr(), base.add(name_offset) as *mut u16, name.len());
     }
     buf
+}
+
+enum RenameError {
+    Unsupported,
+    Fs(FsError),
+}
+
+impl From<RenameError> for FsError {
+    fn from(e: RenameError) -> Self {
+        match e {
+            RenameError::Unsupported => {
+                FsError::Io(io::Error::from_raw_os_error(ERROR_NOT_SUPPORTED as i32))
+            }
+            RenameError::Fs(e) => e,
+        }
+    }
+}
+
+/// Renames the open `handle` to `name` in the folder `root`. `flags` is the
+/// `FILE_RENAME_INFORMATION` union: `ReplaceIfExists` for
+/// `FileRenameInformation`, `FILE_RENAME_FLAG_*` for `FileRenameInformationEx`.
+fn set_rename(
+    handle: HANDLE,
+    class: i32,
+    flags: u32,
+    root: HANDLE,
+    name: &[u16],
+) -> Result<(), RenameError> {
+    let head = FILE_RENAME_INFO {
+        Anonymous: FILE_RENAME_INFO_0 { Flags: flags },
+        RootDirectory: root,
+        ..Default::default()
+    };
+    let buf = with_name_buffer(
+        head,
+        offset_of!(FILE_RENAME_INFO, FileName),
+        offset_of!(FILE_RENAME_INFO, FileNameLength),
+        name,
+    );
+    let len = offset_of!(FILE_RENAME_INFO, FileName) + name.len() * 2;
+    let mut iosb = IO_STATUS_BLOCK::default();
+    // SAFETY: a valid handle and a buffer holding a whole FILE_RENAME_INFORMATION.
+    let status = unsafe {
+        NtSetInformationFile(
+            handle,
+            &mut iosb,
+            buf.as_ptr() as *const c_void,
+            len as u32,
+            class,
+        )
+    };
+    match status {
+        s if s >= 0 => Ok(()),
+        STATUS_INVALID_PARAMETER | STATUS_NOT_SUPPORTED | STATUS_INVALID_INFO_CLASS
+            if class == FileRenameInformationEx =>
+        {
+            Err(RenameError::Unsupported)
+        }
+        s => Err(RenameError::Fs(status_error(s))),
+    }
 }
 
 /// Marks an open handle for deletion; the name goes when the handle closes.
@@ -527,37 +589,27 @@ impl Fs for OsFs {
         if is_reparse(&i) {
             return Err(FsError::Unsafe);
         }
-        let head = FILE_RENAME_INFO {
-            Anonymous: FILE_RENAME_INFO_0 {
-                Flags: FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS,
-            },
-            RootDirectory: to.raw(),
-            ..Default::default()
-        };
         let target = wide(to_name)?;
-        let buf = with_name_buffer(
-            head,
-            offset_of!(FILE_RENAME_INFO, FileName),
-            offset_of!(FILE_RENAME_INFO, FileNameLength),
-            &target,
-        );
-        let len = (offset_of!(FILE_RENAME_INFO, FileName) + target.len() * 2)
-            .max(size_of::<FILE_RENAME_INFO>());
-        // SAFETY: a valid handle and a buffer holding a whole FILE_RENAME_INFO.
-        let ok = unsafe {
-            SetFileInformationByHandle(
-                raw,
-                FileRenameInfoEx,
-                buf.as_ptr() as *const c_void,
-                len as u32,
-            )
-        };
-        if ok == 0 {
-            return Err(last_error());
+        let is_dir = i.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+        if is_dir {
+            // A folder's target never exists here, and POSIX renames are for
+            // files: a plain rename that doesn't replace.
+            set_rename(raw, FileRenameInformation, 0, to.raw(), &target)?;
+        } else {
+            // Replace even while a reader has the old file open.
+            let flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+            match set_rename(raw, FileRenameInformationEx, flags, to.raw(), &target) {
+                Ok(()) => {}
+                // A file system without POSIX renames.
+                Err(RenameError::Unsupported) => {
+                    set_rename(raw, FileRenameInformation, 1, to.raw(), &target)?
+                }
+                Err(RenameError::Fs(e)) => return Err(e),
+            }
         }
         // Flushing a file commits NTFS's log, the rename included. The rename
         // has happened whatever this returns, so a failure isn't reported.
-        if i.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        if !is_dir {
             unsafe { FlushFileBuffers(raw) };
         }
         Ok(())
