@@ -134,6 +134,13 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Standard-user test accounts | Lanes may create **two local standard Windows accounts on Jedi** (no Microsoft account) to test installs and launches as a standard user (#34, #37, #52). Their random passwords stay outside the repo and are never shown. The accounts and their profiles are deleted when the tests are done. Owner, 2026-12-19. |
 | UAC clicks for tests | **Skip elevated reruns.** Lanes test elevated behaviour in CI and unelevated on Jedi, and list any missing local elevated run in the PR's follow-up ticket. They don't wait on the owner to click a UAC prompt. One-off setup that needs admin, such as creating or deleting the test accounts, is the only exception, and goes through the orchestrator. Owner, 2026-12-19. |
 
+## 2026-12-19 (reviews while seats are out of usage)
+
+| Topic | Decision |
+|---|---|
+| Opus alone for now | While Codex Hub (Astra) and every Antigravity account are out of usage, a PR merges on **Opus (OpenCode on Jedi) at 9/10 or better, every blocker fixed, CI green and the chief of staff's own check of the diff**. This waives the different-model-family rule for that time. Owner's choice, 2026-12-19. |
+| Back to normal | As soon as Codex Hub or Antigravity has usage again, new reviews use the normal council. Astra (or Gemini) then re-reviews each PR merged under this rule, and anything it finds goes into one labelled ticket per PR (chief of staff, 2026-12-19). |
+
 ## 2026-12-18 (download Worker, #15)
 
 | Topic | Decision |
