@@ -1,6 +1,6 @@
 # ADR 0005: Trust metadata and trust state formats
 
-- **Status:** proposed, 2026-12-19 (#8). It becomes accepted when the council on PR #55 passes.
+- **Status:** accepted (orchestrator, 2026-12-19), after the council on PR #55: GPT-6.3 Astra 9/10, Claude Opus 5.5 9/10, Antigravity no score (quota).
 - **Decided by:** the engine trust lane, for the chief of staff to confirm. It fills in the wire formats behind ADR 0003 ("Three key pairs", "Recovery") and ADR 0004 ("Who advances trust state", "Before every launch"); it changes neither.
 - **Second opinion:** the council on PR #55. GPT-6.3 Astra (Codex Hub) is the different-family seat, and so the required second opinion for this format.
 
@@ -96,7 +96,7 @@ Where ADR 0003 or 0004 left room, the engine takes the stricter reading:
 - **Same position, different records:** a record at the current position is accepted again (repair), and the floor doesn't record which build held that position. Both records need a valid signature.
 - **Racing hubs:** two hub processes of the same user can race on the checkpoint: each raises it from what it read, so one raise can be lost. The checkpoint is never lowered below what either process read. The non-Windows store writes each replacement to its own exclusively created temporary file, so a race can't corrupt the file; #54 adds a lock on Windows.
 - **Unchecked clocks:** expiry uses the local clock, and issue times in the future aren't refused.
-- **A leaked current root key** can sign a next root version that clients accept. A client that has seen it then reports `RootConflict` against the real next version until a hub update embeds the real one, since checkpoint roots at or below the embedded version are ignored. If the forked chain in the checkpoint runs past the new embedded version, the user's checkpoint also has to be reset by a repair path (with #54). This is ADR 0003's root-key recovery, not something the client can fix alone.
+- **A leaked current root key** can sign a next root version that clients accept. A client that has seen it then reports `RootConflict` against the real next version until a hub update embeds the real one, since checkpoint roots at or below the embedded version are ignored. If the forked chain in the checkpoint runs past the new embedded version, or a forked root revoked a legitimate epoch (revocations are cumulative, so that one stays in the checkpoint's `revoked_epochs`), the user's checkpoint also has to be reset by a repair path (with #54). This is ADR 0003's root-key recovery, not something the client can fix alone.
 
 ## Rejected
 
