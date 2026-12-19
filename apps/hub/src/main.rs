@@ -31,7 +31,7 @@ fn main() {
 fn App() -> impl IntoView {
     // MedSim is the flagship, so it is selected first.
     let selected = RwSignal::new(0usize);
-    // The placeholder Settings view replaces the hero and news while open.
+    // The Settings view replaces the hero and news while open.
     let settings_open = RwSignal::new(false);
     let settings_section = RwSignal::new(0usize);
     let hub = Hub::new(settings_open, settings_section);
@@ -40,6 +40,13 @@ fn App() -> impl IntoView {
         .find(|p| p.key == "test-app")
         .expect("the Hub Test App is in the catalog");
     let test_app_name = Signal::derive(move || hero_name(hub, test_app));
+    // The demo can open Settings at a section (`?settings=library`).
+    if hub.demo.get_untracked().is_some()
+        && let Some(index) = demo::settings_section().and_then(|key| settings::section_index(&key))
+    {
+        settings_section.set(index);
+        settings_open.set(true);
+    }
     // The demo shows the Hub Test App's states, so it starts on its tile.
     if hub.demo.get_untracked().is_some()
         && let Some(index) = PRODUCTS.iter().position(|p| p.key == "test-app")
@@ -64,7 +71,7 @@ fn App() -> impl IntoView {
                         <News />
                     </div>
                     <Show when=move || settings_open.get()>
-                        <SettingsView open=settings_open current=settings_section />
+                        <SettingsView open=settings_open current=settings_section hub=hub />
                     </Show>
                 </main>
             </div>

@@ -8,6 +8,7 @@ mod config;
 mod elevation;
 mod library;
 mod manifest;
+mod shell;
 mod tester_key;
 mod trust_store;
 
@@ -57,6 +58,13 @@ fn main() {
             commands::install_pause,
             commands::install_cancel,
             commands::product_play,
+            commands::library_folders,
+            commands::library_add,
+            commands::library_set_default,
+            commands::library_open,
+            commands::settings_get,
+            commands::downloads_set,
+            commands::startup_set,
         ])
         .run(tauri::generate_context!())
         .expect("BuildMed Hub failed to start");

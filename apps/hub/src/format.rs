@@ -1,9 +1,10 @@
 //! Sizes and times as players read them.
 
-/// Bytes in binary units with Windows' labels (KB, MB, GB, TB), as Explorer
-/// shows them: three significant figures, never "NaN" or a raw count.
+/// Bytes in binary units with Windows' labels (KB, MB, GB, TB, PB), as
+/// Explorer shows them: three significant figures, never "NaN" or a raw
+/// count. Past 1,000 PB the whole number gets separators.
 pub fn bytes(n: u64) -> String {
-    const UNITS: [&str; 5] = ["bytes", "KB", "MB", "GB", "TB"];
+    const UNITS: [&str; 6] = ["bytes", "KB", "MB", "GB", "TB", "PB"];
     if n < 1024 {
         return if n == 1 {
             "1 byte".into()
@@ -17,7 +18,9 @@ pub fn bytes(n: u64) -> String {
         value /= 1024.0;
         unit += 1;
     }
-    let text = if value >= 100.0 {
+    let text = if value >= 1000.0 {
+        grouped(value.round() as u64)
+    } else if value >= 100.0 {
         format!("{value:.0}")
     } else if value >= 10.0 {
         format!("{value:.1}")
@@ -52,5 +55,35 @@ pub fn resume_time(unix: u64) -> String {
         format!("at {local} ({utc})")
     } else {
         format!("tomorrow at {local} ({utc})")
+    }
+}
+
+/// A whole number with comma separators: 16,384.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bytes_read_like_explorer_at_the_edges() {
+        assert_eq!(bytes(0), "0 bytes");
+        assert_eq!(bytes(1), "1 byte");
+        assert_eq!(bytes(1023), "1023 bytes");
+        assert_eq!(bytes(1024), "1.00 KB");
+        assert_eq!(bytes(6_815_744), "6.50 MB");
+        assert_eq!(bytes(1_319_413_953_331), "1.20 TB");
+        assert_eq!(bytes(18_446_744_073_709_551), "16.4 PB");
+        assert_eq!(bytes(u64::MAX), "16,384 PB");
     }
 }

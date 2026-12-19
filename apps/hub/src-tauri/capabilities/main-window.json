@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main-window",
-  "description": "The packaged main window. Only the window controls behind the custom title bar (internal-toggle-maximize is the drag region's double-click), the tester key commands, which answer only whether a key is set (#14), and the product commands and their `hub://product` event (#18), which never carry the key.",
+  "description": "The packaged main window. Only the window controls behind the custom title bar (internal-toggle-maximize is the drag region's double-click), the tester key commands, which answer only whether a key is set (#14), and the product commands and their `hub://product` event (#18), which never carry the key, and the Settings commands (#36): Libraries, download choices and starting with Windows.",
   "windows": ["main"],
   "permissions": [
     "core:window:allow-start-dragging",
@@ -18,6 +18,13 @@
     "allow-install-pause",
     "allow-install-cancel",
     "allow-product-play",
+    "allow-library-folders",
+    "allow-library-add",
+    "allow-library-set-default",
+    "allow-library-open",
+    "allow-settings-get",
+    "allow-downloads-set",
+    "allow-startup-set",
     "core:event:allow-listen",
     "core:event:allow-unlisten"
   ]

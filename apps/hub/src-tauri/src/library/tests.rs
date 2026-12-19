@@ -974,3 +974,219 @@ fn a_quota_stop_before_the_release_is_known_keeps_the_chosen_library() {
     let (target, _) = lib.claim(PRODUCT, None, Some(run)).unwrap();
     assert_eq!(target, custom);
 }
+
+// ---- Settings: Libraries and Downloads (#36) ----
+
+#[test]
+fn settings_lists_the_libraries_from_the_hub_index_with_their_space() {
+    let world = World::new("settings-list");
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    let before = lib.library_folders().unwrap();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].path, display(&world.library));
+    assert!(before[0].is_default && before[0].is_machine && before[0].available);
+    assert!(before[0].free_bytes.is_some());
+    assert_eq!(before[0].used_bytes, 0);
+    assert!(before[0].products.is_empty());
+
+    let rt = rt();
+    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+    let after = lib.library_folders().unwrap();
+    assert_eq!(after[0].products, [PRODUCT]);
+    // The build's files, plus its signed evidence in `.hub\`.
+    assert!(after[0].used_bytes >= world.files_len, "{after:?}");
+
+    // A Library only the index knows (another Windows user's) is listed too,
+    // and one whose drive is gone shows as unavailable.
+    let other = world.root.join("Theirs");
+    std::fs::create_dir_all(&other).unwrap();
+    Machine::new(&world.setup.state, vec![])
+        .add_library(&other)
+        .unwrap();
+    let gone = world.root.join("Gone");
+    std::fs::create_dir_all(&gone).unwrap();
+    Machine::new(&world.setup.state, vec![])
+        .add_library(&gone)
+        .unwrap();
+    std::fs::remove_dir(&gone).unwrap();
+    let listed = lib.library_folders().unwrap();
+    let paths: Vec<&str> = listed.iter().map(|l| l.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [display(&world.library), display(&other), display(&gone)]
+    );
+    assert!(listed[1].available && !listed[1].is_default);
+    assert!(!listed[2].available);
+    assert_eq!(listed[2].free_bytes, None);
+}
+
+#[test]
+fn a_library_added_in_settings_is_created_indexed_and_remembered() {
+    let world = World::new("settings-add");
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    let added = world.root.join("Added Library");
+    let list = lib.add_library(&display(&added)).unwrap();
+    assert!(added.is_dir());
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[1].path, display(&added));
+    let index = Machine::new(&world.setup.state, vec![]).index().unwrap();
+    assert!(
+        index
+            .index
+            .libraries()
+            .iter()
+            .any(|l| same_path(&plain_text(l), &added))
+    );
+    let settings = std::fs::read_to_string(world.root.join("settings.json")).unwrap();
+    assert!(settings.contains("Added Library"), "{settings}");
+
+    // The same folder again, one inside it, the hub's own, or a bad path: refused.
+    let inside = display(&added.join("Inner"));
+    let state_dir = display(&world.setup.state);
+    for raw in [
+        display(&added),
+        display(&added).to_uppercase(),
+        inside,
+        state_dir,
+        "relative".into(),
+        String::new(),
+    ] {
+        let err = lib.add_library(&raw).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Folder, "{raw:?}");
+    }
+    assert_eq!(lib.library_folders().unwrap().len(), 2);
+}
+
+#[test]
+fn the_default_library_chosen_in_settings_takes_new_installs() {
+    let world = World::new("settings-default");
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    let added = world.root.join("Fast Drive");
+    lib.add_library(&display(&added)).unwrap();
+    let list = lib.set_default_library(&display(&added)).unwrap();
+    assert!(!list[0].is_default && list[1].is_default);
+
+    let rt = rt();
+    let offer = rt.block_on(lib.offer(PRODUCT, None)).unwrap();
+    assert_eq!(offer.folder, display(&added.join(PRODUCT)));
+    let (target, _) = lib.start_install(PRODUCT, None, None).unwrap();
+    assert!(same_path(&target, &added));
+
+    // It survives a restart, and the machine Library can be the default again.
+    let (again, _, _) = library(&world, MemoryStore::new());
+    assert!(again.library_folders().unwrap()[1].is_default);
+    let list = again.set_default_library(&display(&world.library)).unwrap();
+    assert!(list[0].is_default);
+
+    // Only a listed Library can be the default or be opened.
+    let elsewhere = display(&world.root.join("Elsewhere"));
+    assert_eq!(
+        lib.set_default_library(&elsewhere).unwrap_err().kind,
+        ErrorKind::Folder
+    );
+    assert_eq!(
+        lib.library_to_open(&elsewhere).unwrap_err().kind,
+        ErrorKind::Folder
+    );
+    assert!(same_path(
+        &lib.library_to_open(&display(&added)).unwrap(),
+        &added
+    ));
+}
+
+#[cfg(windows)]
+#[test]
+fn a_listed_library_behind_a_junction_is_not_opened() {
+    let world = World::new("settings-junction");
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    let added = world.root.join("Added");
+    lib.add_library(&display(&added)).unwrap();
+    // Swapped for a junction after it was added.
+    std::fs::remove_dir(&added).unwrap();
+    let target = world.root.join("target");
+    std::fs::create_dir_all(&target).unwrap();
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&added)
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let err = lib.library_to_open(&display(&added)).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Folder);
+    assert!(err.message.contains("link"), "{err:?}");
+    assert_eq!(
+        lib.set_default_library(&display(&added)).unwrap_err().kind,
+        ErrorKind::Folder
+    );
+    let listed = lib.library_folders().unwrap();
+    assert!(!listed[1].available);
+    std::fs::remove_dir(&added).unwrap();
+}
+
+#[test]
+fn download_choices_are_stored_and_apply_to_new_installs() {
+    let world = World::new("settings-downloads");
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    assert_eq!(
+        lib.download_prefs(),
+        DownloadPrefs {
+            auto_update: true,
+            limit: None
+        }
+    );
+    let prefs = DownloadPrefs {
+        auto_update: false,
+        limit: Some(5 * 1024 * 1024),
+    };
+    assert_eq!(lib.set_download_prefs(prefs).unwrap(), prefs);
+    assert_eq!(
+        lib.limit.load(std::sync::atomic::Ordering::Relaxed),
+        5 * 1024 * 1024
+    );
+    // A product with no choice of its own follows the default.
+    assert!(!lib.products()[0].auto_update);
+    let rt = rt();
+    assert!(!rt.block_on(lib.offer(PRODUCT, None)).unwrap().auto_update);
+
+    // Out of range is refused and changes nothing.
+    for limit in [0, folders::MIN_LIMIT - 1, folders::MAX_LIMIT + 1] {
+        assert!(
+            lib.set_download_prefs(DownloadPrefs {
+                auto_update: true,
+                limit: Some(limit)
+            })
+            .is_err()
+        );
+    }
+    let (again, _, _) = library(&world, MemoryStore::new());
+    assert_eq!(again.download_prefs(), prefs);
+    assert_eq!(
+        again.limit.load(std::sync::atomic::Ordering::Relaxed),
+        5 * 1024 * 1024
+    );
+    // Turning the limit off.
+    let off = DownloadPrefs {
+        auto_update: true,
+        limit: None,
+    };
+    again.set_download_prefs(off).unwrap();
+    assert_eq!(again.limit.load(std::sync::atomic::Ordering::Relaxed), 0);
+}
+
+#[test]
+fn a_speed_limit_still_installs() {
+    let world = World::new("settings-limit");
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    // Fast enough for the test, so it only proves the wrapper is in the path.
+    lib.set_download_prefs(DownloadPrefs {
+        auto_update: true,
+        limit: Some(folders::MAX_LIMIT),
+    })
+    .unwrap();
+    let rt = rt();
+    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+    assert!(matches!(state(&lib), ProductState::Installed { .. }));
+}
