@@ -4,15 +4,20 @@
   python3 -I scripts/licences.py check            fail if a crate that ships has a licence outside the allow list
   python3 -I scripts/licences.py check --release  the same, and also refuse crates awaiting the owner's decision
                                                   and crates whose notice would name nobody
-  python3 -I scripts/licences.py notices          regenerate licenses/THIRD-PARTY-NOTICES.txt
-  python3 -I scripts/licences.py notices --check  fail if the committed notices file is out of date
+  python3 -I scripts/licences.py notices          regenerate the third-party notices files
+  python3 -I scripts/licences.py notices --check  fail if a committed notices file is out of date
 
 What ships: every crate in the normal (not build, dev or proc-macro) dependency graph of each workspace member under
 apps/, for every target in deny.toml's [graph] targets, with default features. The allow list is deny.toml's
 [licenses] allow, with no exceptions: deny.toml's exceptions cover build-only crates, and this check proves they
 don't ship. Crates in licenses/shipping-exceptions.toml are approved by name by the owner and pass. Crates in
 licenses/pending-owner.toml await the owner's decision: `check` warns about them, and
-`check --release` refuses them. Notices come from cargo-about's licence texts for exactly those crates, followed by licenses/extra/*.txt.
+`check --release` refuses them. Notices come from cargo-about's licence texts for exactly those crates.
+Each product that ships gets its own notices file. The launcher's is licenses/THIRD-PARTY-NOTICES.txt, which covers
+every member under apps/ that isn't a product of its own, followed by licenses/extra/*.txt. A member that ships on
+its own (the Hub Test App) names its product in Cargo.toml, and gets THIRD-PARTY-NOTICES.txt in its own folder:
+  [package.metadata.buildmed]
+  product = "Hub Test App"
 How to add a dependency: docs/dependencies.md.
 """
 
@@ -33,6 +38,11 @@ PENDING = ROOT / "licenses" / "pending-owner.toml"
 SHIPPING_EXCEPTIONS = ROOT / "licenses" / "shipping-exceptions.toml"
 OVERRIDES = ROOT / "licenses" / "overrides.toml"
 SHIPPING_DIR = "apps"
+LAUNCHER = "BuildMed Hub"
+# The launcher's own executable: it always ships with the launcher's notices.
+LAUNCHER_EXE = "buildmed-hub"
+# A product's notices file, in its member's folder.
+PRODUCT_NOTICES = "THIRD-PARTY-NOTICES.txt"
 
 
 class GateError(Exception):
@@ -125,19 +135,65 @@ def workspace_metadata():
     return [p for p in metadata["packages"] if p["id"] in ids]
 
 
+def ships(package):
+    return Path(package["manifest_path"]).resolve().relative_to(ROOT).parts[0] == SHIPPING_DIR
+
+
 def shipping_members():
     workspace = workspace_metadata()
-    members = sorted(p["name"] for p in workspace
-                     if Path(p["manifest_path"]).resolve().relative_to(ROOT).parts[0] == SHIPPING_DIR)
+    members = sorted(p["name"] for p in workspace if ships(p))
     if not members:
         raise GateError(f"the workspace has no member under {SHIPPING_DIR}/, so nothing would be checked")
     return members, {(p["name"], p["version"]) for p in workspace}
 
 
-def shipping_crates(targets):
-    """Map (name, version) to the declared licence for every third-party crate that ships. Only workspace members
-    are first-party: a vendored or patched crate on a path inside the repo is checked like any other."""
+def notice_files(workspace):
+    """Map each notices file to (product, the shipping members it covers, whether licenses/extra/ belongs in it).
+    `workspace` is the workspace members' `cargo metadata` packages. A member that names a product gets
+    THIRD-PARTY-NOTICES.txt in its own folder."""
+    files = {NOTICES: (LAUNCHER, [], True)}
+    for package in sorted(workspace, key=lambda p: p["name"]):
+        if not ships(package):
+            continue
+        own = ((package.get("metadata") or {}).get("buildmed") or {})
+        if not own:
+            files[NOTICES][1].append(package["name"])
+            continue
+        product = own.get("product")
+        where = f"{package['name']}'s [package.metadata.buildmed]"
+        if package["name"] == LAUNCHER_EXE:
+            raise GateError(f"{where}: the launcher's executable always uses {NOTICES.relative_to(ROOT).as_posix()}")
+        if set(own) != {"product"} or not isinstance(product, str) or not product.strip():
+            raise GateError(f"{where} must hold exactly one key, product, naming the product")
+        path = Path(package["manifest_path"]).resolve().parent / PRODUCT_NOTICES
+        if path in files:
+            raise GateError(f"{where}: another member in the same folder already names a product")
+        files[path] = (product, [package["name"]], False)
+    if LAUNCHER_EXE not in files[NOTICES][1]:
+        raise GateError(f"{LAUNCHER_EXE} isn't a shipping member, so the launcher's notices would miss it")
+    return files
+
+
+def tracked_files():
+    """The repo's git-tracked files, as `/`-separated paths relative to the repo root."""
+    return [p for p in run(["git", "ls-files", "-z", "--", SHIPPING_DIR]).split("\0") if p]
+
+
+def stray_notices(files, tracked):
+    """Committed product notices files under apps/ that no member produces any more, so a build could ship a stale
+    one. Only tracked files count: a staged build folder's notices are untracked and none of this check's business."""
+    produced = {path.relative_to(ROOT).as_posix() for path in files}
+    return sorted(p for p in tracked
+                  if p.startswith(f"{SHIPPING_DIR}/") and p.rsplit("/", 1)[-1] == PRODUCT_NOTICES and p not in produced)
+
+
+def shipping_crates(targets, only=None):
+    """Map (name, version) to the declared licence for every third-party crate that ships, in every shipping member
+    or only in the members named by `only`. Only workspace members are first-party: a vendored or patched crate on
+    a path inside the repo is checked like any other."""
     members, workspace = shipping_members()
+    if only is not None:
+        members = [m for m in members if m in only]
     crates = {}
     for member in members:
         args = ["cargo", "tree", "-p", member, "-e", "normal,no-proc-macro", "--prefix", "none", "--color", "never",
@@ -306,19 +362,27 @@ def named_notice(name, version, licence_name, licence_id, text, package):
     return (f"{licence_name} ({licence_id}): {name} {version}", [f"{name} {version}"], f"{header}\n\n{text}")
 
 
-def render(crate_sections):
-    lines = [
-        "BuildMed Hub: third-party notices",
-        "",
-        "BuildMed Hub includes the third-party software listed below. Each component is used under the licence",
-        "shown with it. This file is generated by scripts/licences.py; don't edit it by hand.",
-        "",
-    ]
+def render(product, crate_sections, extras):
+    """A notices file for `product`: its crate sections, then licenses/extra/*.txt if `extras`."""
+    extra_files = sorted(EXTRA.glob("*.txt")) if extras else []
+    lines = [f"{product}: third-party notices", ""]
+    if crate_sections or extra_files:
+        lines += [
+            f"{product} includes the third-party software listed below. Each component is used under the licence",
+            "shown with it. This file is generated by scripts/licences.py; don't edit it by hand.",
+            "",
+        ]
+    else:
+        lines += [
+            f"{product} uses no third-party crates, so this file lists none.",
+            "This file is generated by scripts/licences.py; don't edit it by hand.",
+            "",
+        ]
     for title, users, text in crate_sections:
         lines += ["=" * 100, title, "Used by:"]
         lines += [f"  {user}" for user in users]
         lines += ["-" * 100, text, ""]
-    for path in sorted(EXTRA.glob("*.txt")):
+    for path in extra_files:
         lines += ["=" * 100, normalise(path.read_text(encoding="utf-8")), ""]
     return "\n".join(lines).rstrip("\n") + "\n"
 
@@ -327,11 +391,13 @@ def normalise(text):
     return "\n".join(line.rstrip() for line in text.replace("\r\n", "\n").strip("\n").split("\n"))
 
 
-def build_sections():
-    """The crate sections of the notices, and the crates whose notice names nobody."""
+def build_sections(only=None, about=None):
+    """The crate sections of the notices for every shipping member, or only for the members named by `only`, and
+    the crates whose notice names nobody."""
     _, targets, _ = load_deny()
-    _, crates = shipping_crates(targets)
-    about = about_json(targets)
+    _, crates = shipping_crates(targets, only)
+    if about is None:
+        about = about_json(targets)
     packages = package_info()
     named = load_shipping_exceptions()
     overrides = load_overrides()
@@ -375,19 +441,34 @@ def build_sections():
 
 
 def notices(check_only):
-    sections = build_sections()[0] if has_workspace() else []
-    output = render(sections)
-    if check_only:
-        current = NOTICES.read_text(encoding="utf-8").replace("\r\n", "\n") if NOTICES.exists() else ""
-        if current != output:
-            print(f"licences: {NOTICES.relative_to(ROOT)} is out of date. Run: python3 -I scripts/licences.py notices")
-            return 1
-        print(f"licences: {NOTICES.relative_to(ROOT)} is up to date.")
-        return 0
-    NOTICES.parent.mkdir(parents=True, exist_ok=True)
-    NOTICES.write_text(output, encoding="utf-8", newline="\n")
-    print(f"licences: wrote {NOTICES.relative_to(ROOT)} ({len(sections)} crate licence texts).")
-    return 0
+    if has_workspace():
+        files = notice_files(workspace_metadata())
+        about = about_json(load_deny()[1])
+    else:
+        files = {NOTICES: (LAUNCHER, None, True)}
+    stale = 0
+    if has_workspace():
+        # Reported, never deleted: the fix (git rm, or naming the product) is the developer's call.
+        for shown in stray_notices(files, tracked_files()):
+            print(f"licences: {shown} is committed but belongs to no product. git rm it, or name its product in "
+                  "Cargo.toml.")
+            stale = 1
+    for path, (product, members, extras) in files.items():
+        sections = build_sections(members, about)[0] if members is not None else []
+        output = render(product, sections, extras)
+        shown = path.relative_to(ROOT).as_posix()
+        if check_only:
+            current = path.read_text(encoding="utf-8").replace("\r\n", "\n") if path.exists() else ""
+            if current != output:
+                print(f"licences: {shown} is out of date. Run: python3 -I scripts/licences.py notices")
+                stale = 1
+            else:
+                print(f"licences: {shown} is up to date.")
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(output, encoding="utf-8", newline="\n")
+        print(f"licences: wrote {shown} ({len(sections)} crate licence texts).")
+    return stale
 
 
 def main(argv):

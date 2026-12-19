@@ -1,0 +1,23 @@
+[package]
+name = "hub-test-app"
+description = "Hub Test App: the tiny product milestone 1 installs, updates, verifies, launches and uninstalls."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license-file = "../../LICENSE"
+publish.workspace = true
+repository.workspace = true
+
+# The test app ships to testers on its own, so it gets its own THIRD-PARTY-NOTICES.txt (scripts/licences.py).
+[package.metadata.buildmed]
+product = "Hub Test App"
+
+# No [dependencies]: the app uses only the standard library and user32.dll, so no third-party crate ships in it.
+
+# Build-only: links the VC runtime statically on MSVC (build.rs). The launcher already uses it through tauri-build.
+[build-dependencies]
+static_vcruntime = "3.0.0"
+
+[dev-dependencies]
+hub-engine = { path = "../../crates/hub-engine" }

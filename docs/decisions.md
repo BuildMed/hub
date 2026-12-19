@@ -127,6 +127,13 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Council length | **Capped at 2 rounds**, replacing the 4-round cap of 2026-12-18. After round 2, a PR merges once at least 2 of the 3 seats score 9/10 or better and every blocker raised so far is fixed. The remaining findings go into one labelled ticket. PRs already past round 2 apply the rule at their next round. Owner's choice, 2026-12-19. |
 | Blocker-fix confirmation | After round 2, the seat that raised a blocker may confirm its fix and re-score, pinned to the fixed head and limited to the fix diff. That doesn't count as a new round (as on PR #47). If a seat can't run because every account for it is out of quota, it has no score, and the 2-of-3 rule then needs both remaining seats at 9/10 or better. Orchestrator, 2026-12-19. |
 
+## 2026-12-19 (Windows test accounts and UAC)
+
+| Topic | Decision |
+|---|---|
+| Standard-user test accounts | Lanes may create **two local standard Windows accounts on Jedi** (no Microsoft account) to test installs and launches as a standard user (#34, #37, #52). Their random passwords stay outside the repo and are never shown. The accounts and their profiles are deleted when the tests are done. Owner, 2026-12-19. |
+| UAC clicks for tests | **Skip elevated reruns.** Lanes test elevated behaviour in CI and unelevated on Jedi, and list any missing local elevated run in the PR's follow-up ticket. They don't wait on the owner to click a UAC prompt. One-off setup that needs admin, such as creating or deleting the test accounts, is the only exception, and goes through the orchestrator. Owner, 2026-12-19. |
+
 ## 2026-12-18 (download Worker, #15)
 
 | Topic | Decision |
@@ -166,4 +173,18 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Trust formats | Root metadata, key authorisations, evidence and the three trust state files (embedded, anchor, checkpoint) are set in **ADR 0005**, accepted by the orchestrator on 2026-12-19 after the council on PR #55 (GPT-6.3 Astra, the different-family second opinion, and Claude Opus 5.5 both 9/10; Antigravity had no quota). Root epochs bind the full release key, not only its ID. Each state source is one JSON file, so the checkpoint is replaced atomically. |
 | Stricter readings | Every root a local source holds must verify, a corrupt checkpoint is an error rather than a reset, two validly signed roots for one version stop everything, and learnt roots are saved before a release or launch is judged (ADR 0005, "Stricter readings taken"). |
 | `minisign-verify` | **Ships** (MIT), as ADR 0002 planned. `blake3` moves from a dev-dependency to a normal one (Apache-2.0 option). Test-only: `ed25519-compact` (MIT) and `blake2` (MIT or Apache-2.0) sign at run time from labels, so no key is stored. |
+
+## 2026-12-19 (Hub Test App, #9; made by the test-app lane, for the chief of staff to confirm)
+
+| Topic | Decision |
+|---|---|
+| Where it lives | **`apps/hub-test-app`**, a workspace member under `apps/`, because the licence gate checks every member there (`docs/dependencies.md`). It ships to testers on its own, so it names its product in `[package.metadata.buildmed]`, and `scripts/licences.py` writes `apps/hub-test-app/THIRD-PARTY-NOTICES.txt` beside the launcher's. The launcher's executable can't opt out, and a product notices file no member produces fails the check. |
+| What it is | **A std-only Rust executable** with no third-party crates. On Windows it shows its version, its greeting and its `data\` file list in a `MessageBoxW` (user32, called directly), with no console; elsewhere it prints them. A missing or malformed file, or a box that can't be shown, exits with code 1. It links the VC runtime statically through the build-only `static_vcruntime`, as the launcher does through `tauri-build`, so it runs on a clean Windows PC (council round 1 on PR #57). |
+| Two versions | **The executable is the same in both**; the versions differ in the data beside it, from `apps/hub-test-app/builds/v1` and `v2`: `version.txt` and `data/greeting.txt` change, `data/unchanged.txt` stays, `data/removed-in-v2.txt` is dropped and `data/added-in-v2.txt` is added. `scripts/stage-test-app.sh` assembles a build folder (the executable, one version's files and the notices) for the publish tool (#16). Git keeps these files' bytes exact (`.gitattributes`). |
+| Launch path (#50) | **The stricter reading:** the executable sits at the build root, takes no arguments, and finds its files next to its own executable rather than through the working directory. So it works whether the descriptor names the build root as the working directory (ADR 0004) or names none. No `size-only` file: ADR 0002 limits the flag to media and IoStore files, which the test app doesn't need. |
+
+## 2026-12-19 (Run the hub unelevated, #37)
+
+| Topic | Decision |
+|---|---|
 | Hub relaunch after setup | **Setup starts the hub with a first-party launch, not `nsis_tauri_utils::RunAsUser`** (Windows lane, 2026-12-19, from the council on PR #58: GPT-6.3 Astra's blocker, also raised by Claude Opus 5.5). The plugin (0.6.1) retries through `ShellExecuteW`, elevated, when `CreateProcessWithTokenW` fails with `ERROR_ELEVATION_REQUIRED`, and treats a failed query of setup's own token as unelevated, so setup couldn't promise never to start the hub elevated. `run-as-user.nsh` uses the sequence ADR 0004 already gave the uninstall cleanup, through NSIS's `System` plugin (zlib), so nothing new ships; any failed step shows the Start-menu message. ADR 0004's "The hub runs unelevated" is amended to match. |
