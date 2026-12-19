@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::digest::{Blake3Digest, decode_hex};
 use crate::error::{DocumentError, Problem, check_text, invalid, parse_json};
@@ -19,7 +19,7 @@ pub const MAX_DESCRIPTOR_LEN: usize = 64 * 1024 * 1024;
 pub const MAX_VERSION_LEN: usize = 128;
 
 /// An operating system a build runs on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Os {
     Windows,
@@ -28,7 +28,7 @@ pub enum Os {
 }
 
 /// A CPU architecture a build runs on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Arch {
     X86_64,
@@ -119,7 +119,7 @@ impl DescriptorRef {
 }
 
 /// A release record whose every field passed its check. Its signature is
-/// checked separately, over the exact bytes, before these are parsed (#8).
+/// checked first, over the exact bytes ([`crate::trust`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseRecord {
     product: ProductId,
