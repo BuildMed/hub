@@ -6,7 +6,7 @@ Everything that ships to players follows the licence list in `AGENTS.md` ("Licen
 |---|---|
 | `python3 -I scripts/licences.py check` (`--release` before a release) | **What ships:** the normal dependency graph (no build, dev or proc-macro crates) of every workspace member under `apps/`, on every target in `deny.toml`. Each crate's licence must be on `deny.toml`'s `allow` list, which is exactly `AGENTS.md`'s list. No exceptions apply here, except that crates awaiting the owner's decision in `licenses/pending-owner.toml` only warn; `--release` refuses them too. |
 | `cargo deny check` | **The whole workspace:** licences (with crate exceptions for build-only tools), security advisories, yanked crates, and crates.io as the only source. |
-| `python3 -I scripts/licences.py notices --check` | Each notices file matches what ships. The launcher bundles `licenses/THIRD-PARTY-NOTICES.txt`. A member under `apps/` that ships on its own names its product in `[package.metadata.buildmed]` and gets `THIRD-PARTY-NOTICES.txt` in its own folder (the Hub Test App's is `apps/hub-test-app/THIRD-PARTY-NOTICES.txt`); every other member is part of the launcher's. |
+| `python3 -I scripts/licences.py notices --check` | Each notices file matches what ships, followed by the Rust standard library's notices (`licenses/rust-std.txt`, below). The launcher bundles `licenses/THIRD-PARTY-NOTICES.txt`. A member under `apps/` that ships on its own names its product in `[package.metadata.buildmed]` and gets `THIRD-PARTY-NOTICES.txt` in its own folder (the Hub Test App's is `apps/hub-test-app/THIRD-PARTY-NOTICES.txt`); every other member is part of the launcher's. |
 
 The scripts need Python 3.11 or newer (`python3`, or `python`/`py` on Windows). cargo-deny and cargo-about are developer tools and never ship: `cargo install --locked cargo-deny` and `cargo install --locked cargo-about --features cli`.
 
@@ -36,6 +36,13 @@ cargo-about falls back to a licence's template text when it can't match a crate'
 3. otherwise the standard text, labelled with its Cargo.toml authors and repository.
 
 The third case keeps CI usable, but `licences.py check --release` refuses it: before a release, every such crate gets an override (#26). Overrides are per version, so a version bump asks for the licence to be checked again.
+
+## The Rust standard library
+
+Every Rust executable contains the standard library and the crates built into it: `core`, `alloc` and `std` (MIT or Apache-2.0), `compiler_builtins` with LLVM's compiler-rt (MIT and Apache-2.0 with the LLVM exception), and third-party crates such as `hashbrown`, `rustc-demangle`, `addr2line`, `gimli`, `miniz_oxide`, `adler2`, `memchr`, `object` and `libc`. They aren't in `Cargo.lock`, so cargo-about doesn't see them. `licenses/rust-std.txt` holds their notices, and `licences.py notices` puts it into every notices file.
+
+- **Generate it** with `python3 -I scripts/licences.py rust-std`, from a toolchain with the `rust-src` and `rust-docs` components (`rustup component add rust-src rust-docs`). It reads the toolchain's `COPYRIGHT-library.html` for the Rust tree's own files, runs `cargo tree` on the standard library's workspace in `rust-src` for every target in `deny.toml` (with the features the Rust project ships it with), and takes each crate's licence files from its exact source in `rust-src`'s `library/vendor/`, and `compiler_builtins`' from its `LICENSE.txt`. Don't edit the file by hand.
+- **Regenerate it when the toolchain that builds releases changes.** The file names the toolchain it came from. `licences.py check` fails if the file is missing, warns when it came from another toolchain than the local `rustc`, and `check --release` refuses that.
 
 ## Components that aren't crates
 

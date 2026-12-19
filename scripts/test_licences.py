@@ -5,6 +5,7 @@ import importlib.util
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -12,6 +13,7 @@ spec = importlib.util.spec_from_file_location("licences", Path(__file__).resolve
 licences = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(licences)
 
+STD = "The Rust standard library\nToolchain: rustc 1.0.0\nCrate: std 0.0.0\nnotice"
 ALLOWED = {"MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib"}
 
 
@@ -102,16 +104,75 @@ class NoticeFilesTest(unittest.TestCase):
         self.assertEqual(licences.stray_notices(files, tracked), ["apps/old-app/THIRD-PARTY-NOTICES.txt"])
 
     def test_a_product_with_no_third_party_code_says_so(self):
-        text = licences.render("Hub Test App", [], False)
+        text = licences.render("Hub Test App", [], False, STD)
         self.assertTrue(text.startswith("Hub Test App: third-party notices\n\nHub Test App uses no third-party crates"))
-        self.assertNotIn("=" * 100, text)
+        self.assertEqual(text.count("=" * 100), 1)
+
+    def test_every_notices_file_carries_the_rust_standard_library(self):
+        for product, sections, extras in [("Hub Test App", [], False), ("BuildMed Hub", [("MIT", ["a 1.0.0"], "x")], True)]:
+            text = licences.render(product, sections, extras, STD)
+            self.assertIn(f"{'=' * 100}\n{STD}\n", text)
 
     def test_only_the_launcher_carries_the_extra_notices(self):
         extra = sorted(licences.EXTRA.glob("*.txt"))
         self.assertTrue(extra)
         first = licences.normalise(extra[0].read_text(encoding="utf-8"))
-        self.assertIn(first, licences.render("BuildMed Hub", [], True))
-        self.assertNotIn(first, licences.render("Hub Test App", [("MIT", ["a 1.0.0"], "text")], False))
+        self.assertIn(first, licences.render("BuildMed Hub", [], True, STD))
+        self.assertNotIn(first, licences.render("Hub Test App", [("MIT", ["a 1.0.0"], "text")], False, STD))
+
+
+class RustStdTest(unittest.TestCase):
+    def test_the_committed_file_is_what_the_generator_writes(self):
+        text, toolchain = licences.load_rust_std()
+        self.assertTrue(toolchain.startswith("rustc "))
+        for crate in ["compiler_builtins", "hashbrown", "rustc-demangle", "addr2line", "gimli", "miniz_oxide",
+                      "adler2", "memchr"]:
+            self.assertRegex(text, rf"(?m)^Crate: {crate} ")
+        self.assertIn("LLVM Exceptions to the Apache 2.0 License", text)
+
+    def test_a_missing_or_foreign_file_fails(self):
+        original = licences.RUST_STD
+        with tempfile.TemporaryDirectory() as folder:
+            try:
+                licences.RUST_STD = Path(folder) / "rust-std.txt"
+                with self.assertRaisesRegex(licences.GateError, "missing"):
+                    licences.load_rust_std()
+                licences.RUST_STD.write_text("hand-written notices\n", encoding="utf-8")
+                with self.assertRaisesRegex(licences.GateError, "isn't what"):
+                    licences.load_rust_std()
+            finally:
+                licences.RUST_STD = original
+
+    def test_in_tree_entries_join_nested_exceptions_to_their_parent(self):
+        page = """<h2 id="in-tree-files">In-tree files</h2>
+        <div><p><b>File/Directory:</b> <code>.</code></p><p><b>License:</b> Apache-2.0 OR MIT</p>
+          <p><b>Copyright:</b> The Rust Project Developers</p><p><b>Exceptions:</b></p>
+          <div><p><b>File/Directory:</b> <code>library/core/src/unicode</code></p>
+            <p><b>License:</b> Unicode-3.0</p><p><b>Copyright:</b> Unicode, Inc</p>
+            <div><p><b>File/Directory:</b> <code>mod.rs</code></p><p><b>License:</b> Apache-2.0 OR MIT</p></div>
+          </div>
+          <div><p><b>File/Directory:</b> <code>library/backtrace</code></p><p><b>License:</b> Apache-2.0 OR MIT</p>
+            <p><b>Copyright:</b> 2014 Alex Crichton &#60;a@b&#62;</p></div>
+        </div>
+        <h2 id="out-of-tree-dependencies">Out-of-tree dependencies</h2>"""
+        self.assertEqual(licences.parse_copyright_html(page), [
+            (".", "Apache-2.0 OR MIT", ("The Rust Project Developers",)),
+            ("library/core/src/unicode", "Unicode-3.0", ("Unicode, Inc",)),
+            ("library/core/src/unicode/mod.rs", "Apache-2.0 OR MIT", ()),
+            ("library/backtrace", "Apache-2.0 OR MIT", ("2014 Alex Crichton <a@b>",)),
+        ])
+        with self.assertRaises(licences.GateError):
+            licences.parse_copyright_html("<html>no sections</html>")
+
+    def test_cargo_tree_lines_are_parsed_with_or_without_a_path(self):
+        output = ("std v0.0.0 (C:\\rust\\library\\std)\tMIT OR Apache-2.0\n"
+                  "hashbrown v0.17.1\tMIT OR Apache-2.0 (*)\n\n"
+                  "windows-link v0.0.0 (C:\\rust\\library\\windows_link)\t\n")
+        self.assertEqual(list(licences.parse_tree(output)), [
+            (("std", "0.0.0"), "MIT OR Apache-2.0"),
+            (("hashbrown", "0.17.1"), "MIT OR Apache-2.0"),
+            (("windows-link", "0.0.0"), ""),
+        ])
 
 
 class CargoOutputTest(unittest.TestCase):
