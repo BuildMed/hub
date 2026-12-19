@@ -6,6 +6,10 @@
 
 #![allow(dead_code)]
 
+pub mod publish;
+pub mod server;
+pub mod temp;
+
 use blake2::{Blake2b512, Digest};
 use ed25519_compact::{KeyPair, Seed};
 
@@ -323,4 +327,19 @@ impl TrustStore for &MemStore {
         *self.checkpoint.borrow_mut() = Some(bytes.to_vec());
         Ok(())
     }
+}
+
+/// A release accepted by `Trust::accept` whose record points at `descriptor`
+/// (its `{blake3, size}` field), as the download engine requires.
+pub fn accepted_release(descriptor: Value) -> hub_engine::trust::AcceptedRelease {
+    let p = Publisher::new();
+    let release = TestKey::new("release-1");
+    let mut record = record_value(&release, 1, 1);
+    record["descriptor"] = descriptor;
+    let evidence = p.evidence_with(&release, key_auth_json(1, 1, &release), record, 1, 1);
+    let store = MemStore::default();
+    let embedded = hub_engine::trust::Embedded::parse(&p.embedded(1, &[], json!([]))).unwrap();
+    hub_engine::trust::Trust::new(embedded, &store)
+        .accept(&evidence, NOW)
+        .unwrap()
 }
