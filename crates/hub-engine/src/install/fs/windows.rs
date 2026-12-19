@@ -516,6 +516,12 @@ impl Fs for OsFs {
         )
     }
 
+    fn open_pinned(&self, dir: &Dir, name: &str) -> Result<(File, FileMeta), FsError> {
+        // Sharing read (which covers execute) only: CreateProcess can still
+        // map the image, but nobody can open it to write, rename or delete.
+        open_file(dir, name, FILE_GENERIC_READ, FILE_SHARE_READ, FILE_OPEN)
+    }
+
     fn create_new(&self, dir: &Dir, name: &str, _executable: bool) -> Result<File, FsError> {
         let access = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
         Ok(open_file(

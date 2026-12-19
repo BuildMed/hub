@@ -92,6 +92,13 @@ pub trait Fs: Send + Sync {
     fn list(&self, dir: &Self::Dir) -> Result<Vec<DirEntry>, FsError>;
     /// Opens the plain file `name` for reading.
     fn open_read(&self, dir: &Self::Dir, name: &str) -> Result<(File, FileMeta), FsError>;
+    /// Opens the plain file `name` for reading and **pins** it: while the
+    /// handle is open, nobody may write, rename or delete it (on Windows, a
+    /// handle that shares read only; a folder above an open file can't be
+    /// renamed either). Launching (#13) hashes the entry executable through
+    /// this handle and keeps it open until the process has started. Unix has
+    /// no such sharing modes; there it is [`Fs::open_read`].
+    fn open_pinned(&self, dir: &Self::Dir, name: &str) -> Result<(File, FileMeta), FsError>;
     /// Creates the new file `name` for writing (never opening an existing one).
     /// On Unix its mode is exactly 0o755 or 0o644.
     fn create_new(&self, dir: &Self::Dir, name: &str, executable: bool) -> Result<File, FsError>;

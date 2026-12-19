@@ -465,6 +465,13 @@ impl Fs for Faulty {
     fn open_read(&self, dir: &Self::Dir, name: &str) -> Result<(std::fs::File, FileMeta), FsError> {
         OsFs.open_read(dir, name)
     }
+    fn open_pinned(
+        &self,
+        dir: &Self::Dir,
+        name: &str,
+    ) -> Result<(std::fs::File, FileMeta), FsError> {
+        OsFs.open_pinned(dir, name)
+    }
     fn create_new(
         &self,
         dir: &Self::Dir,

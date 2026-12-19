@@ -24,7 +24,7 @@
 //! - **Old builds** stay until the new one is committed and the product isn't
 //!   running from them. Whether it is running is an input ([`Machine::activate`]
 //!   and [`Machine::collect_old_builds`] take the running builds; launching,
-//!   #13, knows them). Windows itself also refuses to delete a file in use,
+//!   #13, knows them: [`crate::launch::RunningBuilds`]). Windows itself also refuses to delete a file in use,
 //!   and such a build is kept and tried again later.
 //! - **Links are never followed:** every operation goes through [`fs::Fs`],
 //!   from a handle to the folder above. A link or reparse point where the
@@ -263,6 +263,11 @@ impl<F: Fs> Machine<F> {
 
     pub fn fs(&self) -> &F {
         &self.fs
+    }
+
+    /// The Libraries known without the index, as given to [`Machine::new`].
+    pub fn libraries(&self) -> &[PathBuf] {
+        &self.libraries
     }
 
     // ---- Locks ----
@@ -1236,7 +1241,7 @@ fn hash_exact(file: File, length: u64) -> std::io::Result<Option<Blake3Digest>> 
     Ok((read == length).then(|| Blake3Digest::from(*hasher.finalize().as_bytes())))
 }
 
-fn read_limited(file: File, max: usize) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_limited(file: File, max: usize) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(max as u64 + 1).read_to_end(&mut bytes)?;
     Ok(bytes)

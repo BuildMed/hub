@@ -224,6 +224,10 @@ impl Fs for OsFs {
         Ok((file, meta))
     }
 
+    fn open_pinned(&self, dir: &Dir, name: &str) -> Result<(File, FileMeta), FsError> {
+        self.open_read(dir, name)
+    }
+
     fn create_new(&self, dir: &Dir, name: &str, executable: bool) -> Result<File, FsError> {
         let mode = if executable { 0o755 } else { 0o644 };
         let file = open_file(dir, name, libc::O_RDWR | libc::O_CREAT | libc::O_EXCL, mode)?;

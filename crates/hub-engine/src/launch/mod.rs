@@ -1,0 +1,971 @@
+//! Launching an installed product, offline (#13; ADR 0002, "Build
+//! descriptor" and "Checks before writing anything"; ADR 0004, "Elevation
+//! check", "Safe path handling" and "What protects products in a writable
+//! Library"; ADR 0005).
+//!
+//! [`Launcher::launch`] starts the active build's entry point. Nothing on
+//! this path touches the network: it reads the receipt, the build's `.hub\`
+//! evidence and local trust state only, so an installed product always
+//! launches offline (`docs/decisions.md`). In order, it:
+//!
+//! 1. refuses if this process is elevated (ADR 0004's table, [`crate::elevation`]);
+//! 2. takes the product's lock, so no activation or collection runs while
+//!    the build is checked, and reads the (untrusted) receipt;
+//! 3. opens `builds\<id>\` through the [`Fs`] seam, refusing any link or
+//!    reparse point, and reads its `.hub\` evidence: exactly the files ADR
+//!    0004 allows, roots `1..n` with no gap, each within its size limit;
+//! 4. authorises it with [`Trust::authorise_launch`] (offline: expiry and
+//!    the floor don't count; a revoked epoch does), and checks the signed
+//!    record names this product, this build, the receipt's descriptor and
+//!    this platform;
+//! 5. lists the build tree and refuses any entry the descriptor doesn't name
+//!    and any file it names that is missing (ADR 0004, "Refuse extra files");
+//! 6. opens the working directory and the entry executable folder by folder
+//!    from the build's handle, and **pins** the executable
+//!    ([`Fs::open_pinned`]) while it is hashed against the descriptor and
+//!    until the process has started. Hashing every other file is #35's
+//!    ([`verify_files`] is where it goes);
+//! 7. starts the process with the descriptor's arguments, its working
+//!    directory (the build root when it names none) and a `PATH` with no
+//!    relative entries and no Library folders in it, and records the build as
+//!    running before the lock is released.
+//!
+//! **Running builds:** [`RunningBuilds`] holds every build this hub has
+//! started that is still running, counting the processes the product starts
+//! itself (a Windows job object; a Unix process group). Pass
+//! [`RunningBuilds::builds`] to [`Machine::activate`] and
+//! [`Machine::collect_old_builds`]; when a product exits,
+//! [`Launcher::collect_after_exit`] collects the builds it no longer holds.
+
+mod cmdline;
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+
+pub use cmdline::{CommandLineError, MAX_COMMAND_LINE, command_line};
+
+use std::collections::{BTreeMap, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use thiserror::Error;
+
+use crate::descriptor::{BuildDescriptor, FileEntry, HUB_FOLDER, MAX_DESCRIPTOR_LEN};
+use crate::digest::Blake3Digest;
+use crate::elevation::{self, Elevation};
+use crate::id::{BuildId, ProductId};
+use crate::install::fs::{EntryKind, Fs, FsError};
+use crate::install::{Collected, InstallError, Machine, read_limited};
+use crate::record::{Arch, MAX_RECORD_LEN, Os, ReleaseRecord};
+use crate::trust::documents::MAX_TRUST_DOC_LEN;
+use crate::trust::sig::MAX_SIGNATURE_FILE_LEN;
+use crate::trust::state::MAX_ROOTS;
+use crate::trust::{Evidence, Signed, Trust, TrustError, TrustStore};
+
+const BUILDS: &str = "builds";
+const ROOTS: &str = "roots";
+/// The files ADR 0004 allows directly in `.hub\`, besides `roots\`, with the
+/// most each may hold.
+const EVIDENCE_FILES: [(&str, usize); 5] = [
+    ("release.json", MAX_RECORD_LEN),
+    ("release.sig", MAX_SIGNATURE_FILE_LEN),
+    ("descriptor.json", MAX_DESCRIPTOR_LEN),
+    ("key-auth.json", MAX_TRUST_DOC_LEN),
+    ("key-auth.sig", MAX_SIGNATURE_FILE_LEN),
+];
+
+/// Why a product wasn't launched.
+#[derive(Debug, Error)]
+pub enum LaunchError {
+    /// ADR 0004: an elevated hub launches nothing.
+    #[error(
+        "BuildMed Hub is running as administrator, so it won't launch products; restart it without \"Run as administrator\""
+    )]
+    Elevated,
+    /// The elevation check itself failed: treated as elevated (fail closed).
+    #[error(
+        "couldn't check whether BuildMed Hub is running as administrator ({0}), so nothing is launched"
+    )]
+    ElevationUnknown(String),
+    /// Another operation on this product (an update, a repair) holds its lock.
+    #[error("another operation on this product is running")]
+    Busy,
+    #[error("the product isn't installed in this Library")]
+    NotInstalled,
+    /// Reading the receipt, taking the lock or reaching the Library failed.
+    #[error(transparent)]
+    Install(InstallError),
+    /// A link, reparse point or unexpected kind of entry in the build or on
+    /// the way to it.
+    #[error("{path:?} is a link, a reparse point or an unexpected entry, so the launch is refused")]
+    Unsafe { path: PathBuf },
+    /// The `.hub\` evidence is missing, too large, or holds something else.
+    #[error("{path:?}: {reason}; Repair the product")]
+    Evidence { path: PathBuf, reason: String },
+    /// The signed evidence doesn't authorise this launch.
+    #[error("the build's signed evidence doesn't allow it to launch: {0}")]
+    Trust(TrustError),
+    /// The signed record is for another product or build than the receipt
+    /// names, or another descriptor.
+    #[error("the build's signed record doesn't match the receipt ({0}); Repair the product")]
+    WrongBuild(&'static str),
+    #[error("this build is for {os:?} on {arch:?}, so it can't run here")]
+    WrongPlatform { os: Os, arch: Arch },
+    /// A file or folder in the build that the descriptor doesn't list.
+    #[error("{path:?} isn't part of the build; Repair the product")]
+    ExtraFile { path: PathBuf },
+    #[error("{path:?} is missing from the build; Repair the product")]
+    MissingFile { path: PathBuf },
+    /// A file whose length, mode or hash isn't the descriptor's.
+    #[error("{path:?} has been changed; Repair the product")]
+    Tampered { path: PathBuf },
+    /// On Windows, the entry point must be an `.exe`: `CreateProcessW` would
+    /// run a `.bat` or `.cmd` through `cmd.exe`, which parses its arguments
+    /// by other rules.
+    #[error("the entry point {0:?} isn't an .exe")]
+    NotAnExe(String),
+    /// A path `CreateProcessW` can't take as it is.
+    #[error("{path:?} is too long to start a program from")]
+    PathTooLong { path: PathBuf },
+    #[error("the command line can't be made: {0}")]
+    CommandLine(CommandLineError),
+    #[error("{path:?}: {message}")]
+    Io { path: PathBuf, message: String },
+    #[error("the product couldn't be started: {0}")]
+    Spawn(String),
+}
+
+fn at(path: &Path) -> impl Fn(FsError) -> LaunchError + '_ {
+    move |e| match e {
+        FsError::Unsafe => LaunchError::Unsafe {
+            path: path.to_owned(),
+        },
+        FsError::NotFound => LaunchError::MissingFile {
+            path: path.to_owned(),
+        },
+        other => LaunchError::Io {
+            path: path.to_owned(),
+            message: other.to_string(),
+        },
+    }
+}
+
+fn io_at(path: &Path) -> impl Fn(io::Error) -> LaunchError + '_ {
+    move |e| LaunchError::Io {
+        path: path.to_owned(),
+        message: e.to_string(),
+    }
+}
+
+impl From<InstallError> for LaunchError {
+    fn from(e: InstallError) -> Self {
+        match e {
+            InstallError::Busy => Self::Busy,
+            InstallError::Unsafe { path } => Self::Unsafe { path },
+            other => Self::Install(other),
+        }
+    }
+}
+
+// ---- Starting processes ----
+
+/// What to start: everything resolved and checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    /// The entry executable's absolute path, inside the build.
+    pub program: PathBuf,
+    /// The descriptor's arguments, exactly.
+    pub arguments: Vec<String>,
+    /// The working directory's absolute path, inside the build.
+    pub working_directory: PathBuf,
+    /// The `PATH` the product gets: the hub's, cleaned. `None` unsets it.
+    pub path: Option<OsString>,
+}
+
+/// How a product exited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExitCode {
+    /// The first process's exit code, or `None` if a signal ended it (Unix).
+    pub code: Option<i32>,
+}
+
+/// A started product: its first process and every process it started.
+pub trait Process: Send {
+    /// Blocks until the first process and every process it started have
+    /// exited, and returns the first process's exit code.
+    fn wait(&mut self) -> io::Result<ExitCode>;
+    /// Whether any of them is still running.
+    fn is_running(&mut self) -> io::Result<bool>;
+}
+
+/// Starts processes. [`OsSpawner`] is the real one; tests record plans.
+pub trait Spawn: Send + Sync {
+    fn spawn(&self, plan: &Plan) -> io::Result<Box<dyn Process>>;
+}
+
+/// The real process starter: on Windows `CreateProcessW`, suspended, put in
+/// a job object of its own, then resumed, so every process the product
+/// starts is counted; on Unix a new process group.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OsSpawner;
+
+#[cfg(windows)]
+impl Spawn for OsSpawner {
+    fn spawn(&self, plan: &Plan) -> io::Result<Box<dyn Process>> {
+        windows::spawn(plan)
+    }
+}
+
+#[cfg(unix)]
+impl Spawn for OsSpawner {
+    fn spawn(&self, plan: &Plan) -> io::Result<Box<dyn Process>> {
+        unix::spawn(plan)
+    }
+}
+
+// ---- Running builds ----
+
+/// The builds this hub has started that are still running, shared between
+/// launching and whatever activates or collects builds.
+#[derive(Debug, Clone, Default)]
+pub struct RunningBuilds(Arc<Mutex<Vec<(ProductId, BuildId)>>>);
+
+impl RunningBuilds {
+    /// The product's running builds, for [`Machine::activate`] and
+    /// [`Machine::collect_old_builds`].
+    pub fn builds(&self, product: &ProductId) -> Vec<BuildId> {
+        let mut builds: Vec<BuildId> = self
+            .lock()
+            .iter()
+            .filter(|(p, _)| p == product)
+            .map(|(_, b)| b.clone())
+            .collect();
+        builds.dedup();
+        builds
+    }
+
+    pub fn is_running(&self, product: &ProductId) -> bool {
+        self.lock().iter().any(|(p, _)| p == product)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<(ProductId, BuildId)>> {
+        // A panic while holding it can't leave the list half-changed.
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn add(&self, product: &ProductId, build: &BuildId) -> RunningGuard {
+        self.lock().push((product.clone(), build.clone()));
+        RunningGuard {
+            set: self.clone(),
+            product: product.clone(),
+            build: build.clone(),
+        }
+    }
+}
+
+/// One entry in [`RunningBuilds`], removed when dropped.
+#[derive(Debug)]
+struct RunningGuard {
+    set: RunningBuilds,
+    product: ProductId,
+    build: BuildId,
+}
+
+impl Drop for RunningGuard {
+    fn drop(&mut self) {
+        let mut list = self.set.lock();
+        if let Some(i) = list
+            .iter()
+            .position(|(p, b)| *p == self.product && *b == self.build)
+        {
+            list.remove(i);
+        }
+    }
+}
+
+/// A product this hub started. The build counts as running until
+/// [`Launched::wait`] returns or this is dropped.
+pub struct Launched {
+    product: ProductId,
+    build: BuildId,
+    library: PathBuf,
+    process: Box<dyn Process>,
+    _running: RunningGuard,
+}
+
+impl std::fmt::Debug for Launched {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Launched")
+            .field("product", &self.product)
+            .field("build", &self.build)
+            .field("library", &self.library)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Launched {
+    pub fn product(&self) -> &ProductId {
+        &self.product
+    }
+
+    pub fn build(&self) -> &BuildId {
+        &self.build
+    }
+
+    pub fn is_running(&mut self) -> io::Result<bool> {
+        self.process.is_running()
+    }
+
+    /// Blocks until the product and every process it started have exited.
+    /// If waiting fails, the build stays counted as running while `self`
+    /// lives, so it is never collected by mistake.
+    pub fn wait(mut self) -> io::Result<Exited> {
+        let exit = self.process.wait()?;
+        Ok(Exited {
+            product: self.product,
+            build: self.build,
+            library: self.library,
+            exit,
+        })
+    }
+}
+
+/// A product that has exited: pass it to [`Launcher::collect_after_exit`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Exited {
+    pub product: ProductId,
+    pub build: BuildId,
+    pub library: PathBuf,
+    pub exit: ExitCode,
+}
+
+// ---- Launching ----
+
+/// Launches products and knows which builds are running.
+pub struct Launcher<P: Spawn = OsSpawner> {
+    spawner: P,
+    elevation: fn() -> io::Result<Elevation>,
+    running: RunningBuilds,
+}
+
+impl Default for Launcher<OsSpawner> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Launcher<OsSpawner> {
+    pub fn new() -> Self {
+        Self::with_spawner(OsSpawner)
+    }
+}
+
+impl<P: Spawn> Launcher<P> {
+    pub fn with_spawner(spawner: P) -> Self {
+        Self {
+            spawner,
+            elevation: elevation::elevation,
+            running: RunningBuilds::default(),
+        }
+    }
+
+    /// Replaces the token check, for tests.
+    pub fn with_elevation(mut self, check: fn() -> io::Result<Elevation>) -> Self {
+        self.elevation = check;
+        self
+    }
+
+    /// The builds this launcher has started that are still running.
+    pub fn running(&self) -> &RunningBuilds {
+        &self.running
+    }
+
+    /// Launches `product`'s active build from `library`, offline.
+    pub fn launch<F: Fs, S: TrustStore>(
+        &self,
+        machine: &Machine<F>,
+        trust: &Trust<S>,
+        library: &Path,
+        product: &ProductId,
+    ) -> Result<Launched, LaunchError> {
+        match (self.elevation)() {
+            Ok(e) if e.may_launch() => {}
+            Ok(_) => return Err(LaunchError::Elevated),
+            Err(e) => return Err(LaunchError::ElevationUnknown(e.to_string())),
+        }
+        let lock = machine.lock(product)?;
+        let receipt = machine
+            .receipt(library, product)?
+            .ok_or(LaunchError::NotInstalled)?;
+        let build = receipt.build().clone();
+        let fs = machine.fs();
+
+        let product_path = library.join(product.as_str());
+        let build_path = product_path.join(BUILDS).join(build.as_str());
+        let lib = fs.open_path(library).map_err(at(library))?;
+        let product_dir = fs
+            .open_dir(&lib, product.as_str())
+            .map_err(at(&product_path))?;
+        let builds = fs
+            .open_dir(&product_dir, BUILDS)
+            .map_err(at(&product_path.join(BUILDS)))?;
+        let build_dir = fs
+            .open_dir(&builds, build.as_str())
+            .map_err(at(&build_path))?;
+
+        // Authenticate the descriptor from the build's own evidence (ADR 0004, step 1).
+        let (evidence, descriptor) = read_evidence(fs, &build_dir, &build_path)?;
+        let authorised = trust
+            .authorise_launch(&evidence, &descriptor)
+            .map_err(LaunchError::Trust)?;
+        check_record(authorised.record(), product, &build, receipt.descriptor())?;
+        let descriptor = authorised.descriptor();
+
+        // Steps 2 and 3 of "Before every launch".
+        check_tree(fs, &build_dir, &build_path, descriptor)?;
+        let entry = descriptor.entry();
+        let exe_entry = descriptor
+            .files()
+            .iter()
+            .find(|f| f.path() == entry.executable())
+            .expect("a parsed descriptor lists its entry point");
+        #[cfg(windows)]
+        if !exe_entry
+            .path()
+            .as_str()
+            .to_ascii_lowercase()
+            .ends_with(".exe")
+        {
+            return Err(LaunchError::NotAnExe(exe_entry.path().to_string()));
+        }
+
+        // Resolve the working directory and the executable through the seam,
+        // from the build's own handle.
+        let build_canonical = fs.path_of(&build_dir).map_err(at(&build_path))?;
+        let working_dir = match entry.working_directory() {
+            None => None,
+            Some(dir) => Some(open_folders(fs, &build_dir, &build_path, dir.segments())?),
+        };
+        let working_directory = match &working_dir {
+            None => build_canonical.clone(),
+            Some((dir, path)) => fs.path_of(dir).map_err(at(path))?,
+        };
+        let segments: Vec<&str> = entry.executable().segments().collect();
+        let (exe_name, exe_parents) = segments.split_last().expect("a path has a segment");
+        let exe_parent = if exe_parents.is_empty() {
+            None
+        } else {
+            Some(open_folders(
+                fs,
+                &build_dir,
+                &build_path,
+                exe_parents.iter().copied(),
+            )?)
+        };
+        let (parent_dir, parent_path) = match &exe_parent {
+            None => (&build_dir, build_path.clone()),
+            Some((dir, path)) => (dir, path.clone()),
+        };
+        let exe_path = parent_path.join(exe_name);
+        let pinned = fs
+            .open_pinned(parent_dir, exe_name)
+            .map_err(at(&exe_path))?;
+        verify_entry(&pinned, exe_entry, &exe_path)?;
+        verify_files(fs, &build_dir, &build_path, descriptor)?;
+        let program = fs
+            .path_of(parent_dir)
+            .map_err(at(&parent_path))?
+            .join(exe_name);
+        for (path, what) in [(&program, &exe_path), (&working_directory, &build_path)] {
+            if !path.starts_with(&build_canonical) {
+                return Err(LaunchError::Unsafe { path: what.clone() });
+            }
+        }
+
+        let plan = Plan {
+            program: spawnable(program, false)?,
+            arguments: entry.arguments().to_vec(),
+            working_directory: spawnable(working_directory, true)?,
+            path: clean_path(
+                std::env::var_os("PATH").as_deref(),
+                &forbidden_roots(machine, library, &lib),
+            ),
+        };
+        #[cfg(windows)]
+        command_line(&plan.program.to_string_lossy(), &plan.arguments)
+            .map_err(LaunchError::CommandLine)?;
+
+        // Counted as running before the lock is released, so no activation or
+        // collection can remove the build between here and the start.
+        let running = self.running.add(product, &build);
+        let process = self
+            .spawner
+            .spawn(&plan)
+            .map_err(|e| LaunchError::Spawn(e.to_string()))?;
+        drop(pinned);
+        drop(lock);
+        Ok(Launched {
+            product: product.clone(),
+            build,
+            library: library.to_owned(),
+            process,
+            _running: running,
+        })
+    }
+
+    /// Removes the product's old builds once it has exited: every build but
+    /// the active one and those still running. Run it after
+    /// [`Launched::wait`]. [`LaunchError::Busy`] means an update or repair
+    /// holds the lock; it collects old builds itself when it activates.
+    pub fn collect_after_exit<F: Fs>(
+        &self,
+        machine: &Machine<F>,
+        exited: &Exited,
+    ) -> Result<Collected, LaunchError> {
+        let lock = machine.lock(&exited.product)?;
+        let running = self.running.builds(&exited.product);
+        Ok(machine.collect_old_builds(&lock, &exited.library, &running)?)
+    }
+}
+
+/// Reads `.hub\`: exactly ADR 0004's evidence files, and the roots `1..n`.
+fn read_evidence<F: Fs>(
+    fs: &F,
+    build_dir: &F::Dir,
+    build_path: &Path,
+) -> Result<(Evidence, Vec<u8>), LaunchError> {
+    let hub_path = build_path.join(HUB_FOLDER);
+    let hub = fs.open_dir(build_dir, HUB_FOLDER).map_err(|e| match e {
+        FsError::NotFound => LaunchError::Evidence {
+            path: hub_path.clone(),
+            reason: "the build's signed evidence is missing".into(),
+        },
+        other => at(&hub_path)(other),
+    })?;
+    let bad = |path: PathBuf, reason: &str| LaunchError::Evidence {
+        path,
+        reason: reason.to_owned(),
+    };
+    let mut seen = HashSet::new();
+    for entry in fs.list(&hub).map_err(at(&hub_path))? {
+        let path = hub_path.join(&entry.name);
+        let expected = if entry.name == ROOTS {
+            EntryKind::Dir
+        } else if EVIDENCE_FILES.iter().any(|(n, _)| *n == entry.name) {
+            EntryKind::File
+        } else {
+            return Err(bad(path, "only the signed evidence may be here"));
+        };
+        if entry.kind != expected {
+            return Err(LaunchError::Unsafe { path });
+        }
+        seen.insert(entry.name);
+    }
+    let read = |dir: &F::Dir, dir_path: &Path, name: &str, max: usize| {
+        let path = dir_path.join(name);
+        let (file, _) = fs.open_read(dir, name).map_err(|e| match e {
+            FsError::NotFound => bad(path.clone(), "missing"),
+            other => at(&path)(other),
+        })?;
+        let bytes = read_limited(file, max).map_err(io_at(&path))?;
+        if bytes.len() > max {
+            return Err(bad(path, "larger than allowed"));
+        }
+        Ok(bytes)
+    };
+    let mut files = BTreeMap::new();
+    for (name, max) in EVIDENCE_FILES {
+        if !seen.contains(name) {
+            return Err(bad(hub_path.join(name), "missing"));
+        }
+        files.insert(name, read(&hub, &hub_path, name, max)?);
+    }
+    if !seen.contains(ROOTS) {
+        return Err(bad(hub_path.join(ROOTS), "missing"));
+    }
+    let roots_path = hub_path.join(ROOTS);
+    let roots_dir = fs.open_dir(&hub, ROOTS).map_err(at(&roots_path))?;
+    let mut versions = HashSet::new();
+    for entry in fs.list(&roots_dir).map_err(at(&roots_path))? {
+        let path = roots_path.join(&entry.name);
+        let version = root_file_version(&entry.name)
+            .filter(|v| *v as usize <= MAX_ROOTS)
+            .ok_or_else(|| bad(path.clone(), "only root versions may be here"))?;
+        if entry.kind != EntryKind::File {
+            return Err(LaunchError::Unsafe { path });
+        }
+        versions.insert(version);
+    }
+    let count = versions.len() as u64;
+    if count == 0 || (1..=count).any(|v| !versions.contains(&v)) {
+        return Err(bad(
+            roots_path,
+            "the root versions must run from 1 with no gap",
+        ));
+    }
+    let mut roots = Vec::with_capacity(count as usize);
+    for version in 1..=count {
+        roots.push(Signed {
+            bytes: read(
+                &roots_dir,
+                &roots_path,
+                &format!("{version}.json"),
+                MAX_TRUST_DOC_LEN,
+            )?,
+            signature: read(
+                &roots_dir,
+                &roots_path,
+                &format!("{version}.sig"),
+                MAX_SIGNATURE_FILE_LEN,
+            )?,
+        });
+    }
+    let mut take = |name| files.remove(name).expect("every evidence file was read");
+    let evidence = Evidence {
+        roots,
+        record: Signed {
+            bytes: take("release.json"),
+            signature: take("release.sig"),
+        },
+        key_auth: Signed {
+            bytes: take("key-auth.json"),
+            signature: take("key-auth.sig"),
+        },
+    };
+    Ok((evidence, take("descriptor.json")))
+}
+
+/// `<n>.json` or `<n>.sig` with `n` a version number written plainly (no
+/// sign, no leading zero), or `None`.
+fn root_file_version(name: &str) -> Option<u64> {
+    let stem = name
+        .strip_suffix(".json")
+        .or_else(|| name.strip_suffix(".sig"))?;
+    let plain = !stem.is_empty()
+        && stem.bytes().all(|b| b.is_ascii_digit())
+        && !stem.starts_with('0')
+        && stem.len() <= 4;
+    plain.then(|| stem.parse().ok()).flatten()
+}
+
+/// The signed record must be the one the receipt names, for this platform.
+fn check_record(
+    record: &ReleaseRecord,
+    product: &ProductId,
+    build: &BuildId,
+    descriptor: Blake3Digest,
+) -> Result<(), LaunchError> {
+    if record.product() != product {
+        return Err(LaunchError::WrongBuild("another product"));
+    }
+    if record.build_id() != build {
+        return Err(LaunchError::WrongBuild("another build"));
+    }
+    if record.descriptor().blake3() != descriptor {
+        return Err(LaunchError::WrongBuild("another descriptor"));
+    }
+    if Some((record.os(), record.arch())) != this_platform() {
+        return Err(LaunchError::WrongPlatform {
+            os: record.os(),
+            arch: record.arch(),
+        });
+    }
+    Ok(())
+}
+
+/// The OS and architecture this hub runs on, as release records name them.
+pub fn this_platform() -> Option<(Os, Arch)> {
+    let os = if cfg!(windows) {
+        Os::Windows
+    } else if cfg!(target_os = "macos") {
+        Os::Macos
+    } else if cfg!(target_os = "linux") {
+        Os::Linux
+    } else {
+        return None;
+    };
+    let arch = if cfg!(target_arch = "x86_64") {
+        Arch::X86_64
+    } else if cfg!(target_arch = "aarch64") {
+        Arch::Aarch64
+    } else {
+        return None;
+    };
+    Some((os, arch))
+}
+
+/// Lists the build tree and refuses anything the descriptor doesn't name, any
+/// link, and any listed file that is missing. `.hub\` was checked by
+/// [`read_evidence`]. Only folders the descriptor names are entered, so
+/// nothing planted makes the walk go deeper.
+fn check_tree<F: Fs>(
+    fs: &F,
+    build_dir: &F::Dir,
+    build_path: &Path,
+    descriptor: &BuildDescriptor,
+) -> Result<(), LaunchError> {
+    // Every folder the descriptor implies, and the files in it, by the
+    // folder's path ("" for the root).
+    let mut folders: BTreeMap<String, (HashSet<String>, HashSet<String>)> = BTreeMap::new();
+    folders.entry(String::new()).or_default();
+    for file in descriptor.files() {
+        let segments: Vec<&str> = file.path().segments().collect();
+        let mut parent = String::new();
+        for (i, segment) in segments.iter().enumerate() {
+            let last = i + 1 == segments.len();
+            let entry = folders.entry(parent.clone()).or_default();
+            if last {
+                entry.1.insert((*segment).to_owned());
+            } else {
+                entry.0.insert((*segment).to_owned());
+            }
+            if !parent.is_empty() {
+                parent.push('/');
+            }
+            parent.push_str(segment);
+        }
+    }
+    walk(fs, build_dir, build_path, "", &folders)
+}
+
+type Folders = BTreeMap<String, (HashSet<String>, HashSet<String>)>;
+
+fn walk<F: Fs>(
+    fs: &F,
+    dir: &F::Dir,
+    dir_path: &Path,
+    rel: &str,
+    folders: &Folders,
+) -> Result<(), LaunchError> {
+    let (subfolders, files) = &folders[rel];
+    let mut found = HashSet::new();
+    for entry in fs.list(dir).map_err(at(dir_path))? {
+        let path = dir_path.join(&entry.name);
+        if rel.is_empty() && entry.name == HUB_FOLDER {
+            if entry.kind != EntryKind::Dir {
+                return Err(LaunchError::Unsafe { path });
+            }
+            continue;
+        }
+        let expected = if subfolders.contains(&entry.name) {
+            EntryKind::Dir
+        } else if files.contains(&entry.name) {
+            EntryKind::File
+        } else {
+            return Err(LaunchError::ExtraFile { path });
+        };
+        if entry.kind != expected {
+            return Err(LaunchError::Unsafe { path });
+        }
+        if expected == EntryKind::Dir {
+            let child_rel = if rel.is_empty() {
+                entry.name.clone()
+            } else {
+                format!("{rel}/{}", entry.name)
+            };
+            let child = fs.open_dir(dir, &entry.name).map_err(at(&path))?;
+            walk(fs, &child, &path, &child_rel, folders)?;
+        }
+        found.insert(entry.name);
+    }
+    let mut missing: Vec<&String> = subfolders
+        .iter()
+        .chain(files.iter())
+        .filter(|n| !found.contains(*n))
+        .collect();
+    missing.sort();
+    match missing.first() {
+        Some(name) => Err(LaunchError::MissingFile {
+            path: dir_path.join(name),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Opens each folder in turn from `root`, refusing links.
+fn open_folders<'a, F: Fs>(
+    fs: &F,
+    root: &F::Dir,
+    root_path: &Path,
+    segments: impl IntoIterator<Item = &'a str>,
+) -> Result<(F::Dir, PathBuf), LaunchError> {
+    let mut path = root_path.to_owned();
+    let mut dir: Option<F::Dir> = None;
+    for segment in segments {
+        path.push(segment);
+        let parent = dir.as_ref().unwrap_or(root);
+        dir = Some(fs.open_dir(parent, segment).map_err(at(&path))?);
+    }
+    Ok((dir.expect("at least one folder"), path))
+}
+
+/// The entry executable, read through its pinned handle: its length, Unix
+/// mode and BLAKE3 must be the descriptor's (ADR 0004, step 3, for the file
+/// that runs first).
+fn verify_entry(
+    pinned: &(File, crate::install::fs::FileMeta),
+    entry: &FileEntry,
+    path: &Path,
+) -> Result<(), LaunchError> {
+    let (file, meta) = pinned;
+    let tampered = || LaunchError::Tampered {
+        path: path.to_owned(),
+    };
+    if meta.len != entry.length() || meta.mode.is_some_and(|m| m != 0o755) {
+        return Err(tampered());
+    }
+    let mut hasher = blake3::Hasher::new();
+    let read = io::copy(
+        &mut file.take(entry.length().saturating_add(1)),
+        &mut hasher,
+    )
+    .map_err(io_at(path))?;
+    if read != entry.length() || Blake3Digest::from(*hasher.finalize().as_bytes()) != entry.blake3()
+    {
+        return Err(tampered());
+    }
+    Ok(())
+}
+
+/// **#35's hook.** ADR 0004 ("Before every launch", step 3) hashes every
+/// descriptor file except those marked `size-only` before each launch. #13
+/// verifies only the entry executable ([`verify_entry`]); #35 fills this in
+/// with the full, parallel check, measured on a MedSim-sized build, and
+/// leaves the entry's own check where it is (it reads the pinned handle).
+fn verify_files<F: Fs>(
+    _fs: &F,
+    _build_dir: &F::Dir,
+    _build_path: &Path,
+    _descriptor: &BuildDescriptor,
+) -> Result<(), LaunchError> {
+    Ok(())
+}
+
+/// Every folder whose `PATH` entries are dropped: the known Libraries, the
+/// one launched from, and its canonical path.
+fn forbidden_roots<F: Fs>(machine: &Machine<F>, library: &Path, lib: &F::Dir) -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = machine.libraries().to_vec();
+    roots.push(library.to_owned());
+    if let Ok(canonical) = machine.fs().path_of(lib) {
+        roots.push(canonical);
+    }
+    roots
+}
+
+/// The hub's `PATH` with every relative entry (resolved against the build's
+/// working directory) and every entry inside `forbidden` dropped (ADR 0004,
+/// "DLL search": no Library folders). `None` if nothing is left.
+pub fn clean_path(path: Option<&OsStr>, forbidden: &[PathBuf]) -> Option<OsString> {
+    let kept: Vec<PathBuf> = std::env::split_paths(path?)
+        .filter(|entry| entry.is_absolute())
+        .filter(|entry| !forbidden.iter().any(|root| inside(entry, root)))
+        .collect();
+    if kept.is_empty() {
+        return None;
+    }
+    std::env::join_paths(kept).ok()
+}
+
+/// Whether `path` is `root` or inside it. On Windows, paths compare without
+/// case, and `\\?\C:\` is `C:\`.
+fn inside(path: &Path, root: &Path) -> bool {
+    let norm = |p: &Path| -> Vec<String> {
+        let p = plain_form(p);
+        p.components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir))
+            .map(|c| {
+                let s = c.as_os_str().to_string_lossy().into_owned();
+                if cfg!(windows) { s.to_lowercase() } else { s }
+            })
+            .collect()
+    };
+    let (path, root) = (norm(path), norm(root));
+    !root.is_empty() && path.len() >= root.len() && path[..root.len()] == root[..]
+}
+
+#[cfg(windows)]
+fn plain_form(path: &Path) -> PathBuf {
+    windows::plain_form(path).unwrap_or_else(|| path.to_owned())
+}
+
+#[cfg(not(windows))]
+fn plain_form(path: &Path) -> PathBuf {
+    path.to_owned()
+}
+
+/// A canonical path in the form `CreateProcessW` takes.
+#[cfg(windows)]
+fn spawnable(path: PathBuf, directory: bool) -> Result<PathBuf, LaunchError> {
+    windows::spawnable(&path, directory)
+}
+
+#[cfg(not(windows))]
+fn spawnable(path: PathBuf, _directory: bool) -> Result<PathBuf, LaunchError> {
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_files_are_plain_version_numbers() {
+        assert_eq!(root_file_version("1.json"), Some(1));
+        assert_eq!(root_file_version("12.sig"), Some(12));
+        for bad in [
+            "0.json",
+            "01.json",
+            "+1.json",
+            "1.txt",
+            ".json",
+            "1",
+            "99999.json",
+        ] {
+            assert_eq!(root_file_version(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn running_builds_count_each_launch() {
+        let set = RunningBuilds::default();
+        let p = ProductId::parse("hub-test-app").unwrap();
+        let b = BuildId::parse("v1").unwrap();
+        let first = set.add(&p, &b);
+        let second = set.add(&p, &b);
+        assert_eq!(set.builds(&p), std::slice::from_ref(&b));
+        drop(first);
+        assert_eq!(set.builds(&p), std::slice::from_ref(&b));
+        drop(second);
+        assert!(set.builds(&p).is_empty());
+        assert!(!set.is_running(&p));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_loses_relative_entries_and_libraries() {
+        let path =
+            OsString::from("/usr/bin:.:bin:/lib/Library/app:/lib/Library:/lib/Libraryx:/opt");
+        let cleaned = clean_path(Some(&path), &[PathBuf::from("/lib/Library/")]).unwrap();
+        assert_eq!(cleaned, "/usr/bin:/lib/Libraryx:/opt");
+        assert_eq!(clean_path(Some(OsStr::new(".")), &[]), None);
+        assert_eq!(clean_path(None, &[]), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn path_loses_relative_entries_and_libraries() {
+        let path = OsString::from(
+            r"C:\Windows\system32;.;bin;C:\Program Files\BuildMed\Library\app;c:\program files\buildmed\library;C:\Tools",
+        );
+        let cleaned = clean_path(
+            Some(&path),
+            &[PathBuf::from(r"\\?\C:\Program Files\BuildMed\Library")],
+        )
+        .unwrap();
+        assert_eq!(cleaned, r"C:\Windows\system32;C:\Tools");
+    }
+}
