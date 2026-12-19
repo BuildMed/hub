@@ -84,6 +84,52 @@ impl Output {
         Ok(dir)
     }
 
+    /// Every track folder under `releases/`, with the track its path names,
+    /// refusing links and anything else that isn't a track's folder.
+    pub fn tracks(&self) -> io::Result<Vec<(PathBuf, Track)>> {
+        let subfolders = |dir: &Path| -> io::Result<Vec<(PathBuf, String)>> {
+            let mut out = Vec::new();
+            for entry in fs::read_dir(dir)? {
+                let path = entry?.path();
+                plain_folder(&path)?;
+                if !path.is_dir() {
+                    return Err(corrupt(
+                        &path,
+                        "isn't a folder, and only track folders belong here",
+                    ));
+                }
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or_else(|| corrupt(&path, "isn't named in Unicode"))?
+                    .to_owned();
+                out.push((path, name));
+            }
+            Ok(out)
+        };
+        let mut out = Vec::new();
+        for (product_dir, product) in subfolders(&self.root.join("releases"))? {
+            for (channel_dir, channel) in subfolders(&product_dir)? {
+                for (dir, platform) in subfolders(&channel_dir)? {
+                    let (os, arch) = platform
+                        .split_once('-')
+                        .and_then(|(os, arch)| Some((from_name(os)?, from_name(arch)?)))
+                        .ok_or_else(|| corrupt(&dir, "isn't named <os>-<arch>"))?;
+                    out.push((
+                        dir,
+                        Track {
+                            product: product.clone(),
+                            channel: channel.clone(),
+                            os,
+                            arch,
+                        },
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -305,6 +351,16 @@ pub struct Track {
     pub arch: Arch,
 }
 
+impl Track {
+    /// Whether `record` is for this track.
+    pub fn names(&self, record: &ReleaseRecord) -> bool {
+        record.product().as_str() == self.product
+            && record.channel().as_str() == self.channel
+            && record.os() == self.os
+            && record.arch() == self.arch
+    }
+}
+
 /// One published release from a track's history, checked: both files are
 /// regular files, the record parses, names this track and the position its
 /// file name gives, and the signature is one release signature by the key
@@ -366,112 +422,9 @@ impl TrackLock {
         self.dir.join("release.sig")
     }
 
-    /// Every published release, by position, from
-    /// `history/<epoch>-<sequence>.json` and `.sig`, each checked as
-    /// [`Published`] says. Across the history, each epoch has one key ID and
-    /// no key ID serves two epochs (ADR 0005). Anything else is an error,
-    /// never skipped: the history sets the rollback floor and repairs the
-    /// current pair.
+    /// Every published release on this track, by position; see [`read_history`].
     pub fn history(&self) -> io::Result<BTreeMap<Position, Published>> {
-        let mut out = BTreeMap::new();
-        let mut epoch_keys: BTreeMap<u64, (KeyId, PathBuf)> = BTreeMap::new();
-        for entry in fs::read_dir(self.dir.join("history"))? {
-            let path = entry?.path();
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let Some(stem) = name.strip_suffix(".json") else {
-                continue;
-            };
-            let position = stem
-                .split_once('-')
-                .and_then(|(e, q)| {
-                    Some(Position {
-                        epoch: e.parse().ok()?,
-                        sequence: q.parse().ok()?,
-                    })
-                })
-                // Exactly as the tool names them, so `01-1` can't shadow `1-1`.
-                .filter(|p| format!("{}-{}", p.epoch, p.sequence) == stem)
-                .ok_or_else(|| corrupt(&path, "isn't named <epoch>-<sequence>.json"))?;
-            let sig_path = path.with_extension("sig");
-            let json = read_plain(&path, MAX_RECORD_LEN)?
-                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
-            let sig = read_plain(&sig_path, MAX_SIGNATURE_FILE_LEN)?
-                .ok_or_else(|| corrupt(&sig_path, "is missing beside its record"))?;
-            let record = ReleaseRecord::parse(&json)
-                .map_err(|e| corrupt(&path, &format!("isn't a release record ({e})")))?;
-            if record.position() != position {
-                return Err(corrupt(
-                    &path,
-                    "is signed for another position than its name gives",
-                ));
-            }
-            if !self.is_this_track(&record) {
-                return Err(corrupt(&path, "is a record for another track"));
-            }
-            self.check_signature(&record, &json, &sig, &sig_path)?;
-            match epoch_keys.get(&position.epoch) {
-                Some((key, other)) if *key != record.key_id() => {
-                    return Err(corrupt(
-                        &path,
-                        &format!(
-                            "names another key than {} for the same epoch; each epoch has one key",
-                            other.display()
-                        ),
-                    ));
-                }
-                Some(_) => {}
-                None => {
-                    if let Some((_, (_, other))) =
-                        epoch_keys.iter().find(|(_, (k, _))| *k == record.key_id())
-                    {
-                        return Err(corrupt(
-                            &path,
-                            &format!(
-                                "names the same key as {} in another epoch; each epoch has its own key",
-                                other.display()
-                            ),
-                        ));
-                    }
-                    epoch_keys.insert(position.epoch, (record.key_id(), path.clone()));
-                }
-            }
-            out.insert(position, Published { record, json, sig });
-        }
-        Ok(out)
-    }
-
-    fn is_this_track(&self, record: &ReleaseRecord) -> bool {
-        let t = &self.track;
-        record.product().as_str() == t.product
-            && record.channel().as_str() == t.channel
-            && record.os() == t.os
-            && record.arch() == t.arch
-    }
-
-    /// Checks that `sig` is one release signature block by the key `record`
-    /// names, and, when that is the publisher's key, that it verifies.
-    fn check_signature(
-        &self,
-        record: &ReleaseRecord,
-        json: &[u8],
-        sig: &[u8],
-        path: &Path,
-    ) -> io::Result<()> {
-        if record.key_id() == self.key.key_id() {
-            return sig::verify(&self.key, Purpose::Release, json, sig).map_err(|e| {
-                corrupt(
-                    path,
-                    &format!("isn't this record's signature by its key ({e})"),
-                )
-            });
-        }
-        if signature_key(sig) != Some(record.key_id()) {
-            return Err(corrupt(
-                path,
-                "isn't one release signature by the key its record names",
-            ));
-        }
-        Ok(())
+        read_history(&self.dir, &self.track, &self.key)
     }
 
     /// The highest position published on this track and its record, after
@@ -487,6 +440,7 @@ impl TrackLock {
         // Read with the record's limit, so a damaged signature longer than
         // any signature is still replaced when the record matches.
         let signature = read_plain(&self.signature_path(), MAX_RECORD_LEN)?;
+        // Checked in full, every pair, before anything is repaired from it.
         let history = self.history()?;
         if record.is_some() || signature.is_some() {
             let newest = history
@@ -499,6 +453,18 @@ impl TrackLock {
                         "and its signature match no record in history/",
                     )
                 })?;
+            let intact =
+                signature.as_ref() == Some(&newest.sig) && record.as_ref() == Some(&newest.json);
+            // Only a pair this key verified is copied into the current pair; a
+            // structural check alone never authorises a write.
+            if !intact && newest.record.key_id() != self.key.key_id() {
+                return Err(corrupt(
+                    &self.record_path(),
+                    "and its signature are half replaced, and the release to repair them from \
+                     was signed by another key, which this publisher can't verify; restore the \
+                     pair from history/ by hand",
+                ));
+            }
             if signature.as_ref() != Some(&newest.sig) {
                 replace(&self.signature_path(), &newest.sig)?;
             }
@@ -532,6 +498,135 @@ impl TrackLock {
     }
 }
 
+/// Every published release in the track folder `dir`, by position, from
+/// `history/<epoch>-<sequence>.json` and `.sig`, each checked as
+/// [`Published`] says. `key` is the publisher's release key. Every name in
+/// `history/` must be exactly as the tool writes it (a temporary file aside),
+/// so no record can hide behind another spelling, such as `1-9.JSON`. Across
+/// the history, each epoch has one key ID and no key ID serves two epochs
+/// (ADR 0005). Anything else is an error, never skipped: the history sets
+/// the rollback floor and repairs the current pair.
+pub fn read_history(
+    dir: &Path,
+    track: &Track,
+    key: &sig::PublicKey,
+) -> io::Result<BTreeMap<Position, Published>> {
+    let mut out = BTreeMap::new();
+    let mut epoch_keys: BTreeMap<u64, (KeyId, PathBuf)> = BTreeMap::new();
+    let folder = dir.join("history");
+    let entries = match fs::read_dir(&folder) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let path = entry?.path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        // A temporary file a killed run left behind, never read.
+        if name.starts_with('.') && name.ends_with(".tmp") {
+            continue;
+        }
+        let (stem, is_record) = match (name.strip_suffix(".json"), name.strip_suffix(".sig")) {
+            (Some(stem), _) => (stem, true),
+            (_, Some(stem)) => (stem, false),
+            _ => ("", false),
+        };
+        let position = stem
+            .split_once('-')
+            .and_then(|(e, q)| {
+                Some(Position {
+                    epoch: e.parse().ok()?,
+                    sequence: q.parse().ok()?,
+                })
+            })
+            // Exactly as the tool names them, so `01-1` can't shadow `1-1`.
+            .filter(|p| format!("{}-{}", p.epoch, p.sequence) == stem)
+            .ok_or_else(|| {
+                corrupt(
+                    &path,
+                    "isn't named <epoch>-<sequence>.json or .sig, as the publisher names history files",
+                )
+            })?;
+        // A signature is read with its record; one alone is a publish that
+        // stopped between the two, which installing that release again completes.
+        if !is_record {
+            continue;
+        }
+        let sig_path = path.with_extension("sig");
+        let json = read_plain(&path, MAX_RECORD_LEN)?
+            .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
+        let sig = read_plain(&sig_path, MAX_SIGNATURE_FILE_LEN)?
+            .ok_or_else(|| corrupt(&sig_path, "is missing beside its record"))?;
+        let record = ReleaseRecord::parse(&json)
+            .map_err(|e| corrupt(&path, &format!("isn't a release record ({e})")))?;
+        if record.position() != position {
+            return Err(corrupt(
+                &path,
+                "is signed for another position than its name gives",
+            ));
+        }
+        if !track.names(&record) {
+            return Err(corrupt(&path, "is a record for another track"));
+        }
+        check_signature(key, &record, &json, &sig, &sig_path)?;
+        match epoch_keys.get(&position.epoch) {
+            Some((id, other)) if *id != record.key_id() => {
+                return Err(corrupt(
+                    &path,
+                    &format!(
+                        "names another key than {} for the same epoch; each epoch has one key",
+                        other.display()
+                    ),
+                ));
+            }
+            Some(_) => {}
+            None => {
+                if let Some((_, (_, other))) = epoch_keys
+                    .iter()
+                    .find(|(_, (id, _))| *id == record.key_id())
+                {
+                    return Err(corrupt(
+                        &path,
+                        &format!(
+                            "names the same key as {} in another epoch; each epoch has its own key",
+                            other.display()
+                        ),
+                    ));
+                }
+                epoch_keys.insert(position.epoch, (record.key_id(), path.clone()));
+            }
+        }
+        out.insert(position, Published { record, json, sig });
+    }
+    Ok(out)
+}
+
+/// Checks that `sig` is one release signature block by the key `record`
+/// names, and, when that is the publisher's key, that it verifies.
+fn check_signature(
+    key: &sig::PublicKey,
+    record: &ReleaseRecord,
+    json: &[u8],
+    sig: &[u8],
+    path: &Path,
+) -> io::Result<()> {
+    if record.key_id() == key.key_id() {
+        return sig::verify(key, Purpose::Release, json, sig).map_err(|e| {
+            corrupt(
+                path,
+                &format!("isn't this record's signature by its key ({e})"),
+            )
+        });
+    }
+    if signature_key(sig) != Some(record.key_id()) {
+        return Err(corrupt(
+            path,
+            "isn't one release signature by the key its record names",
+        ));
+    }
+    Ok(())
+}
+
 /// The key ID of a file holding exactly one pre-hashed Ed25519 (`ED`)
 /// signature block whose trusted comment declares a release record, or
 /// `None` for anything else. The engine's verifier checks the rest when the
@@ -549,7 +644,12 @@ fn signature_key(file: &[u8]) -> Option<KeyId> {
         return None;
     };
     let comment = format!("trusted comment: {}", Purpose::Release.trusted_comment());
-    if !untrusted.starts_with("untrusted comment: ") || *trusted != comment || global.is_empty() {
+    if !untrusted.starts_with("untrusted comment: ") || *trusted != comment {
+        return None;
+    }
+    // The global signature is a bare 64-byte Ed25519 signature.
+    let mut global_bin = [0u8; 64];
+    if Base64::decode(&mut global_bin, global, None).ok()?.len() != 64 {
         return None;
     }
     let mut bin = [0u8; 74];
@@ -570,6 +670,11 @@ impl Drop for TrackLock {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.lock);
     }
+}
+
+/// The OS or architecture the record's lowercase `name` stands for.
+fn from_name<T: serde::de::DeserializeOwned>(name: &str) -> Option<T> {
+    serde_json::from_value(serde_json::Value::String(name.to_owned())).ok()
 }
 
 /// The lowercase name the record uses for an OS or architecture.
@@ -716,6 +821,12 @@ mod tests {
             text.trim_end().to_owned(),
             format!("{text}{text}"),
             text.replacen("untrusted comment: ", "comment: ", 1),
+            // A global signature that isn't 64 bytes.
+            {
+                let mut lines: Vec<&str> = text.lines().collect();
+                lines[3] = "AAAA";
+                format!("{}\n", lines.join("\n"))
+            },
         ] {
             assert_eq!(signature_key(bad.as_bytes()), None, "{bad}");
         }

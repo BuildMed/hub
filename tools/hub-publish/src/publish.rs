@@ -6,6 +6,7 @@
 //! publisher can't write something the hub would refuse. Paths are checked
 //! before any chunk is stored.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, BufReader};
@@ -14,13 +15,13 @@ use std::path::{Path, PathBuf};
 use hub_engine::descriptor::{BuildDescriptor, Codec};
 use hub_engine::digest::Blake3Digest;
 use hub_engine::error::DocumentError;
-use hub_engine::record::{Arch, Os, Position, ReleaseRecord};
+use hub_engine::record::{Arch, KeyId, Os, Position, ReleaseRecord};
 use hub_engine::trust::sig::{self, Purpose};
 use serde::Serialize;
 
 use crate::chunking;
 use crate::key::SigningKey;
-use crate::output::{Output, Track, TrackLock};
+use crate::output::{Output, Published, Track, TrackLock, read_history};
 
 /// The descriptor and record schema versions this publisher writes.
 const SCHEMA: u64 = 1;
@@ -116,6 +117,7 @@ pub enum PublishError {
     /// are immutable (ADR 0002).
     BuildId {
         build_id: String,
+        channel: String,
         stored: Position,
     },
 }
@@ -141,10 +143,15 @@ impl fmt::Display for PublishError {
                 "{why} (the release at epoch {} sequence {}); each epoch has its own release key",
                 stored.epoch, stored.sequence
             ),
-            Self::BuildId { build_id, stored } => write!(
+            Self::BuildId {
+                build_id,
+                channel,
+                stored,
+            } => write!(
                 f,
-                "build ID {build_id} is already published, at epoch {} sequence {}, with another \
-                 descriptor; build IDs are immutable, so give this build a new one",
+                "build ID {build_id} is already published on channel {channel}, at epoch {} \
+                 sequence {}, with another descriptor; build IDs are immutable, so give this \
+                 build a new one",
                 stored.epoch, stored.sequence
             ),
         }
@@ -200,25 +207,23 @@ pub fn publish(
         arch: release.arch,
     };
     let track = TrackLock::acquire(&dir, this_track, public.clone()).map_err(io_at(&dir))?;
+
+    // Every track's history, checked, before anything is repaired or stored:
+    // epochs and their keys are shared by every track (ADR 0005), and a build
+    // ID names one build on every channel of its product and platform, since
+    // the hub keeps one active build per product (ADR 0002).
+    let releases = output.root().join("releases");
+    let mut all = Vec::new();
+    for (track_dir, t) in output.tracks().map_err(io_at(&releases))? {
+        let history = read_history(&track_dir, &t, &public).map_err(io_at(&track_dir))?;
+        all.push((t, history));
+    }
+    check_keys(&all, new, public.key_id())?;
+
     // The highest position in the track's history; the same position again
     // is allowed only for the same record, checked once it is built.
     let stored = track.published().map_err(io_at(&dir))?.map(|(p, _)| p);
     let history = track.history().map_err(io_at(&dir))?;
-    for (&at, published) in &history {
-        let same_key = published.record.key_id() == public.key_id();
-        if at.epoch == new.epoch && !same_key {
-            return Err(PublishError::Key {
-                stored: at,
-                why: "this epoch was published with another release key",
-            });
-        }
-        if at.epoch != new.epoch && same_key {
-            return Err(PublishError::Key {
-                stored: at,
-                why: "this release key was used for another epoch",
-            });
-        }
-    }
     if let Some(stored) = stored
         && new < stored
     {
@@ -292,15 +297,21 @@ pub fn publish(
         Blake3Digest::from(*digest.as_bytes()),
         descriptor.len() as u64,
     );
-    for (&at, published) in &history {
-        let theirs = published.record.descriptor();
-        if published.record.build_id().as_str() == release.build_id
-            && (theirs.blake3(), theirs.size()) != named
-        {
-            return Err(PublishError::BuildId {
-                build_id: release.build_id.clone(),
-                stored: at,
-            });
+    for (t, history) in &all {
+        if t.product != release.product || t.os != release.os || t.arch != release.arch {
+            continue;
+        }
+        for (&at, published) in history {
+            let theirs = published.record.descriptor();
+            if published.record.build_id().as_str() == release.build_id
+                && (theirs.blake3(), theirs.size()) != named
+            {
+                return Err(PublishError::BuildId {
+                    build_id: release.build_id.clone(),
+                    channel: t.channel.clone(),
+                    stored: at,
+                });
+            }
         }
     }
     if let Some(existing) = history.get(&new)
@@ -315,6 +326,56 @@ pub fn publish(
         .install(new, &record, signature.as_bytes())
         .map_err(io_at(&dir))?;
     Ok(summary)
+}
+
+/// Checks that each epoch has one key ID across every track's history, that
+/// no key ID serves two epochs, and that `key` fits: it is the key of epoch
+/// `new.epoch` if that has one, and no other epoch's (ADR 0005).
+fn check_keys(
+    all: &[(Track, BTreeMap<Position, Published>)],
+    new: Position,
+    key: KeyId,
+) -> Result<(), PublishError> {
+    let mut epochs: BTreeMap<u64, (KeyId, Position)> = BTreeMap::new();
+    for (&at, published) in all.iter().flat_map(|(_, history)| history) {
+        let id = published.record.key_id();
+        match epochs.get(&at.epoch) {
+            Some((known, _)) if *known != id => {
+                return Err(PublishError::Key {
+                    stored: at,
+                    why: "the output's tracks name two keys for one epoch",
+                });
+            }
+            Some(_) => {}
+            None => {
+                if epochs.values().any(|(known, _)| *known == id) {
+                    return Err(PublishError::Key {
+                        stored: at,
+                        why: "the output's tracks use one key for two epochs",
+                    });
+                }
+                epochs.insert(at.epoch, (id, at));
+            }
+        }
+    }
+    if let Some((known, at)) = epochs.get(&new.epoch)
+        && *known != key
+    {
+        return Err(PublishError::Key {
+            stored: *at,
+            why: "this epoch was published with another release key",
+        });
+    }
+    if let Some((_, (_, at))) = epochs
+        .iter()
+        .find(|(epoch, (known, _))| **epoch != new.epoch && *known == key)
+    {
+        return Err(PublishError::Key {
+            stored: *at,
+            why: "this release key was used for another epoch",
+        });
+    }
+    Ok(())
 }
 
 /// Refuses a key file inside the build (it would be published), an output

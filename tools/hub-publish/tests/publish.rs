@@ -493,6 +493,18 @@ fn a_renamed_history_record_doesnt_lower_the_floor() {
     let err = publish(&tmp.join("v2"), &out, &release("v2", 2), &launch(), &key).unwrap_err();
     assert!(err.to_string().contains("1-1.json"), "{err}");
     assert!(!history(&out).join("1-2.json").exists());
+
+    // Another spelling of a history name doesn't hide the record either.
+    for ext in ["json", "sig"] {
+        fs::rename(
+            history(&out).join(format!("1-1.{ext}")),
+            history(&out).join(format!("1-9.{}", ext.to_uppercase())),
+        )
+        .unwrap();
+    }
+    let err = publish(&tmp.join("v2"), &out, &release("v2", 2), &launch(), &key).unwrap_err();
+    assert!(err.to_string().contains("1-9."), "{err}");
+    assert!(!history(&out).join("1-2.json").exists());
 }
 
 #[test]
@@ -608,4 +620,57 @@ fn an_object_key_that_isnt_a_regular_file_is_refused() {
     fs::create_dir(&victim).unwrap();
     let err = publish(&tmp.join("v1"), &out, &release("v1", 1), &launch(), &key).unwrap_err();
     assert!(err.to_string().contains("regular file"), "{err}");
+}
+
+#[test]
+fn a_pair_signed_by_another_key_is_never_repaired_from() {
+    let tmp = TempDir::new("otherkeyrepair");
+    stage_test_app("v1", &tmp.join("v1"));
+    stage_test_app("v2", &tmp.join("v2"));
+    let (a, b) = (throwaway_key(), throwaway_key());
+    let out = tmp.join("out");
+    publish(&tmp.join("v1"), &out, &release("v1", 1), &launch(), &a).unwrap();
+    fs::write(release_dir(&out).join("release.sig"), b"half written").unwrap();
+    let mut next = release("v2", 1);
+    next.epoch = 2;
+    let err = publish(&tmp.join("v2"), &out, &next, &launch(), &b).unwrap_err();
+    assert!(err.to_string().contains("another key"), "{err}");
+    assert_eq!(
+        fs::read(release_dir(&out).join("release.sig")).unwrap(),
+        b"half written"
+    );
+    // Epoch 1's key repairs it.
+    publish(&tmp.join("v1"), &out, &release("v1", 1), &launch(), &a).unwrap();
+    assert_eq!(
+        fs::read(release_dir(&out).join("release.sig")).unwrap(),
+        fs::read(history(&out).join("1-1.sig")).unwrap()
+    );
+}
+
+#[test]
+fn epochs_and_build_ids_hold_across_channels() {
+    let tmp = TempDir::new("channels");
+    stage_test_app("v1", &tmp.join("v1"));
+    stage_test_app("v2", &tmp.join("v2"));
+    let (a, b) = (throwaway_key(), throwaway_key());
+    let out = tmp.join("out");
+    let beta = |version: &str| {
+        let mut r = release(version, 1);
+        r.channel = "beta".into();
+        r
+    };
+    publish(&tmp.join("v1"), &out, &release("v1", 1), &launch(), &a).unwrap();
+    // Another key for epoch 1 on another channel.
+    let err = publish(&tmp.join("v1"), &out, &beta("v1"), &launch(), &b).unwrap_err();
+    assert!(matches!(err, PublishError::Key { .. }), "{err}");
+    // Stable's build ID for another build on beta.
+    let mut reused = beta("v2");
+    reused.build_id = release("v1", 1).build_id;
+    let err = publish(&tmp.join("v2"), &out, &reused, &launch(), &a).unwrap_err();
+    assert!(matches!(err, PublishError::BuildId { .. }), "{err}");
+    // The same build on beta is fine, and so is the ID on another platform.
+    publish(&tmp.join("v1"), &out, &beta("v1"), &launch(), &a).unwrap();
+    let mut linux = reused.clone();
+    linux.os = hub_engine::record::Os::Linux;
+    publish(&tmp.join("v2"), &out, &linux, &launch(), &a).unwrap();
 }
