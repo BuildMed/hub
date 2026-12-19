@@ -1044,14 +1044,18 @@ fn a_library_added_in_settings_is_created_indexed_and_remembered() {
     // The same folder again, one inside it, the hub's own, or a bad path: refused.
     let inside = display(&added.join("Inner"));
     let state_dir = display(&world.setup.state);
-    for raw in [
+    let mut refused = vec![
         display(&added),
-        display(&added).to_uppercase(),
         inside,
         state_dir,
         "relative".into(),
         String::new(),
-    ] {
+    ];
+    // Paths compare without case on Windows, as NTFS does (`same_path`).
+    if cfg!(windows) {
+        refused.push(display(&added).to_uppercase());
+    }
+    for raw in refused {
         let err = lib.add_library(&raw).unwrap_err();
         assert_eq!(err.kind, ErrorKind::Folder, "{raw:?}");
     }
