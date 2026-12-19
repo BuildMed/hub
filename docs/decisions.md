@@ -127,6 +127,13 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Council length | **Capped at 2 rounds**, replacing the 4-round cap of 2026-12-18. After round 2, a PR merges once at least 2 of the 3 seats score 9/10 or better and every blocker raised so far is fixed. The remaining findings go into one labelled ticket. PRs already past round 2 apply the rule at their next round. Owner's choice, 2026-12-19. |
 | Blocker-fix confirmation | After round 2, the seat that raised a blocker may confirm its fix and re-score, pinned to the fixed head and limited to the fix diff. That doesn't count as a new round (as on PR #47). If a seat can't run because every account for it is out of quota, it has no score, and the 2-of-3 rule then needs both remaining seats at 9/10 or better. Orchestrator, 2026-12-19. |
 
+## 2026-12-19 (Windows test accounts and UAC)
+
+| Topic | Decision |
+|---|---|
+| Standard-user test accounts | Lanes may create **two local standard Windows accounts on Jedi** (no Microsoft account) to test installs and launches as a standard user (#34, #37, #52). Their random passwords stay outside the repo and are never shown. The accounts and their profiles are deleted when the tests are done. Owner, 2026-12-19. |
+| UAC clicks for tests | **Skip elevated reruns.** Lanes test elevated behaviour in CI and unelevated on Jedi, and list any missing local elevated run in the PR's follow-up ticket. They don't wait on the owner to click a UAC prompt. One-off setup that needs admin, such as creating or deleting the test accounts, is the only exception, and goes through the orchestrator. Owner, 2026-12-19. |
+
 ## 2026-12-18 (download Worker, #15)
 
 | Topic | Decision |
