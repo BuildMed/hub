@@ -398,3 +398,15 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Scope and validity | **Products `hub-test-app` and `medsim`, channel `stable`, valid 730 days** by default, so MedSim needs no second ceremony. Renewal, new epochs and root rotation need root-signing commands: #97. |
 | Files | **The private folder is owner-only** (Unix `0700`/`0600`; Windows `icacls` for the current user; a FAT or exFAT stick keeps no permissions and the tool says so). The tool never writes over an existing folder or inside a Git clone. |
 | Dependencies | **No new crates**; `scrypt` and `salsa20` build optimised in the dev profile so key tests stay fast. |
+
+## 2026-12-19 (the owner's calls during Milestone 1's last lanes)
+
+| Topic | Decision |
+|---|---|
+| Reviews paused | **No reviewer runs for now** (owner: "Don't worry about reviews right now"; then "Don't run anti-gravity"). Codex Hub is out of usage and Antigravity isn't used. A PR merges on green CI plus the chief of staff's own check of the diff, posted with `review-record.sh` as `opus-5.5 claude-hub` with a note. Astra re-reviews each of these PRs when Codex Hub has usage again, and its findings go into one labelled ticket per PR. |
+| Lanes | **No new lanes until the running ones finish** (owner), which replaces "up to five code lanes". After #98 landed the owner allowed the next lanes one at a time: #16, then #19. |
+| No GUI on Jedi | **No agent controls Jedi's desktop**: no app windows, UI Automation, screenshots or agent-desktop there (owner: "stop controlling Jedi PC right now"). Jedi lanes build, test and use git only. Windows click-through tests run on Andor, with agent-desktop (Apache-2.0, a developer tool that never ships), at the owner's suggestion. |
+| Key ceremony | **#17 is one script** (owner: "Yes, one script I run"), merged as PR #98. |
+| Who holds the keys | **The chief of staff ran `hub-keys generate` on the Linux build PC** at the owner's request, instead of the owner running it offline on their own PC (owner: "store it in the .env file and then make sure it's gitignored"; then "Keys outside repo, password in .env"). The encrypted key files are in a folder outside every repo, readable only by that user; the random password is in the hub clone's gitignored `.env` (mode 0600), never shown in chat or logs. The owner accepted the risks they were told about: anyone or any agent on that PC can sign a launcher update, and the PC is a single copy until the owner backs the private folder up to a USB stick and their password manager. `docs/keys.md`'s offline procedure stays the target for a future rotation. |
+| #97 | **Raised to P1** (owner): renewal and rotation need the root-signing commands before a real release depends on the keys. |
+| Cloudflare | **#16 and #19 may use the owner's Cloudflare account through Executor** (owner: "Yes, both"): upload the test build to the private R2 bucket and deploy the free Worker. Tokens stay in Executor; nothing about the account is committed. |
