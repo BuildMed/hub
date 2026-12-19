@@ -2,8 +2,13 @@
 //!
 //! An RSI-style layout in the BuildMed brand: a custom title bar, a left rail
 //! of product tiles, full-bleed hero art, a big action button and news cards.
-//! Nothing here downloads or installs yet; that comes with milestone 1.
+//! The Hub Test App's button installs, shows progress and plays (#18,
+//! `install`); the engine does the work in the Tauri process.
 
+mod bridge;
+mod demo;
+mod format;
+mod install;
 mod products;
 mod settings;
 mod tester_key;
@@ -13,6 +18,7 @@ use leptos::ev;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
+use install::{ActionArea, DemoSwitcher, Hub, InstallDialog};
 use products::{PRODUCTS, Product, Status};
 use settings::{SettingsGear, SettingsView};
 
@@ -27,25 +33,57 @@ fn App() -> impl IntoView {
     let selected = RwSignal::new(0usize);
     // The placeholder Settings view replaces the hero and news while open.
     let settings_open = RwSignal::new(false);
+    let settings_section = RwSignal::new(0usize);
+    let hub = Hub::new(settings_open, settings_section);
+    let test_app = PRODUCTS
+        .iter()
+        .find(|p| p.key == "test-app")
+        .expect("the Hub Test App is in the catalog");
+    let test_app_name = Signal::derive(move || hero_name(hub, test_app));
+    // The demo shows the Hub Test App's states, so it starts on its tile.
+    if hub.demo.get_untracked().is_some()
+        && let Some(index) = PRODUCTS.iter().position(|p| p.key == "test-app")
+    {
+        selected.set(index);
+    }
 
     view! {
         <div class="shell">
+            // The title bar stays usable (minimise, close, drag) while the
+            // dialog is open.
             <TitleBar />
-            <div class="body">
+            // The rest of the window is inert while the dialog is open, so focus
+            // stays in it.
+            <div class="body" inert=move || hub.dialog.get()>
                 <Rail selected=selected settings_open=settings_open />
                 <main class="content" id="content">
                     // The product panel stays mounted while Settings is open,
                     // hidden, so the rail's tabs always control a real panel.
                     <div class="product-view" hidden=move || settings_open.get()>
-                        <Hero selected=selected />
+                        <Hero selected=selected hub=hub />
                         <News />
                     </div>
                     <Show when=move || settings_open.get()>
-                        <SettingsView open=settings_open />
+                        <SettingsView open=settings_open current=settings_section />
                     </Show>
                 </main>
             </div>
+            <InstallDialog hub=hub product_name=test_app_name />
+            <DemoSwitcher hub=hub />
         </div>
+    }
+}
+
+/// The product's name as the hero shows it: the demo's worst case may
+/// replace it with a long one.
+fn hero_name(hub: Hub, product: &Product) -> String {
+    match hub
+        .demo
+        .get()
+        .and_then(|(data, _)| demo::product_name(data))
+    {
+        Some(long) if product.status == Status::Installable => long.to_owned(),
+        _ => product.name.to_owned(),
     }
 }
 
@@ -209,14 +247,7 @@ pub(crate) fn focus_by_id(id: &str) {
 
 /// Full-bleed hero art with the logo, product name and the big action button.
 #[component]
-fn Hero(selected: RwSignal<usize>) -> impl IntoView {
-    // Feedback for the action button; downloads arrive in a later issue.
-    let notice = RwSignal::new(None::<&'static str>);
-    Effect::new(move |_| {
-        selected.track();
-        notice.set(None);
-    });
-
+fn Hero(selected: RwSignal<usize>, hub: Hub) -> impl IntoView {
     view! {
         <section
             id="hero"
@@ -247,52 +278,26 @@ fn Hero(selected: RwSignal<usize>) -> impl IntoView {
                             <img src="assets/logo.svg" alt="" width="44" height="44" />
                             <span class="wordmark wordmark--large">"BuildMed"</span>
                         </div>
-                        <h1 class="hero__title rise rise--2">{product.name}</h1>
+                        <h1 class="hero__title rise rise--2" title=move || hero_name(hub, &product)>
+                            {move || hero_name(hub, &product)}
+                        </h1>
                         <p class="hero__tagline rise rise--3">{product.tagline}</p>
                         <div class="hero__actions rise rise--4">
-                            <ActionButton product=product notice=notice />
-                            <p class="hero__meta" aria-live="polite">
-                                {move || notice.get().unwrap_or(product.meta)}
-                            </p>
+                            {match product.status {
+                                Status::ComingSoon => view! {
+                                    <button class="action action--soon" type="button" disabled>
+                                        "Coming soon"
+                                    </button>
+                                    <p class="hero__meta">{product.meta}</p>
+                                }
+                                .into_any(),
+                                Status::Installable => view! { <ActionArea hub=hub /> }.into_any(),
+                            }}
                         </div>
                     </div>
                 }
             }}
         </section>
-    }
-}
-
-#[component]
-fn ActionButton(product: Product, notice: RwSignal<Option<&'static str>>) -> impl IntoView {
-    match product.status {
-        Status::ComingSoon => view! {
-            <button class="action action--soon" type="button" disabled>
-                "Coming soon"
-            </button>
-        }
-        .into_any(),
-        Status::Installable => view! {
-            <button
-                class="action"
-                type="button"
-                on:click=move |_| {
-                    notice.set(Some("Downloads arrive with the milestone 1 download issue."))
-                }
-            >
-                <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
-                    <path
-                        d="M12 3v12m0 0l-5-5m5 5l5-5M4 20h16"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="2.4"
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                    />
-                </svg>
-                "Install"
-            </button>
-        }
-        .into_any(),
     }
 }
 

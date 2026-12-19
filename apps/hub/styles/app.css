@@ -324,7 +324,9 @@ button {
   position: relative;
   display: flex;
   align-items: flex-end;
-  height: clamp(380px, 64vh, 760px);
+  /* A minimum, so an error with its details open grows the hero instead of
+     pushing the title out of the top. */
+  min-height: clamp(380px, 64vh, 760px);
   overflow: hidden;
   isolation: isolate;
 }
@@ -810,6 +812,416 @@ button {
   }
 }
 
+/* Install, progress and Play (#18) */
+
+.hero__title {
+  /* A long product name wraps to two lines, then ends in an ellipsis; the
+     full name is its tooltip and the dialog's title. */
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  padding-bottom: 0.08em;
+}
+
+.action--progress {
+  position: relative;
+  overflow: hidden;
+  background: rgba(17, 38, 64, 0.92);
+  color: var(--text);
+  border: 1px solid var(--line);
+  box-shadow: none;
+  cursor: default;
+}
+
+.action--progress:hover {
+  filter: none;
+  box-shadow: none;
+}
+
+.action--progress:active {
+  transform: none;
+}
+
+.action__fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: var(--p, 0%);
+  background: linear-gradient(90deg, rgba(76, 154, 255, 0.55), rgba(42, 212, 240, 0.55));
+  transition: width 250ms linear;
+}
+
+.action__label {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.action--progress.is-indeterminate .action__fill {
+  width: 30%;
+  animation: indeterminate 1400ms ease-in-out infinite;
+}
+
+@keyframes indeterminate {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(340%);
+  }
+}
+
+.action--resume {
+  cursor: pointer;
+}
+
+.action--resume:hover {
+  border-color: var(--accent);
+}
+
+.hero__status {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 16em;
+  max-width: 26em;
+}
+
+.status__line {
+  margin: 0;
+  color: #c3d3e8;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+.status__line.is-warning {
+  color: #ffd27a;
+}
+
+.status__folder {
+  margin: 0;
+  color: #c3d3e8;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  user-select: text;
+}
+
+.status__controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.status__button {
+  flex-shrink: 0;
+  height: 32px;
+  padding: 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-3);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.status__button:hover {
+  border-color: rgba(42, 212, 240, 0.5);
+}
+
+.status__button--cancel:hover {
+  border-color: #ff8a8a;
+}
+
+.status__hint,
+.status__notice {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.status__notice {
+  color: #ffd27a;
+}
+
+.status__error {
+  padding: 12px 14px;
+  border: 1px solid rgba(255, 138, 138, 0.35);
+  border-left: 3px solid #ff8a8a;
+  border-radius: 8px;
+  background: rgba(40, 14, 24, 0.72);
+}
+
+.status__error-title {
+  margin: 0 0 2px;
+  font-weight: 700;
+  font-size: 14px;
+}
+
+.status__error-text {
+  margin: 0 0 10px;
+  color: #e3cfd6;
+  font-size: 13px;
+}
+
+.status__details {
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.status__details summary {
+  cursor: pointer;
+}
+
+.status__details p {
+  margin: 6px 0 0;
+  max-height: 6.5em;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+/* The "Install to" dialog */
+
+.dialog-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(3, 8, 16, 0.66);
+  animation: fade-in 160ms var(--ease-out) both;
+}
+
+.dialog {
+  width: min(560px, 100%);
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+  padding: 24px 26px 20px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--bg-2);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.5);
+  animation: dialog-in 200ms var(--ease-out) both;
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes dialog-in {
+  from {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+}
+
+.dialog__title {
+  margin: 0 0 18px;
+  font-size: 20px;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+.dialog__loading {
+  color: var(--muted);
+}
+
+.dialog__field {
+  margin-bottom: 16px;
+}
+
+.dialog__label {
+  display: block;
+  margin-bottom: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.dialog__folder-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.dialog__folder {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.dialog__input {
+  flex: 1;
+  min-width: 0;
+  width: auto;
+}
+
+.dialog__hint {
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.dialog__sizes {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 18px;
+  margin: 0 0 14px;
+}
+
+.dialog__sizes div {
+  min-width: 0;
+}
+
+.dialog__sizes dt {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.dialog__sizes dd {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.dialog__sizes .is-short dd {
+  color: #ff8a8a;
+}
+
+.dialog__version {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dialog__warning {
+  margin: 0 0 14px;
+  color: #ff8a8a;
+  font-size: 13px;
+}
+
+.dialog__warning:empty {
+  display: none;
+}
+
+.dialog__check {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 20px;
+  cursor: pointer;
+}
+
+.dialog__check input {
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+}
+
+.dialog__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+.dialog__primary {
+  min-width: 120px;
+  height: 36px;
+  padding: 0 18px;
+  border: 0;
+  border-radius: 8px;
+  background: linear-gradient(90deg, #4c9aff, #2ad4f0);
+  color: #04101d;
+  font-weight: 800;
+  cursor: pointer;
+}
+
+.dialog__primary:disabled {
+  background: var(--bg-3);
+  color: var(--muted);
+  cursor: not-allowed;
+}
+
+.dialog__error {
+  margin-bottom: 16px;
+}
+
+/* Read by screen readers, not shown. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* The demo switcher: plain-browser only, plain chrome. */
+
+.demo {
+  position: fixed;
+  bottom: 12px;
+  left: 50%;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 999px;
+  background: #d9d9d9;
+  color: #111;
+  font: 12px system-ui, sans-serif;
+  transform: translateX(-50%);
+}
+
+.demo__segment {
+  padding: 4px 12px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: #111;
+  cursor: pointer;
+}
+
+.demo__segment.is-active {
+  background: #fff;
+}
+
+.demo__select {
+  padding: 3px 6px;
+  border: 0;
+  border-radius: 999px;
+  background: #fff;
+  color: #111;
+  font: inherit;
+}
+
+
 /* Reduced motion: no movement, only instant or near-instant state changes. */
 @media (prefers-reduced-motion: reduce) {
   :root {
@@ -827,5 +1239,12 @@ button {
 
   .hero__art {
     transform: none;
+  }
+
+  /* No endless sweep: a still, half-filled bar says "working". */
+  .action--progress.is-indeterminate .action__fill {
+    animation: none !important;
+    width: 50%;
+    opacity: 0.6;
   }
 }

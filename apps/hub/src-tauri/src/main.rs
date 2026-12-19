@@ -3,9 +3,17 @@
 // No console window in release builds on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod commands;
+mod config;
 mod elevation;
+mod library;
 mod manifest;
 mod tester_key;
+mod trust_store;
+
+use std::sync::Arc;
+
+use tauri::{Emitter, Manager};
 
 fn main() {
     // ADR 0004's elevation check: the hub runs with the player's normal
@@ -17,10 +25,38 @@ fn main() {
 
     tauri::Builder::default()
         .manage(tester_key::KeyState::from_os())
+        .setup(|app| {
+            // The player's choices live in the per-user app folder
+            // (`%LOCALAPPDATA%\org.buildmed.hub`).
+            let settings = app
+                .path()
+                .app_local_data_dir()
+                .ok()
+                .map(|dir| dir.join("settings.json"));
+            let handle = app.handle().clone();
+            let keys =
+                hub_engine::tester_key::os_store().map(hub_engine::tester_key::TesterKeys::new);
+            let library = library::Library::new(
+                config::Config::load(),
+                keys,
+                settings,
+                Box::new(move |view| {
+                    let _ = handle.emit(library::EVENT, view);
+                }),
+            );
+            app.manage(Arc::new(library));
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             tester_key::tester_key_status,
             tester_key::tester_key_set,
             tester_key::tester_key_remove,
+            commands::library_products,
+            commands::install_offer,
+            commands::install_start,
+            commands::install_pause,
+            commands::install_cancel,
+            commands::product_play,
         ])
         .run(tauri::generate_context!())
         .expect("BuildMed Hub failed to start");

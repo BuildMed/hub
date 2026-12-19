@@ -422,6 +422,29 @@ impl<F: Fs> Machine<F> {
         Ok(staging)
     }
 
+    /// Removes the staging folder of the descriptor `digest` from the
+    /// product's `staging\` in `library`, through the file-access seam: a
+    /// cancelled download's partial files. Nothing to remove is not an error.
+    pub fn discard_staging(
+        &self,
+        lock: &ProductLock,
+        library: &Path,
+        digest: Blake3Digest,
+    ) -> Result<(), InstallError> {
+        let product = lock.product();
+        let lib = self.fs.open_path(library).map_err(at(library))?;
+        let product_path = library.join(product.as_str());
+        let product_dir = match self.fs.open_dir(&lib, product.as_str()) {
+            Ok(dir) => dir,
+            Err(FsError::NotFound) => return Ok(()),
+            Err(e) => return Err(at(&product_path)(e)),
+        };
+        match self.remove_staged(&product_dir, digest) {
+            Ok(()) | Err(FsError::NotFound) => Ok(()),
+            Err(e) => Err(at(&product_path.join(STAGING))(e)),
+        }
+    }
+
     /// Makes `staged` the product's active build in `library`.
     ///
     /// `evidence` is the signed evidence [`Trust::accept`](crate::trust::Trust::accept)

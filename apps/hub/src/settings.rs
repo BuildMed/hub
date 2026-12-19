@@ -74,8 +74,7 @@ pub fn SettingsGear(open: RwSignal<bool>) -> impl IntoView {
 /// The placeholder Settings view: a back button, the section list and a panel.
 /// Esc or Back closes it and returns focus to the gear.
 #[component]
-pub fn SettingsView(open: RwSignal<bool>) -> impl IntoView {
-    let current = RwSignal::new(0usize);
+pub fn SettingsView(open: RwSignal<bool>, current: RwSignal<usize>) -> impl IntoView {
     let close = move || {
         open.set(false);
         request_animation_frame(|| focus_by_id(GEAR_ID));

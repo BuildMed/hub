@@ -9,6 +9,7 @@
 //!   overwriting a stored one.
 //! - [`key`] reads the release key from its password-protected minisign file
 //!   and signs the release record.
+//! - [`dev`] makes a development source with throwaway keys (#18).
 //! - [`publish`] ties them together, and checks every document it writes with
 //!   the engine's own parsers first.
 //!
@@ -16,6 +17,7 @@
 //! the same bytes, signature included.
 
 pub mod chunking;
+pub mod dev;
 pub mod encode;
 pub mod key;
 pub mod output;
