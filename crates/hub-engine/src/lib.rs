@@ -15,6 +15,7 @@ pub mod install;
 pub mod launch;
 pub mod path;
 pub mod record;
+pub mod tester_key;
 pub mod trust;
 
 /// The engine's crate version.

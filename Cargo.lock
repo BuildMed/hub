@@ -290,6 +290,9 @@ dependencies = [
 name = "buildmed-hub"
 version = "0.1.0"
 dependencies = [
+ "hub-engine",
+ "serde",
+ "serde_json",
  "tauri",
  "tauri-build",
  "windows-sys 0.61.2",
@@ -1649,6 +1652,7 @@ dependencies = [
  "blake3",
  "ed25519-compact",
  "libc",
+ "log",
  "minisign-verify",
  "reqwest",
  "rustls",
@@ -1695,8 +1699,10 @@ name = "hub-ui"
 version = "0.1.0"
 dependencies = [
  "console_error_panic_hook",
+ "js-sys",
  "leptos",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
  "web-sys",
 ]
 

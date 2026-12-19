@@ -13,7 +13,8 @@
 //!
 //! The hub already quits on the refused rows before the engine runs; this is
 //! the engine's second line, so no caller can launch elevated by mistake.
-//! The hub's copy moves onto this one when it links the engine (#18).
+//! The hub links the engine since #14; its startup check can move onto this
+//! copy (follow-up).
 
 use std::io;
 
