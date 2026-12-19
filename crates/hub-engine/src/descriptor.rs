@@ -7,7 +7,7 @@ use std::collections::hash_map::Entry;
 use serde::Deserialize;
 
 use crate::digest::Blake3Digest;
-use crate::error::{DocumentError, Problem, check_text, invalid, parse_json};
+use crate::error::{DocumentError, Problem, Versioned, check_argument, invalid, parse_json};
 use crate::path::{PathError, RelativePath, fold};
 pub use crate::record::MAX_DESCRIPTOR_LEN;
 
@@ -177,11 +177,16 @@ pub struct BuildDescriptor {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawDescriptor {
-    #[allow(dead_code)]
     schema: u64,
     container_mode: ContainerMode,
     entry: RawEntry,
     files: Vec<RawFile>,
+}
+
+impl Versioned for RawDescriptor {
+    fn schema(&self) -> u64 {
+        self.schema
+    }
 }
 
 #[derive(Deserialize)]
@@ -325,6 +330,16 @@ fn check_file(
             },
         ));
     }
+    // Two publisher slips that staging's hashing (#11) would only catch later.
+    match chunks.as_slice() {
+        [] if blake3 != empty_digest() => {
+            return Err(invalid(field("blake3"), Problem::EmptyFileDigest));
+        }
+        [only] if only.blake3 != blake3 => {
+            return Err(invalid(field("blake3"), Problem::OneChunkDigest));
+        }
+        _ => {}
+    }
     Ok(FileEntry {
         path,
         length: raw.length,
@@ -352,11 +367,14 @@ fn check_entry(
     if !listed.executable {
         return Err(invalid("entry.executable", Problem::NotExecutable));
     }
+    if listed.length == 0 {
+        return Err(invalid("entry.executable", Problem::EmptyFile));
+    }
     if raw.arguments.len() > MAX_ARGUMENTS {
         return Err(invalid("entry.arguments", Problem::OutOfRange));
     }
     for (i, argument) in raw.arguments.iter().enumerate() {
-        check_text(&format!("entry.arguments[{i}]"), argument, MAX_ARGUMENT_LEN)?;
+        check_argument(&format!("entry.arguments[{i}]"), argument, MAX_ARGUMENT_LEN)?;
     }
     let working_directory = match raw.working_directory {
         None => None,
@@ -373,6 +391,11 @@ fn check_entry(
         arguments: raw.arguments,
         working_directory,
     })
+}
+
+/// BLAKE3 of no bytes, the only digest an empty file can have.
+fn empty_digest() -> Blake3Digest {
+    Blake3Digest::from(*blake3::hash(&[]).as_bytes())
 }
 
 /// A path inside a build: the ADR 0002 rules, and never under `.hub/`.
@@ -833,11 +856,8 @@ mod tests {
                 json!(["a\u{0}b"])),
             Problem::Text
         );
-        assert_eq!(
-            problem("entry.arguments[0]", |v| v["entry"]["arguments"] =
-                json!([""])),
-            Problem::Text
-        );
+        let empty = with(|v| v["entry"]["arguments"] = json!(["", "-x"])).unwrap();
+        assert_eq!(empty.entry().arguments(), ["", "-x"]);
         let many = vec!["x"; MAX_ARGUMENTS + 1];
         assert_eq!(
             problem("entry.arguments", |v| v["entry"]["arguments"] = json!(many)),
@@ -877,6 +897,7 @@ mod tests {
         );
         let mut identical = file("Copy.bin");
         identical["length"] = json!(262_144);
+        identical["blake3"] = json!(reused);
         identical["chunks"] = json!([{ "blake3": reused, "length": 262_144, "codec": "raw", "encoded_length": 262_144 }]);
         assert!(with(|v| push(v, identical)).is_ok());
     }
@@ -945,7 +966,7 @@ mod tests {
             );
             assert_eq!(
                 crate::id::ProductId::parse(raw),
-                Err(expected),
+                Err(crate::id::IdError::Path(expected)),
                 "id {raw:?}"
             );
         }
@@ -975,6 +996,110 @@ mod tests {
             names
                 .add_file(&RelativePath::parse("a/c").unwrap())
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn pins_the_wire_shape_of_nested_objects_and_enums() {
+        // serde's derive would take a struct from an array and a unit variant from a map (#50).
+        for (name, edit) in [
+            (
+                "entry as an array",
+                Box::new(|v: &mut Value| {
+                    v["entry"] = json!(["Windows/HubTestApp.exe", ["--launched-by-hub"], "Windows"])
+                }) as Box<dyn FnOnce(&mut Value)>,
+            ),
+            (
+                "a file as an array",
+                Box::new(|v: &mut Value| {
+                    v["files"][2] = json!([
+                        "Windows/HOW-TO-PLAY.txt",
+                        0,
+                        "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+                        false,
+                        false,
+                        []
+                    ])
+                }),
+            ),
+            (
+                "a chunk as an array",
+                Box::new(|v: &mut Value| {
+                    v["files"][0]["chunks"][1] = json!([
+                        "f9e8d7c6b5a4938271605f4e3d2c1b0af9e8d7c6b5a4938271605f4e3d2c1b0a",
+                        262_144,
+                        "raw",
+                        262_144
+                    ])
+                }),
+            ),
+            (
+                "a codec as a map",
+                Box::new(|v: &mut Value| {
+                    v["files"][0]["chunks"][1]["codec"] = json!({ "raw": null })
+                }),
+            ),
+            (
+                "a container mode as a map",
+                Box::new(|v: &mut Value| v["container_mode"] = json!({ "full-hash": null })),
+            ),
+            (
+                "the whole document as an array",
+                Box::new(|v: &mut Value| {
+                    *v = json!([1, "full-hash", v["entry"].clone(), v["files"].clone()])
+                }),
+            ),
+        ] {
+            assert!(
+                matches!(with(edit), Err(DocumentError::Malformed(_))),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_newer_schema_is_reported_even_when_its_shape_changed() {
+        assert_eq!(
+            with(|v| {
+                v["schema"] = json!(2);
+                v["entry"] = json!("moved");
+                v["new_field"] = json!(true);
+            })
+            .unwrap_err(),
+            DocumentError::UnknownSchema(2)
+        );
+        assert!(matches!(
+            BuildDescriptor::parse(b"{\"schema\": 1, \"container_mode\": "),
+            Err(DocumentError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn an_empty_file_has_the_digest_of_no_bytes() {
+        assert_eq!(
+            problem("files[2].blake3", |v| v["files"][2]["blake3"] = json!(ZERO)),
+            Problem::EmptyFileDigest
+        );
+    }
+
+    #[test]
+    fn a_one_chunk_file_has_its_chunks_digest() {
+        let mut f = file("One.bin");
+        f["blake3"] = json!("1111111111111111111111111111111111111111111111111111111111111111");
+        assert_eq!(
+            problem("files[3].blake3", |v| push(v, f)),
+            Problem::OneChunkDigest
+        );
+    }
+
+    #[test]
+    fn refuses_an_empty_launch_file() {
+        assert_eq!(
+            problem("entry.executable", |v| {
+                v["files"][2]["executable"] = json!(true);
+                v["entry"]["executable"] = json!("Windows/HOW-TO-PLAY.txt");
+            }),
+            Problem::EmptyFile
         );
     }
 }

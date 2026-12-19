@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::receipt::check_stored_text;
-use crate::error::{DocumentError, Problem, invalid, parse_json};
+use crate::error::{DocumentError, Problem, Versioned, invalid, parse_json};
 use crate::id::{BuildId, ProductId};
 
 pub const INDEX_FILE: &str = "index.json";
@@ -38,6 +38,12 @@ struct RawIndex {
     schema: u64,
     libraries: Vec<String>,
     products: Vec<RawProduct>,
+}
+
+impl Versioned for RawIndex {
+    fn schema(&self) -> u64 {
+        self.schema
+    }
 }
 
 #[derive(Serialize, Deserialize)]

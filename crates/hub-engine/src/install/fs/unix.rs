@@ -9,7 +9,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
-use super::{DirEntry, EntryKind, FileMeta, Fs, FsError, OsFs, plain_name};
+use super::{DirEntry, Durability, EntryKind, FileMeta, Fs, FsError, OsFs, plain_name};
 
 /// An open folder: an `O_DIRECTORY` descriptor and the path it was reached by.
 #[derive(Debug)]
@@ -55,6 +55,49 @@ fn lstat_at(dir: RawFd, name: &CStr) -> Result<libc::stat, FsError> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     check(unsafe { libc::fstatat(dir, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) })?;
     Ok(st)
+}
+
+/// Fails unless `name` in `parent` is still the object `fd` has open. Unix
+/// renames take names, so this narrows (on a development platform) the gap
+/// Windows closes by renaming handles.
+fn same_object(fd: RawFd, parent: RawFd, name: &CStr) -> Result<(), FsError> {
+    let (open, named) = (fstat(fd)?, lstat_at(parent, name)?);
+    if open.st_dev == named.st_dev && open.st_ino == named.st_ino {
+        Ok(())
+    } else {
+        Err(FsError::Unsafe)
+    }
+}
+
+fn rename_at(from: RawFd, a: &CStr, to: RawFd, b: &CStr) -> Result<(), FsError> {
+    check(unsafe { libc::renameat(from, a.as_ptr(), to, b.as_ptr()) })?;
+    Ok(())
+}
+
+/// Renames without ever replacing what is at the target ([`FsError::Exists`]).
+fn rename_no_replace(from: RawFd, a: &CStr, to: RawFd, b: &CStr) -> Result<(), FsError> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        let flags = libc::RENAME_NOREPLACE;
+        check(unsafe { libc::renameat2(from, a.as_ptr(), to, b.as_ptr(), flags) })?;
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let flags = libc::RENAME_EXCL;
+        check(unsafe { libc::renameatx_np(from, a.as_ptr(), to, b.as_ptr(), flags) })?;
+        Ok(())
+    }
+    #[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
+    {
+        // No atomic form here: check, then rename (development only).
+        match lstat_at(to, b) {
+            Err(FsError::NotFound) => {}
+            Ok(_) => return Err(FsError::Exists),
+            Err(e) => return Err(e),
+        }
+        rename_at(from, a, to, b)
+    }
 }
 
 fn open_dir_fd(parent: RawFd, name: &CStr) -> Result<OwnedFd, FsError> {
@@ -232,6 +275,47 @@ impl Fs for OsFs {
         self.open_dir(parent, name)
     }
 
+    fn create_dir_pinned(&self, parent: &Dir, name: &str) -> Result<Dir, FsError> {
+        self.create_dir(parent, name)
+    }
+
+    fn rename_open_dir(
+        &self,
+        dir: &Dir,
+        parent: &Dir,
+        name: &str,
+        to: &Dir,
+        to_name: &str,
+    ) -> Result<(), FsError> {
+        let (a, b) = (cname(name)?, cname(to_name)?);
+        same_object(dir.fd.as_raw_fd(), parent.fd.as_raw_fd(), &a)?;
+        // Never replace: renameat would replace an empty folder.
+        rename_no_replace(parent.fd.as_raw_fd(), &a, to.fd.as_raw_fd(), &b)
+    }
+
+    fn remove_open_dir(&self, dir: Dir, parent: &Dir, name: &str) -> Result<(), FsError> {
+        let a = cname(name)?;
+        // Something else at the name now is left alone.
+        same_object(dir.fd.as_raw_fd(), parent.fd.as_raw_fd(), &a)?;
+        drop(dir);
+        remove_at(parent.fd.as_raw_fd(), &a)
+    }
+
+    fn remove_open_file(&self, file: File, parent: &Dir, name: &str) -> Result<(), FsError> {
+        let a = cname(name)?;
+        same_object(file.as_raw_fd(), parent.fd.as_raw_fd(), &a)?;
+        drop(file);
+        check(unsafe { libc::unlinkat(parent.fd.as_raw_fd(), a.as_ptr(), 0) })?;
+        Ok(())
+    }
+
+    fn sync_file(&self, dir: &Dir, name: &str) -> Result<(), FsError> {
+        let file = open_file(dir, name, libc::O_RDONLY, 0)?;
+        check(unsafe { libc::fsync(file.as_raw_fd()) })?;
+        check(unsafe { libc::fsync(dir.fd.as_raw_fd()) })?;
+        Ok(())
+    }
+
     fn open_read(&self, dir: &Dir, name: &str) -> Result<(File, FileMeta), FsError> {
         let file = open_file(dir, name, libc::O_RDONLY, 0)?;
         let meta = file_meta(&fstat(file.as_raw_fd())?);
@@ -248,6 +332,25 @@ impl Fs for OsFs {
         // The umask may have cleared bits; set exactly what was asked for.
         check(unsafe { libc::fchmod(file.as_raw_fd(), mode) })?;
         Ok(file)
+    }
+
+    fn commit_file(
+        &self,
+        file: &File,
+        parent: &Dir,
+        name: &str,
+        to: &Dir,
+        to_name: &str,
+    ) -> Result<Durability, FsError> {
+        let (a, b) = (cname(name)?, cname(to_name)?);
+        same_object(file.as_raw_fd(), parent.fd.as_raw_fd(), &a)?;
+        rename_at(parent.fd.as_raw_fd(), &a, to.fd.as_raw_fd(), &b)?;
+        if unsafe { libc::fsync(to.fd.as_raw_fd()) } < 0 {
+            return Ok(Durability::Uncertain(
+                io::Error::last_os_error().to_string(),
+            ));
+        }
+        Ok(Durability::Durable)
     }
 
     fn open_lock_file(&self, dir: &Dir, name: &str) -> Result<File, FsError> {

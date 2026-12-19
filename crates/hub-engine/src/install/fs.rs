@@ -32,6 +32,10 @@ pub enum FsError {
     /// folder was expected, say), or a name that isn't one plain component.
     #[error("a link, reparse point or unexpected kind of entry")]
     Unsafe,
+    /// A volume whose file system the engine doesn't support: on Windows,
+    /// anything but NTFS (ADR 0004, "Drives").
+    #[error("the drive's file system is {0}; BuildMed Hub needs an NTFS drive")]
+    Unsupported(String),
     #[error(transparent)]
     Io(io::Error),
 }
@@ -44,6 +48,16 @@ impl From<io::Error> for FsError {
             _ => Self::Io(e),
         }
     }
+}
+
+/// Whether a committed rename is known to be on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Durability {
+    /// Flushed: the rename survives a power cut.
+    Durable,
+    /// The rename happened, but flushing it failed: a power cut now may still
+    /// undo it. Keep whatever the old name pointed to until it is retried.
+    Uncertain(String),
 }
 
 /// What kind of entry a folder holds.
@@ -99,6 +113,42 @@ pub trait Fs: Send + Sync {
     /// delete it (on Windows, a handle that doesn't share delete), so a path
     /// through it keeps naming the same folder. On Unix it is [`Fs::open_dir`].
     fn open_dir_pinned(&self, parent: &Self::Dir, name: &str) -> Result<Self::Dir, FsError>;
+    /// Creates the folder `name` in `parent` like [`Fs::create_dir`], and pins
+    /// it like [`Fs::open_dir_pinned`], so nobody else can rename, delete or
+    /// replace it while the handle is open. [`Fs::rename_open_dir`] renames
+    /// it through this handle. On Unix it is [`Fs::create_dir`].
+    fn create_dir_pinned(&self, parent: &Self::Dir, name: &str) -> Result<Self::Dir, FsError>;
+    /// Renames the open folder `dir`, which is `name` in `parent`, to
+    /// `to_name` in `to`, never replacing anything there. On Windows the
+    /// folder is named by its handle, so whatever has since been put at
+    /// `name` is never what moves; `name` is used on Unix only, where a
+    /// rename takes a name (and the folder's identity is checked first).
+    fn rename_open_dir(
+        &self,
+        dir: &Self::Dir,
+        parent: &Self::Dir,
+        name: &str,
+        to: &Self::Dir,
+        to_name: &str,
+    ) -> Result<(), FsError>;
+    /// Removes the open folder `dir`, which is `name` in `parent`, and
+    /// everything in it, then closes it. On Windows it is deleted through its
+    /// handle and its contents relative to it, so whatever else has come to
+    /// be at `name` is never touched; on Unix `name` is removed only while it
+    /// is still the open folder ([`FsError::Unsafe`] otherwise).
+    fn remove_open_dir(
+        &self,
+        dir: Self::Dir,
+        parent: &Self::Dir,
+        name: &str,
+    ) -> Result<(), FsError>;
+    /// Removes the open file `file`, which [`Fs::create_new`] made as `name`
+    /// in `parent`, like [`Fs::remove_open_dir`].
+    fn remove_open_file(&self, file: File, parent: &Self::Dir, name: &str) -> Result<(), FsError>;
+    /// Flushes the plain file `name` and its folder's entry for it to disk:
+    /// on Windows `FlushFileBuffers` (which commits NTFS's log), on Unix
+    /// `fsync` of the file and the folder.
+    fn sync_file(&self, dir: &Self::Dir, name: &str) -> Result<(), FsError>;
     /// Opens the plain file `name` for reading.
     fn open_read(&self, dir: &Self::Dir, name: &str) -> Result<(File, FileMeta), FsError>;
     /// Opens the plain file `name` for reading and **pins** it: while the
@@ -109,10 +159,29 @@ pub trait Fs: Send + Sync {
     /// no such sharing modes; there it is [`Fs::open_read`].
     fn open_pinned(&self, dir: &Self::Dir, name: &str) -> Result<(File, FileMeta), FsError>;
     /// Creates the new file `name` for writing (never opening an existing one).
-    /// On Unix its mode is exactly 0o755 or 0o644.
+    /// On Unix its mode is exactly 0o755 or 0o644. On Windows, while the
+    /// handle is open nobody else may write, rename or delete the file (it
+    /// shares read only), and [`Fs::commit_file`] can rename it by handle.
     fn create_new(&self, dir: &Self::Dir, name: &str, executable: bool) -> Result<File, FsError>;
+    /// Renames the open file `file`, which [`Fs::create_new`] made as `name`
+    /// in `parent`, over `to_name` in `to` (replacing it, even while a reader
+    /// has it open), then flushes the rename. On Windows the file is named
+    /// by its handle, so nothing put at `name` since can be what lands; on
+    /// Unix (development only) the name is renamed once its identity is
+    /// checked. An error means nothing was renamed; a failed flush after the
+    /// rename is [`Durability::Uncertain`], never an error.
+    fn commit_file(
+        &self,
+        file: &File,
+        parent: &Self::Dir,
+        name: &str,
+        to: &Self::Dir,
+        to_name: &str,
+    ) -> Result<Durability, FsError>;
     /// Opens the plain file `name` for reading and writing, creating it if it
-    /// is missing. Only for lock files.
+    /// is missing. Only for lock files. On Windows nobody can rename or
+    /// delete it while the handle is open (it doesn't share delete), so a
+    /// lock held on it can't be sidestepped by moving it and making another.
     fn open_lock_file(&self, dir: &Self::Dir, name: &str) -> Result<File, FsError>;
     /// Makes `to_name` in `to` a new hard link to the plain file `from_name` in `from`.
     fn hard_link(

@@ -3,6 +3,7 @@
 use serde::de::DeserializeOwned;
 use thiserror::Error;
 
+use crate::id::IdError;
 use crate::path::{PathError, is_invisible};
 
 /// A document that failed a check. Nothing from it may be used.
@@ -23,6 +24,8 @@ pub enum DocumentError {
 pub enum Problem {
     #[error(transparent)]
     Path(#[from] PathError),
+    #[error(transparent)]
+    Id(#[from] IdError),
     #[error("not a BLAKE3 digest in 64 lowercase hex digits")]
     Digest,
     #[error("not a minisign key ID in 16 uppercase hex digits")]
@@ -61,6 +64,12 @@ pub enum Problem {
     Duplicate,
     #[error("is not a root this hub can use")]
     Root,
+    #[error("an empty file's digest must be the BLAKE3 digest of no bytes")]
+    EmptyFileDigest,
+    #[error("a file of one chunk must have that chunk's digest")]
+    OneChunkDigest,
+    #[error("is an empty file")]
+    EmptyFile,
 }
 
 pub(crate) fn invalid(field: impl Into<String>, problem: impl Into<Problem>) -> DocumentError {
@@ -70,10 +79,17 @@ pub(crate) fn invalid(field: impl Into<String>, problem: impl Into<Problem>) -> 
     }
 }
 
+/// A document whose first field is its schema version.
+pub(crate) trait Versioned {
+    fn schema(&self) -> u64;
+}
+
 /// Reads one schema-versioned JSON document: the size limit first, then the
-/// schema version on its own, then the full shape with unknown and duplicate
-/// fields refused.
-pub(crate) fn parse_json<T: DeserializeOwned>(
+/// full shape in one pass, with unknown and duplicate fields refused and the
+/// wire shape pinned (`strict`), then the schema version. Only when the full
+/// shape fails is the schema read on its own, so a newer document is reported
+/// as a newer schema rather than as malformed (#50).
+pub(crate) fn parse_json<T: DeserializeOwned + Versioned>(
     bytes: &[u8],
     max: usize,
     schema: u64,
@@ -84,15 +100,22 @@ pub(crate) fn parse_json<T: DeserializeOwned>(
             max,
         });
     }
-    #[derive(serde::Deserialize)]
-    struct Probe {
-        schema: u64,
+    match crate::strict::from_slice::<T>(bytes) {
+        Ok(doc) if doc.schema() == schema => Ok(doc),
+        Ok(doc) => Err(DocumentError::UnknownSchema(doc.schema())),
+        Err(err) => {
+            #[derive(serde::Deserialize)]
+            struct Probe {
+                schema: u64,
+            }
+            match serde_json::from_slice::<Probe>(bytes) {
+                Ok(probe) if probe.schema != schema => {
+                    Err(DocumentError::UnknownSchema(probe.schema))
+                }
+                _ => Err(malformed(err)),
+            }
+        }
     }
-    let probe: Probe = serde_json::from_slice(bytes).map_err(malformed)?;
-    if probe.schema != schema {
-        return Err(DocumentError::UnknownSchema(probe.schema));
-    }
-    serde_json::from_slice(bytes).map_err(malformed)
 }
 
 fn malformed(err: serde_json::Error) -> DocumentError {
@@ -101,8 +124,16 @@ fn malformed(err: serde_json::Error) -> DocumentError {
 
 /// Text shown to people: 1 to `max` characters, with no control, bidi or other invisible characters.
 pub(crate) fn check_text(field: &str, text: &str, max: usize) -> Result<(), DocumentError> {
-    let len = text.chars().count();
-    if len == 0 || len > max || text.chars().any(is_invisible) {
+    if text.is_empty() {
+        return Err(invalid(field, Problem::Text));
+    }
+    check_argument(field, text, max)
+}
+
+/// A launch argument: as [`check_text`], but it may be empty, so a product
+/// can be passed a deliberately empty argument (#50).
+pub(crate) fn check_argument(field: &str, text: &str, max: usize) -> Result<(), DocumentError> {
+    if text.chars().count() > max || text.chars().any(is_invisible) {
         return Err(invalid(field, Problem::Text));
     }
     Ok(())
