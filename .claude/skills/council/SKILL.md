@@ -1,6 +1,6 @@
 ---
 name: council
-description: Run the three-seat council review on a pull request or design, scored out of 10, in rounds until every seat is satisfied. Trigger this if the user or the chief of staff says 'council', or when a lane's steps are done and its PR needs its final review.
+description: Run the three-seat council review on a pull request or design, scored out of 10, in rounds until every seat is satisfied. Trigger this only when the owner asks for a council. A PR's normal review is one cross-family reviewer (AGENTS.md, "PR review").
 ---
 
 # Council

@@ -32,8 +32,8 @@ Closes #
 
 ## Review record
 
-<!-- A lane's final review is the council (.claude/skills/council/SKILL.md): replace the reviewer table with its
-     "Council review" table. Smaller changes keep one cross-family reviewer. -->
+<!-- One reviewer from a different model family than the writer (AGENTS.md, "PR review"). If the owner asked for
+     the council (.claude/skills/council/SKILL.md), replace the reviewer table with its "Council review" table. -->
 
 Writer: <!-- model, account, effort -->
 
