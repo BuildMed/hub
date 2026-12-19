@@ -1,0 +1,12 @@
+[package]
+name = "hub-engine"
+description = "BuildMed Hub engine: download, verify, install, update and launch products. No UI code."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license-file = "../../LICENSE"
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]

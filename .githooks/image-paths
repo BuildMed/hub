@@ -4,3 +4,5 @@ apps/hub/assets/
 apps/hub/public/
 apps/hub/src-tauri/icons/
 apps/hub-test-app/assets/
+docs/brand/
+apps/hub/src-tauri/windows/nsis/

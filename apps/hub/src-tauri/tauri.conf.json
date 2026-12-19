@@ -1,0 +1,62 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "BuildMed Hub",
+  "mainBinaryName": "BuildMed Hub",
+  "identifier": "org.buildmed.hub",
+  "build": {
+    "beforeDevCommand": "trunk serve",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "trunk build --release",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "BuildMed Hub",
+        "width": 1280,
+        "height": 800,
+        "minWidth": 960,
+        "minHeight": 600,
+        "center": true,
+        "decorations": false,
+        "backgroundColor": "#07111f"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "BuildMed",
+    "copyright": "Copyright (c) 2026 BuildMed. All rights reserved.",
+    "category": "Education",
+    "shortDescription": "Installs, updates and launches BuildMed products.",
+    "longDescription": "BuildMed Hub installs, updates and launches BuildMed products, starting with MedSim.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "allowDowngrades": false,
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      },
+      "nsis": {
+        "template": "windows/nsis/installer.nsi",
+        "installMode": "perMachine",
+        "compression": "zlib",
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "headerImage": "windows/nsis/header.bmp",
+        "sidebarImage": "windows/nsis/sidebar.bmp"
+      }
+    }
+  }
+}
