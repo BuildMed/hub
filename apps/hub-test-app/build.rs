@@ -3,5 +3,6 @@
 //! wouldn't start on a clean Windows PC. The link arguments apply to the app and its tests alike.
 
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
     static_vcruntime::metabuild();
 }

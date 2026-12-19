@@ -174,10 +174,17 @@ def notice_files(workspace):
     return files
 
 
-def stray_notices(files):
-    """Product notices files under apps/ that no member produces any more, so a build could ship a stale one."""
-    found = {p.resolve() for p in (ROOT / SHIPPING_DIR).rglob(PRODUCT_NOTICES) if "target" not in p.parts}
-    return sorted(found - set(files))
+def tracked_files():
+    """The repo's git-tracked files, as `/`-separated paths relative to the repo root."""
+    return [p for p in run(["git", "ls-files", "-z", "--", SHIPPING_DIR]).split("\0") if p]
+
+
+def stray_notices(files, tracked):
+    """Committed product notices files under apps/ that no member produces any more, so a build could ship a stale
+    one. Only tracked files count: a staged build folder's notices are untracked and none of this check's business."""
+    produced = {path.relative_to(ROOT).as_posix() for path in files}
+    return sorted(p for p in tracked
+                  if p.startswith(f"{SHIPPING_DIR}/") and p.rsplit("/", 1)[-1] == PRODUCT_NOTICES and p not in produced)
 
 
 def shipping_crates(targets, only=None):
@@ -441,14 +448,11 @@ def notices(check_only):
         files = {NOTICES: (LAUNCHER, None, True)}
     stale = 0
     if has_workspace():
-        for path in stray_notices(files):
-            shown = path.relative_to(ROOT).as_posix()
-            if check_only:
-                print(f"licences: {shown} belongs to no product. Delete it, or name its product in Cargo.toml.")
-                stale = 1
-            else:
-                path.unlink()
-                print(f"licences: deleted {shown}, which belongs to no product.")
+        # Reported, never deleted: the fix (git rm, or naming the product) is the developer's call.
+        for shown in stray_notices(files, tracked_files()):
+            print(f"licences: {shown} is committed but belongs to no product. git rm it, or name its product in "
+                  "Cargo.toml.")
+            stale = 1
     for path, (product, members, extras) in files.items():
         sections = build_sections(members, about)[0] if members is not None else []
         output = render(product, sections, extras)

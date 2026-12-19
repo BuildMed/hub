@@ -95,6 +95,12 @@ class NoticeFilesTest(unittest.TestCase):
         with self.assertRaises(licences.GateError):
             licences.notice_files([package("hub-ui", "apps/hub")])
 
+    def test_only_committed_product_notices_nobody_produces_are_strays(self):
+        files = {licences.NOTICES: None, licences.ROOT / "apps/hub-test-app/THIRD-PARTY-NOTICES.txt": None}
+        tracked = ["licenses/THIRD-PARTY-NOTICES.txt", "apps/hub-test-app/THIRD-PARTY-NOTICES.txt",
+                   "apps/old-app/THIRD-PARTY-NOTICES.txt", "apps/hub/README.md", "docs/THIRD-PARTY-NOTICES.txt"]
+        self.assertEqual(licences.stray_notices(files, tracked), ["apps/old-app/THIRD-PARTY-NOTICES.txt"])
+
     def test_a_product_with_no_third_party_code_says_so(self):
         text = licences.render("Hub Test App", [], False)
         self.assertTrue(text.startswith("Hub Test App: third-party notices\n\nHub Test App uses no third-party crates"))
