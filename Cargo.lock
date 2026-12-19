@@ -291,10 +291,12 @@ name = "buildmed-hub"
 version = "0.1.0"
 dependencies = [
  "hub-engine",
+ "hub-publish",
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
+ "tokio",
  "windows-sys 0.61.2",
 ]
 

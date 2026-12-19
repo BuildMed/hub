@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-product-play"
+description = "Enables the product_play command without any pre-configured scope."
+commands.allow = ["product_play"]
+
+[[permission]]
+identifier = "deny-product-play"
+description = "Denies the product_play command without any pre-configured scope."
+commands.deny = ["product_play"]

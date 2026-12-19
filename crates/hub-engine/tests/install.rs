@@ -929,3 +929,26 @@ mod windows {
         }
     }
 }
+
+#[tokio::test]
+async fn a_cancelled_download_is_discarded_through_the_seam() {
+    let world = World::new("discard-staging");
+    let published = v1();
+    let (staged, _) = world.stage(&published, "2026.12.19-0001").await;
+    assert!(staged.dir().exists());
+    let machine = world.machine();
+    let lock = machine.lock(&product()).unwrap();
+    let digest = staged.record().descriptor().blake3();
+    machine
+        .discard_staging(&lock, &world.library, digest)
+        .unwrap();
+    assert!(!staged.dir().exists());
+    assert!(world.product_dir().join("staging").exists());
+    // Nothing left to discard, or no product folder at all, is fine.
+    machine
+        .discard_staging(&lock, &world.library, digest)
+        .unwrap();
+    let empty = world.root.join("Empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    machine.discard_staging(&lock, &empty, digest).unwrap();
+}

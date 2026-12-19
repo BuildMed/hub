@@ -1,0 +1,206 @@
+//! Demo data for `trunk serve`, outside the app (break-ui; #18 screenshots).
+//!
+//! In the BuildMed Hub app the product state comes from the engine. In a
+//! plain browser there is no engine, so the page shows fixtures instead,
+//! chosen with `?data=demo|worst&state=<state>` and a small switcher at the
+//! bottom of the window. The switcher never renders inside the app.
+
+use crate::bridge::{HubError, Offer, Status, Step};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Data {
+    Demo,
+    Worst,
+}
+
+impl Data {
+    pub fn key(self) -> &'static str {
+        match self {
+            Data::Demo => "demo",
+            Data::Worst => "worst",
+        }
+    }
+}
+
+/// The states the switcher offers, by URL key and label.
+pub const STATES: [(&str, &str); 16] = [
+    ("empty", "Empty library"),
+    ("not-installed", "Not installed"),
+    ("dialog", "Install to"),
+    ("dialog-full", "Install to: no space"),
+    ("preparing", "Preparing"),
+    ("downloading", "Downloading"),
+    ("installing", "Installing"),
+    ("paused", "Paused"),
+    ("quota", "Daily quota"),
+    ("no-key", "No key"),
+    ("key-revoked", "Key revoked"),
+    ("offline", "Offline"),
+    ("disk-full", "Disk full"),
+    ("verification", "Verification"),
+    ("installed", "Installed"),
+    ("running", "Running"),
+];
+
+fn query() -> web_sys::UrlSearchParams {
+    let search = web_sys::window()
+        .and_then(|w| w.location().search().ok())
+        .unwrap_or_default();
+    web_sys::UrlSearchParams::new_with_str(&search).expect("a query string")
+}
+
+pub fn initial() -> (Data, String) {
+    let q = query();
+    let data = match q.get("data").as_deref() {
+        Some("worst") => Data::Worst,
+        _ => Data::Demo,
+    };
+    let state = q
+        .get("state")
+        .filter(|s| STATES.iter().any(|(k, _)| k == s))
+        .unwrap_or_else(|| "not-installed".to_owned());
+    (data, state)
+}
+
+/// Keeps the choice in the URL, so a reload shows the same state.
+pub fn remember(data: Data, state: &str) {
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let url = format!("?data={}&state={state}", data.key());
+    if let Ok(history) = window.history() {
+        let _ = history.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&url));
+    }
+}
+
+/// The product name the hero shows: the worst case is the longest a release
+/// record allows a product name to be plausibly.
+pub fn product_name(data: Data) -> Option<&'static str> {
+    match data {
+        Data::Demo => None,
+        Data::Worst => {
+            Some("Laparoscopic Cholecystectomy Trainer: Advanced Suturing and Knot-Tying Module")
+        }
+    }
+}
+
+fn folder(data: Data) -> String {
+    match data {
+        Data::Demo => r"C:\Program Files\BuildMed\Library\hub-test-app".into(),
+        Data::Worst => r"D:\Users\Aleksandra Wiśniewska-Kowalczyk\Documents\BuildMed Library on the external SSD (Samsung T7 Shield 4TB)\hub-test-app".into(),
+    }
+}
+
+pub fn offer(data: Data, no_space: bool) -> Offer {
+    let path = folder(data);
+    let library = path.trim_end_matches(r"\hub-test-app").to_owned();
+    match data {
+        Data::Demo => Offer {
+            version: "1.0.0".into(),
+            library,
+            folder: path,
+            download_bytes: 2_412_544,
+            installed_bytes: 6_815_744,
+            free_bytes: Some(if no_space {
+                41_943_040
+            } else {
+                412_316_860_416
+            }),
+            enough_space: !no_space,
+            auto_update: true,
+        },
+        Data::Worst => Offer {
+            version: "12.104.3-rc.17+build.2026.12.19-0001".into(),
+            library,
+            folder: path,
+            // MedSim-sized and larger: a 180 GB download into a 1.2 TB install.
+            download_bytes: 197_568_495_616,
+            installed_bytes: 1_319_413_953_331,
+            free_bytes: if no_space { Some(3_221_225_472) } else { None },
+            enough_space: !no_space,
+            auto_update: false,
+        },
+    }
+}
+
+fn error(kind: &str, message: &str, data: Data) -> HubError {
+    let mut e = HubError::new(kind, message);
+    if data == Data::Worst {
+        e.detail = Some(format!(
+            r"chunks/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08 couldn't be fetched: the download service is unavailable: error sending request for url (https://buildmed-hub-worker.example.workers.dev/chunks/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08) at {}",
+            folder(data)
+        ));
+    }
+    e
+}
+
+/// The product's status for a switcher state, and whether the dialog opens.
+pub fn status(data: Data, state: &str) -> (Status, bool) {
+    let total = match data {
+        Data::Demo => 6_815_744,
+        Data::Worst => 1_319_413_953_331,
+    };
+    let done = total / 100 * 37 + 1;
+    let failed = |kind, message| Status::Failed {
+        error: error(kind, message, data),
+        folder: None,
+    };
+    let resume_at = {
+        let now = (js_sys::Date::now() / 1000.0) as u64;
+        now - now % 86_400 + 86_400 + 60
+    };
+    let status = match state {
+        "empty" => Status::Unavailable(
+            "Product downloads aren't set up in this build of BuildMed Hub yet.".into(),
+        ),
+        "preparing" => Status::Preparing,
+        "downloading" => Status::Installing {
+            step: Step::Downloading,
+            done,
+            total,
+        },
+        "installing" => Status::Installing {
+            step: Step::Installing,
+            done: total,
+            total,
+        },
+        "paused" => Status::Paused {
+            done,
+            total,
+            resume_at: None,
+        },
+        "quota" => Status::Paused {
+            done,
+            total,
+            resume_at: Some(resume_at),
+        },
+        "no-key" => failed(
+            "no_key",
+            "A tester key is needed to download products. Paste the key you were given in Settings, Account.",
+        ),
+        "key-revoked" => failed(
+            "key_revoked",
+            "Your tester key was revoked. Ask BuildMed for a new one, then paste it in Settings, Account.",
+        ),
+        "offline" => failed(
+            "offline",
+            "BuildMed Hub can't reach the download service. Check your internet connection, then try again.",
+        ),
+        "disk-full" => failed(
+            "disk_full",
+            "There isn't enough free space in this Library. Free some space or choose another folder.",
+        ),
+        "verification" => failed(
+            "verification",
+            "A download failed its security check, so nothing was installed. Try again; if it keeps happening, tell BuildMed.",
+        ),
+        "installed" => Status::Installed {
+            folder: folder(data),
+        },
+        "running" => Status::Running {
+            folder: folder(data),
+        },
+        _ => Status::NotInstalled,
+    };
+    (status, state.starts_with("dialog"))
+}

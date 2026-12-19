@@ -1,0 +1,731 @@
+//! The product commands' service, end to end: a build published with
+//! throwaway keys (`hub_publish::dev`), served from a folder or a stub Worker
+//! on 127.0.0.1, installed into a temp Library and launched with a recording
+//! spawner. Nothing touches the internet or the real machine folders.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use hub_engine::download::{Options, Track};
+use hub_engine::elevation::Elevation;
+use hub_engine::id::{Channel, ProductId};
+use hub_engine::launch::{ExitCode, Launcher, Plan, Process, Spawn};
+use hub_engine::tester_key::{KeyStore, MemoryStore, TesterKeys};
+use hub_engine::trust::Embedded;
+use hub_publish::dev::DevKeys;
+use hub_publish::{ContainerMode, Launch, Release, publish};
+
+use super::*;
+use crate::config::{Config, Setup, SourceConfig};
+
+const PRODUCT: &str = "hub-test-app";
+
+// ---- A recording spawner ----
+
+#[derive(Clone, Default)]
+struct Recorder(Arc<Mutex<Vec<Plan>>>);
+
+struct Exits;
+
+impl Process for Exits {
+    fn wait(&mut self) -> std::io::Result<ExitCode> {
+        std::thread::sleep(Duration::from_millis(50));
+        Ok(ExitCode { code: Some(0) })
+    }
+    fn is_running(&mut self) -> std::io::Result<bool> {
+        Ok(false)
+    }
+}
+
+impl Spawn for Recorder {
+    fn spawn(&self, plan: &Plan) -> std::io::Result<Box<dyn Process>> {
+        self.0.lock().unwrap().push(plan.clone());
+        Ok(Box::new(Exits))
+    }
+}
+
+// ---- A world: a published build and a machine in a temp folder ----
+
+struct World {
+    root: PathBuf,
+    publish: PathBuf,
+    library: PathBuf,
+    setup: Setup,
+    files_len: u64,
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn now() -> u64 {
+    super::unix_now()
+}
+
+fn track() -> Track {
+    Track {
+        product: ProductId::parse(PRODUCT).unwrap(),
+        channel: Channel::parse("stable").unwrap(),
+        os: this_platform().unwrap().0,
+        arch: this_platform().unwrap().1,
+    }
+}
+
+impl World {
+    fn new(label: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let temp = std::env::temp_dir().join(format!(
+            "hub-library-test-{}-{n}-{label}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&temp);
+        std::fs::create_dir_all(&temp).unwrap();
+        let root = plain(&temp);
+        let build = root.join("build");
+        std::fs::create_dir_all(build.join("data")).unwrap();
+        // Large enough to need several chunks; text, so zstd shrinks it.
+        let exe: Vec<u8> = b"not really an exe "
+            .iter()
+            .cycle()
+            .take(700_000)
+            .copied()
+            .collect();
+        std::fs::write(build.join("hub-test-app.exe"), &exe).unwrap();
+        std::fs::write(build.join("data").join("greeting.txt"), b"hello").unwrap();
+        let files_len = exe.len() as u64 + 5;
+
+        let publish_dir = root.join("publish");
+        let keys = DevKeys::generate();
+        let t = track();
+        let release = Release {
+            product: PRODUCT.into(),
+            channel: "stable".into(),
+            os: t.os,
+            arch: t.arch,
+            build_id: "2026.12.19-0001".into(),
+            version: "1.0.0".into(),
+            epoch: 1,
+            sequence: 1,
+            issued_at: now() - 60,
+            expires_at: now() + 86_400,
+            min_hub_version: "0.1.0".into(),
+        };
+        let launch = Launch {
+            executable: "hub-test-app.exe".into(),
+            arguments: Vec::new(),
+            working_directory: None,
+            container_mode: ContainerMode::FullHash,
+        };
+        publish(&build, &publish_dir, &release, &launch, keys.release()).unwrap();
+        let embedded = keys
+            .write_trust(&publish_dir, &t, now() - 60, now() + 86_400)
+            .unwrap();
+
+        let state = root.join("state");
+        std::fs::create_dir_all(state.join("index")).unwrap();
+        std::fs::create_dir_all(state.join("locks")).unwrap();
+        let library = root.join("Library");
+        std::fs::create_dir_all(&library).unwrap();
+        let trust = root.join("trust");
+        std::fs::create_dir_all(&trust).unwrap();
+        let setup = Setup {
+            source: SourceConfig::Folder(publish_dir.clone()),
+            library: library.clone(),
+            state,
+            embedded: Embedded::parse(&embedded).unwrap(),
+            trust,
+        };
+        Self {
+            root,
+            publish: publish_dir,
+            library,
+            setup,
+            files_len,
+        }
+    }
+
+    fn with_source(mut self, source: SourceConfig) -> Self {
+        self.setup.source = source;
+        self
+    }
+
+    fn staging(&self) -> PathBuf {
+        self.library.join(PRODUCT).join("staging")
+    }
+}
+
+type Views = Arc<Mutex<Vec<ProductView>>>;
+
+fn library(world: &World, keys: MemoryStore) -> (Arc<Library<Recorder>>, Views, Recorder) {
+    let views: Views = Arc::default();
+    let seen = views.clone();
+    let recorder = Recorder::default();
+    let launcher =
+        Launcher::with_spawner(recorder.clone()).with_elevation(|| Ok(Elevation::Standard));
+    let store: Box<dyn KeyStore> = Box::new(keys);
+    let lib = Library::with_launcher(
+        Config {
+            setup: Ok(world.setup.clone()),
+        },
+        Ok(TesterKeys::new(store)),
+        Some(world.root.join("settings.json")),
+        launcher,
+        Box::new(move |view| seen.lock().unwrap().push(view.clone())),
+    )
+    .with_options(
+        Options {
+            retries: 0,
+            backoff: Duration::from_millis(1),
+            ..Options::default()
+        },
+        now,
+    );
+    (Arc::new(lib), views, recorder)
+}
+
+fn rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+fn state(lib: &Library<Recorder>) -> ProductState {
+    lib.products()
+        .into_iter()
+        .find(|v| v.product == PRODUCT)
+        .unwrap()
+        .state
+}
+
+fn fake_key() -> String {
+    let mut key = String::from("bmhub");
+    key.push_str("_tk_");
+    while key.len() < 52 {
+        key.push_str("Qw3-rT_9zX");
+    }
+    key.truncate(52);
+    key
+}
+
+fn keyed() -> MemoryStore {
+    let store = MemoryStore::new();
+    store
+        .save(&hub_engine::tester_key::TesterKey::parse(fake_key()).unwrap())
+        .unwrap();
+    store
+}
+
+fn wait_for(lib: &Library<Recorder>, done: impl Fn(&ProductState) -> bool) -> ProductState {
+    let start = Instant::now();
+    loop {
+        let s = state(lib);
+        if done(&s) || start.elapsed() > Duration::from_secs(10) {
+            return s;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+// ---- A stub Worker on 127.0.0.1 ----
+
+#[derive(Clone, Debug)]
+enum Mode {
+    /// Serve the publish folder, as the Worker serves R2.
+    Serve,
+    /// Answer every request with this Worker error.
+    Refuse(u16, &'static str),
+    /// Serve the evidence and descriptor, but answer chunks with Cloudflare's
+    /// daily quota error (429, `error code: 1027`, no marker).
+    QuotaOnChunks,
+}
+
+struct Stub {
+    origin: String,
+    mode: Arc<Mutex<Mode>>,
+    keys_seen: Arc<Mutex<Vec<String>>>,
+}
+
+fn stub(root: &Path, mode: Mode) -> Stub {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let mode = Arc::new(Mutex::new(mode));
+    let keys_seen = Arc::new(Mutex::new(Vec::new()));
+    let (root, m, seen) = (root.to_owned(), mode.clone(), keys_seen.clone());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_err() {
+                continue;
+            }
+            let path = line.split(' ').nth(1).unwrap_or("/").to_owned();
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).is_err() || header.trim().is_empty() {
+                    break;
+                }
+                if let Some(value) = header.to_ascii_lowercase().strip_prefix("authorization:") {
+                    seen.lock().unwrap().push(value.trim().to_owned());
+                }
+            }
+            let mode = m.lock().unwrap().clone();
+            let key = path.trim_start_matches('/');
+            let (status, marked, body): (u16, bool, Vec<u8>) = match mode {
+                Mode::Refuse(status, code) => (
+                    status,
+                    true,
+                    format!(r#"{{"error":"{code}"}}"#).into_bytes(),
+                ),
+                Mode::QuotaOnChunks if key.starts_with("chunks/") => {
+                    (429, false, b"error code: 1027".to_vec())
+                }
+                _ => match std::fs::File::open(root.join(key)) {
+                    Ok(mut file) => {
+                        let mut body = Vec::new();
+                        file.read_to_end(&mut body).unwrap();
+                        (200, true, body)
+                    }
+                    Err(_) => (404, true, br#"{"error":"not_found"}"#.to_vec()),
+                },
+            };
+            let mut head = format!(
+                "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n",
+                body.len()
+            );
+            if marked {
+                head.push_str("buildmed-hub-worker: 1\r\n");
+            }
+            head.push_str("\r\n");
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body);
+        }
+    });
+    Stub {
+        origin,
+        mode,
+        keys_seen,
+    }
+}
+
+// ---- Tests ----
+
+#[test]
+fn without_a_setup_nothing_installs() {
+    let world = World::new("unset");
+    let lib = Library::with_launcher(
+        Config {
+            setup: Err(crate::config::NOT_SET_UP.to_owned()),
+        },
+        Ok(TesterKeys::new(
+            Box::new(MemoryStore::new()) as Box<dyn KeyStore>
+        )),
+        None,
+        Launcher::with_spawner(Recorder::default()),
+        Box::new(|_| {}),
+    );
+    let lib = Arc::new(lib);
+    assert_eq!(
+        state(&lib),
+        ProductState::Unavailable {
+            message: crate::config::NOT_SET_UP.to_owned()
+        }
+    );
+    let err = rt().block_on(lib.offer(PRODUCT, None)).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Unavailable);
+    assert_eq!(
+        lib.start_install(PRODUCT, None, None).unwrap_err().kind,
+        ErrorKind::Unavailable
+    );
+    assert_eq!(lib.play(PRODUCT).unwrap_err().kind, ErrorKind::Unavailable);
+    drop(world);
+}
+
+#[test]
+fn medsim_and_unknown_products_are_refused() {
+    let world = World::new("unknown");
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    for product in ["medsim", "../hub-test-app", ""] {
+        assert!(rt().block_on(lib.offer(product, None)).is_err());
+        assert!(lib.start_install(product, None, None).is_err());
+        assert!(lib.play(product).is_err());
+    }
+}
+
+#[test]
+fn install_to_then_play() {
+    let world = World::new("install");
+    let (lib, views, recorder) = library(&world, MemoryStore::new());
+    assert_eq!(state(&lib), ProductState::NotInstalled);
+
+    let rt = rt();
+    let offer = rt.block_on(lib.offer(PRODUCT, None)).unwrap();
+    assert_eq!(offer.version, "1.0.0");
+    assert_eq!(offer.installed_bytes, world.files_len);
+    assert!(offer.download_bytes > 0 && offer.download_bytes < offer.installed_bytes);
+    assert_eq!(offer.folder, display(&world.library.join(PRODUCT)));
+    assert!(offer.free_bytes.is_some());
+    assert!(offer.enough_space);
+    assert!(
+        offer.auto_update,
+        "auto-update is on until the player turns it off"
+    );
+
+    let target = lib.start_install(PRODUCT, None, Some(false)).unwrap();
+    assert_eq!(target, world.library);
+    // A second Install while one runs is refused.
+    assert_eq!(
+        lib.start_install(PRODUCT, None, None).unwrap_err().kind,
+        ErrorKind::Busy
+    );
+    rt.block_on(lib.clone().run_install(PRODUCT.into(), target));
+    let folder = display(&world.library.join(PRODUCT));
+    assert_eq!(
+        state(&lib),
+        ProductState::Installed {
+            folder: folder.clone()
+        }
+    );
+    let seen = views.lock().unwrap().clone();
+    assert!(seen.iter().any(|v| v.state == ProductState::Preparing));
+    assert!(seen.iter().any(|v| matches!(
+        v.state,
+        ProductState::Installing {
+            step: Step::Installing,
+            ..
+        }
+    )));
+    assert!(seen.iter().all(|v| v.product == PRODUCT));
+    // The choice is stored for #20 and survives a restart.
+    assert!(!lib.products()[0].auto_update);
+    let settings = std::fs::read_to_string(world.root.join("settings.json")).unwrap();
+    assert!(settings.contains("\"hub-test-app\": false"), "{settings}");
+
+    // A fresh hub reads the install back from the index.
+    let (again, _, _) = library(&world, MemoryStore::new());
+    assert_eq!(
+        again.products()[0].state,
+        ProductState::Installed { folder }
+    );
+    assert!(!again.products()[0].auto_update);
+
+    lib.play(PRODUCT).unwrap();
+    assert!(matches!(state(&lib), ProductState::Running { .. }));
+    // Installing again while it runs is refused.
+    assert_eq!(
+        lib.start_install(PRODUCT, None, None).unwrap_err().kind,
+        ErrorKind::Busy
+    );
+    let after = wait_for(&lib, |s| matches!(s, ProductState::Installed { .. }));
+    assert!(matches!(after, ProductState::Installed { .. }), "{after:?}");
+    let plans = recorder.0.lock().unwrap();
+    assert_eq!(plans.len(), 1);
+    assert!(plans[0].program.ends_with("hub-test-app.exe"));
+}
+
+#[test]
+fn a_custom_library_is_used_and_remembered() {
+    let world = World::new("custom");
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    let custom = world.root.join("Other Library");
+    let raw = display(&custom);
+    let rt = rt();
+    let offer = rt.block_on(lib.offer(PRODUCT, Some(raw.clone()))).unwrap();
+    assert_eq!(offer.folder, display(&custom.join(PRODUCT)));
+    let target = lib.start_install(PRODUCT, Some(raw), None).unwrap();
+    rt.block_on(lib.clone().run_install(PRODUCT.into(), target));
+    let folder = display(&plain(&custom).join(PRODUCT));
+    assert_eq!(
+        state(&lib),
+        ProductState::Installed {
+            folder: folder.clone()
+        }
+    );
+    let (again, _, _) = library(&world, MemoryStore::new());
+    assert_eq!(
+        again.products()[0].state,
+        ProductState::Installed { folder }
+    );
+}
+
+#[test]
+fn bad_folders_are_refused_before_anything_starts() {
+    let world = World::new("folders");
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    let state_dir = display(&world.setup.state.join("x"));
+    for raw in [
+        "",
+        "   ",
+        "relative\\path",
+        "C:\\a\\..\\b",
+        state_dir.as_str(),
+    ] {
+        let err = lib
+            .start_install(PRODUCT, Some(raw.into()), None)
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Folder, "{raw:?}");
+    }
+    assert_eq!(state(&lib), ProductState::NotInstalled);
+}
+
+#[test]
+fn pause_then_resume() {
+    let world = World::new("pause");
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    let rt = rt();
+    let target = lib.start_install(PRODUCT, None, None).unwrap();
+    lib.pause(PRODUCT).unwrap();
+    assert!(matches!(
+        state(&lib),
+        ProductState::Paused {
+            resume_at: None,
+            ..
+        }
+    ));
+    rt.block_on(lib.clone().run_install(PRODUCT.into(), target));
+    assert!(matches!(
+        state(&lib),
+        ProductState::Paused {
+            resume_at: None,
+            ..
+        }
+    ));
+    // Resume goes on in the same Library.
+    let target = lib.start_install(PRODUCT, None, None).unwrap();
+    assert_eq!(target, world.library);
+    rt.block_on(lib.clone().run_install(PRODUCT.into(), target));
+    assert!(matches!(state(&lib), ProductState::Installed { .. }));
+}
+
+#[test]
+fn a_tampered_chunk_fails_verification_and_nothing_is_installed() {
+    let world = World::new("tampered");
+    let chunks = world.publish.join("chunks");
+    let first = std::fs::read_dir(&chunks)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut bytes = std::fs::read(&first).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0x55;
+    std::fs::write(&first, bytes).unwrap();
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    let rt = rt();
+    let target = lib.start_install(PRODUCT, None, None).unwrap();
+    rt.block_on(lib.clone().run_install(PRODUCT.into(), target));
+    let ProductState::Failed { error, folder } = state(&lib) else {
+        panic!("{:?}", state(&lib))
+    };
+    assert_eq!(error.kind, ErrorKind::Verification);
+    assert_eq!(folder, None);
+    assert!(!world.library.join(PRODUCT).join("receipt.json").exists());
+}
+
+#[test]
+fn a_tampered_record_fails_verification() {
+    let world = World::new("tampered-record");
+    let record = world
+        .publish
+        .join(track().prefix().replace('/', std::path::MAIN_SEPARATOR_STR))
+        .join("release.json");
+    let text = std::fs::read_to_string(&record).unwrap();
+    std::fs::write(&record, text.replace("1.0.0", "9.0.0")).unwrap();
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    let err = rt().block_on(lib.offer(PRODUCT, None)).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Verification);
+}
+
+#[test]
+fn a_missing_source_folder_is_offline() {
+    let world = World::new("offline-folder");
+    std::fs::remove_dir_all(&world.publish).unwrap();
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    let err = rt().block_on(lib.offer(PRODUCT, None)).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::NotFound);
+}
+
+#[test]
+fn a_worker_source_needs_a_key_and_never_shows_it() {
+    let world = World::new("no-key");
+    let stub = stub(&world.publish, Mode::Serve);
+    let world = world.with_source(SourceConfig::Worker(stub.origin.clone()));
+
+    // No key: asked for one, and nothing is sent.
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    let err = rt().block_on(lib.offer(PRODUCT, None)).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::NoKey);
+    assert!(stub.keys_seen.lock().unwrap().is_empty());
+
+    // With a key, the Worker gets it and the webview never does.
+    let (lib, views, _) = library(&world, keyed());
+    let rt = rt();
+    let offer = rt.block_on(lib.offer(PRODUCT, None)).unwrap();
+    let target = lib.start_install(PRODUCT, None, None).unwrap();
+    rt.block_on(lib.clone().run_install(PRODUCT.into(), target));
+    assert!(matches!(state(&lib), ProductState::Installed { .. }));
+    let key = fake_key();
+    assert!(
+        stub.keys_seen
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|k| k.ends_with(&key.to_ascii_lowercase()))
+    );
+    let wire = serde_json::to_string(&*views.lock().unwrap()).unwrap()
+        + &serde_json::to_string(&offer).unwrap();
+    assert!(!wire.contains(&key[9..40]));
+}
+
+#[test]
+fn worker_refusals_become_clear_errors() {
+    let world = World::new("refusals");
+    let stub = stub(&world.publish, Mode::Serve);
+    let world = world.with_source(SourceConfig::Worker(stub.origin.clone()));
+    let (lib, _, _) = library(&world, keyed());
+    let rt = rt();
+    for (status, code, kind) in [
+        (401, "key_unknown", ErrorKind::NoKey),
+        (401, "key_missing", ErrorKind::NoKey),
+        (403, "key_revoked", ErrorKind::KeyRevoked),
+        (404, "not_found", ErrorKind::NotFound),
+        (502, "storage_unavailable", ErrorKind::Offline),
+    ] {
+        *stub.mode.lock().unwrap() = Mode::Refuse(status, code);
+        let err = rt.block_on(lib.offer(PRODUCT, None)).unwrap_err();
+        assert_eq!(err.kind, kind, "{status} {code}: {err:?}");
+        assert!(!err.message.is_empty());
+        // And the same through Install: the failure shows on the product.
+        let target = lib.start_install(PRODUCT, None, None).unwrap();
+        rt.block_on(lib.clone().run_install(PRODUCT.into(), target));
+        let ProductState::Failed { error, .. } = state(&lib) else {
+            panic!("{status} {code}: {:?}", state(&lib))
+        };
+        assert_eq!(error.kind, kind);
+    }
+}
+
+#[test]
+fn an_unreachable_worker_is_offline() {
+    let world = World::new("unreachable");
+    // A port nothing listens on: bind one, then free it.
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let world = world.with_source(SourceConfig::Worker(format!("http://127.0.0.1:{port}")));
+    let (lib, _, _) = library(&world, keyed());
+    let err = rt().block_on(lib.offer(PRODUCT, None)).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Offline);
+}
+
+#[test]
+fn the_daily_quota_pauses_until_midnight_and_cancel_discards() {
+    let world = World::new("quota");
+    let stub = stub(&world.publish, Mode::QuotaOnChunks);
+    let world = world.with_source(SourceConfig::Worker(stub.origin.clone()));
+    let (lib, _, _) = library(&world, keyed());
+    let rt = rt();
+    let target = lib.start_install(PRODUCT, None, None).unwrap();
+    rt.block_on(lib.clone().run_install(PRODUCT.into(), target));
+    let ProductState::Paused {
+        resume_at: Some(resume_at),
+        total_bytes,
+        ..
+    } = state(&lib)
+    else {
+        panic!("{:?}", state(&lib))
+    };
+    assert_eq!(resume_at % 86_400, 60, "one minute after 00:00 UTC");
+    assert!(resume_at > now());
+    assert_eq!(total_bytes, world.files_len);
+    // Staging holds the descriptor already.
+    let staged: Vec<_> = std::fs::read_dir(world.staging()).unwrap().collect();
+    assert_eq!(staged.len(), 1);
+
+    rt.block_on(lib.cancel(PRODUCT)).unwrap();
+    assert_eq!(state(&lib), ProductState::NotInstalled);
+    assert_eq!(std::fs::read_dir(world.staging()).unwrap().count(), 0);
+
+    // Once the quota is back, Install works.
+    *stub.mode.lock().unwrap() = Mode::Serve;
+    let target = lib.start_install(PRODUCT, None, None).unwrap();
+    rt.block_on(lib.clone().run_install(PRODUCT.into(), target));
+    assert!(matches!(state(&lib), ProductState::Installed { .. }));
+}
+
+#[test]
+fn errors_map_to_the_kinds_the_ui_shows() {
+    use hub_engine::download::SourceError as S;
+    let key = ObjectKey::parse("chunks/x").unwrap();
+    let source = |error| DownloadError::Source {
+        key: key.clone(),
+        error,
+    };
+    assert_eq!(
+        download_error(&source(S::KeyRejected)).kind,
+        ErrorKind::NoKey
+    );
+    assert_eq!(
+        download_error(&source(S::KeyRevoked)).kind,
+        ErrorKind::KeyRevoked
+    );
+    assert_eq!(
+        download_error(&DownloadError::Corrupt { key: key.clone() }).kind,
+        ErrorKind::Verification
+    );
+    assert_eq!(
+        download_error(&DownloadError::Io {
+            path: "x".into(),
+            message: "There is not enough space on the disk. (os error 112)".into()
+        })
+        .kind,
+        ErrorKind::DiskFull
+    );
+    assert_eq!(
+        install_error(&InstallError::NoSpace {
+            needed: 10,
+            available: 1
+        })
+        .kind,
+        ErrorKind::DiskFull
+    );
+    assert_eq!(install_error(&InstallError::Busy).kind, ErrorKind::Busy);
+    assert_eq!(
+        trust_error(&TrustError::Expired("release record")).kind,
+        ErrorKind::Verification
+    );
+    assert_eq!(
+        launch_error(&LaunchError::Moved).kind,
+        ErrorKind::Verification
+    );
+    // What the webview gets, as Tauri serialises it.
+    let wire = serde_json::to_value(download_error(&source(S::KeyRevoked))).unwrap();
+    assert_eq!(wire["kind"], "key_revoked");
+    let view = ProductView {
+        product: PRODUCT.into(),
+        state: ProductState::Paused {
+            done_bytes: 1,
+            total_bytes: 2,
+            resume_at: Some(3),
+        },
+        auto_update: true,
+    };
+    assert_eq!(
+        serde_json::to_value(&view).unwrap(),
+        serde_json::json!({
+            "product": PRODUCT, "state": "paused", "done_bytes": 1, "total_bytes": 2,
+            "resume_at": 3, "auto_update": true
+        })
+    );
+}

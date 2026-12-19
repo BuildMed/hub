@@ -1,0 +1,201 @@
+//! Fetching a release's signed evidence and its build descriptor from a
+//! [`Source`], before anything is installed (#18).
+//!
+//! The evidence is ADR 0005's set: roots `1..n`, the key authorisation and the
+//! release record. The object keys mirror a build's `.hub\` folder:
+//!
+//! ```text
+//! roots/<version>.json, roots/<version>.sig            every root version, from 1
+//! releases/<product>/<channel>/<os>-<arch>/release.json  the current record (hub-publish)
+//! releases/<product>/<channel>/<os>-<arch>/release.sig
+//! releases/<product>/<channel>/<os>-<arch>/key-auth.json the release key's authorisation
+//! releases/<product>/<channel>/<os>-<arch>/key-auth.sig
+//! ```
+//!
+//! `hub-publish` writes the record today; where the roots and key
+//! authorisations are uploaded is settled with the real keys (#16, #17), and
+//! these keys follow it. Nothing fetched here is trusted: the caller passes
+//! the evidence to [`Trust::accept`](crate::trust::Trust::accept), and
+//! [`fetch_descriptor`] checks the descriptor against the accepted record.
+
+use std::collections::BTreeSet;
+
+use crate::descriptor::BuildDescriptor;
+use crate::digest::Blake3Digest;
+use crate::id::{Channel, ProductId};
+use crate::record::{Arch, MAX_RECORD_LEN, Os};
+use crate::trust::documents::MAX_TRUST_DOC_LEN;
+use crate::trust::sig::MAX_SIGNATURE_FILE_LEN;
+use crate::trust::state::MAX_ROOTS;
+use crate::trust::{AcceptedRelease, Evidence, Signed};
+
+use super::{DownloadError, ObjectKey, Options, Source, SourceError, backoff};
+
+/// One release track: what a release record is published for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Track {
+    pub product: ProductId,
+    pub channel: Channel,
+    pub os: Os,
+    pub arch: Arch,
+}
+
+impl Track {
+    /// The folder of object keys holding this track's record and key authorisation.
+    pub fn prefix(&self) -> String {
+        format!(
+            "releases/{}/{}/{}-{}",
+            self.product,
+            self.channel,
+            os_name(self.os),
+            arch_name(self.arch)
+        )
+    }
+}
+
+fn os_name(os: Os) -> &'static str {
+    match os {
+        Os::Windows => "windows",
+        Os::Macos => "macos",
+        Os::Linux => "linux",
+    }
+}
+
+fn arch_name(arch: Arch) -> &'static str {
+    match arch {
+        Arch::X86_64 => "x86_64",
+        Arch::Aarch64 => "aarch64",
+    }
+}
+
+/// Fetches `track`'s evidence: every root from version 1 until the source has
+/// no next one (at most [`MAX_ROOTS`]), then the key authorisation and the
+/// record. Unavailable fetches are retried as [`Options`] says; cancelling
+/// [`Options::cancel`] stops at the next object.
+pub async fn fetch_evidence<S: Source>(
+    source: &S,
+    track: &Track,
+    options: &Options,
+) -> Result<Evidence, DownloadError> {
+    let mut roots = Vec::new();
+    for version in 1..=MAX_ROOTS {
+        let base = format!("roots/{version}");
+        match fetch_signed(source, &base, MAX_TRUST_DOC_LEN, options).await {
+            Ok(root) => roots.push(root),
+            Err(DownloadError::Source {
+                error: SourceError::NotFound,
+                ..
+            }) if version > 1 => break,
+            Err(e) => return Err(e),
+        }
+    }
+    let prefix = track.prefix();
+    let key_auth = fetch_signed(
+        source,
+        &format!("{prefix}/key-auth"),
+        MAX_TRUST_DOC_LEN,
+        options,
+    )
+    .await?;
+    let record = fetch_signed(
+        source,
+        &format!("{prefix}/release"),
+        MAX_RECORD_LEN,
+        options,
+    )
+    .await?;
+    Ok(Evidence {
+        roots,
+        key_auth,
+        record,
+    })
+}
+
+/// Fetches the accepted release's build descriptor and checks it against the
+/// record's digest and size before parsing it. Returns its exact bytes too.
+pub async fn fetch_descriptor<S: Source>(
+    source: &S,
+    release: &AcceptedRelease,
+    options: &Options,
+) -> Result<(BuildDescriptor, Vec<u8>), DownloadError> {
+    let reference = release.record().descriptor();
+    let key = ObjectKey::descriptor(reference.blake3());
+    let bytes = fetch_object(source, &key, reference.size(), options).await?;
+    let digest = Blake3Digest::from(*blake3::hash(&bytes).as_bytes());
+    if bytes.len() as u64 != reference.size() || digest != reference.blake3() {
+        return Err(DownloadError::Corrupt { key });
+    }
+    let descriptor = BuildDescriptor::parse(&bytes).map_err(DownloadError::Descriptor)?;
+    Ok((descriptor, bytes))
+}
+
+/// What a fresh install downloads: each distinct chunk once, as stored.
+pub fn download_size(descriptor: &BuildDescriptor) -> u64 {
+    let mut seen = BTreeSet::new();
+    descriptor
+        .files()
+        .iter()
+        .flat_map(|f| f.chunks())
+        .filter(|c| seen.insert(c.blake3()))
+        .map(|c| c.encoded_length())
+        .sum()
+}
+
+async fn fetch_signed<S: Source>(
+    source: &S,
+    base: &str,
+    limit: usize,
+    options: &Options,
+) -> Result<Signed, DownloadError> {
+    // Built from IDs in the narrow ID alphabet and fixed names, so always valid.
+    let key = |ext: &str| ObjectKey::parse(&format!("{base}.{ext}")).expect("a valid object key");
+    let bytes = fetch_object(source, &key("json"), limit as u64, options).await?;
+    let signature =
+        fetch_object(source, &key("sig"), MAX_SIGNATURE_FILE_LEN as u64, options).await?;
+    Ok(Signed { bytes, signature })
+}
+
+/// Fetches one whole object of at most `limit` bytes, retrying only while the
+/// source is unavailable.
+async fn fetch_object<S: Source>(
+    source: &S,
+    key: &ObjectKey,
+    limit: u64,
+    options: &Options,
+) -> Result<Vec<u8>, DownloadError> {
+    let mut buf = Vec::new();
+    let mut failures = 0;
+    loop {
+        if options.cancel.is_cancelled() {
+            return Err(DownloadError::Cancelled);
+        }
+        let error = match source.fetch(key, &mut buf, limit).await {
+            Ok(()) => return Ok(buf),
+            Err(SourceError::DailyQuota { resume_at }) => {
+                return Err(DownloadError::DailyQuota { resume_at });
+            }
+            Err(SourceError::RangeNotSatisfiable) => {
+                buf.clear();
+                SourceError::RangeNotSatisfiable
+            }
+            Err(e @ SourceError::Unavailable(_)) => e,
+            Err(error) => {
+                return Err(DownloadError::Source {
+                    key: key.clone(),
+                    error,
+                });
+            }
+        };
+        failures += 1;
+        if failures > options.retries {
+            return Err(DownloadError::Unavailable {
+                key: key.clone(),
+                error,
+            });
+        }
+        tokio::select! {
+            () = tokio::time::sleep(backoff(options, failures)) => {}
+            () = options.cancel.cancelled() => return Err(DownloadError::Cancelled),
+        }
+    }
+}
