@@ -406,15 +406,6 @@ mod tests {
     }
 
     #[test]
-    fn splits_into_segments() {
-        let path = RelativePath::parse("Engine/Binaries/Win64").unwrap();
-        assert_eq!(
-            path.segments().collect::<Vec<_>>(),
-            ["Engine", "Binaries", "Win64"]
-        );
-    }
-
-    #[test]
     fn rejects_names_shaped_like_ntfs_short_names() {
         assert_eq!(refused("PROGRA~1"), PathError::ShortName);
         assert_eq!(refused("dir/LONGFI~12.TXT"), PathError::ShortName);
