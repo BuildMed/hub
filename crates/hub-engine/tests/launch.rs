@@ -734,6 +734,25 @@ impl Fs for Planting {
     fn create_dir_pinned(&self, parent: &Self::Dir, name: &str) -> Result<Self::Dir, FsError> {
         OsFs.create_dir_pinned(parent, name)
     }
+    fn remove_open_dir(
+        &self,
+        dir: Self::Dir,
+        parent: &Self::Dir,
+        name: &str,
+    ) -> Result<(), FsError> {
+        OsFs.remove_open_dir(dir, parent, name)
+    }
+    fn remove_open_file(
+        &self,
+        file: std::fs::File,
+        parent: &Self::Dir,
+        name: &str,
+    ) -> Result<(), FsError> {
+        OsFs.remove_open_file(file, parent, name)
+    }
+    fn sync_file(&self, dir: &Self::Dir, name: &str) -> Result<(), FsError> {
+        OsFs.sync_file(dir, name)
+    }
     fn rename_open_dir(
         &self,
         dir: &Self::Dir,

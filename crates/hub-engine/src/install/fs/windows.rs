@@ -435,12 +435,25 @@ fn check_ntfs(root: HANDLE) -> Result<(), FsError> {
         return Err(last_error());
     }
     let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-    let name = String::from_utf16_lossy(&name[..end]);
+    require_ntfs(String::from_utf16_lossy(&name[..end]))
+}
+
+/// The decision [`check_ntfs`] makes on a volume's file system name.
+fn require_ntfs(name: String) -> Result<(), FsError> {
     if name == "NTFS" {
         Ok(())
     } else {
         Err(FsError::Unsupported(name))
     }
+}
+
+/// Deletes an open folder's contents relative to its handle, then the folder
+/// itself through the handle (which must have `DELETE` access).
+fn remove_by_handle(handle: HANDLE) -> Result<(), FsError> {
+    for child in list_raw(handle)? {
+        remove_at(handle, &child.0)?;
+    }
+    dispose(handle)
 }
 
 /// Renames an open handle to `name` in `root`, replacing a file there (POSIX
@@ -620,6 +633,36 @@ impl Fs for OsFs {
         }
         // POSIX renames are for files: a plain rename that doesn't replace.
         set_rename(dir.raw(), FileRenameInformation, 0, to.raw(), &target)?;
+        Ok(())
+    }
+
+    fn remove_open_dir(&self, dir: Dir, _parent: &Dir, _name: &str) -> Result<(), FsError> {
+        let i = info(dir.raw())?;
+        if is_reparse(&i) || i.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            return Err(FsError::Unsafe);
+        }
+        remove_by_handle(dir.raw())
+        // The folder goes when `dir` closes here.
+    }
+
+    fn remove_open_file(&self, file: File, _parent: &Dir, _name: &str) -> Result<(), FsError> {
+        dispose(file.as_raw_handle() as HANDLE)
+    }
+
+    fn sync_file(&self, dir: &Dir, name: &str) -> Result<(), FsError> {
+        // FlushFileBuffers needs write access; sharing everything, so readers
+        // and a running product aren't disturbed.
+        let (file, _) = open_file(
+            dir,
+            name,
+            FILE_GENERIC_READ | FILE_WRITE_DATA,
+            SHARE_ALL,
+            FILE_OPEN,
+        )?;
+        // SAFETY: a valid handle with write access.
+        if unsafe { FlushFileBuffers(file.as_raw_handle() as HANDLE) } == 0 {
+            return Err(last_error());
+        }
         Ok(())
     }
 
@@ -825,6 +868,22 @@ impl Fs for OsFs {
                 return Ok(PathBuf::from(OsString::from_wide(&buf[..n])));
             }
             buf.resize(n + 1, 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_ntfs_passes() {
+        assert!(require_ntfs("NTFS".into()).is_ok());
+        for other in ["ReFS", "exFAT", "FAT32", "FAT", "ntfs", ""] {
+            assert!(
+                matches!(require_ntfs(other.into()), Err(FsError::Unsupported(n)) if n == other),
+                "{other}"
+            );
         }
     }
 }

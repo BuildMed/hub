@@ -131,6 +131,24 @@ pub trait Fs: Send + Sync {
         to: &Self::Dir,
         to_name: &str,
     ) -> Result<(), FsError>;
+    /// Removes the open folder `dir`, which is `name` in `parent`, and
+    /// everything in it, then closes it. On Windows it is deleted through its
+    /// handle and its contents relative to it, so whatever else has come to
+    /// be at `name` is never touched; on Unix `name` is removed only while it
+    /// is still the open folder ([`FsError::Unsafe`] otherwise).
+    fn remove_open_dir(
+        &self,
+        dir: Self::Dir,
+        parent: &Self::Dir,
+        name: &str,
+    ) -> Result<(), FsError>;
+    /// Removes the open file `file`, which [`Fs::create_new`] made as `name`
+    /// in `parent`, like [`Fs::remove_open_dir`].
+    fn remove_open_file(&self, file: File, parent: &Self::Dir, name: &str) -> Result<(), FsError>;
+    /// Flushes the plain file `name` and its folder's entry for it to disk:
+    /// on Windows `FlushFileBuffers` (which commits NTFS's log), on Unix
+    /// `fsync` of the file and the folder.
+    fn sync_file(&self, dir: &Self::Dir, name: &str) -> Result<(), FsError>;
     /// Opens the plain file `name` for reading.
     fn open_read(&self, dir: &Self::Dir, name: &str) -> Result<(File, FileMeta), FsError>;
     /// Opens the plain file `name` for reading and **pins** it: while the

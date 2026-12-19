@@ -446,6 +446,8 @@ struct Faults {
     panic_at_rename_to: Option<String>,
     /// Makes a committed rename's flush fail.
     flush_fails: bool,
+    /// Makes `sync_file` fail.
+    sync_fails: bool,
     /// Before each rename by handle, tries to move what is at the old name
     /// aside, as another Library writer could, and records whether it worked.
     try_swaps: bool,
@@ -515,6 +517,28 @@ impl Fs for Faulty {
     }
     fn create_dir_pinned(&self, parent: &Self::Dir, name: &str) -> Result<Self::Dir, FsError> {
         OsFs.create_dir_pinned(parent, name)
+    }
+    fn remove_open_dir(
+        &self,
+        dir: Self::Dir,
+        parent: &Self::Dir,
+        name: &str,
+    ) -> Result<(), FsError> {
+        OsFs.remove_open_dir(dir, parent, name)
+    }
+    fn remove_open_file(
+        &self,
+        file: std::fs::File,
+        parent: &Self::Dir,
+        name: &str,
+    ) -> Result<(), FsError> {
+        OsFs.remove_open_file(file, parent, name)
+    }
+    fn sync_file(&self, dir: &Self::Dir, name: &str) -> Result<(), FsError> {
+        if self.0.lock().unwrap().sync_fails {
+            return Err(FsError::Io(std::io::Error::other("the disk went away")));
+        }
+        OsFs.sync_file(dir, name)
     }
     fn rename_open_dir(
         &self,
@@ -751,7 +775,15 @@ async fn a_damaged_staged_file_is_never_activated() {
 /// crash, as if the process had died there.
 fn crash(f: impl FnOnce()) {
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-    assert!(crashed.is_err(), "the simulated crash didn't happen");
+    let payload = crashed.expect_err("the simulated crash didn't happen");
+    let message = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        message.starts_with("simulated crash"),
+        "another panic: {message}"
+    );
 }
 
 fn temporaries(dir: &Path) -> Vec<String> {
@@ -775,11 +807,21 @@ async fn a_hub_killed_before_or_during_the_switch_leaves_the_old_build_and_resta
                 let _ = machine.activate(&lock, &world.library, &staged, &accepted, &[]);
             });
         }
-        // What the dead process left: the old build is still the active one.
+        // What the dead process left: the old build is still the active one,
+        // beside the new folder (renamed into place or not) and the flushed
+        // new receipt under its temporary name.
         assert_eq!(world.receipt().build(), &build("v1"), "{crash_before}");
         assert_build(&world, "v1", &v1());
         let builds = world.product_dir().join("builds");
-        assert!(!temporaries(&builds).is_empty() || names(&builds).contains(&"v2".into()));
+        let left = if crash_before == "v2" { "~v2" } else { "v2" };
+        let mut want = vec!["v1".to_owned(), left.to_owned()];
+        want.sort();
+        assert_eq!(names(&builds), want, "{crash_before}");
+        let temps = temporaries(&world.product_dir());
+        assert!(
+            matches!(temps.as_slice(), [t] if t.starts_with("receipt.json~")),
+            "{temps:?}"
+        );
 
         // A new hub finishes the job and clears what was left.
         let machine = world.machine();
@@ -826,11 +868,55 @@ async fn an_unflushed_switch_keeps_the_previous_build() {
     assert_build(&world, "v1", &v1());
     assert_build(&world, "v2", &v2());
 
-    // The next collection removes it.
+    // A collection that still can't flush the receipt keeps it.
+    machine.fs().0.lock().unwrap().sync_fails = true;
     let collected = machine
         .collect_old_builds(&lock, &world.library, &[])
         .unwrap();
+    assert!(collected.removed.is_empty());
+    assert_eq!(
+        collected.kept,
+        [("v1".to_owned(), KeptBecause::DurabilityUncertain)]
+    );
+    assert_build(&world, "v1", &v1());
+
+    // Once the receipt flushes, a later collection (a new hub, here) removes it.
+    drop(lock);
+    let fresh = world.machine();
+    let lock = fresh.lock(&product()).unwrap();
+    let collected = fresh
+        .collect_old_builds(&lock, &world.library, &[])
+        .unwrap();
     assert_eq!(collected.removed, ["v1"]);
+    assert_build(&world, "v2", &v2());
+}
+
+#[tokio::test]
+async fn a_first_install_whose_index_write_failed_is_found_at_the_next_read() {
+    // #77 round 1, finding 1: an index with no entry for the product.
+    let world = World::new("install-first-index");
+    std::fs::write(
+        world.state.join("index/index.json"),
+        br#"{"schema": 1, "libraries": [], "products": []}"#,
+    )
+    .unwrap();
+    let machine = world.machine_with(Faulty::new(Faults {
+        fail_rename_to: Some("index.json".into()),
+        ..Faults::default()
+    }));
+    let done = activate_v1(&world, &machine).await;
+    assert!(
+        done.warnings.iter().any(|w| w.contains("Hub index")),
+        "{:?}",
+        done.warnings
+    );
+
+    let loaded = world.machine().index().unwrap();
+    assert!(!loaded.rebuilt);
+    assert_eq!(loaded.index.product(&product()).unwrap().build, build("v1"));
+    let on_disk =
+        HubIndex::parse(&std::fs::read(world.state.join("index/index.json")).unwrap()).unwrap();
+    assert_eq!(on_disk.product(&product()).unwrap().build, build("v1"));
 }
 
 #[tokio::test]
@@ -1241,17 +1327,55 @@ mod windows {
 
     #[test]
     fn only_ntfs_drives_are_used() {
-        // #77, 8. The system drive is NTFS; any other file system (ReFS,
-        // exFAT, FAT32) is refused, on whichever drives this machine has.
-        let system = std::env::var("SystemDrive").unwrap();
-        OsFs.open_path(Path::new(&format!("{system}\\"))).unwrap();
-        for letter in b'A'..=b'Z' {
-            let root = format!("{}:\\", letter as char);
-            if let Err(FsError::Unsupported(name)) = OsFs.open_path(Path::new(&root)) {
-                assert_ne!(name, "NTFS", "{root}");
-                eprintln!("{root} refused: {name}");
+        // #77, 8. Each fixed drive's file system, as Windows itself reports
+        // it, decides: NTFS opens, anything else (ReFS, exFAT, FAT32) is
+        // refused. The name check itself is unit-tested in `fs::windows`.
+        let out = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "Get-Volume | Where-Object { $_.DriveLetter -and $_.DriveType -eq 'Fixed' } \
+                 | ForEach-Object { \"$($_.DriveLetter) $($_.FileSystem)\" }",
+            ])
+            .output()
+            .unwrap();
+        let listing = String::from_utf8_lossy(&out.stdout).into_owned();
+        let mut checked = 0;
+        for line in listing.lines() {
+            let Some((letter, fs)) = line.trim().split_once(' ') else {
+                continue;
+            };
+            let root = format!("{letter}:\\");
+            let opened = OsFs.open_path(Path::new(&root));
+            if fs == "NTFS" {
+                assert!(opened.is_ok(), "{root} ({fs}): {opened:?}");
+            } else {
+                assert!(
+                    matches!(&opened, Err(FsError::Unsupported(n)) if n == fs),
+                    "{root} ({fs}): {opened:?}"
+                );
             }
+            checked += 1;
         }
+        assert!(checked > 0, "no fixed drives listed: {listing}");
+    }
+
+    #[test]
+    fn an_abandoned_build_folder_is_removed_through_its_handle() {
+        let tmp = TempDir::new("install-win-remove-open");
+        let root = OsFs
+            .open_path(&std::fs::canonicalize(tmp.path()).unwrap())
+            .unwrap();
+        let dir = OsFs.create_dir_pinned(&root, "~b").unwrap();
+        let sub = OsFs.create_dir(&dir, "data").unwrap();
+        drop(OsFs.create_new(&sub, "f", false).unwrap());
+        drop(sub);
+        OsFs.remove_open_dir(dir, &root, "~b").unwrap();
+        assert!(!tmp.path().join("~b").exists());
+
+        let file = OsFs.create_new(&root, "temp~", false).unwrap();
+        OsFs.remove_open_file(file, &root, "temp~").unwrap();
+        assert!(!tmp.path().join("temp~").exists());
     }
 
     #[test]

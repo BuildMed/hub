@@ -173,7 +173,7 @@ pub enum KeptBecause {
     Failed(String),
     /// The receipt switch away from it may not be on disk yet
     /// ([`Durability::Uncertain`]): a power cut could make it active again.
-    /// The next collection removes it.
+    /// A later collection removes it once it has flushed the receipt.
     DurabilityUncertain,
 }
 
@@ -518,11 +518,11 @@ impl<F: Fs> Machine<F> {
             .fs
             .create_dir_pinned(&builds, &pending)
             .map_err(at(&pending_path))?;
-        // Undoes everything before the commit; the pinned handle must close
-        // before the folder can be removed.
+        // Undoes everything before the commit: the folder is removed through
+        // its pinned handle, so nothing else that has come to be at its name
+        // is ever touched.
         let undo = |pending_dir: F::Dir, name: &str| {
-            drop(pending_dir);
-            let _ = self.fs.remove(&builds, name);
+            let _ = self.fs.remove_open_dir(pending_dir, &builds, name);
         };
         let filled = self.fill(Fill {
             target: &pending_dir,
@@ -973,9 +973,8 @@ impl<F: Fs> Machine<F> {
     }
 
     fn discard_pending(&self, dir: &F::Dir, new: PendingFile) {
-        // Closed first: the open handle doesn't let anyone delete it.
-        drop(new.file);
-        let _ = self.fs.remove(dir, &new.temp);
+        // Through its handle: whatever else is at the name stays.
+        let _ = self.fs.remove_open_file(new.file, dir, &new.temp);
     }
 
     /// Removes what [`Self::replace_file`] left after a crash.
@@ -1041,8 +1040,30 @@ impl<F: Fs> Machine<F> {
             Err(FsError::NotFound) => return Ok(Collected::default()),
             other => other.map_err(at(&builds_path))?,
         };
+        // An activation whose receipt flush failed kept the build before it
+        // (`KeptBecause::DurabilityUncertain`). Nothing says that flush has
+        // happened since, so the receipt is flushed now; if that fails too,
+        // every old build stays (#77).
+        if self.fs.sync_file(&product_dir, RECEIPT_FILE).is_err() {
+            return self.keep_all(&builds, &active).map_err(at(&builds_path));
+        }
         self.collect_in(&builds, &active, running)
             .map_err(at(&builds_path))
+    }
+
+    /// Every build but the active one, kept because the receipt isn't known
+    /// to be on disk.
+    fn keep_all(&self, builds: &F::Dir, active: &BuildId) -> Result<Collected, FsError> {
+        let mut entries = self.fs.list(builds)?;
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(Collected {
+            removed: Vec::new(),
+            kept: entries
+                .into_iter()
+                .filter(|e| !e.name.eq_ignore_ascii_case(active.as_str()))
+                .map(|e| (e.name, KeptBecause::DurabilityUncertain))
+                .collect(),
+        })
     }
 
     fn collect_in(
@@ -1098,12 +1119,36 @@ impl<F: Fs> Machine<F> {
         }
     }
 
-    /// Brings each indexed product up to date with its receipt, where the
-    /// receipt is readable and describes the folder it was found in: an index
-    /// update that failed after a commit leaves the index behind (#77).
-    /// Returns whether anything changed.
+    /// Brings the index up to date with the receipts, where a receipt is
+    /// readable and describes the folder it was found in: an index update
+    /// that failed after a commit leaves the index behind (#77). Each indexed
+    /// product is checked in its own Library, and a product missing from the
+    /// index (a first install whose index write failed) is added from the
+    /// known Libraries. Returns whether anything changed.
     fn reconcile(&self, index: &mut HubIndex) -> bool {
         let mut changed = false;
+        let mut libraries = self.libraries.clone();
+        for l in index.libraries() {
+            let l = PathBuf::from(l);
+            if !libraries.contains(&l) {
+                libraries.push(l);
+            }
+        }
+        let mut found = HubIndex::default();
+        let mut skipped = Vec::new();
+        for library in libraries.iter().take(MAX_INDEX_ENTRIES) {
+            self.scan_library(library, &mut found, &mut skipped);
+        }
+        for product in found.products() {
+            // Never past the reader's limits: what is returned could be written.
+            let room = index.products().len() < MAX_INDEX_ENTRIES
+                && (index.libraries().contains(&product.library)
+                    || index.libraries().len() < MAX_INDEX_ENTRIES);
+            if room && index.product(&product.product).is_none() {
+                index.set_product(product.clone());
+                changed = true;
+            }
+        }
         for entry in index.products().to_vec() {
             let library = Path::new(&entry.library);
             let Some((library, receipt)) = self.receipt_in_place(library, &entry.product) else {
