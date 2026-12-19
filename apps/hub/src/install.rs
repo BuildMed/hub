@@ -288,6 +288,16 @@ pub fn ActionArea(hub: Hub) -> impl IntoView {
         let now = phase.get();
         if previous.is_some_and(|p| p != now) {
             hub.notice.set(None);
+            // A control that vanished with the old phase (Pause, Discard)
+            // hands focus to the big button rather than to the page.
+            request_animation_frame(|| {
+                let lost = document()
+                    .active_element()
+                    .is_none_or(|e| e.tag_name().eq_ignore_ascii_case("body"));
+                if lost {
+                    focus_by_id(ACTION_ID);
+                }
+            });
         }
         now
     });
@@ -308,6 +318,17 @@ pub fn ActionArea(hub: Hub) -> impl IntoView {
             <button id=ACTION_ID class="action action--soon" type="button" disabled>
                 {icon(DOWNLOAD_ICON)}
                 "Install"
+            </button>
+        }
+        .into_any(),
+        Phase::Failed {
+            folder: None,
+            partial: true,
+            ..
+        } => view! {
+            <button id=ACTION_ID class="action action--resume" type="button" on:click=move |_| hub.install(None, None)>
+                {icon(RESUME_ICON)}
+                "Resume"
             </button>
         }
         .into_any(),
@@ -420,6 +441,11 @@ fn controls(hub: Hub, pausable: bool) -> impl IntoView {
 fn StatusDetail(hub: Hub, phase: Memo<Phase>) -> impl IntoView {
     let line = move || match hub.status.get() {
         Some(Status::Installing { step, done, total }) => progress_line(step, done, total),
+        Some(Status::Paused {
+            total: 0,
+            resume_at: None,
+            ..
+        }) => "Paused".to_owned(),
         Some(Status::Paused {
             done,
             total,
@@ -542,14 +568,6 @@ fn ErrorBox(hub: Hub, error: HubError, installed: bool, partial: bool) -> impl I
                             </button>
                         }
                     })}
-                {partial
-                    .then(|| {
-                        view! {
-                            <button class="status__button" type="button" on:click=move |_| hub.install(None, None)>
-                                "Resume"
-                            </button>
-                        }
-                    })}
             </div>
             {partial.then(|| controls(hub, false))}
             {details(error.detail.clone())}
@@ -580,6 +598,10 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
     let asked = RwSignal::new(None::<String>);
     // Only the newest request's answer is shown.
     let request = StoredValue::new(0u64);
+    // The last good figures, kept while a typed folder is refused, so the
+    // editor stays open with the error under it.
+    let last_ready = StoredValue::new(None::<Offer>);
+    let folder_error = RwSignal::new(None::<String>);
 
     let focus_first = move || {
         request_animation_frame(move || {
@@ -602,6 +624,8 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
             if !touched.get_untracked() {
                 auto_update.set(o.auto_update);
             }
+            last_ready.set_value(Some(o.clone()));
+            folder_error.set(None);
             offer.set(OfferState::Ready(o));
             editing.set(false);
             focus_first();
@@ -622,6 +646,18 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
             }
             match answer {
                 Ok(o) => show(o),
+                // A refused folder: back to the editor, with the reason under it.
+                Err(e) if e.kind == "folder" && asked.get_untracked().is_some() => {
+                    match last_ready.get_value() {
+                        Some(previous) => {
+                            folder_error.set(Some(e.message));
+                            offer.set(OfferState::Ready(previous));
+                            editing.set(true);
+                            request_animation_frame(|| focus_by_id(DIALOG_FOLDER_ID));
+                        }
+                        None => offer.set(OfferState::Failed(e)),
+                    }
+                }
                 Err(e) => {
                     offer.set(OfferState::Failed(e));
                     focus_first();
@@ -641,6 +677,8 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
         if hub.dialog.get() {
             editing.set(false);
             touched.set(false);
+            last_ready.set_value(None);
+            folder_error.set(None);
             load(None);
             focus_first();
         }
@@ -759,10 +797,18 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
                                                 autocomplete="off"
                                                 aria-label="Library folder"
                                                 prop:value=move || typed.get()
-                                                on:input=move |ev| typed.set(event_target_value(&ev))
+                                                aria-invalid=move || if folder_error.get().is_some() { "true" } else { "false" }
+                                                aria-describedby="install-dialog-folder-error"
+                                                on:input=move |ev| {
+                                                    folder_error.set(None);
+                                                    typed.set(event_target_value(&ev));
+                                                }
                                             />
                                             <button class="status__button" type="submit">"Use folder"</button>
                                         </form>
+                                        <p id="install-dialog-folder-error" class="dialog__warning" role="alert">
+                                            {move || folder_error.get()}
+                                        </p>
                                         <p class="dialog__hint">
                                             "A Library folder on a local drive. The product goes in a hub-test-app folder inside it. Press Use folder to check it."
                                         </p>

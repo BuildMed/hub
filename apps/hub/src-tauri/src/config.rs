@@ -17,6 +17,7 @@
 
 use std::path::{Path, PathBuf};
 
+use hub_engine::install::fs::{Fs, FsError, OsFs};
 use hub_engine::trust::Embedded;
 use serde::Deserialize;
 
@@ -139,41 +140,77 @@ impl DevConfig {
             .map_err(|e| format!("{}: {e}", self.embedded.display()))?;
         let embedded = Embedded::parse(&embedded_bytes)
             .map_err(|e| format!("{}: {e}", self.embedded.display()))?;
+        // The paths are used as given, never resolved: the engine walks them
+        // from the volume root and refuses links, and the folders made here
+        // are made the same way (ADR 0004).
+        let made = |path: &Path| {
+            if !path.is_absolute() {
+                return Err(format!("{} isn't a full path", path.display()));
+            }
+            create_folders(path).map_err(|e| format!("{}: {e}", path.display()))
+        };
         let library = match self.library {
-            Some(path) => path,
+            Some(path) => {
+                made(&path)?;
+                path
+            }
             None => default_library().ok_or("no default Library on this OS")?,
         };
         let state = match self.state {
             Some(path) => {
                 for dir in ["index", "locks"] {
-                    std::fs::create_dir_all(path.join(dir))
-                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                    made(&path.join(dir))?;
                 }
                 path
             }
             None => default_state().ok_or("no machine state folder on this OS")?,
         };
-        std::fs::create_dir_all(&self.trust)
-            .map_err(|e| format!("{}: {e}", self.trust.display()))?;
-        // The engine walks paths from the volume root and refuses links, so
-        // it gets the resolved Library; a missing one is created first.
-        std::fs::create_dir_all(&library).map_err(|e| format!("{}: {e}", library.display()))?;
+        made(&self.trust)?;
         let source = match self.source {
             DevSource::Folder(path) => SourceConfig::Folder(path),
             DevSource::Worker(origin) => SourceConfig::Worker(origin),
         };
         Ok(Setup {
             source,
-            library: plain(&library),
-            state: plain(&state),
+            library,
+            state,
             embedded,
             trust: self.trust,
         })
     }
 }
 
+/// Creates the missing folders of `path` one at a time, each relative to its
+/// parent's handle, from the nearest existing folder opened from the volume
+/// root through the engine's `Fs` seam. A link anywhere on the way is
+/// refused (`FsError::Unsafe`), never written through.
+pub fn create_folders(path: &Path) -> Result<(), FsError> {
+    let existing = path
+        .ancestors()
+        .find(|p| p.is_dir())
+        .ok_or(FsError::NotFound)?;
+    let missing: Vec<String> = path
+        .strip_prefix(existing)
+        .map_err(|_| FsError::NotFound)?
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let fs = OsFs;
+    let mut dir = fs.open_path(existing)?;
+    for name in missing {
+        dir = match fs.create_dir(&dir, &name) {
+            Ok(created) => created,
+            Err(FsError::Exists) => fs.open_dir(&dir, &name)?,
+            Err(e) => return Err(e),
+        };
+    }
+    Ok(())
+}
+
 /// The path with links resolved, in its plain `C:\…` form on Windows (not
-/// the `\\?\` form `canonicalize` gives), or as given if it can't be resolved.
+/// the `\\?\` form `canonicalize` gives). Tests only: the temp folder sits
+/// behind a link on macOS, and the engine refuses links.
+#[cfg(test)]
 pub fn plain(path: &Path) -> PathBuf {
     let Ok(resolved) = std::fs::canonicalize(path) else {
         return path.to_owned();
@@ -309,5 +346,36 @@ mod tests {
         assert!(library.is_absolute());
         let state = default_state().unwrap();
         assert!(state.ends_with(r"BuildMed\Hub\state"), "{state:?}");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod link_tests {
+    use super::*;
+
+    #[test]
+    fn a_dev_library_behind_a_junction_is_refused_and_nothing_is_written() {
+        let root = plain(&std::env::temp_dir())
+            .join(format!("hub-config-junction-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let target = root.join("real");
+        std::fs::create_dir_all(&target).unwrap();
+        let link = root.join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert!(matches!(
+            create_folders(&link.join("Library")),
+            Err(FsError::Unsafe)
+        ));
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+        create_folders(&root.join("plain").join("Library")).unwrap();
+        assert!(root.join("plain").join("Library").is_dir());
+        std::fs::remove_dir(&link).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

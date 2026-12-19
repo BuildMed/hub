@@ -1124,6 +1124,10 @@ button {
   font-size: 13px;
 }
 
+.dialog__warning:empty {
+  display: none;
+}
+
 .dialog__check {
   display: flex;
   align-items: center;
@@ -1165,11 +1169,6 @@ button {
 
 .dialog__error {
   margin-bottom: 16px;
-}
-
-/* Wraps the title bar only to make it inert while the dialog is open. */
-.titlebar-wrap {
-  display: contents;
 }
 
 /* Read by screen readers, not shown. */

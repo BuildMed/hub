@@ -49,9 +49,9 @@ fn App() -> impl IntoView {
 
     view! {
         <div class="shell">
-            <div class="titlebar-wrap" inert=move || hub.dialog.get()>
-                <TitleBar />
-            </div>
+            // The title bar stays usable (minimise, close, drag) while the
+            // dialog is open.
+            <TitleBar />
             // The rest of the window is inert while the dialog is open, so focus
             // stays in it.
             <div class="body" inert=move || hub.dialog.get()>

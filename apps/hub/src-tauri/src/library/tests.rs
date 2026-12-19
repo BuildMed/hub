@@ -245,6 +245,8 @@ enum Mode {
     /// Serve the evidence and descriptor, but answer chunks with Cloudflare's
     /// daily quota error (429, `error code: 1027`, no marker).
     QuotaOnChunks,
+    /// Answer everything with Cloudflare's daily quota error.
+    QuotaOnEverything,
 }
 
 struct Stub {
@@ -288,6 +290,7 @@ fn stub(root: &Path, mode: Mode) -> Stub {
                 Mode::QuotaOnChunks if key.starts_with("chunks/") => {
                     (429, false, b"error code: 1027".to_vec())
                 }
+                Mode::QuotaOnEverything => (429, false, b"error code: 1027".to_vec()),
                 _ => match std::fs::File::open(root.join(key)) {
                     Ok(mut file) => {
                         let mut body = Vec::new();
@@ -869,12 +872,17 @@ fn play_twice_starts_one_instance() {
 fn library_paths_are_checked_as_text_without_case() {
     let world = World::new("paths");
     let (lib, _, _) = library(&world, MemoryStore::new());
-    let state_dir = display(&world.setup.state.join("x")).to_uppercase();
+    let state_dir = display(&world.setup.state.join("x"));
     let nested = display(&world.root.join("Other").join(PRODUCT).join("builds"));
     let inside_default = display(&world.library.join("Sub"));
-    for raw in [state_dir.as_str(), nested.as_str(), inside_default.as_str()] {
+    let mut bad = vec![state_dir.clone(), nested, inside_default];
+    // NTFS ignores case, so the checks do too; other filesystems don't.
+    if cfg!(windows) {
+        bad.push(state_dir.to_uppercase());
+    }
+    for raw in &bad {
         let err = lib
-            .start_install(PRODUCT, Some(raw.into()), None)
+            .start_install(PRODUCT, Some(raw.clone()), None)
             .unwrap_err();
         assert_eq!(err.kind, ErrorKind::Folder, "{raw:?}");
     }
@@ -915,4 +923,54 @@ fn a_library_through_a_junction_is_refused_and_nothing_is_written() {
         "nothing is written through the link"
     );
     std::fs::remove_dir(&link).unwrap();
+}
+
+#[test]
+fn a_pause_before_the_release_is_known_resumes_in_the_chosen_library() {
+    let world = World::new("pause-custom");
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    let custom = world.root.join("Chosen Library");
+    let rt = rt();
+    let (target, run) = lib
+        .start_install(PRODUCT, Some(display(&custom)), None)
+        .unwrap();
+    // Paused before any evidence arrived: no staging exists yet.
+    lib.pause(PRODUCT).unwrap();
+    rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+    assert!(matches!(state(&lib), ProductState::Paused { .. }));
+    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    assert_eq!(target, custom, "Resume goes back to the chosen Library");
+    rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+    assert_eq!(
+        state(&lib),
+        ProductState::Installed {
+            folder: display(&custom.join(PRODUCT))
+        }
+    );
+    assert!(!world.library.join(PRODUCT).exists());
+}
+
+#[test]
+fn a_quota_stop_before_the_release_is_known_keeps_the_chosen_library() {
+    let world = World::new("quota-custom");
+    let stub = stub(&world.publish, Mode::Refuse(429, "unused"));
+    // Cloudflare's own 1027 page, before any evidence: no marker header.
+    *stub.mode.lock().unwrap() = Mode::QuotaOnEverything;
+    let world = world.with_source(SourceConfig::Worker(stub.origin.clone()));
+    let (lib, _, _) = library(&world, keyed());
+    let custom = world.root.join("Chosen Library");
+    let rt = rt();
+    let (target, run) = lib
+        .start_install(PRODUCT, Some(display(&custom)), None)
+        .unwrap();
+    rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+    let ProductState::Paused {
+        resume_at: Some(_), ..
+    } = state(&lib)
+    else {
+        panic!("{:?}", state(&lib))
+    };
+    // The timer's resume claims the chosen Library.
+    let (target, _) = lib.claim(PRODUCT, None, Some(run)).unwrap();
+    assert_eq!(target, custom);
 }

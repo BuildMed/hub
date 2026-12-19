@@ -385,6 +385,8 @@ struct Entry {
     generation: u64,
     /// Play is checking the build and starting it.
     launching: bool,
+    /// Cancel is deleting a stopped download.
+    discarding: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -540,9 +542,20 @@ impl<P: Spawn + 'static> Library<P> {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
-            let temp = path.with_extension("json.new");
-            if std::fs::write(&temp, bytes).is_ok() {
+            // A temporary file of its own, created new, so nothing is
+            // written through a file or link already there.
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let temp = path.with_extension(format!("json.{}-{n}.new", std::process::id()));
+            let written = std::fs::File::options()
+                .write(true)
+                .create_new(true)
+                .open(&temp)
+                .and_then(|mut file| std::io::Write::write_all(&mut file, &bytes));
+            if written.is_ok() {
                 let _ = std::fs::rename(&temp, path);
+            } else {
+                let _ = std::fs::remove_file(&temp);
             }
         }
     }
@@ -694,6 +707,7 @@ impl<P: Spawn + 'static> Library<P> {
     fn busy(entry: &Entry, force: bool) -> bool {
         entry.job.is_some()
             || entry.launching
+            || entry.discarding
             || matches!(
                 entry.state,
                 Some(ProductState::Running { .. } | ProductState::Paused { .. })
@@ -835,6 +849,7 @@ impl<P: Spawn + 'static> Library<P> {
         let entry = entries.entry(product.to_owned()).or_default();
         if entry.job.is_some()
             || entry.launching
+            || entry.discarding
             || matches!(entry.state, Some(ProductState::Running { .. }))
         {
             return Err(UiError::new(ErrorKind::Busy, BUSY));
@@ -897,10 +912,13 @@ impl<P: Spawn + 'static> Library<P> {
         let previous_folder = previous.as_ref().map(|l| display(&l.join(&product)));
         let progress = self.entries().get(&product).and_then(|e| e.progress);
         let (done_bytes, total_bytes) = progress.unwrap_or((0, 0));
-        let partial = (!digests.is_empty()).then(|| Partial {
+        // A stopped run keeps its Library even before any staging exists,
+        // so Resume (manual or the quota timer) goes back to the player's choice.
+        let stopped = Partial {
             library: library.clone(),
             digests: digests.clone(),
-        });
+        };
+        let partial = (!digests.is_empty()).then(|| stopped.clone());
         let mut installed = None;
         let mut quota_at = None;
         let (state, keep) = match result {
@@ -933,7 +951,7 @@ impl<P: Spawn + 'static> Library<P> {
                     total_bytes,
                     resume_at: None,
                 },
-                partial,
+                Some(stopped),
             ),
             Err(Failure::Download(DownloadError::DailyQuota { resume_at })) => {
                 quota_at = Some(resume_at);
@@ -943,7 +961,7 @@ impl<P: Spawn + 'static> Library<P> {
                         total_bytes,
                         resume_at: Some(resume_at),
                     },
-                    partial,
+                    Some(stopped),
                 )
             }
             Err(failure) => (
@@ -1182,11 +1200,13 @@ impl<P: Spawn + 'static> Library<P> {
                 entry.state,
                 Some(ProductState::Paused { .. } | ProductState::Failed { partial: true, .. })
             );
-            if !stopped {
+            if !stopped || entry.discarding {
                 return Ok(());
             }
-            // Bumping the generation stops a pending quota timer.
+            // Bumping the generation stops a pending quota timer; nothing
+            // else may start until the discard is done.
             entry.generation += 1;
+            entry.discarding = true;
             entry.progress = None;
             entry.partial.take()
         };
@@ -1197,6 +1217,7 @@ impl<P: Spawn + 'static> Library<P> {
         {
             let mut entries = self.entries();
             let entry = entries.entry(product.to_owned()).or_default();
+            entry.discarding = false;
             if let Err(error) = &result {
                 entry.partial = partial;
                 let folder = entry.installed.as_ref().map(|l| display(&l.join(product)));
@@ -1284,6 +1305,9 @@ impl<P: Spawn + 'static> Library<P> {
                 || entry.launching
                 || matches!(entry.state, Some(ProductState::Running { .. }))
             {
+                return Err(UiError::new(ErrorKind::Busy, BUSY));
+            }
+            if entry.discarding {
                 return Err(UiError::new(ErrorKind::Busy, BUSY));
             }
             entry.launching = true;
@@ -1467,39 +1491,20 @@ fn probe_library(library: &Path) -> Result<Option<u64>, UiError> {
     }
 }
 
-/// Creates a missing custom Library one folder at a time, each relative to
-/// its parent's handle, from the nearest existing folder opened from the
-/// volume root. A link anywhere on the way is refused, never written through.
+/// Creates a missing custom Library through the `Fs` seam
+/// ([`crate::config::create_folders`]): a link on the way is refused, never
+/// written through.
 fn create_library(library: &Path) -> Result<(), UiError> {
-    let folder = |e: FsError| {
+    crate::config::create_folders(library).map_err(|e| {
         let message = match e {
             FsError::Unsafe => {
                 "This folder, or one above it, is a link or shortcut folder, so BuildMed Hub won't install there. Choose another folder."
             }
+            FsError::NotFound => "That drive isn't available.",
             _ => "BuildMed Hub can't create this folder. Choose another one.",
         };
         UiError::new(ErrorKind::Folder, message).with(e)
-    };
-    let existing = library
-        .ancestors()
-        .find(|p| p.is_dir())
-        .ok_or_else(|| UiError::new(ErrorKind::Folder, "That drive isn't available."))?;
-    let missing: Vec<String> = library
-        .strip_prefix(existing)
-        .map_err(|_| UiError::new(ErrorKind::Folder, OTHER))?
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    let fs = OsFs;
-    let mut dir = fs.open_path(existing).map_err(folder)?;
-    for name in missing {
-        dir = match fs.create_dir(&dir, &name) {
-            Ok(created) => created,
-            Err(FsError::Exists) => fs.open_dir(&dir, &name).map_err(folder)?,
-            Err(e) => return Err(folder(e)),
-        };
-    }
-    Ok(())
+    })
 }
 
 #[cfg(test)]
