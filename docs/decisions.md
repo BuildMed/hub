@@ -147,6 +147,17 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Setup and ACLs | **Setup never re-applies ACLs by name** (no `icacls`, `SetNamedSecurityInfo` or `SetSecurityInfo`): existing folders are rewritten only through their own handle. **Setup, not Reset permissions, repairs `state\`**, and the `--reset-permissions --machine-folders` mode was dropped (council round 1 on PR #47). |
 | Existing install folder | **Refused unless it already gives untrusted principals at most read and execute**; only then does setup write its final descriptor through the handle (council round 2 on PR #47). PR #39's code applies this under #45. |
 
+## 2026-12-19 (setup ACLs, #34; made by the setup-ACL lane, for the chief of staff to confirm)
+
+| Topic | Decision |
+|---|---|
+| How setup makes native calls | **Through NSIS's `System::Call`, with no plugin** (#49, finding 1). `machine-folders.nsh` wraps `NtCreateFile` (relative to a parent handle, `OBJ_DONT_REPARSE`), `NtSetSecurityObject` and `FileDispositionInfoEx` in a few small functions, and the folder tests exercise each one, unelevated and elevated. A first-party Rust plugin stays an option if the installer's native code grows. |
+| Custom install folders | **Still only a folder of its own directly inside Program Files** (orchestrator, 2026-12-19). #34 builds the machine-wide folders and checks the install folder by handle, but doesn't lift the limit; the parent ACL checks of ADR 0004's "Custom install folder" come with that later change. The install folder also may not be `%ProgramFiles%\BuildMed\`, inside it or above it. |
+| Uninstall and `trust\` | **The uninstaller removes `trust\` on a real uninstall** (ADR 0004, "Uninstall"), non-recursively, so it only goes once it's empty; `trust\` stays empty until #8 writes the anchor. `state\`, the Library and the parents stay until #23's "Also remove installed BuildMed products". Never in update mode. |
+| `state\` repair while a hub runs | **Setup checks Restart Manager for the hub's exe in any session**, after the template's running-app check, and repairs `state\index\` and `state\locks\` only if none is found. A hub started between that check and the repair can keep a file open; setup lists it and carries on (#49, finding 3, residual). |
+| Creating folders | **`NtCreateFile(FILE_CREATE)` relative to the parent's handle**, with the final descriptor in `OBJECT_ATTRIBUTES`, instead of the `CreateDirectoryW` the ADR names: same descriptor-at-creation guarantee, and no path is resolved by name (council round 1 on PR #51). |
+| Setup's folder handles | **Only rights Windows doesn't check sharing for** (`READ_CONTROL`, `WRITE_DAC`, `WRITE_OWNER`, `FILE_READ_ATTRIBUTES`, `SYNCHRONIZE`), so a user holding a machine folder open can't stop setup or a self-update. Such handles don't block a rename; the checked ACLs (no `DELETE` or `FILE_DELETE_CHILD` for untrusted principals on any managed folder or parent) do. Listing a protected folder can still be blocked by a no-share handle, and setup then stops and says so (council round 2 on PR #51; residual in the follow-up ticket). |
+
 ## 2026-12-19 (engine trust, #8; made by the engine trust lane, for the chief of staff to confirm)
 
 | Topic | Decision |
