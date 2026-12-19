@@ -120,6 +120,8 @@ pub enum PublishError {
         channel: String,
         stored: Position,
     },
+    /// R2 couldn't be read, or holds a chunk the publisher can't adopt (#16).
+    Remote(String),
 }
 
 impl fmt::Display for PublishError {
@@ -154,6 +156,7 @@ impl fmt::Display for PublishError {
                  build a new one",
                 stored.epoch, stored.sequence
             ),
+            Self::Remote(why) => f.write_str(why),
         }
     }
 }
@@ -174,6 +177,21 @@ pub fn publish(
     release: &Release,
     launch: &Launch,
     key: &SigningKey,
+) -> Result<Summary, PublishError> {
+    publish_with_remote(build, out, release, launch, key, None)
+}
+
+/// [`publish`], first looking up each chunk the output folder doesn't hold
+/// in `remote` (R2, for `--upload`). A chunk R2 already holds is adopted with
+/// its stored encoding, so the descriptor names R2's codec and encoded
+/// length (ADR 0002, #16). Only reads R2; [`crate::upload`] writes.
+pub fn publish_with_remote(
+    build: &Path,
+    out: &Path,
+    release: &Release,
+    launch: &Launch,
+    key: &SigningKey,
+    remote: Option<&dyn crate::store::ObjectStore>,
 ) -> Result<Summary, PublishError> {
     check_locations(build, out, key)?;
     let files = list_files(build)?;
@@ -273,6 +291,15 @@ pub fn publish(
             whole.update(&chunk);
             length += chunk.len() as u64;
             let digest = blake3::hash(&chunk);
+            if let Some(store) = remote {
+                crate::upload::adopt_remote_chunk(
+                    store,
+                    &output.root().join("chunks"),
+                    &digest,
+                    &chunk,
+                )
+                .map_err(PublishError::Remote)?;
+            }
             let stored = output
                 .put_chunk(&digest, &chunk)
                 .map_err(io_at(&output.chunk_path(&digest)))?;
