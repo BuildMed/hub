@@ -252,6 +252,17 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
   !define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
   !insertmacro MUI_PAGE_LICENSE "${LICENSE}"
 !endif
+; BuildMed: the tester licence (#73), shown before anything is installed, in
+; passive mode too, and skipped once this version is accepted. The accepted
+; version lives in the install-location key, which a real uninstall deletes.
+!ifndef TAURIDIR
+  !error "BuildMed: this template needs TAURIDIR (tauri-bundler 2.11.1 or later)"
+!endif
+!define BUILDMED_EULA_ROOT SHCTX
+!define BUILDMED_EULA_KEY "${MANUPRODUCTKEY}"
+!define BUILDMED_EULA_FILE "${TAURIDIR}\windows\nsis\tester-eula.txt"
+!include "${TAURIDIR}\windows\nsis\tester-eula.nsh"
+!insertmacro BuildMedEulaPage
 
 ; 3. Install mode (if it is set to `both`)
 !if "${INSTALLMODE}" == "both"
@@ -407,6 +418,9 @@ Function .onInit
   ; update), like one chosen in "Advanced options"
   Call BuildMedCheckInitInstallDir
 
+  ; BuildMed: read the accepted licence version; a silent setup without it stops
+  Call BuildMedEulaInit
+
   !if "${INSTALLMODE}" == "both"
     !insertmacro MULTIUSER_INIT
   !endif
@@ -512,6 +526,8 @@ Section Install
 
   ; Save $INSTDIR in registry for future installations
   WriteRegStr SHCTX "${MANUPRODUCTKEY}" "" $INSTDIR
+  ; BuildMed: and the licence version the player accepted (#73)
+  Call BuildMedEulaRecord
 
   !if "${INSTALLMODE}" == "both"
     ; Save install mode to be selected by default for the next installation such as updating

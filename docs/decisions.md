@@ -338,3 +338,16 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | End goal | **Accounts and licences replace pasted tester keys after #19**, and a sign-in is required to open the launcher. The plan (licence model, sign-in, hosting, admin dashboard) is in the private `BuildMed/documentation` repo, `platform/` and records 0020–0039, because this repo is public. Order: finish #19, then the launcher features, then the account pieces built provider-neutral. |
 | Documentation | **Big decisions also get a record in the private `BuildMed/documentation` repo**, which explains what was chosen and why. See `AGENTS.md` ("Documentation"). |
 | Parallel work | **Up to five code lanes at once, across this repo and `BuildMed/company-portal`** (owner, 2026-12-19: "We need to work on other stuff", asking for the portal to start now alongside Milestone 1, then "feel free to use another codex"). Lanes run on the Linux PC, Jedi or Andor. Writers may be GPT-6.3 Astra or Claude Opus 5.5, and each is reviewed by the other family. The portal is built against local Supabase; nothing real is created until the owner says so. |
+
+## 2026-12-19 (tester end-user licence, #73; the owner)
+
+| Topic | Decision |
+|---|---|
+| Text | **Approved**: `docs/legal/tester-eula.md`, version `tester-1`, as drafted in PR #86 with the owner's edits below. Any later change to the text needs the owner's approval and a new version, which setup shows again before an update installs. |
+| Grantor | **"BuildMed"** (section 1). |
+| Governing law | **Left out for now**: no governing-law or courts sentence. A governing-law clause comes with the full sales terms. |
+| Contact | **https://github.com/BuildMed/hub/issues**. |
+| Liability cap | **USD 5** for direct damages, as Microsoft's terms set. |
+| Confidentiality and feedback | **Kept** (sections 6 and 7). |
+| Scope | The Hub and pre-release builds installed through it (the Hub Test App now, MedSim later). Prices, sales and accounts wait for the sales model. |
+| Silent installs | **A silent setup (`/S`) without the current accepted version stops with exit code 2 before writing anything**, because it can't show the licence (chief of staff's call, approved for the owner on 2026-12-19). Passive setups (`/P`, the updater's) still show the page when the version changed; a silent setup with the current version stored installs as before. |
