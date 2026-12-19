@@ -46,7 +46,7 @@ The launcher rejects, in file paths, product IDs, launch paths and working direc
 - reserved Windows names (`CON`, `NUL`, `COM1` …, with or without an extension), alternate data streams (`:`), and names ending in a dot or a space;
 - two paths that are the same after case folding and Unicode normalisation.
 
-For every filesystem operation on the paths ADR 0004 covers ("Safe path handling": the install folder, `%ProgramData%\BuildMed`, the Libraries, and `org.buildmed.hub\` inside the per-user folders), the engine refuses any path with a junction, symlink or other reparse point in **any** component, from the volume root to the target. It also traverses by handle and never re-resolves a path by name (ADR 0004, "Safe path handling"). Decompression output and window size are bounded.
+For every filesystem operation on the paths ADR 0004 covers ("Safe path handling": the install folder, `%ProgramData%\BuildMed`, the Libraries, and `org.buildmed.hub\` inside the per-user folders), the engine refuses any path with a junction, symlink or other reparse point in **any** component, from the volume root to the target (for per-user folders, from the resolved known folder). It also traverses by handle and never re-resolves a path by name (ADR 0004, "Safe path handling"). Decompression output and window size are bounded.
 
 **Reserved names:** a descriptor may not list any path under `.hub\`. That folder in each build holds only the signed evidence files ADR 0004 names.
 
