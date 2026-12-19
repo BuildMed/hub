@@ -1652,6 +1652,7 @@ dependencies = [
  "blake2",
  "blake3",
  "ed25519-compact",
+ "libc",
  "log",
  "minisign-verify",
  "reqwest",

@@ -1,0 +1,157 @@
+//! The filesystem seam for the Library and `state\` (ADR 0004, "Safe path
+//! handling").
+//!
+//! Every operation names its target as a folder handle and one name, never as
+//! a path, so a folder can't be swapped for a link between a check and its
+//! use. A reparse point (junction, symlink, mount point) or a Unix symlink is
+//! refused, never followed: [`FsError::Unsafe`].
+//!
+//! [`OsFs`] is the real one: on Windows, `NtCreateFile` relative to the
+//! parent's handle with `OBJ_DONT_REPARSE` and `FILE_OPEN_REPARSE_POINT`; on
+//! Unix, `openat` with `O_NOFOLLOW`. Tests wrap it to inject failures.
+
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use thiserror::Error;
+
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+
+/// Why a filesystem operation failed.
+#[derive(Debug, Error)]
+pub enum FsError {
+    #[error("not found")]
+    NotFound,
+    #[error("already exists")]
+    Exists,
+    /// A reparse point or link, or an entry of the wrong kind (a file where a
+    /// folder was expected, say), or a name that isn't one plain component.
+    #[error("a link, reparse point or unexpected kind of entry")]
+    Unsafe,
+    #[error(transparent)]
+    Io(io::Error),
+}
+
+impl From<io::Error> for FsError {
+    fn from(e: io::Error) -> Self {
+        match e.kind() {
+            io::ErrorKind::NotFound => Self::NotFound,
+            io::ErrorKind::AlreadyExists => Self::Exists,
+            _ => Self::Io(e),
+        }
+    }
+}
+
+/// What kind of entry a folder holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    File,
+    Dir,
+    /// A reparse point, symlink, device or anything else that is neither.
+    Other,
+}
+
+/// One entry of a folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntry {
+    pub name: String,
+    pub kind: EntryKind,
+}
+
+/// What an opened file is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileMeta {
+    pub len: u64,
+    /// The Unix permission bits (`mode & 0o7777`); `None` on Windows.
+    pub mode: Option<u32>,
+    /// The hard-link count.
+    pub links: u64,
+}
+
+/// The operations the Library and `state\` need, all relative to an open
+/// folder handle. Names are single components; anything else is
+/// [`FsError::Unsafe`].
+pub trait Fs: Send + Sync {
+    /// An open folder.
+    type Dir: Send + Sync;
+
+    /// Opens an absolute folder path, walking from the volume root one
+    /// component at a time and refusing any link or reparse point on the way.
+    fn open_path(&self, path: &Path) -> Result<Self::Dir, FsError>;
+    /// Opens the folder `name` in `parent`.
+    fn open_dir(&self, parent: &Self::Dir, name: &str) -> Result<Self::Dir, FsError>;
+    /// Creates the folder `name` in `parent` and opens it; [`FsError::Exists`]
+    /// if anything is there already.
+    fn create_dir(&self, parent: &Self::Dir, name: &str) -> Result<Self::Dir, FsError>;
+    /// Lists a folder, without `.` and `..`. Names that aren't valid Unicode
+    /// are left out.
+    fn list(&self, dir: &Self::Dir) -> Result<Vec<DirEntry>, FsError>;
+    /// Opens the plain file `name` for reading.
+    fn open_read(&self, dir: &Self::Dir, name: &str) -> Result<(File, FileMeta), FsError>;
+    /// Creates the new file `name` for writing (never opening an existing one).
+    /// On Unix its mode is exactly 0o755 or 0o644.
+    fn create_new(&self, dir: &Self::Dir, name: &str, executable: bool) -> Result<File, FsError>;
+    /// Opens the plain file `name` for reading and writing, creating it if it
+    /// is missing. Only for lock files.
+    fn open_lock_file(&self, dir: &Self::Dir, name: &str) -> Result<File, FsError>;
+    /// Makes `to_name` in `to` a new hard link to the plain file `from_name` in `from`.
+    fn hard_link(
+        &self,
+        from: &Self::Dir,
+        from_name: &str,
+        to: &Self::Dir,
+        to_name: &str,
+    ) -> Result<(), FsError>;
+    /// Renames a file or folder, replacing an existing file at the target.
+    fn rename(
+        &self,
+        from: &Self::Dir,
+        from_name: &str,
+        to: &Self::Dir,
+        to_name: &str,
+    ) -> Result<(), FsError>;
+    /// Removes the entry `name` and, for a folder, everything in it. A link or
+    /// reparse point is removed itself, never followed.
+    fn remove(&self, dir: &Self::Dir, name: &str) -> Result<(), FsError>;
+    /// Makes the folder's entries durable (Unix `fsync`). On Windows, NTFS
+    /// journals metadata in order, and flushing the file renamed last commits
+    /// it ([`Fs::rename`] does that), so this does nothing there.
+    fn sync_dir(&self, dir: &Self::Dir) -> Result<(), FsError>;
+    /// Bytes free for this user on the folder's volume.
+    fn free_space(&self, dir: &Self::Dir) -> Result<u64, FsError>;
+    /// An ID for the folder's volume that stays the same while it is mounted
+    /// elsewhere (the NTFS volume serial number; `st_dev` on Unix).
+    fn volume_id(&self, dir: &Self::Dir) -> Result<String, FsError>;
+    /// The folder's canonical absolute path, as the OS resolves its handle.
+    fn path_of(&self, dir: &Self::Dir) -> Result<PathBuf, FsError>;
+}
+
+/// The real filesystem.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OsFs;
+
+/// A name that is one plain component on every platform.
+pub(crate) fn plain_name(name: &str) -> Result<&str, FsError> {
+    let bad =
+        name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0', ':']);
+    if bad { Err(FsError::Unsafe) } else { Ok(name) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_single_plain_components() {
+        assert!(plain_name("medsim").is_ok());
+        assert!(plain_name(".hub").is_ok());
+        assert!(plain_name("~build").is_ok());
+        for bad in ["", ".", "..", "a/b", "a\\b", "c:", "a\0"] {
+            assert!(matches!(plain_name(bad), Err(FsError::Unsafe)), "{bad:?}");
+        }
+    }
+}

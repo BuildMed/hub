@@ -8,6 +8,8 @@ pub mod digest;
 pub mod download;
 pub mod error;
 pub mod id;
+#[cfg(any(unix, windows))]
+pub mod install;
 pub mod path;
 pub mod record;
 pub mod tester_key;
