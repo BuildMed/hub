@@ -204,7 +204,7 @@ impl Output {
 /// How an existing object encodes `chunk`, or `None` if the hub's staging
 /// check would refuse it as this chunk: raw when it is the chunk's own bytes,
 /// otherwise a zstd frame the engine's `decode_chunk` accepts.
-fn classify(existing: &[u8], digest: &blake3::Hash, chunk: &[u8]) -> Option<Codec> {
+pub(crate) fn classify(existing: &[u8], digest: &blake3::Hash, chunk: &[u8]) -> Option<Codec> {
     if existing == chunk {
         return Some(Codec::Raw);
     }
@@ -248,7 +248,7 @@ fn vanishing(path: &Path) -> io::Error {
 /// The bytes of the regular file at `path`, or `None` if nothing is there.
 /// A link, junction, folder or other non-regular file is refused rather than
 /// followed, and so is a file longer than `limit`, which is read no further.
-fn read_plain(path: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_plain(path: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> {
     let not_plain = || {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -292,7 +292,7 @@ fn read_plain(path: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> {
 /// and synced to a temporary file beside it, then linked into place, which
 /// fails rather than replace an existing file. So an interrupted run never
 /// leaves a partial object under its key.
-fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     // A temporary file that already exists is an error, not "the target exists".
     let temp = write_temp(path, bytes).map_err(|e| {
         if e.kind() == io::ErrorKind::AlreadyExists {
@@ -699,7 +699,7 @@ fn from_name<T: serde::de::DeserializeOwned>(name: &str) -> Option<T> {
 }
 
 /// The lowercase name the record uses for an OS or architecture.
-fn json_name<T: serde::Serialize>(value: &T) -> String {
+pub(crate) fn json_name<T: serde::Serialize>(value: &T) -> String {
     match serde_json::to_value(value) {
         Ok(serde_json::Value::String(s)) => s,
         _ => unreachable!("a unit variant serialises as a string"),

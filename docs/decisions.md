@@ -411,6 +411,23 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | #97 | **Raised to P1** (owner): renewal and rotation need the root-signing commands before a real release depends on the keys. |
 | Cloudflare | **#16 and #19 may use the owner's Cloudflare account through Executor** (owner: "Yes, both"): upload the test build to the private R2 bucket and deploy the free Worker. Tokens stay in Executor; nothing about the account is committed. |
 
+## 2026-12-19 (R2 upload, #16; made by the R2 upload lane, for the chief of staff to confirm)
+
+| Topic | Decision |
+|---|---|
+| Shape | **`--upload` on the publish command, plus `hub-publish upload` and `hub-publish prune`.** Publishing and uploading stay separate steps (signing needs no network credentials, and an upload that stopped can be finished alone). `--upload` does both in one run for the usual case. |
+| Adopting R2's encoding | **With `--upload`, the publisher reads R2's copy of each chunk the local folder lacks before encoding it,** checks it with the engine's `decode_chunk`, and stores it locally, so the descriptor names R2's codec and encoded length (ADR 0002). When the local folder already holds a different encoding, the run stops and says to delete the local copy. The upload refuses any R2 chunk that doesn't decode with the descriptor's codec and length. |
+| Order | **Chunks, then the descriptor, the roots and the history pair (each created with `If-None-Match: *` and read back), then the key authorisation, `release.sig` and `release.json` (`If-Match` on the ETag seen when planning).** A 412 is read and compared, so a retried PUT whose first answer was lost is safe. A failure before the last step leaves R2's current record as it was. |
+| Verification | **Every object is fully read back (GET) before the record goes up**, and chunks pass through the engine's own staging check. This costs one Class B read per object (R2 egress is free). |
+| Anti-rollback | **R2's current record at a higher position, or at the same position with other bytes, is refused,** and so is a newer key authorisation in R2. This holds across publishing PCs, not only within one output folder. |
+| Bucket lock | **`locks/hub-publish.lock`, created with `If-None-Match: *`,** held by `upload` and `prune --apply` and deleted when they finish. A killed run leaves it behind, and the error says how to delete it. |
+| Evidence keys | **Settles #18's provisional keys:** `roots/<n>.json`/`.sig` and `releases/<product>/<channel>/<os>-<arch>/key-auth.json`/`.sig`, uploaded from `hub-keys`'s public folder (`--evidence`) or from the output folder. The upload checks the roots, the authorisation and the record's signature before touching the bucket. |
+| Budget | **ADR 0003's limits, plus Class B under 9,000,000 a month and KV reads under 80,000 today,** checked against the account's usage plus this upload's writes, counted at two attempts each. The usage comes from a file, either a hand-written usage JSON or the raw answer to the README's GraphQL query, so the tool holds no Cloudflare token. A reading more than 6 hours old is refused. Unknown R2 action types count as Class A. |
+| Retention | **Pruning is a dry-run plan first** (`prune --plan-out`), because deleting is the one irreversible step. `prune --apply` plans again under the lock and deletes only what both plans list. It keeps, per track: the current record, the newest 2 records, and every record within its expiry plus 14 days (covering downloads in progress). It also keeps objects younger than 2 days, and everything outside `chunks/` and `descriptors/`. The chief of staff reviews each plan before applying it. |
+| Credentials | **Environment variables `HUB_R2_ENDPOINT`, `HUB_R2_ACCESS_KEY_ID` and `HUB_R2_SECRET_ACCESS_KEY` (optionally `HUB_R2_BUCKET`), or a `NAME=value` file outside every Git tree, mode 600 on Unix.** Never an argument, never logged. Only `https` endpoints are accepted (plain `http` only on loopback, for tests). |
+| SigV4 | **By hand** (`src/sigv4.rs`), with `hmac` 0.13 and `sha2` 0.11, which were already in `Cargo.lock` through minisign. It is pinned to AWS's published S3 examples. The HTTP client is reqwest with rustls and ring, configured as the engine's. |
+| Dependencies | **No new crate in `Cargo.lock`.** `hub-publish` (a developer tool) now names `hmac`, `sha2`, `reqwest`, `rustls`, `rustls-platform-verifier`, `tokio` and `url` directly, all MIT or Apache-2.0 and all already locked. |
+
 ## 2026-12-19 (Settings, #36; made by the Settings lane, for the chief of staff to confirm)
 
 | Topic | Decision |
