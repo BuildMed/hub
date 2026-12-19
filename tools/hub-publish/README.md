@@ -9,11 +9,13 @@ The publisher (#10): turns a build folder into the objects the hub downloads, in
 <out>/descriptors/<BLAKE3 of the bytes>                       the build descriptor, never overwritten
 <out>/releases/<product>/<channel>/<os>-<arch>/release.json   the current release record
 <out>/releases/<product>/<channel>/<os>-<arch>/release.sig    its minisign signature
+<out>/releases/<product>/<channel>/<os>-<arch>/history/       every record published, as <epoch>-<sequence>.json and .sig
 ```
 
-- **Chunks:** each file is cut with FastCDC v2020 (256 KiB / 1 MiB / 4 MiB, normalisation level 1, the default gear table; ADR 0002). A file no longer than 256 KiB is one chunk, and an empty file has none. Each chunk is one zstd level 3 frame (window at most 4 MiB, content size declared, no dictionary), or raw when zstd saves less than 1/32 of it.
+- **Chunks:** each file is cut with FastCDC v2020 (256 KiB / 1 MiB / 4 MiB, normalisation level 1, the default gear table; ADR 0002). A file no longer than 256 KiB is one chunk, and an empty file has none. Each chunk is one zstd level 3 frame (window at most 4 MiB, content size declared, no dictionary), or raw when zstd saves less than 1/32 of it. A chunk already stored is reused only if the engine's own staging check accepts it.
 - **The descriptor and the record** are checked with the engine's own parsers before they are written, and the signature with the engine's verifier.
-- **Publishing again** into the same folder reuses the chunks already there, so a new version stores only what changed. A record replaces the stored one only at a higher (epoch, sequence).
+- **Publishing again** into the same folder reuses the chunks already there, so a new version stores only what changed. A record replaces the stored one only at a higher (epoch, sequence), checked before anything is stored. One publisher holds a track at a time (`.publish.lock`; delete it by hand only if a publish was interrupted).
+- **Refused locations:** a key file inside the build, an output folder overlapping the build, and an output folder inside a Git working tree.
 - **Reproducible:** the same build, options and key give the same bytes, signature included. Pass `--issued-at` to repeat a publish exactly.
 
 ## Running it

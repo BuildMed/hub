@@ -58,6 +58,22 @@ pub struct ChunkRef {
 }
 
 impl ChunkRef {
+    /// A chunk at offset 0, for checking one stored object on its own.
+    pub(crate) fn new(
+        blake3: Blake3Digest,
+        length: u64,
+        codec: Codec,
+        encoded_length: u64,
+    ) -> Self {
+        Self {
+            blake3,
+            offset: 0,
+            length,
+            codec,
+            encoded_length,
+        }
+    }
+
     /// The BLAKE3 digest of the decoded chunk, which also keys the stored object.
     pub fn blake3(&self) -> Blake3Digest {
         self.blake3

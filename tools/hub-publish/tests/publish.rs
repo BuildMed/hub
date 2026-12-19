@@ -16,36 +16,56 @@ fn both_versions_published_twice_give_identical_bytes() {
     stage_test_app("v1", &tmp.join("v1"));
     stage_test_app("v2", &tmp.join("v2"));
     let key = throwaway_key();
-    for out in ["a", "b"] {
-        let out = tmp.join(out);
-        publish(&tmp.join("v1"), &out, &release("v1", 1), &launch(), &key).unwrap();
-        publish(&tmp.join("v2"), &out, &release("v2", 2), &launch(), &key).unwrap();
+    let (a, b) = (tmp.join("a"), tmp.join("b"));
+    // Compared after each version, so v1's own record and signature count too.
+    for (version, sequence) in [("v1", 1), ("v2", 2)] {
+        for out in [&a, &b] {
+            publish(
+                &tmp.join(version),
+                out,
+                &release(version, sequence),
+                &launch(),
+                &key,
+            )
+            .unwrap();
+        }
+        assert_eq!(tree(&a), tree(&b), "after {version}");
     }
-    let a = tree(&tmp.join("a"));
-    assert_eq!(a, tree(&tmp.join("b")));
-    assert!(a.keys().any(|k| k.starts_with("chunks/")));
+    let a_tree = tree(&a);
     assert_eq!(
-        a.keys().filter(|k| k.starts_with("descriptors/")).count(),
+        a_tree
+            .keys()
+            .filter(|k| k.starts_with("descriptors/"))
+            .count(),
         2
     );
-    assert!(a.contains_key("releases/hub-test-app/stable/windows-x86_64/release.json"));
-    assert!(a.contains_key("releases/hub-test-app/stable/windows-x86_64/release.sig"));
-    // Nothing else: no temporary files left behind.
-    assert!(a.keys().all(|k| k.starts_with("chunks/")
-        || k.starts_with("descriptors/")
-        || k.starts_with("releases/hub-test-app/stable/windows-x86_64/release.")));
+    // Nothing else: no temporary files or locks left behind.
+    let track = "releases/hub-test-app/stable/windows-x86_64/";
+    let expected_records = [
+        "release.json",
+        "release.sig",
+        "history/1-1.json",
+        "history/1-1.sig",
+        "history/1-2.json",
+        "history/1-2.sig",
+    ];
+    for key in a_tree.keys() {
+        let ok = key.starts_with("chunks/")
+            || key.starts_with("descriptors/")
+            || expected_records
+                .iter()
+                .any(|r| *key == format!("{track}{r}"));
+        assert!(ok, "unexpected {key}");
+    }
+    assert_eq!(
+        a_tree[&format!("{track}release.json")],
+        a_tree[&format!("{track}history/1-2.json")]
+    );
 
     // Publishing the same release again changes nothing.
-    let again = publish(
-        &tmp.join("v2"),
-        &tmp.join("a"),
-        &release("v2", 2),
-        &launch(),
-        &key,
-    )
-    .unwrap();
+    let again = publish(&tmp.join("v2"), &a, &release("v2", 2), &launch(), &key).unwrap();
     assert_eq!(again.chunks_written, 0);
-    assert_eq!(tree(&tmp.join("a")), a);
+    assert_eq!(tree(&a), a_tree);
 }
 
 #[test]
@@ -122,37 +142,6 @@ fn the_descriptor_lists_every_file_with_fastcdc_chunks() {
 }
 
 #[test]
-fn chunks_are_keyed_by_their_decoded_digest() {
-    let tmp = TempDir::new("keys");
-    stage_test_app("v1", &tmp.join("v1"));
-    let out = tmp.join("out");
-    let summary = publish(
-        &tmp.join("v1"),
-        &out,
-        &release("v1", 1),
-        &launch(),
-        &throwaway_key(),
-    )
-    .unwrap();
-    let bytes = fs::read(
-        out.join("descriptors")
-            .join(summary.descriptor.to_hex().as_str()),
-    )
-    .unwrap();
-    for file in BuildDescriptor::parse(&bytes).unwrap().files() {
-        for chunk in file.chunks() {
-            let hex = hex(chunk.blake3().as_bytes());
-            let stored = fs::read(out.join("chunks").join(&hex)).unwrap();
-            assert_eq!(stored.len() as u64, chunk.encoded_length());
-            let decoded =
-                hub_publish::encode::decode(chunk.codec(), &stored, chunk.length() as usize)
-                    .unwrap();
-            assert_eq!(blake3::hash(&decoded).to_hex().as_str(), hex);
-        }
-    }
-}
-
-#[test]
 fn a_release_needs_a_higher_position_than_the_published_one() {
     let tmp = TempDir::new("position");
     stage_test_app("v1", &tmp.join("v1"));
@@ -161,6 +150,8 @@ fn a_release_needs_a_higher_position_than_the_published_one() {
     let out = tmp.join("out");
     publish(&tmp.join("v1"), &out, &release("v1", 5), &launch(), &key).unwrap();
     let record = fs::read(release_dir(&out).join("release.json")).unwrap();
+    let chunks = || fs::read_dir(out.join("chunks")).unwrap().count();
+    let before = chunks();
     for sequence in [4, 5] {
         let err = publish(
             &tmp.join("v2"),
@@ -187,6 +178,9 @@ fn a_release_needs_a_higher_position_than_the_published_one() {
             fs::read(release_dir(&out).join("release.json")).unwrap(),
             record
         );
+        if sequence == 4 {
+            assert_eq!(chunks(), before, "a lower position stores nothing");
+        }
     }
     // The same record again is fine (a repeat run), and a higher one replaces it.
     publish(&tmp.join("v1"), &out, &release("v1", 5), &launch(), &key).unwrap();
@@ -316,6 +310,51 @@ fn reads_a_password_protected_key_file() {
 }
 
 #[test]
+fn refuses_an_empty_password() {
+    let tmp = TempDir::new("emptypw");
+    let (path, _) = key_file(tmp.path(), "");
+    assert!(matches!(
+        SigningKey::from_file(&path, ""),
+        Err(KeyError::EmptyPassword)
+    ));
+}
+
+#[test]
+fn refuses_a_key_inside_the_build_or_an_output_overlapping_it() {
+    let tmp = TempDir::new("overlap");
+    let build = tmp.join("build");
+    stage_test_app("v1", &build);
+    let (path, _) = key_file(&build, &password());
+    let key = SigningKey::from_file(&path, &password()).unwrap();
+    let err = publish(&build, &tmp.join("out"), &release("v1", 1), &launch(), &key).unwrap_err();
+    assert!(matches!(err, PublishError::Overlap(_)), "{err}");
+    fs::remove_file(&path).unwrap();
+
+    for out in [build.join("out"), tmp.path().to_owned()] {
+        let err = publish(&build, &out, &release("v1", 1), &launch(), &key).unwrap_err();
+        assert!(matches!(err, PublishError::Overlap(_)), "{err}");
+    }
+    assert!(!tmp.join("out").exists() && !build.join("out").exists());
+}
+
+#[test]
+fn refuses_an_output_folder_inside_a_git_working_tree() {
+    let tmp = TempDir::new("outrepo");
+    stage_test_app("v1", &tmp.join("v1"));
+    fs::create_dir_all(tmp.join("clone/.git")).unwrap();
+    let err = publish(
+        &tmp.join("v1"),
+        &tmp.join("clone/out"),
+        &release("v1", 1),
+        &launch(),
+        &throwaway_key(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, PublishError::Overlap(_)), "{err}");
+    assert!(!tmp.join("clone/out").exists());
+}
+
+#[test]
 fn refuses_an_unencrypted_key_file() {
     let tmp = TempDir::new("plainkey");
     let pair =
@@ -338,8 +377,4 @@ fn refuses_a_key_file_inside_a_git_working_tree() {
         SigningKey::from_file(&path, &password()),
         Err(KeyError::InRepo)
     ));
-}
-
-pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

@@ -9,7 +9,7 @@
 //! Nothing here prints, logs or formats the secret key or the password.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use blake2::{Blake2b512, Digest};
 use ct_codecs::{Base64, Encoder};
@@ -28,6 +28,8 @@ const ENCODED_LEN: usize = 158;
 pub enum KeyError {
     /// The file is inside a Git working tree. Release keys live outside the repo.
     InRepo,
+    /// The password is empty, so the key isn't really password-protected.
+    EmptyPassword,
     /// The file can't be read.
     Io(std::io::Error),
     /// Not a password-protected Ed25519 minisign secret key, or the wrong password.
@@ -41,6 +43,10 @@ impl fmt::Display for KeyError {
             Self::InRepo => write!(
                 f,
                 "the key file is inside a Git working tree; keep release keys outside the repo"
+            ),
+            Self::EmptyPassword => write!(
+                f,
+                "the password is empty; release keys must be password-protected"
             ),
             Self::Io(e) => write!(f, "couldn't read the key file: {e}"),
             Self::Key(message) => write!(f, "couldn't open the key: {message}"),
@@ -56,6 +62,8 @@ pub struct SigningKey {
     /// Minisign's key number, little-endian, as stored in `.pub` and `.sig` files.
     keynum: [u8; 8],
     secret: SecretKey,
+    /// The key file it was read from, resolved, if it came from one.
+    source: Option<PathBuf>,
 }
 
 impl fmt::Debug for SigningKey {
@@ -64,12 +72,27 @@ impl fmt::Debug for SigningKey {
     }
 }
 
+/// Whether `path` (absolute, links resolved) is inside a Git working tree:
+/// a `.git` folder or file in it or any folder above it. An error reading
+/// one counts as an error, not as "no".
+pub fn in_git_tree(path: &Path) -> std::io::Result<bool> {
+    for dir in path.ancestors() {
+        if dir.join(".git").try_exists()? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 impl SigningKey {
     /// Reads and decrypts a password-protected minisign secret key file that
     /// lies outside any Git working tree.
     pub fn from_file(path: &Path, password: &str) -> Result<Self, KeyError> {
+        if password.is_empty() {
+            return Err(KeyError::EmptyPassword);
+        }
         let full = std::fs::canonicalize(path).map_err(KeyError::Io)?;
-        if full.ancestors().any(|dir| dir.join(".git").exists()) {
+        if in_git_tree(&full).map_err(KeyError::Io)? {
             return Err(KeyError::InRepo);
         }
         let mut text = std::fs::read(&full).map_err(KeyError::Io)?;
@@ -82,7 +105,14 @@ impl SigningKey {
         let key = parsed?
             .into_secret_key(Some(password.to_owned()))
             .map_err(|e| KeyError::Key(e.to_string()))?;
-        Self::from_minisign(&key)
+        let mut key = Self::from_minisign(&key)?;
+        key.source = Some(full);
+        Ok(key)
+    }
+
+    /// The key file this key was read from, resolved, if any.
+    pub fn source(&self) -> Option<&Path> {
+        self.source.as_deref()
     }
 
     /// Takes the key out of a decrypted minisign secret key.
@@ -103,7 +133,11 @@ impl SigningKey {
             SecretKey::from_slice(&bytes[SECRET])
                 .ok()
                 .filter(|sk| sk.validate_public_key(&sk.public_key()).is_ok())
-                .map(|secret| Self { keynum, secret })
+                .map(|secret| Self {
+                    keynum,
+                    secret,
+                    source: None,
+                })
                 .ok_or_else(|| KeyError::Key("corrupted secret key".into()))
         };
         bytes.zeroize();
@@ -207,12 +241,6 @@ mod tests {
             false,
         )
         .unwrap();
-    }
-
-    #[test]
-    fn signing_is_deterministic() {
-        let key = throwaway();
-        assert_eq!(key.sign(b"x", "c"), key.sign(b"x", "c"));
     }
 
     #[test]

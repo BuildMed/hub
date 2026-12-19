@@ -1,6 +1,6 @@
 //! End to end: the hub engine accepts what `hub-publish` writes (#8) and
-//! rebuilds the build from the output folder byte for byte (#11's last
-//! acceptance item, deferred here).
+//! stages the build from the output folder as a download source (#11's last
+//! acceptance item, deferred here), byte for byte.
 
 mod common;
 
@@ -8,7 +8,9 @@ use std::fs;
 use std::path::Path;
 
 use common::*;
-use hub_engine::descriptor::BuildDescriptor;
+use std::sync::Arc;
+
+use hub_engine::download::{FolderSource, Options, stage};
 use hub_engine::trust::sig::Purpose;
 use hub_engine::trust::{Embedded, Evidence, Signed, Trust, TrustStore};
 use hub_publish::key::SigningKey;
@@ -85,35 +87,12 @@ impl TrustStore for &NoState {
     }
 }
 
-/// Rebuilds every file of `descriptor` from the output folder's chunks, with
-/// the engine's limits: each stored object's length, decoded length and
-/// digest must match, and each file's digest too.
-fn rebuild(out: &Path, descriptor: &BuildDescriptor, into: &Path) {
-    for file in descriptor.files() {
-        let mut bytes = Vec::with_capacity(file.length() as usize);
-        for chunk in file.chunks() {
-            let hex = chunk_hex(chunk.blake3().as_bytes());
-            let stored = fs::read(out.join("chunks").join(&hex)).unwrap();
-            assert_eq!(stored.len() as u64, chunk.encoded_length());
-            let decoded =
-                hub_publish::encode::decode(chunk.codec(), &stored, chunk.length() as usize)
-                    .unwrap();
-            assert_eq!(blake3::hash(&decoded).as_bytes(), chunk.blake3().as_bytes());
-            bytes.extend_from_slice(&decoded);
-        }
-        assert_eq!(blake3::hash(&bytes).as_bytes(), file.blake3().as_bytes());
-        let target = into.join(file.path().as_str());
-        fs::create_dir_all(target.parent().unwrap()).unwrap();
-        fs::write(target, bytes).unwrap();
-    }
-}
-
 fn chunk_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-#[test]
-fn the_engine_accepts_the_record_and_rebuilds_both_versions() {
+#[tokio::test]
+async fn the_engine_accepts_and_stages_both_versions_from_the_folder() {
     let tmp = TempDir::new("e2e");
     let root = throwaway_key();
     let key_dir = TempDir::new("e2e-key");
@@ -143,16 +122,37 @@ fn the_engine_accepts_the_record_and_rebuilds_both_versions() {
             format!("2026.12.19-{version}").as_str()
         );
 
-        let descriptor_bytes = fs::read(
-            out.join("descriptors")
-                .join(chunk_hex(record.descriptor().blake3().as_bytes())),
+        let staging = tmp.join(&format!("staging-{version}"));
+        let staged = stage(
+            Arc::new(FolderSource::new(&out)),
+            &accepted,
+            &staging,
+            &Options::default(),
+            None,
         )
+        .await
         .unwrap();
-        assert_eq!(descriptor_bytes.len() as u64, record.descriptor().size());
-        let descriptor = BuildDescriptor::parse(&descriptor_bytes).unwrap();
-
-        let rebuilt = tmp.join(&format!("{version}-rebuilt"));
-        rebuild(&out, &descriptor, &rebuilt);
-        assert_eq!(tree(&rebuilt), tree(&build), "{version} byte for byte");
+        let descriptor = staged.descriptor_bytes();
+        assert_eq!(
+            blake3::hash(descriptor).as_bytes(),
+            record.descriptor().blake3().as_bytes()
+        );
+        assert_eq!(
+            fs::read(
+                out.join("descriptors")
+                    .join(chunk_hex(record.descriptor().blake3().as_bytes()))
+            )
+            .unwrap(),
+            descriptor
+        );
+        assert_eq!(
+            staged.descriptor().entry().executable().as_str(),
+            "hub-test-app.exe"
+        );
+        assert_eq!(
+            tree(staged.build_root()),
+            tree(&build),
+            "{version} byte for byte"
+        );
     }
 }

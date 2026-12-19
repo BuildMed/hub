@@ -55,6 +55,24 @@ pub(crate) fn check(expect: &Expect, stored: Vec<u8>) -> Result<Vec<u8>, Mismatc
     Ok(decoded)
 }
 
+/// Decodes a stored chunk exactly as staging checks it: `stored` must be
+/// the chunk's encoding under `codec`, decode with at most a 4 MiB window to
+/// `length` bytes (1 to the maximum chunk length), and hash to `blake3`.
+/// Returns the decoded bytes, or `None` if staging would refuse the object.
+/// The publisher (#10) uses this before it reuses a stored chunk.
+pub fn decode_chunk(
+    codec: Codec,
+    stored: Vec<u8>,
+    length: u64,
+    blake3: Blake3Digest,
+) -> Option<Vec<u8>> {
+    if length == 0 || length > MAX_CHUNK_LEN {
+        return None;
+    }
+    let chunk = ChunkRef::new(blake3, length, codec, stored.len() as u64);
+    check(&Expect::Chunk(chunk), stored).ok()
+}
+
 fn decompress(stored: &[u8], length: u64) -> Result<Vec<u8>, Mismatch> {
     use zstd::zstd_safe::{self, DParameter};
     // One frame, whose window and declared size (if any) are within bounds.

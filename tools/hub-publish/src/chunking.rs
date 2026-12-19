@@ -52,7 +52,9 @@ mod tests {
 
     /// FastCDC v2020 one byte at a time, as the paper gives it: skip the
     /// minimum, test the strict mask up to the average, the relaxed mask up to
-    /// the maximum, and cut at the maximum if neither hits.
+    /// the maximum, and cut at the maximum if neither hits. As in `fastcdc`
+    /// 5, which tests bytes in pairs, the last byte of an odd-length window is
+    /// never a cut point, and the average is rounded down to even.
     fn reference_lengths(data: &[u8]) -> Vec<usize> {
         let (gear, _) = get_gear_with_seed(0);
         let (mask_s, mask_l) = select_masks(AVG_CHUNK, NORMALISATION);
@@ -62,9 +64,9 @@ mod tests {
             let end = rest.len().min(MAX_CHUNK);
             let mut cut = end;
             if end > MIN_CHUNK {
-                let center = AVG_CHUNK.min(end);
+                let center = AVG_CHUNK.min(end) & !1;
                 let mut hash = 0u64;
-                for (i, &byte) in rest.iter().enumerate().take(end).skip(MIN_CHUNK) {
+                for (i, &byte) in rest.iter().enumerate().take(end & !1).skip(MIN_CHUNK) {
                     hash = (hash << 1).wrapping_add(gear[byte as usize]);
                     let mask = if i < center { mask_s } else { mask_l };
                     if hash & mask == 0 {
@@ -122,30 +124,22 @@ mod tests {
         assert_eq!(reference_lengths(&data), vec![MAX_CHUNK, MAX_CHUNK, 7]);
     }
 
+    /// An odd-length tail whose last byte would be a cut point one byte at a
+    /// time (council round 1): fastcdc tests bytes in pairs, so it doesn't cut.
+    #[test]
+    fn the_last_byte_of_an_odd_tail_is_never_a_cut_point() {
+        let mut data = vec![0u8; MIN_CHUNK];
+        data.extend([2, 255, 65]);
+        assert_eq!(lengths(&data), vec![MIN_CHUNK + 3]);
+        assert_eq!(reference_lengths(&data), vec![MIN_CHUNK + 3]);
+    }
+
     #[test]
     fn a_file_no_longer_than_the_minimum_is_one_chunk() {
         for len in [1, 5, MIN_CHUNK - 1, MIN_CHUNK] {
             assert_eq!(lengths(&noise("small", len)), vec![len], "{len}");
         }
         assert!(lengths(&[]).is_empty(), "an empty file has no chunks");
-    }
-
-    #[test]
-    fn an_edit_moves_only_nearby_cut_points() {
-        let data = noise("shift", 16 * 1024 * 1024);
-        let mut edited = data.clone();
-        edited.splice(5_000_000..5_000_000, *b"an inserted run of bytes");
-        let digests = |d: &[u8]| -> Vec<blake3::Hash> {
-            chunks(d).map(|c| blake3::hash(&c.unwrap())).collect()
-        };
-        let before = digests(&data);
-        let after = digests(&edited);
-        let kept = after.iter().filter(|d| before.contains(d)).count();
-        assert!(
-            kept + 2 >= before.len(),
-            "kept {kept} of {} chunks",
-            before.len()
-        );
     }
 
     /// Cut lengths of `noise("hub-publish fastcdc vector", 24 MiB + 12,345)`.

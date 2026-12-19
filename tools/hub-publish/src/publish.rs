@@ -19,7 +19,7 @@ use serde::Serialize;
 
 use crate::chunking;
 use crate::key::SigningKey;
-use crate::output::{self, Output};
+use crate::output::{Output, TrackLock};
 
 /// The descriptor and record schema versions this publisher writes.
 const SCHEMA: u64 = 1;
@@ -96,6 +96,9 @@ pub enum PublishError {
     },
     /// The release key's own signature didn't verify.
     Signature(sig::SigError),
+    /// The key, the build and the output overlap, or the output is inside a
+    /// Git working tree, where product objects could be committed.
+    Overlap(&'static str),
     /// A record is already published for this track at this position or a
     /// higher one, with other bytes. Positions only go up (ADR 0002).
     Position {
@@ -113,6 +116,7 @@ impl fmt::Display for PublishError {
                 write!(f, "the hub would refuse this {what}: {error}")
             }
             Self::Signature(error) => write!(f, "the record's signature doesn't verify: {error}"),
+            Self::Overlap(why) => f.write_str(why),
             Self::Position { stored, new } => write!(
                 f,
                 "a release at epoch {} sequence {} is already published; this one is at epoch {} sequence {}, \
@@ -140,6 +144,7 @@ pub fn publish(
     launch: &Launch,
     key: &SigningKey,
 ) -> Result<Summary, PublishError> {
+    check_locations(build, out, key)?;
     let files = list_files(build)?;
     // Check every path, the launch entry and the record's fields before
     // storing anything, using placeholder lengths and digests.
@@ -154,9 +159,31 @@ pub fn publish(
         }),
     );
     check_descriptor(&placeholder)?;
-    check_record(&record_json(release, key, &blake3::hash(b""), 1))?;
+    let new = check_record(&record_json(release, key, &blake3::hash(b""), 1))?.position();
 
+    // One publisher per track from here on, and the position checked before
+    // any object is stored.
     let output = Output::create(out).map_err(io_at(out))?;
+    let dir = output.release_dir(&release.product, &release.channel, release.os, release.arch);
+    let track = TrackLock::acquire(&dir).map_err(io_at(&dir))?;
+    let current = track.current().map_err(io_at(&dir))?;
+    let stored = match &current {
+        Some(bytes) => Some(
+            ReleaseRecord::parse(bytes)
+                .map_err(|error| PublishError::Document {
+                    what: "stored release record",
+                    error,
+                })?
+                .position(),
+        ),
+        None => None,
+    };
+    if let Some(stored) = stored
+        && new < stored
+    {
+        return Err(PublishError::Position { stored, new });
+    }
+
     let mut summary = Summary {
         files: files.len(),
         total_bytes: 0,
@@ -165,8 +192,8 @@ pub fn publish(
         stored_bytes_written: 0,
         descriptor: blake3::hash(b""),
         descriptor_len: 0,
-        record: PathBuf::new(),
-        signature: PathBuf::new(),
+        record: track.record_path(),
+        signature: track.signature_path(),
     };
     let mut entries = Vec::with_capacity(files.len());
     for file in &files {
@@ -213,41 +240,74 @@ pub fn publish(
     summary.descriptor_len = descriptor.len();
 
     let record = record_json(release, key, &digest, descriptor.len() as u64);
-    let parsed = check_record(&record)?;
+    check_record(&record)?;
     let signature = key.sign(&record, Purpose::Release.trusted_comment());
     let public = sig::PublicKey::parse(&key.public_key()).map_err(PublishError::Signature)?;
     sig::verify(&public, Purpose::Release, &record, signature.as_bytes())
         .map_err(PublishError::Signature)?;
 
-    let dir = output.release_dir(&release.product, &release.channel, release.os, release.arch);
-    let record_path = dir.join("release.json");
-    let signature_path = dir.join("release.sig");
-    match fs::read(&record_path) {
-        Ok(stored) if stored == record => {}
-        Ok(stored) => {
-            let stored = ReleaseRecord::parse(&stored)
-                .map_err(|error| PublishError::Document {
-                    what: "stored release record",
-                    error,
-                })?
-                .position();
-            if parsed.position() <= stored {
-                return Err(PublishError::Position {
-                    stored,
-                    new: parsed.position(),
-                });
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(io_at(&record_path)(e)),
+    // The same position again is only a repeat of the same record.
+    if let Some(stored) = stored
+        && new == stored
+        && current.as_deref() != Some(&record[..])
+    {
+        return Err(PublishError::Position { stored, new });
     }
-    // The signature goes first: a reader that sees the new record finds its
-    // signature already there.
-    output::replace(&signature_path, signature.as_bytes()).map_err(io_at(&signature_path))?;
-    output::replace(&record_path, &record).map_err(io_at(&record_path))?;
-    summary.record = record_path;
-    summary.signature = signature_path;
+    let name = format!("{}-{}", new.epoch, new.sequence);
+    track
+        .install(&name, &record, signature.as_bytes())
+        .map_err(io_at(&dir))?;
     Ok(summary)
+}
+
+/// Refuses a key file inside the build (it would be published), an output
+/// folder inside the build or holding it (a re-run would publish the
+/// output), and an output folder inside a Git working tree (the repo is
+/// public, and product builds stay private).
+fn check_locations(build: &Path, out: &Path, key: &SigningKey) -> Result<(), PublishError> {
+    let build = resolve(build).map_err(io_at(build))?;
+    let out = resolve(out).map_err(io_at(out))?;
+    if let Some(source) = key.source()
+        && source.starts_with(&build)
+    {
+        return Err(PublishError::Overlap(
+            "the release key file is inside the build folder; keep it outside, or it would be published",
+        ));
+    }
+    if out.starts_with(&build) || build.starts_with(&out) {
+        return Err(PublishError::Overlap(
+            "the output folder and the build folder overlap; use separate folders",
+        ));
+    }
+    if crate::key::in_git_tree(&out).map_err(io_at(&out))? {
+        return Err(PublishError::Overlap(
+            "the output folder is inside a Git working tree; product objects stay out of the repo",
+        ));
+    }
+    Ok(())
+}
+
+/// `path` made absolute with every link resolved, for the parts that exist.
+fn resolve(path: &Path) -> io::Result<PathBuf> {
+    let mut missing = Vec::new();
+    let mut existing = path.to_owned();
+    loop {
+        match fs::canonicalize(&existing) {
+            Ok(mut full) => {
+                full.extend(missing.iter().rev());
+                return Ok(full);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let name = existing.file_name().map(ToOwned::to_owned).ok_or(e)?;
+                missing.push(name);
+                existing = match existing.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => p.to_owned(),
+                    _ => std::env::current_dir()?,
+                };
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 fn check_descriptor(bytes: &[u8]) -> Result<BuildDescriptor, PublishError> {

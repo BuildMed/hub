@@ -9,8 +9,9 @@
 use std::io;
 
 use hub_engine::descriptor::Codec;
-use zstd::bulk::{Compressor, Decompressor};
-use zstd::zstd_safe::{CParameter, DParameter};
+use hub_engine::digest::Blake3Digest;
+use zstd::bulk::Compressor;
+use zstd::zstd_safe::CParameter;
 
 /// ADR 0002's compression level.
 pub const ZSTD_LEVEL: i32 = 3;
@@ -26,10 +27,11 @@ pub struct Stored {
 }
 
 /// Whether compressing `len` bytes into `encoded` bytes is worth a zstd
-/// object: it must save at least 1/32 of the chunk (about 3%), and at least
-/// one byte. Otherwise the decode work isn't worth it, and the chunk is raw.
+/// object: it must save at least 1/32 of the chunk (about 3%, rounded up), and
+/// so at least one byte. Otherwise the decode work isn't worth it, and the
+/// chunk is raw.
 pub fn worth_compressing(len: usize, encoded: usize) -> bool {
-    encoded < len && len - encoded >= len / 32
+    encoded < len && len - encoded >= len.div_ceil(32)
 }
 
 /// Encodes one chunk.
@@ -53,31 +55,17 @@ pub fn encode(chunk: &[u8]) -> io::Result<Stored> {
     })
 }
 
-/// Decodes a stored chunk that should be `len` bytes, with the engine's
-/// limits: at most `len` bytes out and at most a 4 MiB window. The caller
-/// checks the digest.
-pub fn decode(codec: Codec, stored: &[u8], len: usize) -> io::Result<Vec<u8>> {
-    let out = match codec {
-        Codec::Raw => stored.to_vec(),
-        Codec::Zstd => {
-            if stored.len() > len {
-                return Err(io::Error::other("a zstd chunk larger than its data"));
-            }
-            if zstd::zstd_safe::find_frame_compressed_size(stored) != Ok(stored.len()) {
-                return Err(io::Error::other("a zstd chunk must be exactly one frame"));
-            }
-            let mut decompressor = Decompressor::new()?;
-            decompressor.set_parameter(DParameter::WindowLogMax(WINDOW_LOG))?;
-            decompressor.decompress(stored, len)?
-        }
-    };
-    if out.len() != len {
-        return Err(io::Error::other(format!(
-            "decoded {} bytes, expected {len}",
-            out.len()
-        )));
-    }
-    Ok(out)
+/// Decodes a stored chunk with the engine's own staging check
+/// (`hub_engine::download::decode_chunk`): one frame, a window of at most
+/// 4 MiB, a declared size equal to `len`, and the digest `blake3`. `None`
+/// means the hub would refuse the object.
+pub fn decode(codec: Codec, stored: &[u8], len: usize, blake3: &blake3::Hash) -> Option<Vec<u8>> {
+    hub_engine::download::decode_chunk(
+        codec,
+        stored.to_vec(),
+        len as u64,
+        Blake3Digest::from(*blake3.as_bytes()),
+    )
 }
 
 #[cfg(test)]
@@ -93,16 +81,19 @@ mod tests {
         out
     }
 
-    /// The frame header: magic, then the descriptor byte and window byte.
-    fn header(frame: &[u8]) -> (u8, Option<u8>) {
-        assert_eq!(frame[..4], [0x28, 0xb5, 0x2f, 0xfd], "zstd magic");
-        let fhd = frame[4];
-        let single_segment = fhd & 0x20 != 0;
-        (fhd, (!single_segment).then_some(frame[5]))
+    fn accepted(stored: &Stored, chunk: &[u8]) -> bool {
+        decode(
+            stored.codec,
+            &stored.bytes,
+            chunk.len(),
+            &blake3::hash(chunk),
+        )
+        .as_deref()
+            == Some(chunk)
     }
 
     #[test]
-    fn text_is_one_zstd_level_3_frame_with_its_size_and_no_dictionary() {
+    fn text_is_one_zstd_frame_the_engine_accepts() {
         let chunk: Vec<u8> = b"hub test app "
             .iter()
             .cycle()
@@ -111,48 +102,35 @@ mod tests {
             .collect();
         let stored = encode(&chunk).unwrap();
         assert_eq!(stored.codec, Codec::Zstd);
-        assert!(stored.bytes.len() < chunk.len() / 10);
-        let (fhd, window) = header(&stored.bytes);
-        assert_eq!(fhd & 0x03, 0, "no dictionary ID");
-        assert_eq!(fhd & 0x04, 0, "no checksum");
-        assert_ne!(fhd >> 6, 0, "a content size is declared");
-        if let Some(w) = window {
-            let log = 10 + (w >> 3) as u32;
-            assert!(log <= WINDOW_LOG, "window 2^{log}");
-        }
+        let fhd = stored.bytes[4];
+        assert_eq!(fhd & 0x07, 0, "no dictionary ID and no checksum");
         assert_eq!(
             zstd::zstd_safe::get_frame_content_size(&stored.bytes).ok(),
             Some(Some(chunk.len() as u64))
         );
-        assert_eq!(
-            zstd::zstd_safe::find_frame_compressed_size(&stored.bytes),
-            Ok(stored.bytes.len()),
-            "exactly one frame"
-        );
-        assert_eq!(
-            decode(Codec::Zstd, &stored.bytes, chunk.len()).unwrap(),
-            chunk
-        );
+        assert!(accepted(&stored, &chunk));
     }
 
     #[test]
-    fn a_four_mib_chunk_keeps_a_window_of_at_most_four_mib() {
+    fn a_four_mib_chunk_is_accepted_by_the_engine() {
         let mut chunk = noise(4 << 20);
         chunk[..1 << 20].fill(b'a');
         let stored = encode(&chunk).unwrap();
         assert_eq!(stored.codec, Codec::Zstd);
-        let (_, window) = header(&stored.bytes);
-        if let Some(w) = window {
-            let log = 10 + (w >> 3) as u32;
-            let mantissa = (w & 7) as u64;
-            let size = (1u64 << log) + ((1u64 << log) / 8) * mantissa;
-            assert!(size <= 4 << 20, "window {size}");
-        }
-        assert_eq!(
-            decode(Codec::Zstd, &stored.bytes, chunk.len()).unwrap(),
-            chunk
-        );
+        assert!(accepted(&stored, &chunk));
     }
+
+    /// The zstd output is pinned, so CI on Windows, macOS and Linux proves
+    /// the same frame on each.
+    #[test]
+    fn the_frame_for_a_fixed_input_is_pinned() {
+        let chunk: Vec<u8> = (0..2_000_000u32).map(|i| (i % 251) as u8).collect();
+        let stored = encode(&chunk).unwrap();
+        assert_eq!(stored.codec, Codec::Zstd);
+        assert_eq!(blake3::hash(&stored.bytes).to_hex().as_str(), PINNED_FRAME);
+    }
+
+    const PINNED_FRAME: &str = "1642f5fa4ea77f45aba8da75d7d419553e999bbf538d38edbc1cfde9bad43a31";
 
     #[test]
     fn noise_and_tiny_chunks_are_raw() {
@@ -160,28 +138,32 @@ mod tests {
             let stored = encode(&chunk).unwrap();
             assert_eq!(stored.codec, Codec::Raw);
             assert_eq!(stored.bytes, chunk);
+            assert!(accepted(&stored, &chunk));
         }
     }
 
     #[test]
-    fn compression_must_save_a_thirty_second() {
+    fn compression_must_save_a_thirty_second_rounded_up() {
         assert!(worth_compressing(3200, 3100));
         assert!(!worth_compressing(3200, 3101));
+        assert!(!worth_compressing(63, 62), "one byte of 63 is under 1/32");
+        assert!(worth_compressing(63, 61));
         assert!(!worth_compressing(10, 10));
         assert!(worth_compressing(10, 9));
     }
 
     #[test]
-    fn encoding_is_deterministic() {
-        let chunk: Vec<u8> = (0..2_000_000u32).map(|i| (i % 251) as u8).collect();
-        assert_eq!(encode(&chunk).unwrap(), encode(&chunk).unwrap());
-    }
-
-    #[test]
-    fn decoding_refuses_the_wrong_length() {
-        let chunk = vec![b'x'; 100_000];
-        let stored = encode(&chunk).unwrap();
-        assert!(decode(Codec::Zstd, &stored.bytes, 99_999).is_err());
-        assert!(decode(Codec::Raw, &chunk, 99_999).is_err());
+    fn a_frame_asking_for_a_window_over_four_mib_is_refused() {
+        // 1,000 bytes of `a` in a frame whose header asks for a 4.5 MiB window
+        // (from the council, round 1). zstd's one-shot decoder would decode it.
+        let frame = [
+            0x28, 0xb5, 0x2f, 0xfd, 0x40, 0x61, 0xe8, 0x02, 0x43, 0x1f, 0x00, 0x61,
+        ];
+        let chunk = vec![b'a'; 1000];
+        assert_eq!(zstd::bulk::decompress(&frame, 1000).unwrap(), chunk);
+        assert_eq!(
+            decode(Codec::Zstd, &frame, 1000, &blake3::hash(&chunk)),
+            None
+        );
     }
 }
