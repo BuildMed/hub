@@ -76,13 +76,21 @@ impl KeyStore for CredentialManager {
         }
         // SAFETY: on success `credential` points to a valid CREDENTIALW whose
         // blob is `CredentialBlobSize` bytes (or null when the size is 0).
-        // The bytes are copied before the buffer is freed, exactly once.
+        // The buffer is the system's own writable allocation. The bytes are
+        // copied, then wiped, before the buffer is freed, exactly once.
         let bytes = unsafe {
             let c = &*credential;
             let bytes = if c.CredentialBlob.is_null() || c.CredentialBlobSize == 0 {
                 Vec::new()
             } else {
-                std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec()
+                let blob =
+                    std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize)
+                        .to_vec();
+                // Wipe Windows' copy before freeing it, as Microsoft advises.
+                for i in 0..c.CredentialBlobSize as usize {
+                    ptr::write_volatile(c.CredentialBlob.add(i), 0);
+                }
+                blob
             };
             CredFree(credential.cast());
             bytes

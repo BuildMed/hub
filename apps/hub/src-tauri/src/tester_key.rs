@@ -5,7 +5,8 @@
 //! it back: every command answers only whether a key is set now, or a fixed
 //! error message that never contains the key. The engine checks the key's
 //! format and keeps it in Windows Credential Manager (`hub_engine::tester_key`).
-//! Setting a key when one is set replaces it.
+//! Setting a key when one is set replaces it. The commands run off the main
+//! thread (`async`), so a slow credential store never stalls the window.
 
 use hub_engine::tester_key::{KeyStore, SetKeyError, StoreError, TesterKeys, os_store};
 use serde::Serialize;
@@ -63,7 +64,6 @@ impl KeyError {
     }
 
     fn store(error: StoreError) -> Self {
-        log::warn!("tester key: {error}");
         let kind = match error {
             StoreError::Unsupported => "unsupported",
             StoreError::Corrupt => "corrupt",
@@ -77,20 +77,20 @@ impl KeyError {
 }
 
 /// Whether a tester key is set.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn tester_key_status(state: tauri::State<'_, KeyState>) -> Result<bool, KeyError> {
     state.status()
 }
 
 /// Checks a pasted key and keeps it, replacing any key already set. Answers
 /// `true` (a key is set). A malformed paste changes nothing.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn tester_key_set(state: tauri::State<'_, KeyState>, key: String) -> Result<bool, KeyError> {
     state.set(key)
 }
 
 /// Removes the tester key. Answers `false` (no key is set).
-#[tauri::command]
+#[tauri::command(async)]
 pub fn tester_key_remove(state: tauri::State<'_, KeyState>) -> Result<bool, KeyError> {
     state.remove()
 }

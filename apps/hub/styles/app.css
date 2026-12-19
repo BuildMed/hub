@@ -762,16 +762,16 @@ button {
   cursor: pointer;
 }
 
-.tester-key__button:hover:not(:disabled) {
+.tester-key__button:hover:not([aria-disabled="true"]) {
   border-color: var(--accent);
 }
 
-.tester-key__button:disabled {
+.tester-key__button[aria-disabled="true"] {
   opacity: 0.5;
   cursor: default;
 }
 
-.tester-key__button--remove:hover:not(:disabled) {
+.tester-key__button--remove:hover:not([aria-disabled="true"]) {
   border-color: #ff6b7a;
 }
 

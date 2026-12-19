@@ -100,10 +100,17 @@ fn logs_and_errors_never_show_the_key() {
     }
     #[cfg(windows)]
     {
-        let name = format!("org.buildmed.hub.test/logs-{}", std::process::id());
-        let store = hub_engine::tester_key::CredentialManager::for_target(&name);
+        use hub_engine::tester_key::CredentialManager;
+        /// Removes the throwaway credential even if the test fails.
+        struct Cleanup(String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = CredentialManager::for_target(&self.0).delete();
+            }
+        }
+        let slot = Cleanup(format!("org.buildmed.hub.test/logs-{}", std::process::id()));
+        let store = CredentialManager::for_target(&slot.0);
         run_everything(&TesterKeys::new(store), &key, &mut out);
-        let _ = hub_engine::tester_key::CredentialManager::for_target(&name).delete();
     }
 
     let logs = logger.0.lock().unwrap().join("\n");

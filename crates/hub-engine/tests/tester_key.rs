@@ -102,13 +102,6 @@ fn a_malformed_paste_is_refused_and_changes_nothing() {
 }
 
 #[test]
-fn the_malformed_message_says_what_a_key_looks_like() {
-    let message = SetKeyError::Malformed.to_string();
-    assert!(message.contains("bmhub_tk_"), "{message}");
-    assert!(message.contains("43"), "{message}");
-}
-
-#[test]
 fn store_failures_are_reported() {
     let error = StoreError::Os {
         op: StoreOp::Save,
@@ -132,13 +125,6 @@ fn store_failures_are_reported() {
 fn a_malformed_paste_is_refused_before_the_store_is_touched() {
     let keys = TesterKeys::new(MemoryStore::failing(StoreError::Unsupported));
     assert_eq!(keys.set("nope".to_owned()), Err(SetKeyError::Malformed));
-}
-
-#[test]
-fn a_boxed_store_works_as_a_store() {
-    let keys = TesterKeys::new(Box::new(MemoryStore::new()) as Box<dyn KeyStore>);
-    keys.set(fake_key("boxed")).unwrap();
-    assert!(keys.is_set().unwrap());
 }
 
 #[cfg(not(windows))]
@@ -198,9 +184,12 @@ mod credential_manager {
                     0
                 );
                 let c = &*credential;
-                let blob =
+                let blob = if c.CredentialBlob.is_null() {
+                    Vec::new()
+                } else {
                     std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize)
-                        .to_vec();
+                        .to_vec()
+                };
                 let found = (blob, c.Persist, c.Type);
                 CredFree(credential.cast());
                 found

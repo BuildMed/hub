@@ -11,6 +11,10 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use wasm_bindgen::prelude::*;
 
+use crate::focus_by_id;
+
+const INPUT_ID: &str = "tester-key-input";
+
 #[wasm_bindgen]
 extern "C" {
     /// Tauri's `invoke` (`app.withGlobalTauri`). Throws in a plain browser.
@@ -25,6 +29,8 @@ enum State {
     Set(bool),
     /// No store to ask: not in the app, or not on this OS yet.
     Unavailable(String),
+    /// The first check failed (the store didn't answer); offer to retry.
+    Failed(String),
 }
 
 /// Calls a tester key command. `Ok` is whether a key is set now; `Err` is
@@ -76,24 +82,33 @@ pub fn TesterKeyField() -> impl IntoView {
     let error = RwSignal::new(None::<String>);
     let notice = RwSignal::new(None::<&'static str>);
     let busy = RwSignal::new(false);
+    // Remove asks once more before it deletes the key.
+    let confirming = RwSignal::new(false);
     let input: NodeRef<html::Input> = NodeRef::new();
 
+    // Rebuilding the form only when the state really changes keeps focus.
+    let show = move |next: State| {
+        if state.get_untracked() != next {
+            state.set(next);
+        }
+    };
     let apply = move |result: Result<bool, (String, String)>, done: Option<&'static str>| {
+        confirming.set(false);
         match result {
             Ok(set) => {
-                state.set(State::Set(set));
+                show(State::Set(set));
                 error.set(None);
                 notice.set(done);
             }
             Err((kind, message)) if kind == "unsupported" || kind == "unavailable" => {
-                state.set(State::Unavailable(sentence(&message)));
+                show(State::Unavailable(sentence(&message)));
             }
             Err((kind, message)) => {
                 if kind == "corrupt" {
                     // Something is stored but unreadable: offer Remove.
-                    state.set(State::Set(true));
-                } else if state.get_untracked() == State::Checking {
-                    state.set(State::Unavailable(sentence(&message)));
+                    show(State::Set(true));
+                } else if matches!(state.get_untracked(), State::Checking | State::Failed(_)) {
+                    show(State::Failed(sentence(&message)));
                     return;
                 }
                 error.set(Some(sentence(&message)));
@@ -102,7 +117,17 @@ pub fn TesterKeyField() -> impl IntoView {
         }
     };
 
-    spawn_local(async move { apply(call("tester_key_status", None).await, None) });
+    let check = move || {
+        show(State::Checking);
+        spawn_local(async move { apply(call("tester_key_status", None).await, None) });
+    };
+    check();
+
+    // Back to the field once an operation ends, for keyboard users.
+    let finish = move || {
+        busy.set(false);
+        request_animation_frame(|| focus_by_id(INPUT_ID));
+    };
 
     // Sends `key` to the engine and clears the field, whatever the answer.
     let submit = move |key: String| {
@@ -121,7 +146,7 @@ pub fn TesterKeyField() -> impl IntoView {
                 "Tester key saved."
             };
             apply(call("tester_key_set", Some(key)).await, Some(done));
-            busy.set(false);
+            finish();
         });
     };
 
@@ -148,13 +173,17 @@ pub fn TesterKeyField() -> impl IntoView {
         if busy.get_untracked() {
             return;
         }
+        if !confirming.get_untracked() {
+            confirming.set(true);
+            return;
+        }
         busy.set(true);
         spawn_local(async move {
             apply(
                 call("tester_key_remove", None).await,
                 Some("Tester key removed."),
             );
-            busy.set(false);
+            finish();
         });
     };
 
@@ -166,6 +195,15 @@ pub fn TesterKeyField() -> impl IntoView {
                 State::Unavailable(message) => {
                     view! { <p class="tester-key__status">{message}</p> }.into_any()
                 }
+                State::Failed(message) => {
+                    view! {
+                        <p class="tester-key__status">{message}</p>
+                        <button class="tester-key__button" type="button" on:click=move |_| check()>
+                            "Try again"
+                        </button>
+                    }
+                        .into_any()
+                }
                 State::Set(set) => {
                     view! {
                         <p class="tester-key__status" class:is-set=set>
@@ -176,12 +214,12 @@ pub fn TesterKeyField() -> impl IntoView {
                             }}
                         </p>
                         <form class="tester-key__form" on:submit=on_submit>
-                            <label class="tester-key__label" for="tester-key-input">
+                            <label class="tester-key__label" for=INPUT_ID>
                                 {if set { "Replace the key" } else { "Paste your key" }}
                             </label>
                             <div class="tester-key__row">
                                 <input
-                                    id="tester-key-input"
+                                    id=INPUT_ID
                                     class="tester-key__input"
                                     type="password"
                                     autocomplete="off"
@@ -191,19 +229,20 @@ pub fn TesterKeyField() -> impl IntoView {
                                     aria-invalid=move || if error.get().is_some() { "true" } else { "false" }
                                     node_ref=input
                                     on:paste=on_paste
-                                    prop:disabled=move || busy.get()
+                                    aria-busy=move || if busy.get() { "true" } else { "false" }
                                 />
-                                <button class="tester-key__button" type="submit" disabled=move || busy.get()>
+                                <button class="tester-key__button" type="submit" aria-disabled=move || if busy.get() { "true" } else { "false" }>
                                     {if set { "Replace" } else { "Save" }}
                                 </button>
                                 <Show when=move || set>
                                     <button
                                         class="tester-key__button tester-key__button--remove"
                                         type="button"
-                                        disabled=move || busy.get()
+                                        aria-disabled=move || if busy.get() { "true" } else { "false" }
                                         on:click=remove
+                                        on:blur=move |_| confirming.set(false)
                                     >
-                                        "Remove"
+                                        {move || if confirming.get() { "Confirm remove" } else { "Remove" }}
                                     </button>
                                 </Show>
                             </div>

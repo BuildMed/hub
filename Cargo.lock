@@ -291,7 +291,6 @@ name = "buildmed-hub"
 version = "0.1.0"
 dependencies = [
  "hub-engine",
- "log",
  "serde",
  "serde_json",
  "tauri",
