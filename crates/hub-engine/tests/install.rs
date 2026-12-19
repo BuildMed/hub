@@ -448,6 +448,8 @@ struct Faults {
     flush_fails: bool,
     /// Makes `sync_file` fail.
     sync_fails: bool,
+    /// Makes `sync_dir` fail on the `builds` folder.
+    builds_sync_fails: bool,
     /// Before each rename by handle, tries to move what is at the old name
     /// aside, as another Library writer could, and records whether it worked.
     try_swaps: bool,
@@ -627,6 +629,10 @@ impl Fs for Faulty {
         OsFs.remove(dir, name)
     }
     fn sync_dir(&self, dir: &Self::Dir) -> Result<(), FsError> {
+        let is_builds = OsFs.path_of(dir).unwrap().file_name() == Some("builds".as_ref());
+        if is_builds && self.0.lock().unwrap().builds_sync_fails {
+            return Err(FsError::Io(std::io::Error::other("the disk went away")));
+        }
         OsFs.sync_dir(dir)
     }
     fn free_space(&self, dir: &Self::Dir) -> Result<u64, FsError> {
@@ -889,6 +895,59 @@ async fn an_unflushed_switch_keeps_the_previous_build() {
         .unwrap();
     assert_eq!(collected.removed, ["v1"]);
     assert_build(&world, "v2", &v2());
+}
+
+#[tokio::test]
+async fn reactivating_a_kept_build_flushes_the_receipt_before_replacing_it() {
+    // #77 round 2, finding 1: v1 was kept after an unflushed switch to v2,
+    // and v1 is published again. Its folder may only be replaced once v2's
+    // receipt is on disk.
+    let world = World::new("install-republish");
+    let machine = world.machine_with(Faulty::new(Faults::default()));
+    activate_v1(&world, &machine).await;
+    let (staged, accepted) = world.stage(&v2(), "v2").await;
+    let lock = machine.lock(&product()).unwrap();
+    machine.fs().0.lock().unwrap().flush_fails = true;
+    machine
+        .activate(&lock, &world.library, &staged, &accepted, &[])
+        .unwrap();
+    machine.fs().0.lock().unwrap().flush_fails = false;
+    drop(lock);
+
+    let (staged, accepted) = world.stage(&v1(), "v1").await;
+    let lock = machine.lock(&product()).unwrap();
+    machine.fs().0.lock().unwrap().sync_fails = true;
+    let err = machine
+        .activate(&lock, &world.library, &staged, &accepted, &[])
+        .unwrap_err();
+    assert!(matches!(err, InstallError::Io { .. }), "{err:?}");
+    assert_eq!(world.receipt().build(), &build("v2"));
+    assert_build(&world, "v1", &v1());
+
+    machine.fs().0.lock().unwrap().sync_fails = false;
+    machine
+        .activate(&lock, &world.library, &staged, &accepted, &[])
+        .unwrap();
+    assert_eq!(world.receipt().build(), &build("v1"));
+    assert_build(&world, "v1", &v1());
+}
+
+#[tokio::test]
+async fn a_failed_flush_of_the_builds_folder_stops_before_the_switch() {
+    // #77 round 2, finding 4 (it matters on Unix; the seam is the same).
+    let world = World::new("install-builds-sync");
+    let machine = world.machine_with(Faulty::new(Faults::default()));
+    activate_v1(&world, &machine).await;
+    let (staged, accepted) = world.stage(&v2(), "v2").await;
+    let lock = machine.lock(&product()).unwrap();
+    machine.fs().0.lock().unwrap().builds_sync_fails = true;
+    let err = machine
+        .activate(&lock, &world.library, &staged, &accepted, &[])
+        .unwrap_err();
+    assert!(matches!(err, InstallError::Io { .. }), "{err:?}");
+    assert_eq!(world.receipt().build(), &build("v1"));
+    assert_eq!(names(&world.product_dir().join("builds")), ["v1"]);
+    assert!(temporaries(&world.product_dir()).is_empty());
 }
 
 #[tokio::test]

@@ -501,8 +501,20 @@ impl<F: Fs> Machine<F> {
                 build: build.clone(),
             });
         }
-        // Left by an earlier try that didn't commit: never active, so not running.
+        // Left by an earlier try that didn't commit: never active, so not
+        // running. Or kept because an earlier switch away from it wasn't known
+        // to be on disk (`KeptBecause::DurabilityUncertain`): then the receipt
+        // is flushed first, and the build stays if it can't be (#77).
         let pending = format!("{PENDING}{build}");
+        let target_exists = self.fs.open_dir(&builds, build.as_str()).is_ok();
+        if target_exists && previous.is_some() {
+            self.fs
+                .sync_file(&product_dir, RECEIPT_FILE)
+                .map_err(|e| InstallError::Io {
+                    path: product_path.join(RECEIPT_FILE),
+                    message: format!("the receipt can't be flushed, so build {build} is kept: {e}"),
+                })?;
+        }
         for name in [pending.as_str(), build.as_str()] {
             match self.fs.remove(&builds, name) {
                 Ok(()) | Err(FsError::NotFound) => {}
@@ -579,7 +591,13 @@ impl<F: Fs> Machine<F> {
             undo(pending_dir, &pending);
             return Err(at(&builds_path.join(build.as_str()))(e));
         }
-        let _ = self.fs.sync_dir(&builds);
+        // On Unix the folder's new name must be on disk before the receipt
+        // names it (Windows does nothing here: NTFS journals in order).
+        if let Err(e) = self.fs.sync_dir(&builds) {
+            self.discard_pending(&product_dir, new_receipt);
+            undo(pending_dir, build.as_str());
+            return Err(at(&builds_path)(e));
+        }
 
         // The commit: the new receipt, renamed over the old one by its handle.
         let durability =
