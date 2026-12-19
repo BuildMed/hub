@@ -29,10 +29,9 @@ const MAX_GREETING_LEN: u64 = 4096;
 
 fn main() -> ExitCode {
     match build_root().and_then(|root| describe(&root)) {
-        Ok(text) => {
-            show(NAME, &text, false);
-            ExitCode::SUCCESS
-        }
+        // A build that can't show its version fails too, so the exit code never reports a launch nobody saw.
+        Ok(text) if show(NAME, &text, false) => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::FAILURE,
         Err(problem) => {
             show(
                 &format!("{NAME}: broken build"),
@@ -113,9 +112,9 @@ fn data_files(data: &Path) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-/// Shows `text` in a message box with an OK button.
+/// Shows `text` in a message box with an OK button, and returns whether it could.
 #[cfg(windows)]
-fn show(title: &str, text: &str, error: bool) {
+fn show(title: &str, text: &str, error: bool) -> bool {
     use std::ffi::c_void;
 
     const MB_OK: u32 = 0x0000_0000;
@@ -142,24 +141,26 @@ fn show(title: &str, text: &str, error: bool) {
         MB_ICONINFORMATION
     };
     // SAFETY: both strings are NUL-terminated UTF-16 buffers that live until the call returns, and a null owner
-    // window is allowed.
-    unsafe {
+    // window is allowed. It returns 0 only if the box couldn't be shown.
+    let shown = unsafe {
         MessageBoxW(
             std::ptr::null_mut(),
             text.as_ptr(),
             title.as_ptr(),
             MB_OK | icon,
-        );
-    }
+        )
+    };
+    shown != 0
 }
 
-/// Prints `text`: to stdout, or to stderr for an error.
+/// Prints `text`, to stdout or to stderr for an error, and returns whether it could.
 #[cfg(not(windows))]
-fn show(title: &str, text: &str, error: bool) {
+fn show(title: &str, text: &str, error: bool) -> bool {
+    use std::io::Write;
     if error {
-        eprintln!("{title}\n\n{text}");
+        writeln!(std::io::stderr(), "{title}\n\n{text}").is_ok()
     } else {
-        println!("{text}");
+        writeln!(std::io::stdout(), "{text}").is_ok()
     }
 }
 
@@ -215,6 +216,27 @@ mod tests {
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The VC runtime is linked statically (`build.rs`), so a clean Windows PC without the VC++ redistributable
+    /// can run the app. The test binary is linked the same way as the app.
+    #[cfg(all(windows, target_env = "msvc"))]
+    #[test]
+    fn the_vc_runtime_dll_is_not_loaded() {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
+        }
+        for dll in [
+            "vcruntime140.dll",
+            "vcruntime140_1.dll",
+            "vcruntime140d.dll",
+        ] {
+            let name: Vec<u16> = dll.encode_utf16().chain(std::iter::once(0)).collect();
+            // SAFETY: `name` is a NUL-terminated UTF-16 string that lives until the call returns.
+            let handle = unsafe { GetModuleHandleW(name.as_ptr()) };
+            assert!(handle.is_null(), "{dll} is loaded");
         }
     }
 
@@ -293,17 +315,17 @@ mod tests {
                     folded.insert(parsed.folded()),
                     "{version}/{path} collides with another file"
                 );
-                assert_ne!(parsed.segments().next(), Some(".hub"), "{version}/{path}");
-                let whole = parsed.folded();
-                for staged in [
+                // Compared after case folding, as the engine compares paths. The first segment covers both a
+                // file and a folder that would clash with `.hub` or with a file staging adds.
+                let folded_path = parsed.folded();
+                let first = folded_path.split('/').next().unwrap();
+                for reserved in [
+                    ".hub",
                     "hub-test-app",
                     "hub-test-app.exe",
                     "third-party-notices.txt",
                 ] {
-                    assert_ne!(
-                        whole, staged,
-                        "{version}/{path} collides with a file staging adds"
-                    );
+                    assert_ne!(first, reserved, "{version}/{path} clashes with {reserved}");
                 }
                 // Line endings must not depend on the checkout (.gitattributes), or the builds aren't repeatable.
                 assert!(

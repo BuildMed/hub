@@ -1,6 +1,10 @@
 # Hub Test App
 
-The tiny product milestone 1 installs, updates, verifies, launches and uninstalls (#9, #19). When launched it shows its version, a greeting, and the files in its `data` folder. On Windows it shows them in a message box with no console window, and on other systems it prints them. A missing or malformed file shows an error and exits with code 1.
+The tiny product milestone 1 installs, updates, verifies, launches and uninstalls (#9, #19). When launched it shows its version, a greeting, and the files in its `data` folder. On Windows it shows them in a message box with no console window, and on other systems it prints them. A missing or malformed file shows an error and exits with code 1, as does a box that can't be shown.
+
+**Testers:** close the box before updating or uninstalling. The app keeps running while the box is open, and Windows can't replace or delete a running executable.
+
+The build links the VC runtime statically (`build.rs`, as the launcher does through `tauri-build`), so it runs on a clean Windows PC without the VC++ redistributable.
 
 ## Versions
 
@@ -27,4 +31,4 @@ The folder then holds `hub-test-app.exe`, that version's files and `THIRD-PARTY-
 
 ## Notices
 
-The app uses only the Rust standard library and `user32.dll`. `scripts/licences.py notices` generates `THIRD-PARTY-NOTICES.txt` from its dependency graph, as it does the launcher's, and today the file says it lists no third-party software.
+The app uses no third-party crates: only the Rust standard library and `user32.dll`. `scripts/licences.py notices` generates `THIRD-PARTY-NOTICES.txt` from its dependency graph, as it does the launcher's, because `Cargo.toml` names the product in `[package.metadata.buildmed]`. Notices for the Rust standard library itself, which neither this file nor the launcher's lists yet, are tracked in the follow-up ticket.

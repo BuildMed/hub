@@ -6,7 +6,7 @@ Everything that ships to players follows the licence list in `AGENTS.md` ("Licen
 |---|---|
 | `python3 -I scripts/licences.py check` (`--release` before a release) | **What ships:** the normal dependency graph (no build, dev or proc-macro crates) of every workspace member under `apps/`, on every target in `deny.toml`. Each crate's licence must be on `deny.toml`'s `allow` list, which is exactly `AGENTS.md`'s list. No exceptions apply here, except that crates awaiting the owner's decision in `licenses/pending-owner.toml` only warn; `--release` refuses them too. |
 | `cargo deny check` | **The whole workspace:** licences (with crate exceptions for build-only tools), security advisories, yanked crates, and crates.io as the only source. |
-| `python3 -I scripts/licences.py notices --check` | Each notices file matches what ships. The launcher bundles `licenses/THIRD-PARTY-NOTICES.txt`. A member under `apps/` that ships on its own names its product and notices file in `[package.metadata.buildmed]` (the Hub Test App's is `apps/hub-test-app/THIRD-PARTY-NOTICES.txt`); every other member is part of the launcher's. |
+| `python3 -I scripts/licences.py notices --check` | Each notices file matches what ships. The launcher bundles `licenses/THIRD-PARTY-NOTICES.txt`. A member under `apps/` that ships on its own names its product in `[package.metadata.buildmed]` and gets `THIRD-PARTY-NOTICES.txt` in its own folder (the Hub Test App's is `apps/hub-test-app/THIRD-PARTY-NOTICES.txt`); every other member is part of the launcher's. |
 
 The scripts need Python 3.11 or newer (`python3`, or `python`/`py` on Windows). cargo-deny and cargo-about are developer tools and never ship: `cargo install --locked cargo-deny` and `cargo install --locked cargo-about --features cli`.
 

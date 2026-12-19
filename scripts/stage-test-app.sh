@@ -13,7 +13,8 @@ die() { echo "stage-test-app: $*" >&2; exit 1; }
 [ $# -eq 3 ] || usage
 version=$1 exe=$2 out=$3
 app="$root/apps/hub-test-app"
-case $version in v[0-9]*) ;; *) usage ;; esac
+# Only a plain version folder name, so a path like v1/.. can't stage something else.
+case $version in v[1-9] | v[1-9][0-9]) ;; *) usage ;; esac
 [ -d "$app/builds/$version" ] || die "no files for $version in apps/hub-test-app/builds/"
 name=$(basename "$exe")
 case $name in hub-test-app | hub-test-app.exe) ;; *) die "expected the built hub-test-app executable, got $exe" ;; esac

@@ -71,28 +71,33 @@ class NoticeFilesTest(unittest.TestCase):
             package("buildmed-hub", "apps/hub/src-tauri"),
             package("hub-ui", "apps/hub"),
             package("hub-engine", "crates/hub-engine"),
-            package("hub-test-app", "apps/hub-test-app", {"product": "Hub Test App", "notices": "NOTICES.txt"}),
+            package("hub-test-app", "apps/hub-test-app", {"product": "Hub Test App"}),
         ])
         self.assertEqual(files, {
             licences.NOTICES: ("BuildMed Hub", ["buildmed-hub", "hub-ui"], True),
-            licences.ROOT / "apps/hub-test-app/NOTICES.txt": ("Hub Test App", ["hub-test-app"], False),
+            licences.ROOT / "apps/hub-test-app/THIRD-PARTY-NOTICES.txt": ("Hub Test App", ["hub-test-app"], False),
         })
 
     def test_bad_product_entries_are_refused(self):
         hub = package("buildmed-hub", "apps/hub/src-tauri")
-        for buildmed in [{"product": "Hub Test App"}, {"notices": "NOTICES.txt"}, {"product": " ", "notices": "N"},
+        for buildmed in [{"notices": "NOTICES.txt"}, {"product": " "}, {"product": 1},
                          {"product": "Hub Test App", "notices": "../NOTICES.txt"}]:
             with self.assertRaises(licences.GateError, msg=buildmed):
                 licences.notice_files([hub, package("app", "apps/app", buildmed)])
-        same = {"product": "App", "notices": "NOTICES.txt"}
+        same = {"product": "App"}
         with self.assertRaises(licences.GateError):
             licences.notice_files([hub, package("a", "apps/a", same), package("b", "apps/a", same)])
+
+    def test_the_launcher_executable_keeps_the_launcher_notices(self):
         with self.assertRaises(licences.GateError):
-            licences.notice_files([package("app", "apps/app", same)])
+            licences.notice_files([package("buildmed-hub", "apps/hub/src-tauri", {"product": "Hub"}),
+                                   package("hub-ui", "apps/hub")])
+        with self.assertRaises(licences.GateError):
+            licences.notice_files([package("hub-ui", "apps/hub")])
 
     def test_a_product_with_no_third_party_code_says_so(self):
         text = licences.render("Hub Test App", [], False)
-        self.assertTrue(text.startswith("Hub Test App: third-party notices\n\nHub Test App has no third-party"))
+        self.assertTrue(text.startswith("Hub Test App: third-party notices\n\nHub Test App uses no third-party crates"))
         self.assertNotIn("=" * 100, text)
 
     def test_only_the_launcher_carries_the_extra_notices(self):
