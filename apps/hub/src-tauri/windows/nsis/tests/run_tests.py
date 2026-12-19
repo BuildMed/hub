@@ -2,9 +2,10 @@
 install-folder checks, the machine-wide folders, starting the hub as the
 desktop user, and the tester licence page.
 
-Usage: python run_tests.py [--elevated [--run-as-user-only]] [path to makensis.exe]
+Usage: python run_tests.py [--elevated [--run-as-user-only] | --eula-only] [path to makensis.exe]
 --elevated runs the machine-wide folder and run-as-user tests, from an
 elevated prompt; with --run-as-user-only (CI), only the run-as-user tests.
+--eula-only (CI) runs only the tester licence page tests.
 Defaults to the NSIS that tauri-cli downloads (%LOCALAPPDATA%\\tauri\\NSIS).
 """
 
@@ -297,6 +298,11 @@ def run_eula_page(makensis: Path) -> int:
             code = finish(start())
             check(code == 0 and events() == ["installed"], "the accepted version skips the page", f"{code} {events()}")
 
+            set_marker("TESTER-1")
+            code = finish(start("/S"))
+            check(code == 2 and events() == [] and marker() == "TESTER-1",
+                  "silent, the version in other case: stops with exit code 2", f"{code} {events()} {marker()}")
+
             set_marker("tester-1")
             code = finish(start("/S"))
             check(code == 0 and events() == ["installed"], "silent, accepted version: installs", f"{code} {events()}")
@@ -331,8 +337,13 @@ def main() -> int:
     args = sys.argv[1:]
     elevated = "--elevated" in args
     run_as_user_only = "--run-as-user-only" in args
-    args = [a for a in args if a not in ("--elevated", "--run-as-user-only")]
+    eula_only = "--eula-only" in args
+    args = [a for a in args if a not in ("--elevated", "--run-as-user-only", "--eula-only")]
     makensis = Path(args[0]) if args else Path(os.environ["LOCALAPPDATA"]) / "tauri" / "NSIS" / "makensis.exe"
+    if eula_only:
+        # CI's Windows job, unelevated in effect: the licence page and its marker (HKCU test key).
+        print("== the tester licence page")
+        return run_eula_page(makensis)
     if elevated and run_as_user_only:
         # CI's Windows job: its runner is an administrator, elevated.
         print("== starting the hub as the desktop user, elevated")

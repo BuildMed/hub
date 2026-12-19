@@ -11,6 +11,7 @@ the same on every code page.
 """
 
 import hashlib
+import re
 import sys
 from pathlib import Path
 
@@ -26,6 +27,8 @@ PAGE = NSIS / "tester-eula.nsh"
 APPROVED = {
     "tester-1": "dfad0a9cd25be79c5f371c9c4c596a634f76f03438bd09a21139d732ac8895eb",  # owner, 2026-12-19
 }
+# A line that defines or undefines the version's symbol, with any flags (!define /ifndef, /redef...).
+DEFINES_VERSION = re.compile(r"^\s*!(?:define|undef)\s+(?:/\S+\s+)*BUILDMED_EULA_VERSION\b", re.IGNORECASE)
 START, END = "<!-- eula:start -->", "<!-- eula:end -->"
 
 
@@ -40,8 +43,12 @@ def render(markdown: str) -> bytes:
     if len(versions) != 1:
         raise ValueError("the licence text needs exactly one 'Version <version>' line")
     page = f'!define BUILDMED_EULA_VERSION "{versions[0]}"'
-    if PAGE.read_text(encoding="utf-8").replace("\r\n", "\n").split("\n").count(page) != 1:
-        raise ValueError(f"{PAGE.relative_to(ROOT)} must say {page}, as the licence text does")
+    lines = PAGE.read_text(encoding="utf-8").replace("\r\n", "\n").split("\n")
+    # Exactly one line of the page mentions the version's symbol being defined, and it is this one,
+    # so no other (conditional or redefined) version can sit beside it.
+    defines = [line.strip() for line in lines if DEFINES_VERSION.match(line)]
+    if defines != [page]:
+        raise ValueError(f"{PAGE.relative_to(ROOT)} must define BUILDMED_EULA_VERSION once, as {page}, as the licence text does")
     text = "\r\n".join(body) + "\r\n"
     try:
         copy = text.encode("ascii")

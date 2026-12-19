@@ -27,7 +27,8 @@
   !error "BuildMed: define BUILDMED_EULA_FILE before tester-eula.nsh"
 !endif
 
-; The version this machine accepted, read in .onInit ("" for none).
+; The version this machine accepted, read in .onInit ("" for none). It is
+; compared case-sensitively (S== and S!=; LogicLib's == ignores case).
 Var BuildMedEulaAccepted
 
 ; The page. Insert it where the licence belongs in the page order.
@@ -50,7 +51,7 @@ Function BuildMedEulaInit
     StrCpy $BuildMedEulaAccepted ""
   ${EndIf}
   ${If} ${Silent}
-  ${AndIf} $BuildMedEulaAccepted != "${BUILDMED_EULA_VERSION}"
+  ${AndIf} $BuildMedEulaAccepted S!= "${BUILDMED_EULA_VERSION}"
     !ifmacrodef WriteErrorToConsole
       !insertmacro WriteErrorToConsole "Setup needs you to accept the BuildMed Tester Licence (version ${BUILDMED_EULA_VERSION}), which a silent install can't show. Run setup without /S.$\n"
     !endif
@@ -60,7 +61,7 @@ Function BuildMedEulaInit
 FunctionEnd
 
 Function BuildMedEulaPagePre
-  ${If} $BuildMedEulaAccepted == "${BUILDMED_EULA_VERSION}"
+  ${If} $BuildMedEulaAccepted S== "${BUILDMED_EULA_VERSION}"
     Abort
   ${EndIf}
 FunctionEnd
