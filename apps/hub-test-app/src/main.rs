@@ -7,6 +7,11 @@
 //!
 //! The app finds its files next to its own executable, never through the working directory or its arguments,
 //! so it works however the hub launches it (#50, "Working directory").
+//!
+//! For unattended checks (#19) it takes one optional argument and then shows no dialog: `--print-version` writes
+//! the version alone to stdout, and `--print` writes what the box would show. Both check the whole build first:
+//! each exits with code 0, or writes the problem to stderr and exits with code 1 if the build is broken. An unknown argument exits with code 2. On Windows
+//! the app has no console, so the caller captures stdout (a pipe or a file); nothing shows in a console window.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -27,7 +32,42 @@ const MAX_VERSION_LEN: usize = 64;
 /// The largest greeting the app shows, in bytes.
 const MAX_GREETING_LEN: u64 = 4096;
 
+/// What the app was asked to do, from its arguments.
+#[derive(Debug, PartialEq)]
+enum Mode {
+    /// No arguments: show the build in a message box (Windows) or print it.
+    Show,
+    /// `--print`: write what the box would show to stdout, with no dialog.
+    Print,
+    /// `--print-version`: write the version alone to stdout, with no dialog.
+    PrintVersion,
+}
+
+/// Reads the arguments after the program name, or names the one it doesn't know.
+fn mode(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<Mode, String> {
+    let mode = match args.next() {
+        None => return Ok(Mode::Show),
+        Some(arg) if arg == "--print" => Mode::Print,
+        Some(arg) if arg == "--print-version" => Mode::PrintVersion,
+        Some(arg) => return Err(format!("unknown argument {arg:?}")),
+    };
+    match args.next() {
+        None => Ok(mode),
+        Some(arg) => Err(format!("unexpected argument {arg:?}")),
+    }
+}
+
 fn main() -> ExitCode {
+    let mode = match mode(std::env::args_os().skip(1)) {
+        Ok(mode) => mode,
+        Err(problem) => {
+            eprintln!("{NAME}: {problem}\nUsage: hub-test-app [--print | --print-version]");
+            return ExitCode::from(2);
+        }
+    };
+    if mode != Mode::Show {
+        return print(&mode);
+    }
     match build_root().and_then(|root| describe(&root)) {
         // A build that can't show its version fails too, so the exit code never reports a launch nobody saw.
         Ok(text) if show(NAME, &text, false) => ExitCode::SUCCESS,
@@ -41,6 +81,36 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Writes the build's description or version to stdout, or the problem to stderr, with no dialog.
+fn print(mode: &Mode) -> ExitCode {
+    use std::io::Write;
+    let root = match build_root() {
+        Ok(root) => root,
+        Err(problem) => return print_problem(&problem),
+    };
+    // The whole build is checked in both modes, so `--print-version` never passes a build a launch would fail on.
+    let text = describe(&root).and_then(|description| match mode {
+        Mode::PrintVersion => read_version(&root.join(VERSION_FILE)),
+        _ => Ok(description),
+    });
+    match text {
+        Ok(text) => {
+            let mut out = std::io::stdout().lock();
+            if writeln!(out, "{text}").and_then(|()| out.flush()).is_ok() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(problem) => print_problem(&problem),
+    }
+}
+
+fn print_problem(problem: &str) -> ExitCode {
+    eprintln!("{NAME} can't start: {problem}");
+    ExitCode::FAILURE
 }
 
 /// The folder that holds the running executable: the root of the installed build.
@@ -237,6 +307,23 @@ mod tests {
             // SAFETY: `name` is a NUL-terminated UTF-16 string that lives until the call returns.
             let handle = unsafe { GetModuleHandleW(name.as_ptr()) };
             assert!(handle.is_null(), "{dll} is loaded");
+        }
+    }
+
+    #[test]
+    fn arguments_choose_the_mode() {
+        let mode_of = |args: &[&str]| mode(args.iter().map(std::ffi::OsString::from));
+        assert_eq!(mode_of(&[]), Ok(Mode::Show));
+        assert_eq!(mode_of(&["--print"]), Ok(Mode::Print));
+        assert_eq!(mode_of(&["--print-version"]), Ok(Mode::PrintVersion));
+        for bad in [
+            &["--version"][..],
+            &["print"],
+            &["--print", "--print"],
+            &["--print-version", "x"],
+            &[""],
+        ] {
+            assert!(mode_of(bad).is_err(), "{bad:?}");
         }
     }
 

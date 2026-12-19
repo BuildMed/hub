@@ -6,7 +6,7 @@ Everything that ships to players follows the licence list in `AGENTS.md` ("Licen
 |---|---|
 | `python3 -I scripts/licences.py check` (`--release` before a release) | **What ships:** the normal dependency graph (no build, dev or proc-macro crates) of every workspace member under `apps/`, on every target in `deny.toml`. Each crate's licence must be on `deny.toml`'s `allow` list, which is exactly `AGENTS.md`'s list. No exceptions apply here, except that crates awaiting the owner's decision in `licenses/pending-owner.toml` only warn; `--release` refuses them too. |
 | `cargo deny check` | **The whole workspace:** licences (with crate exceptions for build-only tools), security advisories, yanked crates, and crates.io as the only source. |
-| `python3 -I scripts/licences.py notices --check` | Each notices file matches what ships. The launcher bundles `licenses/THIRD-PARTY-NOTICES.txt`. A member under `apps/` that ships on its own names its product in `[package.metadata.buildmed]` and gets `THIRD-PARTY-NOTICES.txt` in its own folder (the Hub Test App's is `apps/hub-test-app/THIRD-PARTY-NOTICES.txt`); every other member is part of the launcher's. |
+| `python3 -I scripts/licences.py notices --check` | Each notices file matches what ships, followed by the Rust standard library's notices (`licenses/rust-std.txt`, below). The launcher bundles `licenses/THIRD-PARTY-NOTICES.txt`. A member under `apps/` that ships on its own names its product in `[package.metadata.buildmed]` and gets `THIRD-PARTY-NOTICES.txt` in its own folder (the Hub Test App's is `apps/hub-test-app/THIRD-PARTY-NOTICES.txt`); every other member is part of the launcher's. |
 
 The scripts need Python 3.11 or newer (`python3`, or `python`/`py` on Windows). cargo-deny and cargo-about are developer tools and never ship: `cargo install --locked cargo-deny` and `cargo install --locked cargo-about --features cli`.
 
@@ -36,6 +36,25 @@ cargo-about falls back to a licence's template text when it can't match a crate'
 3. otherwise the standard text, labelled with its Cargo.toml authors and repository.
 
 The third case keeps CI usable, but `licences.py check --release` refuses it: before a release, every such crate gets an override (#26). Overrides are per version, so a version bump asks for the licence to be checked again.
+
+## The Rust standard library
+
+The standard library and its built-in crates ship as the Rust toolchain ships them, including LLVM compiler-rt under Apache-2.0 WITH LLVM-exception in `compiler_builtins`; their notices come from `licenses/rust-std.txt` (owner, 2026-12-19; `AGENTS.md`, "Licences"). Every Rust executable contains the standard library and the crates built into it: `core`, `alloc` and `std` (MIT or Apache-2.0), `compiler_builtins` with LLVM's compiler-rt (MIT and Apache-2.0 with the LLVM exception), and third-party crates such as `hashbrown`, `rustc-demangle`, `addr2line`, `gimli`, `miniz_oxide`, `adler2`, `memchr`, `object` and `libc`. They aren't in `Cargo.lock`, so cargo-about doesn't see them. `licenses/rust-std.txt` holds their notices, and `licences.py notices` puts it into every notices file.
+
+- **Generate it** with `python3 -I scripts/licences.py rust-std`, from a toolchain with the `rust-src` and `rust-docs` components (`rustup component add rust-src rust-docs`). It reads the toolchain's `COPYRIGHT-library.html` for the Rust tree's own files, runs `cargo tree` on the standard library's workspace in `rust-src` for every target in `deny.toml` (with the features the Rust project ships it with), and takes each crate's licence files from its exact source in `rust-src`'s `library/vendor/`, and `compiler_builtins`' from its `LICENSE.txt`. Don't edit the file by hand.
+- **`compiler_builtins` compiles libm's math code in by path**, so libm never shows in the graph; the generator adds `library/compiler-builtins/libm/LICENSE.txt` to that crate's section.
+- **Regenerate it when the toolchain that builds releases changes, or `deny.toml`'s targets do.** The file names both and carries a digest of itself. `licences.py check` fails if the file is missing or its digest doesn't match, and warns when the toolchain or targets differ from the local ones; `check --release` refuses that, and regenerates the file to compare. `licences.py rust-std --check` (CI's licences job, and `scripts/check.sh` when the components are installed) regenerates and compares: it fails on a difference when the toolchain matches and warns otherwise.
+
+## Microsoft's static VC runtime
+
+On `*-pc-windows-msvc`, the launcher (through `tauri-build`'s `static_vcruntime`) and the Hub Test App (through its `build.rs`) link `libcmt` and `libvcruntime` statically, and the Universal CRT dynamically (it comes with Windows 10 and 11). The rule (owner, 2026-12-19; `AGENTS.md`, "Licences"):
+
+- It ships under the Visual Studio licence terms of the edition that builds the release, Visual Studio Community, meeting its Distribution Requirements: significant primary functionality; end-user terms that protect Microsoft's code at least as much as those terms (the tester-stage EULA in setup, #73, before builds go to testers); and indemnifying Microsoft.
+- Only the linker's output ships: never a `.lib`, a debug runtime (`debug_nonredist`) or a preview toolset.
+- No notice is required, so the notices files don't list it.
+- Static linking means a security fix in the VC runtime needs a rebuild and a new release of the launcher and of every product that links it.
+
+Sources: [Deployment in Microsoft C++](https://learn.microsoft.com/en-us/cpp/windows/deployment-in-visual-cpp) (static linking is one of three supported deployment methods), [the Visual Studio 2026 Distributable Code list](https://learn.microsoft.com/en-us/visualstudio/releases/2026/redistribution), [Visual Studio licensing guidance](https://www.microsoft.com/licensing/guidance/Visual-Studio) and [the Visual Studio 2026 Community licence terms](https://visualstudio.microsoft.com/license-terms/vs2026-ga-community/). The static `.lib` files aren't named on the Distributable Code list; the owner accepted that on this guidance.
 
 ## Components that aren't crates
 

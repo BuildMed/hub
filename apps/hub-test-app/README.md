@@ -2,9 +2,15 @@
 
 The tiny product milestone 1 installs, updates, verifies, launches and uninstalls (#9, #19). When launched it shows its version, a greeting, and the files in its `data` folder. On Windows it shows them in a message box with no console window, and on other systems it prints them. A missing or malformed file shows an error and exits with code 1, as does a box that can't be shown.
 
+For unattended checks (#19) the app takes one optional argument and then opens no dialog: `--print-version` writes the version alone to stdout (`1.0.0`), and `--print` writes the same text the box shows. Both check the whole build first: each exits with code 0, or writes the problem to stderr and exits with code 1 if the build is broken; an unknown argument exits with code 2. On Windows the app has no console, so capture stdout through a pipe or a file:
+
+```sh
+out=$(path/to/hub-test-app.exe --print-version) && [ "$out" = 1.0.0 ]
+```
+
 **Testers:** close the box before updating or uninstalling. The app keeps running while the box is open, and Windows can't replace or delete a running executable.
 
-The build links the VC runtime statically (`build.rs`, as the launcher does through `tauri-build`), so it runs on a clean Windows PC without the VC++ redistributable.
+The build links the VC runtime statically (`build.rs`, as the launcher does through `tauri-build`), so it runs on a clean Windows PC without the VC++ redistributable. It also embeds `app.manifest`, which makes the app per-monitor DPI aware (a sharp box on high-DPI screens) and gives the box the current Windows look, and links with `/Brepro`, so rebuilding the same source in the same folder gives the same executable byte for byte.
 
 ## Versions
 
@@ -31,4 +37,4 @@ The folder then holds `hub-test-app.exe`, that version's files and `THIRD-PARTY-
 
 ## Notices
 
-The app uses no third-party crates: only the Rust standard library and `user32.dll`. `scripts/licences.py notices` generates `THIRD-PARTY-NOTICES.txt` from its dependency graph, as it does the launcher's, because `Cargo.toml` names the product in `[package.metadata.buildmed]`. Notices for the Rust standard library itself, which neither this file nor the launcher's lists yet, are tracked in the follow-up ticket.
+The app uses no third-party crates: only the Rust standard library and `user32.dll`. `scripts/licences.py notices` generates `THIRD-PARTY-NOTICES.txt` from its dependency graph, as it does the launcher's, because `Cargo.toml` names the product in `[package.metadata.buildmed]`. Like every notices file, it carries the Rust standard library's notices from `licenses/rust-std.txt` (`docs/dependencies.md`).
