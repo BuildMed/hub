@@ -1,0 +1,579 @@
+﻿; BuildMed Hub: checks on the folder setup installs into (ADR 0004).
+;
+; First-party. Included by `setup-pages.nsh`, and by `tests/install-dir.nsi`,
+; which runs the checks without elevation. Needs LogicLib, FileFunc,
+; ${PRODUCTNAME} and ${MAINBINARYNAME}.
+
+; $R0: a folder. Resolves "." and ".." in a full path, drops trailing
+; backslashes (keeping a drive root's "D:\"), then adds a "BuildMed Hub"
+; folder unless $R0 already ends in one, so setup always installs into a
+; folder of its own, like the standard directory page.
+Function BuildMedProductFolder
+  Push $R2
+  Push $R3
+  StrCpy $R2 "$R0" 2 1
+  ${If} $R2 == ":\"
+    System::Call 'kernel32::GetFullPathNameW(w R0, i ${NSIS_MAX_STRLEN}, w .R2, p 0) i .R3'
+    ${If} $R3 > 0
+    ${AndIf} $R3 < ${NSIS_MAX_STRLEN}
+      StrCpy $R0 "$R2"
+    ${EndIf}
+  ${EndIf}
+  ${Do}
+    StrCpy $R2 "$R0" "" -1
+    StrLen $R3 "$R0"
+    ${If} $R2 != "\"
+    ${OrIf} $R3 <= 3
+      ${ExitDo}
+    ${EndIf}
+    StrCpy $R0 "$R0" -1
+  ${Loop}
+  ${GetFileName} "$R0" $R2
+  ${If} $R2 != "${PRODUCTNAME}"
+    StrCpy $R2 "$R0" "" -1
+    ${If} $R2 == "\"
+      StrCpy $R0 "$R0${PRODUCTNAME}"
+    ${Else}
+      StrCpy $R0 "$R0\${PRODUCTNAME}"
+    ${EndIf}
+  ${EndIf}
+  Pop $R3
+  Pop $R2
+FunctionEnd
+
+; Stack in: one path component. Stack out: 1 when Windows reserves it (a
+; device name such as CON, COM1, COM¹ or CONIN$$, with or without an extension, or a name
+; ending in a dot or a space), else 0.
+Function BuildMedIsReservedName
+  Exch $0
+  Push $1
+  Push $2
+  Push $3
+  StrCpy $1 "$0" "" -1
+  ${If} $1 S== "."
+  ${OrIf} $1 S== " "
+    StrCpy $0 1
+    Goto reserved_done
+  ${EndIf}
+  ; The part before the first dot (found by position, see BuildMedCheckNames).
+  StrLen $3 "$0"
+  StrCpy $2 0
+  ${DoWhile} $2 < $3
+    StrCpy $1 "$0" 1 $2
+    ${IfThen} $1 S== "." ${|} ${ExitDo} ${|}
+    IntOp $2 $2 + 1
+  ${Loop}
+  StrCpy $1 "$0" $2
+  StrCpy $0 0
+  ${Switch} $1 ; ${Case} compares without case
+    ${Case} "CON"
+    ${Case} "PRN"
+    ${Case} "AUX"
+    ${Case} "NUL"
+    ${Case} "COM1"
+    ${Case} "COM2"
+    ${Case} "COM3"
+    ${Case} "COM4"
+    ${Case} "COM5"
+    ${Case} "COM6"
+    ${Case} "COM7"
+    ${Case} "COM8"
+    ${Case} "COM9"
+    ${Case} "LPT1"
+    ${Case} "LPT2"
+    ${Case} "LPT3"
+    ${Case} "LPT4"
+    ${Case} "LPT5"
+    ${Case} "LPT6"
+    ${Case} "LPT7"
+    ${Case} "LPT8"
+    ${Case} "LPT9"
+    ${Case} "CONIN$$"
+    ${Case} "CONOUT$$"
+    ${Case} "COM¹"
+    ${Case} "COM²"
+    ${Case} "COM³"
+    ${Case} "LPT¹"
+    ${Case} "LPT²"
+    ${Case} "LPT³"
+      StrCpy $0 1
+      ${Break}
+  ${EndSwitch}
+  reserved_done:
+  Pop $3
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
+; $R0: a folder exactly as the player typed it or passed it, before "." and
+; ".." are resolved (resolving drops trailing dots and spaces, so "Foo." and
+; "Foo" would look the same). $R1: empty when every name in it is allowed,
+; or else the reason. Rejects the characters Windows forbids in names, and
+; any component Windows reserves (CON, COM1, "name.", "name "), apart from
+; the "." and ".." components themselves.
+Function BuildMedCheckNames
+  Push $R2
+  Push $R3
+  Push $R4
+  Push $R5
+  StrCpy $R1 ""
+
+  ; No control characters (code points below 0x20, such as a tab), which
+  ; NSIS's string compares can't see: read the UTF-16 code units directly.
+  StrLen $R4 "$R0"
+  System::Call '*(&w${NSIS_MAX_STRLEN} R0) p .R3'
+  StrCpy $R5 0
+  ${DoWhile} $R5 < $R4
+    IntOp $R2 $R5 * 2
+    IntOp $R2 $R3 + $R2 ; address of code unit $R5
+    System::Call '*$R2(&i2 .R2)'
+    IntOp $R2 $R2 & 0xFFFF
+    ${If} $R2 < 0x20
+      System::Free $R3
+      StrCpy $R1 "Folder names can't contain control characters such as tabs. Choose another folder."
+      Goto names_done
+    ${EndIf}
+    IntOp $R5 $R5 + 1
+  ${Loop}
+  System::Free $R3
+
+  ; The drive's ":" is index 1, so the scan starts at 2.
+  StrCpy $R5 2
+  ${DoWhile} $R5 < $R4
+    StrCpy $R2 "$R0" 1 $R5
+    ${If} $R2 == "<"
+    ${OrIf} $R2 == ">"
+    ${OrIf} $R2 == '"'
+    ${OrIf} $R2 == "|"
+    ${OrIf} $R2 == "?"
+    ${OrIf} $R2 == "*"
+    ${OrIf} $R2 == ":"
+    ${OrIf} $R2 == "/"
+      StrCpy $R1 "Folder names can't contain < > $\" | ? * : or /. Use \ between folders, and choose another folder."
+      Goto names_done
+    ${EndIf}
+    IntOp $R5 $R5 + 1
+  ${Loop}
+
+  ; Components end at a backslash or at the end of the text. Both are found
+  ; by position and exact match: NSIS's == is linguistic and takes a soft
+  ; hyphen for "", which would split "Foo<soft hyphen>." into "Foo" and ".".
+  StrCpy $R5 3
+  StrCpy $R3 ""
+  ${DoWhile} $R5 <= $R4
+    StrCpy $R2 "$R0" 1 $R5
+    ${If} $R2 S== "\"
+    ${OrIf} $R5 = $R4
+      ${If} $R3 != ""
+      ${AndIf} $R3 != "."
+      ${AndIf} $R3 != ".."
+        Push $R3
+        Call BuildMedIsReservedName
+        Pop $R2
+        ${If} $R2 = 1
+          StrCpy $R1 "$\"$R3$\" is a name Windows reserves. Choose another folder."
+          Goto names_done
+        ${EndIf}
+      ${EndIf}
+      StrCpy $R3 ""
+    ${Else}
+      StrCpy $R3 "$R3$R2"
+    ${EndIf}
+    IntOp $R5 $R5 + 1
+  ${Loop}
+
+  names_done:
+  Pop $R5
+  Pop $R4
+  Pop $R3
+  Pop $R2
+FunctionEnd
+
+; $R0: the folder to install in. On return $R0 is its canonical form, and $R1
+; is empty when the folder is acceptable, or else the reason it isn't.
+;
+; The folder must:
+; - be a full path ("X:\...") with no characters Windows forbids in names,
+;   and still be one after "." and ".." are resolved (device names such as
+;   CON turn into "\\.\CON" and fail);
+; - not be a drive root, and be on a local fixed drive;
+; - not be inside the Windows folder;
+; - for now, sit directly inside Program Files or Program Files (x86): see below;
+; - have no file and no reparse point (junction, symlink, mount point) in
+;   any existing part of its path;
+; - be missing, empty, or an existing BuildMed Hub install (holding the
+;   hub's exe as a regular file), so that setup never overwrites, and
+;   uninstall never deletes, another app's files.
+;
+; Directly inside Program Files, because the hub is installed for every user
+; and its files run elevated (the uninstaller) and as other users. A folder
+; that standard users can write to would let one of them plant code. Program
+; Files itself is admin-only, but folders other apps create inside it may not
+; be (a game launcher's folder often grants Users full control), so only a
+; new "BuildMed Hub" folder directly under it is safe without an ACL check.
+; #34 adds that check and lifts this limit (decisions.md, 2026-12-18).
+; The reparse-point check here is by name, not by handle; the handle-based
+; traversal in ADR 0004's "Safe path handling" belongs to #34/#40 too.
+Function BuildMedCheckInstallDir
+  Push $R2
+  Push $R3
+  Push $R4
+  Push $R5
+  StrCpy $R1 ""
+
+  ; A full local path, "X:\...".
+  StrCpy $R2 "$R0" 2
+  StrCpy $R3 "$R0" 2 1
+  ${If} $R2 == "\\"
+  ${OrIf} $R3 != ":\"
+    StrCpy $R1 "Enter a full folder path on a local drive, such as $PROGRAMFILES64\${PRODUCTNAME}."
+    Goto done
+  ${EndIf}
+  ; ...where X is a drive letter (otherwise "?:\x" or "1:\x" would be resolved
+  ; as a relative path). StrCmp ignores case.
+  StrCpy $R2 "$R0" 1
+  StrCpy $R4 "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+  StrCpy $R5 0
+  ${Do}
+    StrCpy $R3 "$R4" 1 $R5
+    ${If} $R3 == ""
+      StrCpy $R1 "Enter a full folder path on a local drive, such as $PROGRAMFILES64\${PRODUCTNAME}."
+      Goto done
+    ${EndIf}
+    ${If} $R3 == $R2
+      ${ExitDo}
+    ${EndIf}
+    IntOp $R5 $R5 + 1
+  ${Loop}
+
+  Call BuildMedCheckNames
+  ${If} $R1 != ""
+    Goto done
+  ${EndIf}
+
+  ; Resolve "." and ".." so that they can't hide where the files really go.
+  System::Call 'kernel32::GetFullPathNameW(w R0, i ${NSIS_MAX_STRLEN}, w .R2, p 0) i .R3'
+  ${If} $R3 = 0
+  ${OrIf} $R3 >= ${NSIS_MAX_STRLEN}
+    StrCpy $R1 "That folder path isn't valid. Choose another folder."
+    Goto done
+  ${EndIf}
+  StrCpy $R0 "$R2"
+  StrCpy $R3 "$R0" 2 1
+  ${If} $R3 != ":\"
+    StrCpy $R1 "That folder path isn't valid. Choose another folder."
+    Goto done
+  ${EndIf}
+  ${Do}
+    StrCpy $R2 "$R0" "" -1
+    StrLen $R3 "$R0"
+    ${If} $R2 != "\"
+    ${OrIf} $R3 <= 3
+      ${ExitDo}
+    ${EndIf}
+    StrCpy $R0 "$R0" -1
+  ${Loop}
+
+  StrLen $R3 "$R0"
+  ${If} $R3 <= 3
+    StrCpy $R1 "Choose a folder, not the root of a drive."
+    Goto done
+  ${EndIf}
+  ; Room for the hub's files under MAX_PATH (260), which NSIS works within.
+  ${If} $R3 > 200
+    StrCpy $R1 "That folder path is too long. Choose a shorter one."
+    Goto done
+  ${EndIf}
+
+  ; DRIVE_FIXED is 3.
+  StrCpy $R2 "$R0" 3
+  System::Call 'kernel32::GetDriveTypeW(w R2) i .R3'
+  ${If} $R3 <> 3
+    StrCpy $R1 "Choose a folder on a local drive."
+    Goto done
+  ${EndIf}
+
+  ; Not inside the Windows folder (compared as Windows compares names).
+  StrLen $R3 "$WINDIR"
+  StrCpy $R2 "$R0" $R3
+  Push $R2
+  Push "$WINDIR"
+  Call BuildMedSamePath
+  Pop $R4
+  ${If} $R4 = 1
+    StrCpy $R2 "$R0" 1 $R3
+    ${If} $R2 == ""
+    ${OrIf} $R2 == "\"
+      StrCpy $R1 "${PRODUCTNAME} can't be installed in $WINDIR. Choose another folder."
+      Goto done
+    ${EndIf}
+  ${EndIf}
+
+  ; Directly inside Program Files, until #34 (see above). The tests compile
+  ; with BUILDMED_TEST_ANY_FOLDER to reach the checks below with fixtures in
+  ; %TEMP%; the installer never defines it.
+  !ifndef BUILDMED_TEST_ANY_FOLDER
+  ; The parent by Windows' own string rule (PathRemoveFileSpecW splits on
+  ; the backslash code unit). NSIS's ${GetParent} compares linguistically,
+  ; so it would take "C:\Program Files<soft hyphen>Example", a sibling
+  ; folder any user can create, for a child of "C:\Program Files".
+  StrCpy $R2 "$R0"
+  System::Call 'shlwapi::PathRemoveFileSpecW(w R2R2)' ; in and out through $R2
+  Push $R2
+  Push "$PROGRAMFILES64"
+  Call BuildMedSamePath
+  Pop $R4
+  Push $R2
+  Push "$PROGRAMFILES32"
+  Call BuildMedSamePath
+  Pop $R5
+  ${If} $R4 <> 1
+  ${AndIf} $R5 <> 1
+    StrCpy $R1 "For now ${PRODUCTNAME} installs only in a folder of its own directly inside $PROGRAMFILES64 or $PROGRAMFILES32, which only administrators can change."
+    Goto done
+  ${EndIf}
+  !endif
+
+  ; Every existing part of the path, below the drive root, must be a real
+  ; folder: not a file, and not a reparse point. FILE_ATTRIBUTE_DIRECTORY is
+  ; 0x10, FILE_ATTRIBUTE_REPARSE_POINT is 0x400, INVALID_FILE_ATTRIBUTES is -1.
+  StrLen $R4 "$R0"
+  StrCpy $R5 3
+  ${Do}
+    IntOp $R5 $R5 + 1
+    ${If} $R5 > $R4
+      ${ExitDo}
+    ${EndIf}
+    ${If} $R5 < $R4
+      StrCpy $R2 "$R0" 1 $R5
+      ${IfThen} $R2 != "\" ${|} ${Continue} ${|}
+    ${EndIf}
+    StrCpy $R2 "$R0" $R5
+    System::Call 'kernel32::GetFileAttributesW(w R2) i .R3 ?e'
+    Pop $R1 ; GetLastError
+    ${If} $R3 = -1
+      ; ERROR_FILE_NOT_FOUND (2) or ERROR_PATH_NOT_FOUND (3): this part and
+      ; everything below it don't exist yet. Anything else (access denied,
+      ; a bad name) means setup can't tell, so it refuses.
+      ${If} $R1 = 2
+      ${OrIf} $R1 = 3
+        StrCpy $R1 ""
+        ${ExitDo}
+      ${EndIf}
+      StrCpy $R1 "Setup can't check $R2 (error $R1). Choose another folder."
+      Goto done
+    ${EndIf}
+    IntOp $R1 $R3 & 0x400
+    ${If} $R1 <> 0
+      StrCpy $R1 "$R2 is a link or junction, which setup can't install through. Choose another folder."
+      Goto done
+    ${EndIf}
+    IntOp $R1 $R3 & 0x10
+    ${If} $R1 = 0
+      StrCpy $R1 "$R2 is a file, not a folder. Choose another folder."
+      Goto done
+    ${EndIf}
+    StrCpy $R1 ""
+  ${Loop}
+
+  ; An existing folder must be empty or hold BuildMed Hub already.
+  System::Call 'kernel32::GetFileAttributesW(w R0) i .R3'
+  ${If} $R3 <> -1
+    System::Call 'kernel32::GetFileAttributesW(w "$R0\${MAINBINARYNAME}.exe") i .R3'
+    ${If} $R3 <> -1
+      IntOp $R3 $R3 & 0x410
+      ${If} $R3 = 0
+        ; An existing BuildMed Hub install: the exe is a regular file. Setup
+        ; rewrites uninstall.exe, so that must be a regular file or missing.
+        System::Call 'kernel32::GetFileAttributesW(w "$R0\uninstall.exe") i .R3 ?e'
+        Pop $R2 ; GetLastError
+        ${If} $R3 = -1
+          ${If} $R2 <> 2
+            StrCpy $R1 "Setup can't check $R0\uninstall.exe (error $R2). Choose another folder."
+          ${EndIf}
+        ${Else}
+          IntOp $R3 $R3 & 0x410
+          ${If} $R3 <> 0
+            StrCpy $R1 "$R0\uninstall.exe isn't a regular file. Choose another folder."
+          ${EndIf}
+        ${EndIf}
+        Goto done
+      ${EndIf}
+    ${EndIf}
+    ClearErrors
+    FindFirst $R2 $R3 "$R0\*.*"
+    ${If} ${Errors}
+    ${OrIf} $R2 == ""
+      StrCpy $R1 "Setup can't read $R0. Choose another folder."
+      Goto done
+    ${EndIf}
+    ${DoWhile} $R3 != ""
+      ; "." and ".." by length and exact match: NSIS's == would also take
+      ; ".<soft hyphen>", a real file, for ".".
+      StrLen $R4 "$R3"
+      StrCpy $R5 0
+      ${If} $R4 = 1
+      ${AndIf} $R3 S== "."
+        StrCpy $R5 1
+      ${ElseIf} $R4 = 2
+      ${AndIf} $R3 S== ".."
+        StrCpy $R5 1
+      ${EndIf}
+      ${If} $R5 = 0
+        StrCpy $R1 "$R0 already has other files in it. Choose an empty folder or a new one."
+        ${ExitDo}
+      ${EndIf}
+      FindNext $R2 $R3
+    ${Loop}
+    FindClose $R2
+  ${EndIf}
+
+  done:
+  Pop $R5
+  Pop $R4
+  Pop $R3
+  Pop $R2
+FunctionEnd
+
+
+
+; $R0: a full path. On return, its canonical form ("." and ".." resolved,
+; no trailing backslash except a drive root's), or unchanged if Windows
+; can't resolve it. Used to compare two folders.
+Function BuildMedCanonicalPath
+  Push $R2
+  Push $R3
+  System::Call 'kernel32::GetFullPathNameW(w R0, i ${NSIS_MAX_STRLEN}, w .R2, p 0) i .R3'
+  ${If} $R3 > 0
+  ${AndIf} $R3 < ${NSIS_MAX_STRLEN}
+    StrCpy $R0 "$R2"
+  ${EndIf}
+  ${Do}
+    StrCpy $R2 "$R0" "" -1
+    StrLen $R3 "$R0"
+    ${If} $R2 != "\"
+    ${OrIf} $R3 <= 3
+      ${ExitDo}
+    ${EndIf}
+    StrCpy $R0 "$R0" -1
+  ${Loop}
+  Pop $R3
+  Pop $R2
+FunctionEnd
+
+; Stack in: two paths. Stack out: 1 when they name the same folder as
+; Windows compares names (ordinal, ignoring case), else 0. NSIS's own string
+; comparisons are linguistic: they treat a soft hyphen as nothing and a
+; composed "é" as its decomposed form, so "Program<soft hyphen> Files", a
+; different folder any user may create at the drive root, would equal
+; "Program Files". CompareStringOrdinal returns CSTR_EQUAL (2) on a match.
+Function BuildMedSamePath
+  Exch $0 ; second path
+  Exch
+  Exch $1 ; first path
+  Push $2
+  System::Call 'kernel32::CompareStringOrdinal(w r1, i -1, w r0, i -1, i 1) i .r2'
+  ${If} $2 = 2
+    StrCpy $0 1
+  ${Else}
+    StrCpy $0 0
+  ${EndIf}
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
+; Stack out: this process's whole command line as Windows has it, read with
+; GetCommandLineW. NSIS removes "/D=..." from $CMDLINE before .onInit, so
+; the raw /D= value can only be read from here. Sets the error flag, and
+; pushes "", when the line is longer than NSIS strings hold (it would be
+; cut short, and could lose or shorten /D=).
+Function BuildMedRawCommandLine
+  Push $0
+  Push $1
+  Push $2
+  System::Call 'kernel32::GetCommandLineW() p .r1'
+  System::Call 'kernel32::lstrlenW(p r1) i .r2'
+  ${If} $2 >= ${NSIS_MAX_STRLEN}
+    StrCpy $0 ""
+    SetErrors
+  ${Else}
+    System::Call 'kernel32::lstrcpynW(w .r0, p r1, i ${NSIS_MAX_STRLEN})'
+  ${EndIf}
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
+; $R0 in: the real command line (BuildMedRawCommandLine). Out: $R0 is the
+; folder given with /D=, exactly as typed ("" when empty or absent), and $R1
+; is 1 if the line has a /D= option at all, else 0. NSIS strips the
+; characters it can't use (and trailing spaces) from /D= before setting
+; $INSTDIR, and ignores a relative or empty one, so setup checks this raw
+; value instead.
+;
+; It walks the arguments the way NSIS's own parser does: skip spaces; an
+; argument that starts with a double quote runs to the next double quote
+; (no escapes) and is never an option; any other argument runs to the next
+; space, and is /D= only if it starts with exactly "/D=" (case matters:
+; "/d=" is not the option). The first /D= wins, and its value runs to the
+; end of the line, because /D= must be last and can't be quoted (NSIS docs).
+; All character tests are exact (S==), since NSIS's == is linguistic.
+Function BuildMedRawCmdLineDir
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  StrLen $1 "$R0"
+  StrCpy $2 0  ; position
+  StrCpy $R1 0
+  ${DoWhile} $2 < $1
+    ; Skip spaces between arguments.
+    StrCpy $3 "$R0" 1 $2
+    ${If} $3 S== " "
+      IntOp $2 $2 + 1
+      ${Continue}
+    ${EndIf}
+    ${If} $3 S== '"'
+      ; A quoted argument: to the next double quote, then on.
+      IntOp $2 $2 + 1
+      ${DoWhile} $2 < $1
+        StrCpy $3 "$R0" 1 $2
+        IntOp $2 $2 + 1
+        ${IfThen} $3 S== '"' ${|} ${ExitDo} ${|}
+      ${Loop}
+      ${Continue}
+    ${EndIf}
+    ; An unquoted argument, after a space (the first argument is the exe).
+    ${If} $2 > 0
+      StrCpy $4 "$R0" 3 $2
+      ${If} $4 S== "/D="
+        IntOp $2 $2 + 3
+        StrCpy $R0 "$R0" "" $2
+        StrCpy $R1 1
+        ${ExitDo}
+      ${EndIf}
+    ${EndIf}
+    ; To the next space.
+    ${DoWhile} $2 < $1
+      StrCpy $3 "$R0" 1 $2
+      ${IfThen} $3 S== " " ${|} ${ExitDo} ${|}
+      IntOp $2 $2 + 1
+    ${Loop}
+  ${Loop}
+  ${If} $R1 = 1
+    ; Drop trailing spaces (the shell may leave one).
+    ${Do}
+      StrCpy $3 "$R0" "" -1
+      ${IfThen} $3 S!= " " ${|} ${ExitDo} ${|}
+      StrCpy $R0 "$R0" -1
+    ${Loop}
+  ${Else}
+    StrCpy $R0 ""
+  ${EndIf}
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+FunctionEnd

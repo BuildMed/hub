@@ -2,7 +2,26 @@
 
 The BuildMed launcher: one app that installs, updates and launches BuildMed products. MedSim, the laparoscopic surgery simulator (`BuildMed/medsim-unreal`), is the first product.
 
-**Status:** no code yet. The owner settled the plan on 2026-12-18 (`docs/decisions.md`): a Rust engine with Tauri 2 and a Leptos UI, a per-machine Windows installer (Program Files), chunked signed downloads, the launcher on GitHub Releases and products on a private Cloudflare R2 bucket. Milestone 1 installs a small test product and shows MedSim as "Coming soon".
+**Status:** the first code is in: the Cargo workspace, the showcase screen and the Windows installer (issue #2). The owner settled the plan on 2026-12-18 (`docs/decisions.md`): a Rust engine with Tauri 2 and a Leptos UI, a per-machine Windows installer (Program Files), chunked signed downloads, the launcher on GitHub Releases and products on a private Cloudflare R2 bucket. Milestone 1 installs a small test product and shows MedSim as "Coming soon".
+
+## Layout
+
+```
+Cargo.toml            workspace root
+crates/hub-engine     engine library (no UI)
+apps/hub              Leptos UI (Trunk), with the Tauri app in src-tauri/
+apps/hub-test-app     tiny test product (later issue)
+tools/hub-publish     publisher CLI (later issue)
+worker/               Cloudflare Worker (later issue)
+```
+
+## Build (Windows)
+
+Needs the Rust stable MSVC toolchain with the `wasm32-unknown-unknown` target, the Visual Studio C++ build tools, Trunk (`cargo install --locked trunk`) and the Tauri CLI (`cargo install --locked tauri-cli --version 2.13.1`).
+
+- `cargo test --workspace`: the engine and app tests.
+- `cargo tauri dev`: run the hub with live reload.
+- `cargo tauri build`: build `target/release/bundle/nsis/BuildMed Hub_<version>_x64-setup.exe`. The installer is described in `apps/hub/src-tauri/windows/nsis/README.md`.
 
 Public and source-available: you may read the code, but all rights are reserved (see `LICENSE`). Nothing here is open source. Product builds stay private to testers.
 
