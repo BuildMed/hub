@@ -1,8 +1,11 @@
 # BuildMed Hub Windows installer
 
-Tauri's NSIS bundler builds `BuildMed Hub_<version>_x64-setup.exe` from a custom template (ADR 0004). The owner moved the hub to a **per-machine** install on 2026-12-18 (`docs/decisions.md`): setup asks for administrator rights once (UAC), installs to `%ProgramFiles%\BuildMed Hub`, and registers the uninstall entry under HKLM for every user. The hub runs unelevated day to day: the finish page starts it with `nsis_tauri_utils::RunAsUser`. At startup it applies ADR 0004's elevation check (`src/elevation.rs`):
-- a token elevated through UAC, or a failed check, gets "Restart BuildMed Hub from the Start menu, a desktop shortcut or <the exe>…" (the ADR names only the Start menu, and that shortcut is optional in setup);
-- with UAC off or the built-in Administrator account, it warns once and runs, because every app there runs as administrator.
+Tauri's NSIS bundler builds `BuildMed Hub_<version>_x64-setup.exe` from a custom template (ADR 0004). The owner moved the hub to a **per-machine** install on 2026-12-18 (`docs/decisions.md`): setup asks for administrator rights once (UAC), installs to `%ProgramFiles%\BuildMed Hub`, and registers the uninstall entry under HKLM for every user. The hub runs unelevated day to day (#37):
+- its exe asks for `asInvoker` (`../../windows-app-manifest.xml`, embedded by `build.rs`; `src/manifest.rs` tests the embedded copy);
+- setup and self-updates start it with `nsis_tauri_utils::RunAsUser`, which uses the desktop shell's token, and check that it started (see 9. below);
+- at startup it applies ADR 0004's elevation check (`src/elevation.rs`), reading `TokenIsElevated` and `TokenElevationType` together:
+  - a token elevated through UAC, a failed check, or a pair the ADR's table doesn't name (`0` with `Full`, `1` with `Limited`, an unknown type) gets "BuildMed Hub is running as administrator, so it won't start…" with where to start it instead: the Start menu, a desktop shortcut or the exe (the ADR names only the Start menu, and that shortcut is optional in setup). The hub quits before anything else starts, so it can't download, write to the Library or launch a product;
+  - with UAC off or the built-in Administrator account, it warns once and runs, because every app there runs as administrator.
 
 ## Files
 
@@ -13,8 +16,9 @@ Tauri's NSIS bundler builds `BuildMed Hub_<version>_x64-setup.exe` from a custom
 | `installer.diff` | The whole diff between the two, kept current by `check_template.py`. |
 | `setup-pages.nsh` | First-party: the one-page setup, "Advanced options" and the finish page colours. |
 | `install-dir.nsh` | First-party: the checks on the install folder, shared by "Advanced options" and `/D=`. |
+| `run-as-user.nsh` | First-party: starts the hub as the desktop user and checks the result (see 9. below). |
 | `machine-folders.nsh` | First-party: the machine-wide folders (the Library, `state\`, `trust\`) and their ACLs, built by handle (ADR 0004, "Machine-wide folders"). |
-| `tests/` | `run_tests.py` builds `install-dir.nsi` and `machine-folders.nsi` and runs them without elevation; `--elevated` runs the folder tests on setup's own path. |
+| `tests/` | `run_tests.py` builds `install-dir.nsi`, `machine-folders.nsi`, `run-as-user.nsi` and `run-as-user-finish.nsi` and runs them without elevation; `--elevated` runs the folder and run-as-user tests on setup's own path. |
 | `check_template.py` | Checks that `upstream/` matches the pinned tag and that `installer.diff` is current. |
 | `render_images.py` | Renders the icon source and the bitmaps below from the BuildMed logo's geometry. |
 | `header.bmp`, `sidebar.bmp`, `setup-banner.bmp` | First-party bitmaps, with no text in them (the installer draws its text with the system font). |
@@ -37,7 +41,7 @@ Tauri's NSIS bundler builds `BuildMed Hub_<version>_x64-setup.exe` from a custom
 4. **Shortcuts** follow those boxes. The finish page no longer has a desktop-shortcut box. Passive and silent installs keep upstream's behaviour.
 5. **No pause after copying files:** the progress page moves on to the finish page by itself. `MUI_FINISHPAGE_NOAUTOCLOSE` is dropped.
 6. **Brand colours** on the header strip and the finish page (`MUI_BGCOLOR`, `MUI_TEXTCOLOR`), with the header image on the right. The setup page hides Back unless the reinstall page came first.
-7. **No "Delete the application data" box when uninstalling**, and `/DELETEAPPDATA` is ignored: Tauri's `pages\uninstall-confirm.nsh` isn't included. The uninstaller runs elevated, possibly as another administrator (credentials typed at the UAC prompt), so `%APPDATA%` and HKCU would be the wrong profile. Per-user cleanup, including upstream's HKCU `Run` value, belongs to #23/#37. The machine-wide install-location key (`HKLM\Software\BuildMed\BuildMed Hub`) is removed on every real uninstall.
+7. **No "Delete the application data" box when uninstalling**, and `/DELETEAPPDATA` is ignored: Tauri's `pages\uninstall-confirm.nsh` isn't included. The uninstaller runs elevated, possibly as another administrator (credentials typed at the UAC prompt), so `%APPDATA%` and HKCU would be the wrong profile. Per-user cleanup, including upstream's HKCU `Run` value, belongs to #23. The machine-wide install-location key (`HKLM\Software\BuildMed\BuildMed Hub`) is removed on every real uninstall.
 8. **Machine-wide folders** (`machine-folders.nsh`, #34). In every mode (install, reinstall, update), after the running-app check and before copying a file, `Section Install`:
    - opens the install folder again **by handle**, one component at a time from the volume root, and stops at a reparse point anywhere in its path;
    - builds `%ProgramFiles%\BuildMed\Library\` and `%ProgramData%\BuildMed\Hub\` with `state\index\`, `state\locks\` and `trust\`, with the owner and protected DACL of ADR 0004's table. Users are named by SID (`BU`, `S-1-5-32-545`) so it works in every Windows language, and there is no CREATOR OWNER entry.
@@ -46,6 +50,10 @@ Tauri's NSIS bundler builds `BuildMed Hub_<version>_x64-setup.exe` from a custom
 
    The install folder must also not be `%ProgramFiles%\BuildMed\`, inside it or above it. The uninstaller removes `trust\` by handle (not recursively, so only once it's empty) on a real uninstall and never in update mode; `state\` and the Library stay with the products until #23 adds "Also remove installed BuildMed products".
 
+9. **The hub starts as the desktop user, and setup checks that it did** (`run-as-user.nsh`, #37). Upstream calls `nsis_tauri_utils::RunAsUser` and ignores its result. Setup now reads it (0 started, 1 didn't; a call that pushes nothing counts as a failure) and never falls back to starting the hub elevated. If the hub didn't start:
+   - **interactive setup:** Finish stays on the finish page, which now says "Setup couldn't start BuildMed Hub with your normal rights, and won't start it as administrator. Start BuildMed Hub from the Start menu, a desktop shortcut or "<the exe>"." "Run BuildMed Hub" is unticked and hidden, so the next Finish closes setup;
+   - **passive setup** (the updater's `/P /UPDATE /R`): the same text in a message box, because passive mode skips the finish page. Silent setup shows nothing.
+
 makensis reports one warning, `choowHowToInstall`, which comes from upstream's own template.
 
 Everything else is upstream's, including the uninstall entry under the product name, the reinstall page, update mode (`/UPDATE`), the WebView2 bootstrapper and downgrade refusal (`allowDowngrades: false` in `tauri.conf.json`).
@@ -53,6 +61,12 @@ Everything else is upstream's, including the uninstall entry under the product n
 ## Testing
 
 `python tests/run_tests.py` runs every check without elevation. Unelevated, a folder can't be given to Administrators, so the machine-folder tests stand the current user in for them. `python tests/run_tests.py --elevated`, from an elevated prompt, runs setup's own path: owner Administrators, the backup and restore privileges, folders owned by another account, and a folder that shuts Administrators out. Both work only on folders in `%TEMP%`.
+
+The run-as-user tests start the test exe itself as the "hub", through the real plugin. It reports its own token and arguments, and must come back unelevated (`TokenIsElevated` 0, a `Limited` or `Default` type) with its arguments. Elevated, this is setup's own path: the plugin takes the desktop shell's token. A missing exe must be reported as not started, and the stack and registers must be left as they were. The finish-page test drives a one-page MUI2 setup whose hub is missing, through window messages only (no mouse, keys or captures): Finish must keep the page open with the message and "Run" hidden, and a second Finish must close it.
+
+The hub's side: `cargo test -p buildmed-hub` covers every row of the elevation table through a seam (`elevation_from`) and reads the embedded manifest. `BUILDMED_EXPECT_ELEVATION=standard` (or `elevated`, from an elevated prompt) with `-- --ignored this_process` checks the real token query.
+
+Still to run by hand, with a **standard account** (#37): install the hub with an administrator's credentials typed at the UAC prompt, and check that the hub it starts runs as the standard user (Task Manager's "User name" column, or `whoami` from it), unelevated, after both setup and a self-update; and that a hub started with "Run as administrator" refuses.
 
 Still to run by hand, with **two standard accounts** on one PC (#34): each installs, updates, repairs and uninstalls a product in the default Library with no UAC prompt; neither can write to `trust\` or the install folder, delete or rename the Library, `state\` or a parent, or create anything in `state\` but files in `index\` and `locks\`; one user's product folder can be changed by the other; and a real install, update and uninstall of the hub leaves the table's ACLs (`icacls` to read them).
 
