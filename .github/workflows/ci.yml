@@ -49,6 +49,8 @@ jobs:
         run: bash scripts/test-hooks.sh
       - name: Licence script tests
         run: python3 -I scripts/test_licences.py
+      - name: Tester licence copy matches docs/legal/tester-eula.md
+        run: python3 -I scripts/eula.py --check
 
   detect:
     name: Find the Cargo workspace
@@ -131,6 +133,8 @@ jobs:
           echo "MAKENSIS=$makensis" >> "$GITHUB_ENV"
       - name: Run-as-user tests, elevated
         run: python -I apps/hub/src-tauri/windows/nsis/tests/run_tests.py --elevated --run-as-user-only "$MAKENSIS"
+      - name: Tester licence page tests
+        run: python -I apps/hub/src-tauri/windows/nsis/tests/run_tests.py --eula-only "$MAKENSIS"
 
   licences:
     name: Licences and notices
