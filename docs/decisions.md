@@ -339,6 +339,20 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Documentation | **Big decisions also get a record in the private `BuildMed/documentation` repo**, which explains what was chosen and why. See `AGENTS.md` ("Documentation"). |
 | Parallel work | **Up to five code lanes at once, across this repo and `BuildMed/company-portal`** (owner, 2026-12-19: "We need to work on other stuff", asking for the portal to start now alongside Milestone 1, then "feel free to use another codex"). Lanes run on the Linux PC, Jedi or Andor. Writers may be GPT-6.3 Astra or Claude Opus 5.5, and each is reviewed by the other family. The portal is built against local Supabase; nothing real is created until the owner says so. |
 
+## 2026-12-19 (tester end-user licence, #73; the owner)
+
+| Topic | Decision |
+|---|---|
+| Text | **Approved**: `docs/legal/tester-eula.md`, version `tester-1`, as drafted in PR #86 with the owner's edits below. Any later change to the text needs the owner's approval and a new version, which setup shows again before an update installs. |
+| Grantor | **"BuildMed"** (section 1). |
+| Governing law | **Left out for now**: no governing-law or courts sentence. A governing-law clause comes with the full sales terms. |
+| Contact | **https://github.com/BuildMed/hub/issues**. |
+| Liability cap | **USD 5** for direct damages, as Microsoft's terms set. |
+| Confidentiality and feedback | **Kept** (sections 6 and 7). |
+| Scope | The Hub and pre-release builds installed through it (the Hub Test App now, MedSim later). Prices, sales and accounts wait for the sales model. |
+| Silent installs | **A silent setup (`/S`) without the current accepted version stops with exit code 2 before writing anything**, because it can't show the licence (chief of staff's call, approved for the owner on 2026-12-19). Passive setups (`/P`, the updater's) still show the page when the version changed; a silent setup with the current version stored installs as before. |
+| Reviews paused | **Reviews are paused for now** (owner, 2026-12-19: "Just keep on doing the work. Don't worry about reviews right now", with Codex Hub out of usage). A PR merges once CI is green and the chief of staff has checked the diff, recorded as `opus-5.5` with a note that it's the chief of staff's check. Each PR merged this way gets a cross-family review later (Astra once Codex Hub is back), with any findings in a ticket. Antigravity isn't used for now (owner: "Don't run anti-gravity"). |
+
 ## 2026-12-19 (engine records follow-ups, #50; made by the engine records lane, for the chief of staff to confirm)
 
 | Topic | Decision |
