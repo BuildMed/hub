@@ -462,8 +462,21 @@ impl Fs for Faulty {
     fn list(&self, dir: &Self::Dir) -> Result<Vec<DirEntry>, FsError> {
         OsFs.list(dir)
     }
+    fn list_strict(&self, dir: &Self::Dir) -> Result<Vec<DirEntry>, FsError> {
+        OsFs.list_strict(dir)
+    }
+    fn open_dir_pinned(&self, parent: &Self::Dir, name: &str) -> Result<Self::Dir, FsError> {
+        OsFs.open_dir_pinned(parent, name)
+    }
     fn open_read(&self, dir: &Self::Dir, name: &str) -> Result<(std::fs::File, FileMeta), FsError> {
         OsFs.open_read(dir, name)
+    }
+    fn open_pinned(
+        &self,
+        dir: &Self::Dir,
+        name: &str,
+    ) -> Result<(std::fs::File, FileMeta), FsError> {
+        OsFs.open_pinned(dir, name)
     }
     fn create_new(
         &self,
