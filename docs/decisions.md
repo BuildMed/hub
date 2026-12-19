@@ -337,6 +337,7 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 |---|---|
 | End goal | **Accounts and licences replace pasted tester keys after #19**, and a sign-in is required to open the launcher. The plan (licence model, sign-in, hosting, admin dashboard) is in the private `BuildMed/documentation` repo, `platform/` and records 0020–0039, because this repo is public. Order: finish #19, then the launcher features, then the account pieces built provider-neutral. |
 | Documentation | **Big decisions also get a record in the private `BuildMed/documentation` repo**, which explains what was chosen and why. See `AGENTS.md` ("Documentation"). |
+| Parallel work | **Up to five code lanes at once, across this repo and `BuildMed/company-portal`** (owner, 2026-12-19: "We need to work on other stuff", asking for the portal to start now alongside Milestone 1, then "feel free to use another codex"). Lanes run on the Linux PC, Jedi or Andor. Writers may be GPT-6.3 Astra or Claude Opus 5.5, and each is reviewed by the other family. The portal is built against local Supabase; nothing real is created until the owner says so. |
 
 ## 2026-12-19 (activation fixes from Astra's re-review of #64, #77; made by the activation-fix lane, for the chief of staff to confirm)
 
