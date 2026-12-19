@@ -20,7 +20,11 @@
 //!   every byte (ADR 0001).
 //! - **Pausing:** Cloudflare's daily quota ends the run with
 //!   [`DownloadError::DailyQuota`]; call [`stage`] again after `resume_at`.
-//!   Dropping the future cancels the download; the next run resumes it.
+//!   To stop a download, call [`Cancel::cancel`] on [`Options::cancel`]:
+//!   fetches stop at once, file work in progress finishes, and [`stage`]
+//!   returns [`DownloadError::Cancelled`] only once nothing is left writing
+//!   to staging. Dropping the future instead may leave one blocking file
+//!   operation finishing in the background. Either way the next run resumes.
 
 mod chunk;
 mod key;
@@ -30,11 +34,13 @@ mod staging;
 mod worker;
 
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinSet;
 
 use crate::descriptor::BuildDescriptor;
@@ -67,6 +73,47 @@ pub struct Options {
     pub max_backoff: Duration,
     /// The least time between two progress events, apart from phase changes.
     pub progress_interval: Duration,
+    /// Stops the download cleanly when cancelled.
+    pub cancel: Cancel,
+}
+
+/// A handle that stops a download. Clones share one state.
+#[derive(Clone, Default)]
+pub struct Cancel(Arc<CancelState>);
+
+#[derive(Default)]
+struct CancelState {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+impl std::fmt::Debug for Cancel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Cancel({})", self.is_cancelled())
+    }
+}
+
+impl Cancel {
+    pub fn cancel(&self) {
+        self.0.cancelled.store(true, Ordering::SeqCst);
+        self.0.notify.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Completes once cancelled.
+    async fn cancelled(&self) {
+        loop {
+            let mut notified = pin!(self.0.notify.notified());
+            notified.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
 }
 
 impl Default for Options {
@@ -77,6 +124,7 @@ impl Default for Options {
             backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(60),
             progress_interval: Duration::from_millis(250),
+            cancel: Cancel::default(),
         }
     }
 }
@@ -105,7 +153,8 @@ pub struct Progress {
 }
 
 /// What the engine tells the UI while it downloads. Events are sent with
-/// `try_send`: a full channel drops one, and a later one supersedes it.
+/// `try_send`: a full channel drops one, and a later one supersedes it. The
+/// outcome itself (done, paused, failed) is [`stage`]'s return value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
     Progress(Progress),
@@ -140,6 +189,9 @@ pub enum DownloadError {
     UnsafeStaging { path: PathBuf },
     #[error("{path:?}: {message}")]
     Io { path: PathBuf, message: String },
+    /// [`Options::cancel`] was cancelled; nothing is left writing to staging.
+    #[error("the download was cancelled")]
+    Cancelled,
 }
 
 /// A build assembled and checked in staging, ready for #12 to activate.
@@ -211,9 +263,10 @@ pub async fn stage<S: Source + 'static>(
         Some(bytes) => bytes,
         None => {
             let key = ObjectKey::descriptor(digest);
-            let (bytes, fetched) = fetch_checked(&*source, &staging, &key, expect, options)
-                .await
-                .inspect_err(|e| report.stopped(e))?;
+            let (bytes, fetched) =
+                fetch_checked(&*source, &staging, &key, expect, options, &options.cancel)
+                    .await
+                    .inspect_err(|e| report.stopped(e))?;
             report.downloaded(fetched);
             let (s, b) = (staging.clone(), bytes.clone());
             blocking(move || s.write_descriptor(&b)).await?;
@@ -224,6 +277,7 @@ pub async fn stage<S: Source + 'static>(
         Arc::new(BuildDescriptor::parse(&descriptor_bytes).map_err(DownloadError::Descriptor)?);
     report.state.total_bytes = descriptor.total_length();
     report.phase(Phase::Checking);
+    check_cancel(options)?;
 
     let plan = {
         let (s, d) = (staging.clone(), descriptor.clone());
@@ -232,30 +286,47 @@ pub async fn stage<S: Source + 'static>(
     report.state.done_bytes = plan.done_bytes;
     report.phase(Phase::Downloading);
 
+    // Jobs stop on `stop`: set when the caller cancels or a job fails. Every
+    // job is then awaited, so no file work outlives this call.
+    let stop = Cancel::default();
+    let mut first_error = None;
     let mut jobs = plan.jobs.into_iter();
     let mut running = JoinSet::new();
     loop {
-        while running.len() < options.concurrency.max(1) {
+        while first_error.is_none() && running.len() < options.concurrency.max(1) {
             let Some(job) = jobs.next() else { break };
             running.spawn(run_job(
                 source.clone(),
                 staging.clone(),
                 job,
                 options.clone(),
+                stop.clone(),
             ));
         }
-        let Some(joined) = running.join_next().await else {
-            break;
+        let joined = tokio::select! {
+            joined = running.join_next() => joined,
+            () = options.cancel.cancelled(), if first_error.is_none() => {
+                stop.cancel();
+                first_error = Some(DownloadError::Cancelled);
+                continue;
+            }
         };
-        match joined.map_err(|e| task_failed(staging.dir(), e))? {
-            Ok(done) => report.add(done.placed, done.fetched),
-            Err(e) => {
-                running.abort_all();
-                report.stopped(&e);
-                return Err(e);
+        let Some(joined) = joined else { break };
+        match joined.map_err(|e| task_failed(staging.dir(), e)) {
+            Ok(Ok(done)) => report.add(done.placed, done.fetched),
+            Ok(Err(e)) | Err(e) => {
+                if first_error.is_none() {
+                    stop.cancel();
+                    first_error = Some(e);
+                }
             }
         }
     }
+    if let Some(e) = first_error {
+        report.stopped(&e);
+        return Err(e);
+    }
+    check_cancel(options)?;
 
     report.phase(Phase::Finishing);
     {
@@ -286,10 +357,12 @@ async fn run_job<S: Source>(
     staging: Arc<Staging>,
     job: Job,
     options: Options,
+    stop: Cancel,
 ) -> Result<JobDone, DownloadError> {
     let key = ObjectKey::chunk(job.chunk.blake3());
     let expect = Expect::Chunk(job.chunk.clone());
-    let (decoded, fetched) = fetch_checked(&*source, &staging, &key, expect, &options).await?;
+    let (decoded, fetched) =
+        fetch_checked(&*source, &staging, &key, expect, &options, &stop).await?;
     let placed = job.chunk.length() * job.targets.len() as u64;
     blocking(move || staging.write_chunk(&job.targets, &decoded)).await?;
     Ok(JobDone { placed, fetched })
@@ -303,6 +376,7 @@ async fn fetch_checked<S: Source>(
     key: &ObjectKey,
     expect: Expect,
     options: &Options,
+    stop: &Cancel,
 ) -> Result<(Vec<u8>, u64), DownloadError> {
     let limit = expect.stored_len();
     let name = key.as_str().replace('/', "-");
@@ -314,7 +388,14 @@ async fn fetch_checked<S: Source>(
     let mut failures = 0u32;
     loop {
         let before = buf.len();
-        let result = source.fetch(key, &mut buf, limit).await;
+        // Only the fetch and the wait are cut short; file work always finishes.
+        let result = tokio::select! {
+            result = source.fetch(key, &mut buf, limit) => result,
+            () = stop.cancelled() => {
+                save_partial(staging, &name, &buf, limit).await?;
+                return Err(DownloadError::Cancelled);
+            }
+        };
         fetched += if buf.len() >= before {
             (buf.len() - before) as u64
         } else {
@@ -338,6 +419,11 @@ async fn fetch_checked<S: Source>(
             }
             Err(e @ SourceError::Unavailable(_)) => {
                 save_partial(staging, &name, &buf, limit).await?;
+                // A dropped connection that still brought real progress (a
+                // slow, flaky link) doesn't count against the retries.
+                if buf.len() >= before + PROGRESS_FORGIVES {
+                    continue;
+                }
                 Some(e)
             }
             Err(e @ (SourceError::TooLong { .. } | SourceError::RangeNotSatisfiable)) => {
@@ -365,7 +451,21 @@ async fn fetch_checked<S: Source>(
                 },
             });
         }
-        tokio::time::sleep(backoff(options, failures)).await;
+        tokio::select! {
+            () = tokio::time::sleep(backoff(options, failures)) => {}
+            () = stop.cancelled() => return Err(DownloadError::Cancelled),
+        }
+    }
+}
+
+/// Received bytes that make a failed attempt not count as a failure.
+const PROGRESS_FORGIVES: usize = 256 * 1024;
+
+fn check_cancel(options: &Options) -> Result<(), DownloadError> {
+    if options.cancel.is_cancelled() {
+        Err(DownloadError::Cancelled)
+    } else {
+        Ok(())
     }
 }
 

@@ -9,8 +9,8 @@ use thiserror::Error;
 
 use crate::digest::Blake3Digest;
 
-/// The longest object key.
-pub const MAX_OBJECT_KEY_LEN: usize = 512;
+/// The longest object key, as the Worker allows (`worker/src/http.rs`).
+pub const MAX_OBJECT_KEY_LEN: usize = 1024;
 
 /// The key of a stored object: `/`-separated segments of `A-Z a-z 0-9 . _ -`,
 /// the Worker's object key format (`worker/README.md`), with no `.` or `..`

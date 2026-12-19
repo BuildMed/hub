@@ -163,12 +163,8 @@ async fn stages_every_file_and_verifies_it() {
     // The repeated chunk is fetched once; nothing is fetched twice.
     assert!(source.fetched().iter().all(|k| source.count(k) == 1));
     assert_eq!(source.fetched().len(), f.published.objects.len());
-}
-
-#[tokio::test]
-async fn uses_zstd_and_raw_chunks() {
-    let p = sample();
-    let d: serde_json::Value = serde_json::from_slice(&p.descriptor).unwrap();
+    // The sample really exercises both codecs.
+    let d: serde_json::Value = serde_json::from_slice(&f.published.descriptor).unwrap();
     let codecs: Vec<&str> = d["files"]
         .as_array()
         .unwrap()
@@ -312,6 +308,22 @@ async fn decompression_stops_at_the_declared_length() {
 }
 
 #[tokio::test]
+async fn decompression_is_bounded_when_the_frame_gives_no_size() {
+    // No content size in the header: only the output buffer's capacity
+    // (the signed length) stops it.
+    let bomb = framed(&vec![7u8; 8 * KIB * KIB], 22);
+    let err = stage_one(one_chunk(bomb, &vec![7u8; KIB * KIB], "zstd"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DownloadError::Corrupt { .. }), "{err:?}");
+    let short = framed(&vec![7u8; 1000], 22);
+    let err = stage_one(one_chunk(short, &vec![7u8; 1001], "zstd"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DownloadError::Corrupt { .. }), "{err:?}");
+}
+
+#[tokio::test]
 async fn a_chunk_that_decodes_short_is_refused() {
     let short = zstd::bulk::compress(&vec![7u8; 1000], 3).unwrap();
     let err = stage_one(one_chunk(short, &vec![7u8; 1001], "zstd"))
@@ -417,8 +429,12 @@ async fn staging_is_checked_again_on_resume_never_trusted() {
     let again = Arc::new(Faulty::new(f.source_dir.path()));
     let staged = run(&f, again.clone(), &fast()).await.unwrap();
     assert_staged(&staged, &f.published.files);
-    let exe_chunks = f.published.files[0].bytes.chunks(256 * KIB).count();
-    assert_eq!(again.fetched().len(), exe_chunks);
+    // Only the damaged chunk is fetched; the file's good chunk is reused.
+    let damaged = format!(
+        "chunks/{}",
+        blake3::hash(&f.published.files[0].bytes[..256 * KIB]).to_hex()
+    );
+    assert_eq!(again.fetched(), vec![damaged]);
     assert!(!staged.build_root().join("extra.dll").exists());
     assert!(!staged.build_root().join(".hub").exists());
 }
@@ -632,4 +648,109 @@ async fn a_symlinked_file_in_staging_is_replaced_not_followed() {
             .file_type()
             .is_symlink()
     );
+}
+
+#[tokio::test]
+async fn a_hard_linked_leftover_is_never_written_through() {
+    let f = fixture(sample());
+    // Something outside staging (an installed build's file, say) that a
+    // leftover part file and a finished file are hard links to.
+    let outside = TempDir::new("linked");
+    let victim = outside.path().join("installed.exe");
+    let original = noise("installed", 300 * KIB);
+    std::fs::write(&victim, &original).unwrap();
+    let dir = f.staging.path().join(f.published.descriptor_hex());
+    std::fs::create_dir_all(dir.join("parts")).unwrap();
+    std::fs::create_dir_all(dir.join("build/Windows/Content")).unwrap();
+    std::fs::hard_link(&victim, dir.join("parts/0")).unwrap();
+    std::fs::hard_link(&victim, dir.join("build/Windows/Content/data.pak")).unwrap();
+
+    let staged = run(&f, Arc::new(Faulty::new(f.source_dir.path())), &fast())
+        .await
+        .unwrap();
+    assert_staged(&staged, &f.published.files);
+    assert_eq!(std::fs::read(&victim).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_finished_file_with_the_wrong_mode_is_rebuilt_from_what_is_there() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture(sample());
+    let staged = run(&f, Arc::new(Faulty::new(f.source_dir.path())), &fast())
+        .await
+        .unwrap();
+    let exe = staged.build_root().join("Windows/App.exe");
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let again = Arc::new(Faulty::new(f.source_dir.path()));
+    let staged = run(&f, again.clone(), &fast()).await.unwrap();
+    assert_staged(&staged, &f.published.files);
+    assert!(again.fetched().is_empty(), "{:?}", again.fetched());
+}
+
+/// A folder source whose every fetch first waits.
+struct Slow(FolderSource, Duration);
+
+impl Source for Slow {
+    async fn fetch(
+        &self,
+        key: &ObjectKey,
+        buf: &mut Vec<u8>,
+        limit: u64,
+    ) -> Result<(), SourceError> {
+        tokio::time::sleep(self.1).await;
+        self.0.fetch(key, buf, limit).await
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_download_stops_and_resumes_later() {
+    let f = fixture(sample());
+    let release = accepted_release(descriptor_ref(&f.published));
+    let options = fast();
+    let cancel = options.cancel.clone();
+    let slow = Arc::new(Slow(
+        FolderSource::new(f.source_dir.path()),
+        Duration::from_secs(30),
+    ));
+    let canceller = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        cancel.cancel();
+    });
+    let started = std::time::Instant::now();
+    let err = stage(slow, &release, f.staging.path(), &options, None)
+        .await
+        .unwrap_err();
+    canceller.await.unwrap();
+    assert_eq!(err, DownloadError::Cancelled);
+    assert!(started.elapsed() < Duration::from_secs(10));
+
+    let staged = run(&f, Arc::new(Faulty::new(f.source_dir.path())), &fast())
+        .await
+        .unwrap();
+    assert_staged(&staged, &f.published.files);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_junction_in_staging_is_refused() {
+    let f = fixture(sample());
+    let elsewhere = TempDir::new("junction-target");
+    let dir = f.staging.path().join(f.published.descriptor_hex());
+    std::fs::create_dir_all(&dir).unwrap();
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(dir.join("build"))
+        .arg(elsewhere.path())
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let err = run(&f, Arc::new(Faulty::new(f.source_dir.path())), &fast())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, DownloadError::UnsafeStaging { .. }),
+        "{err:?}"
+    );
+    assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
 }

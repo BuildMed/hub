@@ -268,22 +268,29 @@ impl Staging {
     /// Checks what staging holds against the descriptor, keeps what matches,
     /// copies chunks it already holds to where else they are needed, and
     /// returns what is left to fetch.
+    ///
+    /// Nothing an earlier run left is ever written to: it may be a hard link
+    /// to a file elsewhere (an installed build's, say). Each unfinished file
+    /// is assembled in a new part file; the verified pieces of the old part,
+    /// or of a finished file that no longer checks out, are copied into it,
+    /// and the old name is then removed, which never touches another link.
     pub(crate) fn plan(&self, descriptor: &BuildDescriptor) -> Result<Plan, DownloadError> {
         self.remove_extras(descriptor)?;
         let files = descriptor.files();
         let mut done_bytes = 0u64;
         let mut unfinished = Vec::new();
+        let mut damaged = HashMap::new();
         for (i, entry) in files.iter().enumerate() {
             let path = self.final_path(entry);
-            match hash_file(&path, entry.length())? {
-                Some(digest) if digest == entry.blake3() => done_bytes += entry.length(),
-                found => {
-                    if found.is_some() {
-                        fs::remove_file(&path).map_err(io_error(&path))?;
-                    }
-                    unfinished.push(i);
-                }
+            let digest = hash_file(&path, entry.length())?;
+            if digest == Some(entry.blake3()) && mode_ok(&path, entry.executable()) {
+                done_bytes += entry.length();
+                continue;
             }
+            if plain_file(&path)?.is_some() {
+                damaged.insert(i, path);
+            }
+            unfinished.push(i);
         }
         self.remove_stale_parts(&unfinished)?;
 
@@ -298,18 +305,42 @@ impl Staging {
         let mut buf = Vec::new();
         for &i in &unfinished {
             let entry = &files[i];
-            let path = self.part(i);
-            let mut file = self.open_part(&path, entry.length())?;
+            let part = self.part(i);
+            let old = self.dir.join(PARTS).join(format!("{i}.old"));
+            // The earlier part, else the damaged finished file, becomes `old`.
+            if plain_file(&part)?.is_some() {
+                fs::rename(&part, &old).map_err(io_error(&part))?;
+                if let Some(path) = damaged.remove(&i) {
+                    fs::remove_file(&path).map_err(io_error(&path))?;
+                }
+            } else if let Some(path) = damaged.remove(&i) {
+                fs::rename(&path, &old).map_err(io_error(&path))?;
+            }
+            let mut previous = match plain_file(&old)? {
+                Some(_) => Some(File::open(&old).map_err(io_error(&old))?),
+                None => None,
+            };
+            let mut fresh = create_fresh(&part)?;
+            fresh.set_len(entry.length()).map_err(io_error(&part))?;
             for chunk in entry.chunks() {
                 let target = Target {
                     file: i,
                     offset: chunk.offset(),
                 };
                 buf.resize(chunk.length() as usize, 0);
-                file.seek(SeekFrom::Start(chunk.offset()))
-                    .and_then(|_| file.read_exact(&mut buf))
-                    .map_err(io_error(&path))?;
-                let good = Blake3Digest::from(*blake3::hash(&buf).as_bytes()) == chunk.blake3();
+                // A short or unreadable old file just means the chunk is missing.
+                let good = previous.as_mut().is_some_and(|f| {
+                    f.seek(SeekFrom::Start(chunk.offset()))
+                        .and_then(|_| f.read_exact(&mut buf))
+                        .is_ok()
+                        && Blake3Digest::from(*blake3::hash(&buf).as_bytes()) == chunk.blake3()
+                });
+                if good {
+                    fresh
+                        .seek(SeekFrom::Start(chunk.offset()))
+                        .and_then(|_| fresh.write_all(&buf))
+                        .map_err(io_error(&part))?;
+                }
                 let n = *by_digest.entry(chunk.blake3()).or_insert_with(|| {
                     needs.push(Need {
                         chunk: chunk.clone(),
@@ -324,6 +355,10 @@ impl Staging {
                 } else {
                     needs[n].missing.push(target);
                 }
+            }
+            drop(previous);
+            if let Ok(m) = fs::symlink_metadata(&old) {
+                remove_entry(&old, &m)?;
             }
         }
 
@@ -351,30 +386,6 @@ impl Staging {
             unfinished,
             done_bytes,
         })
-    }
-
-    /// Opens a part file for reading and writing at exactly `length` bytes,
-    /// creating it if missing.
-    fn open_part(&self, path: &Path, length: u64) -> Result<File, DownloadError> {
-        let file = match plain_file(path)? {
-            Some(_) => OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(path)
-                .map_err(io_error(path))?,
-            None => {
-                drop(create_fresh(path)?);
-                OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .open(path)
-                    .map_err(io_error(path))?
-            }
-        };
-        if file.metadata().map_err(io_error(path))?.len() != length {
-            file.set_len(length).map_err(io_error(path))?;
-        }
-        Ok(file)
     }
 
     fn read_region(&self, at: Target, chunk: &ChunkRef) -> Result<Vec<u8>, DownloadError> {
@@ -424,7 +435,11 @@ impl Staging {
                     path: entry.path().to_string(),
                 });
             }
-            let file = File::open(&part).map_err(io_error(&part))?;
+            // Write access: Windows' FlushFileBuffers needs it.
+            let file = OpenOptions::new()
+                .write(true)
+                .open(&part)
+                .map_err(io_error(&part))?;
             set_executable(&file, entry.executable()).map_err(io_error(&part))?;
             file.sync_all().map_err(io_error(&part))?;
             drop(file);
@@ -511,6 +526,19 @@ fn remove_extras_in(
         }
     }
     Ok(())
+}
+
+/// Whether a finished file has the mode its descriptor entry asks for.
+#[cfg(unix)]
+fn mode_ok(path: &Path, executable: bool) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let want = if executable { 0o755 } else { 0o644 };
+    fs::symlink_metadata(path).is_ok_and(|m| m.permissions().mode() & 0o777 == want)
+}
+
+#[cfg(not(unix))]
+fn mode_ok(_: &Path, _: bool) -> bool {
+    true
 }
 
 #[cfg(unix)]

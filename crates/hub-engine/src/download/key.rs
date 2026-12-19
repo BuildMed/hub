@@ -15,7 +15,7 @@ const BODY_LEN: usize = 43;
 /// `Authorization` header of a request to the configured Worker origin.
 /// Storing it (the OS credential store) is #14's job; this is what #14 hands
 /// the engine.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct TesterKey(Box<str>);
 
 /// The text isn't a tester key. It never repeats the text it was given.

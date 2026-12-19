@@ -8,8 +8,9 @@
 //!   splicing anything onto the bytes already held.
 //! - The tester key goes only in the `Authorization` header, marked sensitive,
 //!   to the one configured origin: redirects are never followed, and the
-//!   origin must be HTTPS (or plain HTTP on a loopback address, for a local
-//!   `wrangler dev` and tests).
+//!   origin must be HTTPS (or plain HTTP on a literal loopback address such
+//!   as `127.0.0.1`, for a local `wrangler dev` and tests; never a name like
+//!   `localhost`, whose resolution isn't pinned).
 //! - TLS is rustls on the `ring` provider with the OS certificate store
 //!   (`rustls-platform-verifier`), never bundled roots (`docs/decisions.md`).
 
@@ -38,7 +39,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum WorkerConfigError {
     #[error(
-        "the Worker address must be an https:// origin (or http:// on a loopback address), with no path, query or user name"
+        "the Worker address must be an https:// origin (or http:// on a loopback IP address), with no path, query or user name"
     )]
     Origin,
     #[error("couldn't set up TLS: {0}")]
@@ -105,8 +106,9 @@ impl WorkerSource {
 
 fn parse_origin(raw: &str) -> Result<Url, WorkerConfigError> {
     let url = Url::parse(raw).map_err(|_| WorkerConfigError::Origin)?;
+    // Only a literal address: a name could resolve anywhere.
     let loopback = match url.host() {
-        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Domain(_)) => false,
         Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
         None => false,
@@ -170,7 +172,7 @@ impl Source for WorkerSource {
                     resume_at: quota_resume_at(now()),
                 });
             }
-            buf.clear();
+            // Its body is never used; the bytes already held stay valid.
             return Err(SourceError::Unavailable(format!(
                 "HTTP {} from Cloudflare's edge, not the Worker",
                 status.as_u16()
@@ -214,8 +216,10 @@ impl Source for WorkerSource {
     }
 }
 
-/// Appends the body to `buf`, which then holds at most `limit` bytes. A body
-/// that stops before `total` is a dropped connection: what arrived is kept.
+/// Appends the body to `buf`, which then holds at most `limit` bytes, and at
+/// most the `total` the reply announced. A body that stops before `total` is
+/// a dropped connection: what arrived is kept. One that runs past it
+/// contradicts its own headers and is dropped whole.
 async fn read_body(
     response: &mut reqwest::Response,
     buf: &mut Vec<u8>,
@@ -225,9 +229,16 @@ async fn read_body(
     loop {
         match response.chunk().await {
             Ok(Some(bytes)) => {
-                if buf.len() as u64 + bytes.len() as u64 > limit {
+                let len = buf.len() as u64 + bytes.len() as u64;
+                if len > limit {
                     buf.clear();
                     return Err(SourceError::TooLong { limit });
+                }
+                if total.is_some_and(|t| len > t) {
+                    buf.clear();
+                    return Err(SourceError::Unavailable(
+                        "the reply is longer than its headers say".into(),
+                    ));
                 }
                 buf.extend_from_slice(&bytes);
             }

@@ -92,6 +92,8 @@ fn the_origin_must_be_https_or_loopback() {
         "https://user:pass@example.com",
         "ftp://example.com",
         "example.com",
+        // A name could resolve anywhere: plain HTTP needs a literal loopback IP.
+        "http://localhost:8799",
     ] {
         assert!(WorkerSource::new(bad, key()).is_err(), "{bad}");
     }
@@ -99,7 +101,6 @@ fn the_origin_must_be_https_or_loopback() {
         "https://buildmed-hub-worker.example.workers.dev",
         "https://buildmed-hub-worker.example.workers.dev/",
         "http://127.0.0.1:8799",
-        "http://localhost:8799",
         "http://[::1]:8799",
     ] {
         assert!(WorkerSource::new(good, key()).is_ok(), "{good}");
@@ -151,10 +152,23 @@ fn tester_keys_have_the_workers_format() {
 }
 
 #[tokio::test]
-async fn errors_dont_carry_the_key() {
+async fn errors_dont_carry_the_key_even_when_a_reply_echoes_it() {
     let secret = fake_key('Q');
-    for status in [401, 403, 404, 429, 500, 502] {
-        let server = Server::start(move |_| Response::new(status, "nope"));
+    for (status, marked) in [
+        (400, true),
+        (403, true),
+        (405, true),
+        (502, true),
+        (500, false),
+    ] {
+        let echo = secret.clone();
+        let server = Server::start(move |_| {
+            let r = Response::new(
+                status,
+                format!(r#"{{"error":"{echo}","message":"{echo}"}}"#),
+            );
+            if marked { r.marked() } else { r }
+        });
         let (result, _) = fetch(&server, "chunks/x").await;
         let err = result.unwrap_err();
         assert!(!format!("{err} {err:?}").contains(&secret[9..]), "{status}");
@@ -370,6 +384,40 @@ async fn a_range_reply_must_start_where_asked() {
         "{result:?}"
     );
     assert!(buf.is_empty(), "nothing is spliced onto a mismatched range");
+}
+
+#[tokio::test]
+async fn a_range_reply_longer_than_its_content_range_is_dropped() {
+    let body = noise("over", 3000);
+    let b = body.clone();
+    let server = Server::start(move |_| {
+        Response::new(206, b.clone())
+            .header("content-range", "bytes 1000-1999/2000")
+            .marked()
+    });
+    let mut buf = vec![0u8; 1000];
+    let result = source(&server)
+        .fetch(&object("chunks/x"), &mut buf, 4000)
+        .await;
+    assert!(
+        matches!(result, Err(SourceError::Unavailable(_))),
+        "{result:?}"
+    );
+    assert!(buf.is_empty());
+}
+
+#[tokio::test]
+async fn an_edge_error_keeps_the_bytes_already_held() {
+    let server = Server::start(|_| Response::new(520, "edge"));
+    let mut buf = b"prefix".to_vec();
+    let result = source(&server)
+        .fetch(&object("chunks/x"), &mut buf, 4000)
+        .await;
+    assert!(
+        matches!(result, Err(SourceError::Unavailable(_))),
+        "{result:?}"
+    );
+    assert_eq!(buf, b"prefix");
 }
 
 #[tokio::test]
