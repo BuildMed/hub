@@ -649,6 +649,7 @@ fn launch_evidence_must_carry_every_root_up_to_its_authorisation() {
 fn checkpoint(revoked: &[u64], positions: serde_json::Value) -> Vec<u8> {
     serde_json::to_vec(&json!({
         "schema": 1,
+        "root_version": 0,
         "roots": [],
         "revoked_epochs": revoked,
         "positions": positions,
@@ -813,6 +814,7 @@ fn a_bad_root_in_the_checkpoint_blocks_everything() {
     store.checkpoint.replace(Some(
         serde_json::to_vec(&json!({
             "schema": 1,
+            "root_version": 2,
             "roots": [stored(&root)],
             "revoked_epochs": [],
             "positions": [],
@@ -833,4 +835,88 @@ fn a_bad_root_in_the_checkpoint_blocks_everything() {
         ),
         "{err:?}"
     );
+}
+
+// ---- Council round 2 ----
+
+#[test]
+fn the_verified_roots_before_a_bad_one_are_kept() {
+    let mut p = Publisher::new();
+    p.push_root(
+        "root-2",
+        &[(1, "release-1", "revoked"), (2, "release-2", "authorised")],
+    );
+    p.push_root(
+        "root-3",
+        &[(1, "release-1", "revoked"), (2, "release-2", "authorised")],
+    );
+    let store = MemStore::default();
+    let t = trust(&p, 1, &store);
+    // Roots 1 and 2 verify; root 3's signatures don't.
+    let mut taught = p.evidence("release-2", 2, 1, 2, 3);
+    taught.roots[2].signature = p.root_keys[2]
+        .sign(&taught.roots[2].bytes, ROOT)
+        .into_bytes();
+    assert!(matches!(
+        t.authorise_launch(&taught, DESCRIPTOR),
+        Err(TrustError::RootSignature { version: 3, .. })
+    ));
+    assert_eq!(
+        t.authorise_launch(&p.evidence("release-1", 1, 3, 1, 1), DESCRIPTOR)
+            .unwrap_err(),
+        TrustError::EpochRevoked
+    );
+}
+
+#[test]
+fn a_downgraded_hub_keeps_learnt_revocations_and_fails_closed() {
+    let mut p = Publisher::new();
+    p.push_root(
+        "root-2",
+        &[(1, "release-1", "revoked"), (2, "release-2", "authorised")],
+    );
+    let store = MemStore::default();
+    let old_build = p.evidence("release-1", 1, 3, 1, 1);
+    // Hub A (embeds root 1) learns root 2 from a build.
+    trust(&p, 1, &store)
+        .authorise_launch(&p.evidence("release-2", 2, 1, 2, 2), DESCRIPTOR)
+        .unwrap();
+    // Hub B (embeds root 2) runs and compacts the checkpoint.
+    trust(&p, 2, &store)
+        .accept(&p.evidence("release-2", 2, 2, 2, 2), NOW)
+        .unwrap();
+    // Back on hub A, which can't reach root 2 on its own: it fails closed
+    // rather than launching the revoked epoch.
+    let unverified = TrustError::RootUnverified {
+        from: Source::Checkpoint,
+        version: 2,
+    };
+    let a = trust(&p, 1, &store);
+    assert_eq!(
+        a.authorise_launch(&old_build, DESCRIPTOR).unwrap_err(),
+        unverified
+    );
+    // The revocation itself survived the compaction too.
+    let checkpoint: serde_json::Value =
+        serde_json::from_slice(store.checkpoint.borrow().as_ref().unwrap()).unwrap();
+    assert_eq!(checkpoint["revoked_epochs"], json!([1]));
+    // A build that carries root 2 brings the missing bytes with it.
+    a.authorise_launch(&p.evidence("release-2", 2, 1, 2, 2), DESCRIPTOR)
+        .unwrap();
+}
+
+#[test]
+fn a_hub_update_replaces_a_forked_root_in_the_checkpoint() {
+    let mut p = Publisher::new();
+    p.push_root("root-2", &[(1, "release-1", "authorised")]);
+    // A fork of root 2, signed by root 1's key and a key of its own.
+    let mut fork = Publisher::new();
+    fork.push_root("forked-2", &[(1, "release-1", "retired")]);
+    let store = MemStore::default();
+    trust(&p, 1, &store)
+        .authorise_launch(&fork.evidence("release-1", 1, 3, 1, 2), DESCRIPTOR)
+        .unwrap();
+    // The update embeds the real root 2; the forked copy no longer matters.
+    let t = trust(&p, 2, &store);
+    t.accept(&p.evidence("release-1", 1, 3, 2, 2), NOW).unwrap();
 }

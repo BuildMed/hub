@@ -193,6 +193,9 @@ impl Anchor {
 /// the anchor's fields plus every root version above the embedded one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Checkpoint {
+    /// The highest root version this user's hub has verified; 0 if none
+    /// above an embedded one. A hub that can't reach it was downgraded.
+    pub root_version: u64,
     pub roots: Vec<StoredRoot>,
     pub floors: Floors,
 }
@@ -201,6 +204,7 @@ pub(crate) struct Checkpoint {
 #[serde(deny_unknown_fields)]
 struct RawCheckpoint {
     schema: u64,
+    root_version: u64,
     roots: Vec<StoredRoot>,
     revoked_epochs: Vec<u64>,
     positions: Vec<RawPosition>,
@@ -214,6 +218,7 @@ impl Checkpoint {
         }
         Ok(Self {
             floors: parse_floors(&raw.revoked_epochs, &raw.positions)?,
+            root_version: raw.root_version,
             roots: raw.roots,
         })
     }
@@ -222,6 +227,7 @@ impl Checkpoint {
     pub fn to_bytes(&self) -> Vec<u8> {
         let raw = RawCheckpoint {
             schema: STATE_SCHEMA,
+            root_version: self.root_version,
             roots: self.roots.clone(),
             revoked_epochs: self.floors.revoked.iter().copied().collect(),
             positions: self
@@ -249,7 +255,7 @@ mod tests {
 
     fn checkpoint(edit: impl FnOnce(&mut serde_json::Value)) -> Result<Checkpoint, DocumentError> {
         let mut v = json!({
-            "schema": 1, "roots": [], "revoked_epochs": [1, 3],
+            "schema": 1, "root_version": 0, "roots": [], "revoked_epochs": [1, 3],
             "positions": [
                 {"product": "hub-test-app", "channel": "stable", "os": "windows",
                  "arch": "x86_64", "epoch": 1, "sequence": 4},

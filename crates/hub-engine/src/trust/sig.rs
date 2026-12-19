@@ -53,6 +53,7 @@ pub enum SigError {
 #[derive(Clone, PartialEq, Eq)]
 pub struct PublicKey {
     key_id: KeyId,
+    bytes: [u8; 32],
     encoded: String,
     inner: minisign_verify::PublicKey,
 }
@@ -86,6 +87,7 @@ impl PublicKey {
             minisign_verify::PublicKey::from_base64(base64).map_err(|_| SigError::Encoding)?;
         Ok(Self {
             key_id,
+            bytes: bin[10..42].try_into().expect("32 bytes"),
             encoded: base64.to_owned(),
             inner,
         })
@@ -94,6 +96,11 @@ impl PublicKey {
     /// The key ID as minisign displays it.
     pub fn key_id(&self) -> KeyId {
         self.key_id
+    }
+
+    /// The 32 bytes of the Ed25519 key itself.
+    pub fn key_bytes(&self) -> &[u8; 32] {
+        &self.bytes
     }
 
     /// The key as it was written.

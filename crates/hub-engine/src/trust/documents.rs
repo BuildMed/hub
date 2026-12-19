@@ -92,7 +92,10 @@ impl Root {
             if epochs.last().is_some_and(|p| p.epoch >= e.epoch) {
                 return Err(invalid(format!("epochs[{i}].epoch"), Problem::NotAscending));
             }
-            if epochs.iter().any(|p| p.key.key_id() == key.key_id()) {
+            if epochs
+                .iter()
+                .any(|p| p.key.key_id() == key.key_id() || p.key.key_bytes() == key.key_bytes())
+            {
                 return Err(invalid(format!("epochs[{i}].key"), Problem::Duplicate));
             }
             epochs.push(Epoch {
@@ -326,6 +329,12 @@ mod tests {
         );
         assert_eq!(
             field(root(|v| v["epochs"][1]["key"] = json!("RWQ"))),
+            "epochs[1].key"
+        );
+        // K1's key bytes under another key ID.
+        let k1_as_id_4 = "RWQEAAAAAAAAAGZyDkFzE0ZaoHzHf5S41pwI4k2RzI5oYUdxsDdpFRTQ";
+        assert_eq!(
+            field(root(|v| v["epochs"][1]["key"] = json!(k1_as_id_4))),
             "epochs[1].key"
         );
         assert!(matches!(

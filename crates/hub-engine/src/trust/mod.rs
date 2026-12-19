@@ -189,7 +189,7 @@ impl<S: TrustStore> Trust<S> {
         local
             .kept
             .raise_position(&track(&record), record.position());
-        self.save(&local)?;
+        self.save(&mut local)?;
         Ok(AcceptedRelease { record })
     }
 
@@ -232,12 +232,25 @@ impl<S: TrustStore> Trust<S> {
         if !contiguous {
             return Err(TrustError::EvidenceRoots);
         }
-        local.chain.add(Source::Evidence, roots)?;
+        // A root that fails stops the walk, but the versions verified before
+        // it are kept: a revocation they carry is learnt either way.
+        let added = local.chain.add(Source::Evidence, roots);
+        self.save(&mut local)?;
+        added?;
         // The anchor's root may be reached through the evidence's roots.
-        local
+        let anchored = local
             .chain
-            .add(Source::Anchor, std::mem::take(&mut local.anchor_roots))?;
-        self.save(&local)?;
+            .add(Source::Anchor, std::mem::take(&mut local.anchor_roots));
+        self.save(&mut local)?;
+        anchored?;
+        // The checkpoint has seen a newer root than this hub can now reach:
+        // the hub was downgraded. Fail closed until it is updated.
+        if local.saved.root_version > local.chain.newest().version() {
+            return Err(TrustError::RootUnverified {
+                from: Source::Checkpoint,
+                version: local.saved.root_version,
+            });
+        }
 
         let key_auth = KeyAuthorisation::parse(&evidence.key_auth.bytes)
             .map_err(|error| doc(Source::Evidence, "key authorisation", error))?;
@@ -349,10 +362,15 @@ impl<S: TrustStore> Trust<S> {
                 .collect();
             parse_roots(from, &signed)
         };
-        chain.add(
-            Source::Checkpoint,
-            stored(Source::Checkpoint, &checkpoint.roots)?,
-        )?;
+        // Roots at or below the embedded version are settled by the embedded
+        // history, so a checkpoint copy of one (perhaps a fork a hub update
+        // has since replaced) is ignored; the next save drops it.
+        let embedded_version = self.embedded.root_version();
+        let above: Vec<Parsed> = stored(Source::Checkpoint, &checkpoint.roots)?
+            .into_iter()
+            .filter(|p| p.root.version() > embedded_version)
+            .collect();
+        chain.add(Source::Checkpoint, above)?;
         let mut floors = self.embedded.floors.clone();
         let mut anchor_roots = Vec::new();
         if let Some(anchor) = &anchor {
@@ -365,16 +383,31 @@ impl<S: TrustStore> Trust<S> {
             anchor_roots,
             floors,
             kept: checkpoint.floors.clone(),
-            embedded_version: self.embedded.root_version(),
+            kept_root_version: checkpoint.root_version,
+            embedded_version,
             saved: checkpoint,
         })
     }
 
     /// Writes the checkpoint if this run learnt something it doesn't hold: a
-    /// root above the embedded one, or a higher position. Values already in
-    /// the embedded set or the anchor aren't copied into it.
-    fn save(&self, local: &Local) -> Result<(), TrustError> {
+    /// root above the embedded one (with its version and the epochs it
+    /// revokes, which outlive its bytes once a hub update embeds it), or a
+    /// higher position. Values already in the embedded set or the anchor
+    /// aren't copied into it.
+    fn save(&self, local: &mut Local) -> Result<(), TrustError> {
+        let newest = local.chain.newest();
+        if newest.version() > local.embedded_version {
+            local.kept.revoked.extend(
+                newest
+                    .epochs()
+                    .iter()
+                    .filter(|e| e.status == EpochStatus::Revoked)
+                    .map(|e| e.epoch),
+            );
+            local.kept_root_version = local.kept_root_version.max(newest.version());
+        }
         let next = Checkpoint {
+            root_version: local.kept_root_version,
             roots: local
                 .chain
                 .roots
@@ -396,7 +429,9 @@ impl<S: TrustStore> Trust<S> {
             .map_err(|e| TrustError::Store {
                 from: Source::Checkpoint,
                 message: e.to_string(),
-            })
+            })?;
+        local.saved = next;
+        Ok(())
     }
 }
 
@@ -418,6 +453,8 @@ struct Local {
     floors: Floors,
     /// The checkpoint's own floors, raised by what this run accepts.
     kept: Floors,
+    /// The highest root version any run of this user's hub has verified.
+    kept_root_version: u64,
     embedded_version: u64,
     /// The checkpoint as read, so an unchanged one isn't rewritten.
     saved: Checkpoint,
@@ -530,6 +567,13 @@ fn parse_roots(from: Source, roots: &[Signed]) -> Result<Vec<Parsed>, TrustError
         .iter()
         .map(|s| {
             let root = Root::parse(&s.bytes).map_err(|e| doc(from, "root", e))?;
+            if s.signature.len() > sig::MAX_SIGNATURE_FILE_LEN {
+                return Err(TrustError::RootSignature {
+                    from,
+                    version: root.version(),
+                    error: SigError::Encoding,
+                });
+            }
             // Root::parse proved the JSON is UTF-8.
             let json = String::from_utf8(s.bytes.clone()).expect("JSON is UTF-8");
             let sig =
