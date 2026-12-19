@@ -185,7 +185,14 @@ fn corrupt(path: &Path, what: &str) -> io::Error {
 /// fails rather than replace an existing file. So an interrupted run never
 /// leaves a partial object under its key.
 fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let temp = write_temp(path, bytes)?;
+    // A temporary file that already exists is an error, not "the target exists".
+    let temp = write_temp(path, bytes).map_err(|e| {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            io::Error::other(e)
+        } else {
+            e
+        }
+    })?;
     let linked = fs::hard_link(&temp, path);
     let _ = fs::remove_file(&temp);
     linked
@@ -195,7 +202,11 @@ fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
 fn write_temp(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
     let dir = path.parent().expect("a file in a folder");
     let name = path.file_name().expect("a file name").to_string_lossy();
-    let temp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    // Unique within this run too, so a stale file left by a killed run that
+    // had the same process ID can't be mistaken for the target existing.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = dir.join(format!(".{name}.{}.{n}.tmp", std::process::id()));
     let result = (|| {
         let mut file = OpenOptions::new()
             .write(true)
@@ -286,6 +297,8 @@ impl TrackLock {
                         sequence: q.parse().ok()?,
                     })
                 })
+                // Exactly as the tool names them, so `01-1` can't shadow `1-1`.
+                .filter(|p| format!("{}-{}", p.epoch, p.sequence) == stem)
                 .ok_or_else(|| corrupt(&path, "isn't named <epoch>-<sequence>.json"))?;
             let sig = fs::read(path.with_extension("sig"))?;
             out.insert(position, (fs::read(&path)?, sig));
