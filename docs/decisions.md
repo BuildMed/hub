@@ -342,3 +342,4 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Liability cap | **USD 5** for direct damages, as Microsoft's terms set. |
 | Confidentiality and feedback | **Kept** (sections 6 and 7). |
 | Scope | The Hub and pre-release builds installed through it (the Hub Test App now, MedSim later). Prices, sales and accounts wait for the sales model. |
+| Silent installs | **A silent setup (`/S`) without the current accepted version stops with exit code 2 before writing anything**, because it can't show the licence (chief of staff's call, approved for the owner on 2026-12-19). Passive setups (`/P`, the updater's) still show the page when the version changed; a silent setup with the current version stored installs as before. |
