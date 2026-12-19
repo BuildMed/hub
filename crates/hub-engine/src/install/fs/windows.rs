@@ -7,8 +7,11 @@
 //! - links, renames and deletions act on a handle and name their target by a
 //!   folder handle and one name (`FileLinkInformation`, `FileRenameInfoEx`,
 //!   `FileDispositionInfoEx` with POSIX semantics);
-//! - every handle shares read, write and delete, except files opened to read
-//!   their bytes, which don't share write.
+//! - every handle shares read, write and delete, except: files opened to
+//!   read their bytes don't share write; pinned folders and files, new files
+//!   and lock files don't share delete, so nobody can rename, delete or
+//!   replace them while the engine holds them;
+//! - only NTFS volumes are used (ADR 0004, "Drives").
 
 use std::ffi::{OsString, c_void};
 use std::fs::File;
@@ -45,12 +48,12 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FileDispositionInfo,
     FileDispositionInfoEx, FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileIdInfo,
     FlushFileBuffers, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    GetFinalPathNameByHandleW, OPEN_EXISTING, QueryDosDeviceW, SYNCHRONIZE,
-    SetFileInformationByHandle, VOLUME_NAME_DOS,
+    GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, OPEN_EXISTING, QueryDosDeviceW,
+    SYNCHRONIZE, SetFileInformationByHandle, VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
-use super::{DirEntry, EntryKind, FileMeta, Fs, FsError, OsFs, plain_name};
+use super::{DirEntry, Durability, EntryKind, FileMeta, Fs, FsError, OsFs, plain_name};
 
 /// `FILE_RENAME_FLAG_*` (ntifs.h), here to avoid another windows-sys feature.
 const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x1;
@@ -411,6 +414,56 @@ fn list_entries(dir: &Dir, strict: bool) -> Result<Vec<DirEntry>, FsError> {
     Ok(out)
 }
 
+/// Only NTFS: hard links, POSIX renames and deletion, and the ACLs ADR 0004
+/// relies on are NTFS's. Asked of the volume through the root's handle.
+fn check_ntfs(root: HANDLE) -> Result<(), FsError> {
+    let mut name = [0u16; 64];
+    // SAFETY: a valid handle; every output but the name buffer is skipped.
+    let ok = unsafe {
+        GetVolumeInformationByHandleW(
+            root,
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(last_error());
+    }
+    let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+    let name = String::from_utf16_lossy(&name[..end]);
+    if name == "NTFS" {
+        Ok(())
+    } else {
+        Err(FsError::Unsupported(name))
+    }
+}
+
+/// Renames an open handle to `name` in `root`, replacing a file there (POSIX
+/// semantics where the file system has them), and flushes it.
+fn commit_handle(handle: HANDLE, root: HANDLE, name: &[u16]) -> Result<Durability, FsError> {
+    let flags = FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+    match set_rename(handle, FileRenameInformationEx, flags, root, name) {
+        Ok(()) => {}
+        // A file system without POSIX renames.
+        Err(RenameError::Unsupported) => set_rename(handle, FileRenameInformation, 1, root, name)?,
+        Err(RenameError::Fs(e)) => return Err(e),
+    }
+    // Flushing a file commits NTFS's log, the rename included. The rename
+    // has happened whatever this returns, so a failure is reported apart.
+    // SAFETY: a valid handle with write access.
+    if unsafe { FlushFileBuffers(handle) } == 0 {
+        return Ok(Durability::Uncertain(
+            io::Error::last_os_error().to_string(),
+        ));
+    }
+    Ok(Durability::Durable)
+}
+
 /// Only local disk volumes: not a network share, a `subst` drive or a RAM
 /// disk, whose roots aren't a volume's root (ADR 0004, "Custom install folder").
 fn check_drive(letter: u8) -> Result<(), FsError> {
@@ -472,6 +525,7 @@ impl Fs for OsFs {
         }
         // SAFETY: a new handle we own.
         let (handle, _) = checked(unsafe { OwnedHandle::from_raw_handle(handle as _) }, true)?;
+        check_ntfs(handle.as_raw_handle() as HANDLE)?;
         let mut dir = Dir { handle };
         for component in components {
             let Component::Normal(name) = component else {
@@ -535,6 +589,40 @@ impl Fs for OsFs {
         })
     }
 
+    fn create_dir_pinned(&self, parent: &Dir, name: &str) -> Result<Dir, FsError> {
+        // DELETE so `rename_open_dir` can rename it by this handle; no
+        // FILE_SHARE_DELETE, so nobody else can.
+        let handle = nt_open(
+            parent.raw(),
+            &wide(name)?,
+            DIR_ACCESS | DELETE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            FILE_CREATE,
+            FILE_DIRECTORY_FILE,
+        )?;
+        Ok(Dir {
+            handle: checked(handle, true)?.0,
+        })
+    }
+
+    fn rename_open_dir(
+        &self,
+        dir: &Dir,
+        _parent: &Dir,
+        _name: &str,
+        to: &Dir,
+        to_name: &str,
+    ) -> Result<(), FsError> {
+        let target = wide(to_name)?;
+        let i = info(dir.raw())?;
+        if is_reparse(&i) || i.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            return Err(FsError::Unsafe);
+        }
+        // POSIX renames are for files: a plain rename that doesn't replace.
+        set_rename(dir.raw(), FileRenameInformation, 0, to.raw(), &target)?;
+        Ok(())
+    }
+
     fn open_read(&self, dir: &Dir, name: &str) -> Result<(File, FileMeta), FsError> {
         open_file(
             dir,
@@ -552,20 +640,35 @@ impl Fs for OsFs {
     }
 
     fn create_new(&self, dir: &Dir, name: &str, _executable: bool) -> Result<File, FsError> {
-        let access = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
-        Ok(open_file(
-            dir,
-            name,
-            access,
-            FILE_SHARE_READ | FILE_SHARE_DELETE,
-            FILE_CREATE,
-        )?
-        .0)
+        // DELETE so `commit_file` can rename it by this handle. Sharing read
+        // only: nobody else can write, rename or delete it while it is open.
+        let access = FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE;
+        Ok(open_file(dir, name, access, FILE_SHARE_READ, FILE_CREATE)?.0)
+    }
+
+    fn commit_file(
+        &self,
+        file: &File,
+        _parent: &Dir,
+        _name: &str,
+        to: &Dir,
+        to_name: &str,
+    ) -> Result<Durability, FsError> {
+        let target = wide(to_name)?;
+        let raw = file.as_raw_handle() as HANDLE;
+        let i = info(raw)?;
+        if is_reparse(&i) || i.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            return Err(FsError::Unsafe);
+        }
+        commit_handle(raw, to.raw(), &target)
     }
 
     fn open_lock_file(&self, dir: &Dir, name: &str) -> Result<File, FsError> {
         let access = FILE_GENERIC_READ | FILE_GENERIC_WRITE;
-        let (file, meta) = open_file(dir, name, access, SHARE_ALL, FILE_OPEN_IF)?;
+        // No FILE_SHARE_DELETE: while any hub has the lock file open, nobody
+        // can rename it away and lock a replacement at its name.
+        let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+        let (file, meta) = open_file(dir, name, access, share, FILE_OPEN_IF)?;
         // A hard link planted at a lock's name would lock someone else's file.
         if meta.links != 1 {
             return Err(FsError::Unsafe);

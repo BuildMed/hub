@@ -11,7 +11,7 @@ impl TempDir {
     pub fn new(label: &str) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
+        let path = base().join(format!(
             "hub-engine-test-{label}-{}-{n}",
             std::process::id()
         ));
@@ -23,6 +23,23 @@ impl TempDir {
     pub fn path(&self) -> &Path {
         &self.0
     }
+}
+
+/// The temp folder, or on Windows, if it isn't on NTFS (the engine refuses
+/// any other file system, ADR 0004 "Drives"; a developer may point TEMP at
+/// a ReFS Dev Drive), the user's own temp folder under `%LOCALAPPDATA%`.
+fn base() -> PathBuf {
+    let temp = std::env::temp_dir();
+    #[cfg(windows)]
+    {
+        use hub_engine::install::fs::{Fs, FsError, OsFs};
+        let canonical = std::fs::canonicalize(&temp).unwrap_or_else(|_| temp.clone());
+        if let Err(FsError::Unsupported(_)) = OsFs.open_path(&canonical) {
+            let local = std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA is set");
+            return PathBuf::from(local).join("Temp");
+        }
+    }
+    temp
 }
 
 impl Drop for TempDir {

@@ -163,7 +163,7 @@ impl World {
                 &lock,
                 &self.library,
                 &staged,
-                &evidence,
+                &accepted,
                 &running.map(|r| r.builds(&lock)).unwrap_or_default(),
             )
             .unwrap();
@@ -730,6 +730,29 @@ impl Fs for Planting {
     }
     fn open_dir_pinned(&self, parent: &Self::Dir, name: &str) -> Result<Self::Dir, FsError> {
         OsFs.open_dir_pinned(parent, name)
+    }
+    fn create_dir_pinned(&self, parent: &Self::Dir, name: &str) -> Result<Self::Dir, FsError> {
+        OsFs.create_dir_pinned(parent, name)
+    }
+    fn rename_open_dir(
+        &self,
+        dir: &Self::Dir,
+        parent: &Self::Dir,
+        name: &str,
+        to: &Self::Dir,
+        to_name: &str,
+    ) -> Result<(), FsError> {
+        OsFs.rename_open_dir(dir, parent, name, to, to_name)
+    }
+    fn commit_file(
+        &self,
+        file: &std::fs::File,
+        parent: &Self::Dir,
+        name: &str,
+        to: &Self::Dir,
+        to_name: &str,
+    ) -> Result<hub_engine::install::fs::Durability, FsError> {
+        OsFs.commit_file(file, parent, name, to, to_name)
     }
     fn open_read(&self, dir: &Self::Dir, name: &str) -> Result<(std::fs::File, FileMeta), FsError> {
         OsFs.open_read(dir, name)
