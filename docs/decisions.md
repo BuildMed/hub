@@ -352,3 +352,15 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Scope | The Hub and pre-release builds installed through it (the Hub Test App now, MedSim later). Prices, sales and accounts wait for the sales model. |
 | Silent installs | **A silent setup (`/S`) without the current accepted version stops with exit code 2 before writing anything**, because it can't show the licence (chief of staff's call, approved for the owner on 2026-12-19). Passive setups (`/P`, the updater's) still show the page when the version changed; a silent setup with the current version stored installs as before. |
 | Reviews paused | **Reviews are paused for now** (owner, 2026-12-19: "Just keep on doing the work. Don't worry about reviews right now", with Codex Hub out of usage). A PR merges once CI is green and the chief of staff has checked the diff, recorded as `opus-5.5` with a note that it's the chief of staff's check. Each PR merged this way gets a cross-family review later (Astra once Codex Hub is back), with any findings in a ticket. Antigravity isn't used for now (owner: "Don't run anti-gravity"). |
+
+## 2026-12-19 (key ceremony, #17; the owner's "one script I run", details by the keys lane for the chief of staff to confirm)
+
+| Topic | Decision |
+|---|---|
+| Shape | **One command the owner runs once on their Windows PC** (owner): `hub-keys generate`, a first-party developer tool in `tools/hub-keys`, makes all three key pairs and writes `private-keys` (USB stick and password manager) and `public-keys` (the repo's `keys/`). `hub-keys verify-restore` is the restore test. Procedure and runbooks: `docs/keys.md`. |
+| Password | **One password for all three keys**, at least 12 characters, asked twice and never shown, saved or logged. The owner's password manager makes and holds it. Separate passwords would add hassle without much gain: all three backups sit in the same password manager entry. |
+| Formats | **Ed25519 explicitly** (ADR 0003, 0005). The root and release keys are encrypted minisign secret keys, as `hub-publish` reads them; the Tauri key is written exactly as `tauri signer generate` writes it (base64 of the minisign box), so Tauri's signer reads it unchanged. No plain secret key reaches the disk. |
+| First epoch | **The ceremony also signs root version 1** (root key, epoch 1 = the release key, `authorised`), **the release key's first authorisation**, and `embedded.json`, because the root key is only out during a ceremony. |
+| Scope and validity | **Products `hub-test-app` and `medsim`, channel `stable`, valid 730 days** by default, so MedSim needs no second ceremony. Renewal, new epochs and root rotation need root-signing commands: #97. |
+| Files | **The private folder is owner-only** (Unix `0700`/`0600`; Windows `icacls` for the current user; a FAT or exFAT stick keeps no permissions and the tool says so). The tool never writes over an existing folder or inside a Git clone. |
+| Dependencies | **No new crates**; `scrypt` and `salsa20` build optimised in the dev profile so key tests stay fast. |
