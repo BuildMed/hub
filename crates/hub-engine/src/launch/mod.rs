@@ -105,6 +105,11 @@ pub enum LaunchError {
     /// Reading the receipt, taking the lock or reaching the Library failed.
     #[error(transparent)]
     Install(InstallError),
+    /// The Library or the product's folder is missing (an unplugged drive),
+    /// is a link or reparse point, or can't be read: nothing in the build is
+    /// at fault, so Repair wouldn't help.
+    #[error("{path:?} can't be reached safely ({message})")]
+    Unreachable { path: PathBuf, message: String },
     /// A link, reparse point or unexpected kind of entry in the build or on
     /// the way to it.
     #[error("{path:?} is a link, a reparse point or an unexpected entry, so the launch is refused")]
@@ -150,30 +155,33 @@ pub enum LaunchError {
 }
 
 impl LaunchError {
-    /// Whether the build itself is damaged or not what was signed, so the
+    /// Whether the build itself is damaged or isn't what was signed, so the
     /// hub offers Repair (#21) instead of Play (ADR 0004, "Before every
-    /// launch", step 4): a changed, missing or extra file, a link inside the
-    /// build, damaged or refused `.hub\` evidence (a revoked epoch included:
-    /// repairing installs the channel's current release), a receipt that
-    /// doesn't match it, or a product copied or moved here. Nothing was
-    /// launched. The other errors aren't the build's fault: an elevated hub,
-    /// another operation holding the product, a build for another platform,
-    /// or a failure to read or start.
+    /// launch", step 4). Nothing was launched. True for a changed, missing
+    /// or extra file, a link inside the build, damaged `.hub\` evidence or
+    /// evidence the trust rules refuse (a revoked epoch included: repairing
+    /// installs the channel's current release), a damaged receipt or one
+    /// that doesn't match the build, and a product copied or moved here.
+    /// False when the build isn't at fault: an elevated hub, another
+    /// operation holding the product, the hub's own trust state or `state\`
+    /// failing, an unreachable Library, a build for another platform, or a
+    /// failure to read or start.
     pub fn needs_repair(&self) -> bool {
         match self {
             Self::Unsafe { .. }
             | Self::Evidence { .. }
-            | Self::Trust(_)
             | Self::WrongBuild(_)
             | Self::Moved
             | Self::ExtraFile { .. }
             | Self::MissingFile { .. }
             | Self::Tampered { .. } => true,
+            Self::Trust(e) => trust_needs_repair(e),
+            Self::Install(e) => matches!(e, InstallError::BadReceipt { .. }),
             Self::Elevated
             | Self::ElevationUnknown(_)
             | Self::Busy
             | Self::NotInstalled
-            | Self::Install(_)
+            | Self::Unreachable { .. }
             | Self::WrongPlatform { .. }
             | Self::NotAnExe(_)
             | Self::PathTooLong { .. }
@@ -181,6 +189,43 @@ impl LaunchError {
             | Self::Io { .. }
             | Self::Spawn(_) => false,
         }
+    }
+}
+
+/// Whether a trust refusal is the build's evidence's fault. The hub's own
+/// state (the embedded roots, the machine anchor, the user's checkpoint)
+/// failing isn't something repairing a product fixes.
+fn trust_needs_repair(e: &TrustError) -> bool {
+    use crate::trust::Source;
+    match e {
+        TrustError::Document { from, .. }
+        | TrustError::RootNotInHistory { from, .. }
+        | TrustError::RootSignature { from, .. }
+        | TrustError::RootTransition { from, .. }
+        | TrustError::RootUnverified { from, .. } => *from == Source::Evidence,
+        TrustError::Signature { .. }
+        | TrustError::EvidenceRoots
+        | TrustError::KeyNotAuthorised
+        | TrustError::KeyMismatch
+        | TrustError::OutOfScope
+        | TrustError::StaleKeyAuthorisation
+        | TrustError::EpochRetired
+        | TrustError::EpochRevoked
+        | TrustError::Expired(_)
+        | TrustError::BelowFloor { .. }
+        | TrustError::DescriptorMismatch => true,
+        TrustError::Store { .. }
+        | TrustError::CheckpointLimit
+        | TrustError::RootConflict { .. } => false,
+    }
+}
+
+/// Maps an error reaching the Library or the product's folder (above the
+/// build) to [`LaunchError::Unreachable`].
+fn unreachable(path: &Path) -> impl Fn(FsError) -> LaunchError + '_ {
+    move |e| LaunchError::Unreachable {
+        path: path.to_owned(),
+        message: e.to_string(),
     }
 }
 
@@ -210,7 +255,11 @@ impl From<InstallError> for LaunchError {
     fn from(e: InstallError) -> Self {
         match e {
             InstallError::Busy => Self::Busy,
-            InstallError::Unsafe { path } => Self::Unsafe { path },
+            // `state\` or a lock: the hub's, not the build's.
+            InstallError::Unsafe { path } => Self::Unreachable {
+                path,
+                message: "a link, reparse point or unexpected entry".into(),
+            },
             other => Self::Install(other),
         }
     }
@@ -500,10 +549,10 @@ impl<P: Spawn> Launcher<P> {
 
         let product_path = library.join(product.as_str());
         let build_path = product_path.join(BUILDS).join(build.as_str());
-        let lib = fs.open_path(library).map_err(at(library))?;
+        let lib = fs.open_path(library).map_err(unreachable(library))?;
         let product_dir = fs
             .open_dir(&lib, product.as_str())
-            .map_err(at(&product_path))?;
+            .map_err(unreachable(&product_path))?;
         let builds = fs
             .open_dir(&product_dir, BUILDS)
             .map_err(at(&product_path.join(BUILDS)))?;
@@ -1136,6 +1185,50 @@ mod tests {
             "99999.json",
         ] {
             assert_eq!(root_file_version(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_the_builds_own_faults_need_repair() {
+        use crate::trust::Source;
+        let path = || PathBuf::from("x");
+        for yes in [
+            LaunchError::Tampered { path: path() },
+            LaunchError::ExtraFile { path: path() },
+            LaunchError::Trust(TrustError::EpochRevoked),
+            LaunchError::Trust(TrustError::RootUnverified {
+                from: Source::Evidence,
+                version: 2,
+            }),
+            LaunchError::Install(InstallError::BadReceipt {
+                path: path(),
+                message: String::new(),
+            }),
+        ] {
+            assert!(yes.needs_repair(), "{yes:?}");
+        }
+        for no in [
+            LaunchError::Busy,
+            LaunchError::Elevated,
+            LaunchError::Unreachable {
+                path: path(),
+                message: String::new(),
+            },
+            LaunchError::Trust(TrustError::Store {
+                from: Source::Checkpoint,
+                message: String::new(),
+            }),
+            LaunchError::Trust(TrustError::RootUnverified {
+                from: Source::Checkpoint,
+                version: 2,
+            }),
+            LaunchError::from(InstallError::Unsafe { path: path() }),
+            LaunchError::Io {
+                path: path(),
+                message: String::new(),
+            },
+        ] {
+            assert!(!no.needs_repair(), "{no:?}");
         }
     }
 

@@ -80,6 +80,11 @@ const RENAME_RETRIES: u32 = 10;
 const RENAME_RETRY_WAIT: Duration = Duration::from_millis(100);
 /// How long to wait for another hub to finish with the index.
 const INDEX_LOCK_WAIT: Duration = Duration::from_secs(10);
+/// How long a product's lock is tried before it counts as held. On Unix, a
+/// process another thread is starting holds a copy of every open lock file
+/// between `fork` and `exec`, so a lock just released can look held for a
+/// moment.
+const PRODUCT_LOCK_WAIT: Duration = Duration::from_millis(500);
 
 /// Why a product operation failed.
 #[derive(Debug, Error)]
@@ -272,20 +277,33 @@ impl<F: Fs> Machine<F> {
 
     // ---- Locks ----
 
-    /// Takes the product's lock in `state\locks\`, or fails at once with
-    /// [`InstallError::Busy`] if someone holds it.
+    /// Takes the product's lock in `state\locks\`, or fails with
+    /// [`InstallError::Busy`] if someone holds it: at once on Windows, and
+    /// after [`PRODUCT_LOCK_WAIT`] on Unix.
     pub fn lock(&self, product: &ProductId) -> Result<ProductLock, InstallError> {
         let file = self.lock_file(&format!("product-{product}.lock"))?;
-        match file.try_lock() {
-            Ok(()) => Ok(ProductLock {
-                product: product.clone(),
-                _file: file,
-            }),
-            Err(TryLockError::WouldBlock) => Err(InstallError::Busy),
-            Err(TryLockError::Error(e)) => Err(InstallError::LockUnavailable {
-                path: self.state.join(LOCKS),
-                message: e.to_string(),
-            }),
+        let start = Instant::now();
+        loop {
+            match file.try_lock() {
+                Ok(()) => {
+                    return Ok(ProductLock {
+                        product: product.clone(),
+                        _file: file,
+                    });
+                }
+                Err(TryLockError::WouldBlock)
+                    if cfg!(unix) && start.elapsed() < PRODUCT_LOCK_WAIT =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(TryLockError::WouldBlock) => return Err(InstallError::Busy),
+                Err(TryLockError::Error(e)) => {
+                    return Err(InstallError::LockUnavailable {
+                        path: self.state.join(LOCKS),
+                        message: e.to_string(),
+                    });
+                }
+            }
         }
     }
 

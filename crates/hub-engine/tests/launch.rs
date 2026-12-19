@@ -662,17 +662,28 @@ async fn a_build_with_many_files_launches_when_all_match() {
     launch_with(&world, &launcher, &[]).unwrap();
     assert_eq!(r.plans().len(), 1);
 
-    // The last file of all, changed, is still found.
-    let path = replace(
-        &world,
-        "Content/Paks/p3/f199.pak",
-        &noise("x", 1 + 199 * 997),
-    );
+    // The smallest file, checked last, is still found.
+    let path = replace(&world, "Content/Paks/p0/f0.pak", &noise("x", 1));
     let err = launch_with(&world, &launcher, &[]).unwrap_err();
     assert!(
         matches!(&err, LaunchError::Tampered { path: p } if *p == path),
         "{err:?}"
     );
+    // With two changed files, the one first in the descriptor is reported,
+    // though the larger one, later in it, is read first.
+    let first = replace(&world, "data/greeting.txt", &text("v2 ", 100));
+    replace(
+        &world,
+        "Content/Paks/p3/f199.pak",
+        &noise("x", 1 + 199 * 997),
+    );
+    for _ in 0..5 {
+        let err = launch_with(&world, &launcher, &[]).unwrap_err();
+        assert!(
+            matches!(&err, LaunchError::Tampered { path: p } if *p == first),
+            "{err:?}"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -691,10 +702,12 @@ async fn a_data_file_made_executable_is_refused() {
 }
 
 /// The real filesystem, except that opening `trigger` for the check also
-/// plants a DLL in the build: a file added while the build is being hashed.
+/// plants a DLL at `plant` (a file added while the build is being hashed),
+/// or, with `remove`, deletes the file at `plant` first.
 struct Planting {
     trigger: &'static str,
     plant: PathBuf,
+    remove: bool,
 }
 
 impl Fs for Planting {
@@ -726,8 +739,12 @@ impl Fs for Planting {
         dir: &Self::Dir,
         name: &str,
     ) -> Result<(std::fs::File, FileMeta), FsError> {
-        if name == self.trigger && !self.plant.exists() {
-            std::fs::write(&self.plant, b"MZ").unwrap();
+        if name == self.trigger {
+            if self.remove {
+                let _ = std::fs::remove_file(&self.plant);
+            } else if !self.plant.exists() {
+                std::fs::write(&self.plant, b"MZ").unwrap();
+            }
         }
         OsFs.open_pinned(dir, name)
     }
@@ -785,6 +802,7 @@ async fn a_file_planted_while_the_build_is_hashed_blocks_the_launch() {
         Planting {
             trigger: "deep.txt",
             plant: plant.clone(),
+            remove: false,
         },
         &world.state,
         vec![world.library.clone()],
@@ -807,26 +825,76 @@ async fn a_file_planted_while_the_build_is_hashed_blocks_the_launch() {
     assert!(r.plans().is_empty());
 }
 
+#[tokio::test]
+async fn a_file_removed_while_the_build_is_checked_blocks_the_launch() {
+    let world = installed("launch-removed-late").await;
+    let gone = world.build_dir("v1").join("data/more/deep.txt");
+    let machine = Machine::with_fs(
+        Planting {
+            trigger: "deep.txt",
+            plant: gone.clone(),
+            remove: true,
+        },
+        &world.state,
+        vec![world.library.clone()],
+    );
+    let (launcher, r) = recorder();
+    let store = MemStore::default();
+    let err = launcher
+        .launch(
+            &machine,
+            &Trust::new(embedded(&[]), &store),
+            &world.library,
+            &product(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&err, LaunchError::MissingFile { path } if *path == gone),
+        "{err:?}"
+    );
+    assert!(err.needs_repair());
+    assert!(r.plans().is_empty());
+}
+
 /// While the product starts, every file of the build that was checked is
-/// still pinned: nobody can write, replace or rename it. Once it has
-/// started, the pins are gone.
+/// still pinned (nobody can write, replace or rename it), and so is every
+/// folder of the build (nobody can rename it and put another in its place).
+/// Once it has started, the pins are gone.
 #[cfg(windows)]
 #[tokio::test]
-async fn every_checked_file_stays_pinned_until_the_process_has_started() {
+async fn every_checked_file_and_folder_stays_pinned_until_the_process_has_started() {
+    /// `ERROR_SHARING_VIOLATION` and `ERROR_ACCESS_DENIED`.
+    const SHARING: i32 = 32;
+    const DENIED: i32 = 5;
     struct Probe {
         files: Vec<PathBuf>,
-        held: Arc<Mutex<Vec<(PathBuf, bool, bool)>>>,
+        folders: Vec<PathBuf>,
+        /// (path, write refused with, rename refused with)
+        held: Arc<Mutex<Vec<(PathBuf, Option<i32>, Option<i32>)>>>,
+    }
+    fn try_rename(from: &Path) -> Option<i32> {
+        let to = from.with_extension("moved");
+        match std::fs::rename(from, &to) {
+            Ok(()) => {
+                std::fs::rename(&to, from).unwrap();
+                None
+            }
+            Err(e) => e.raw_os_error(),
+        }
     }
     impl Spawn for Probe {
         fn spawn(&self, _plan: &Plan) -> std::io::Result<Box<dyn Process>> {
+            let mut held = self.held.lock().unwrap();
             for f in &self.files {
-                let write = std::fs::OpenOptions::new().write(true).open(f).is_err();
-                let moved = f.with_extension("moved");
-                let rename = std::fs::rename(f, &moved).is_err();
-                if !rename {
-                    std::fs::rename(&moved, f).unwrap();
-                }
-                self.held.lock().unwrap().push((f.clone(), write, rename));
+                let write = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(f)
+                    .err()
+                    .and_then(|e| e.raw_os_error());
+                held.push((f.clone(), write, try_rename(f)));
+            }
+            for d in &self.folders {
+                held.push((d.clone(), None, try_rename(d)));
             }
             Ok(Box::new(Recorded(Arc::new((
                 Mutex::new(true),
@@ -850,26 +918,40 @@ async fn every_checked_file_stays_pinned_until_the_process_has_started() {
     .iter()
     .map(|f| build.join(f))
     .collect();
+    // `media` holds one pinned file; `data` holds only a pinned folder and
+    // a file, so it is refused both ways.
+    let folders: Vec<PathBuf> = ["data/more", "data", "media"]
+        .iter()
+        .map(|f| build.join(f))
+        .collect();
     let held = Arc::new(Mutex::new(Vec::new()));
     let launcher = Launcher::with_spawner(Probe {
         files: files.clone(),
+        folders: folders.clone(),
         held: held.clone(),
     })
     .with_elevation(standard);
     let mut launched = launch_with(&world, &launcher, &[]).unwrap();
-    for (f, write, rename) in held.lock().unwrap().iter() {
+    let held = held.lock().unwrap().clone();
+    assert_eq!(held.len(), files.len() + folders.len());
+    for (path, write, rename) in &held {
+        if files.contains(path) {
+            assert_eq!(*write, Some(SHARING), "{path:?} could be written");
+        }
         assert!(
-            write && rename,
-            "{f:?} wasn't pinned: write {write}, rename {rename}"
+            matches!(rename, Some(SHARING | DENIED)),
+            "{path:?} could be renamed: {rename:?}"
         );
     }
-    assert_eq!(held.lock().unwrap().len(), files.len());
     launched.wait().unwrap();
+    drop(launched);
     // The pins went with the start.
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&files[1])
-        .unwrap();
+    for f in &files {
+        std::fs::OpenOptions::new().write(true).open(f).unwrap();
+    }
+    for d in &folders {
+        assert_eq!(try_rename(d), None, "{d:?}");
+    }
 }
 
 #[cfg(unix)]

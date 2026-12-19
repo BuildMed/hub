@@ -10,18 +10,27 @@
 //! descriptor's parser enforces ADR 0002's closed list). Files are checked in
 //! parallel, the largest first, so one big file doesn't finish last.
 //!
-//! **Pins:** on Windows the handles are returned as [`Pins`] and held until
-//! the process has started, so nobody can write, replace or rename a checked
-//! file, nor a folder above one, in between. Unix has no sharing modes, so a
-//! pin there would hold nothing; each file is closed once checked, which also
-//! keeps a large build within the process's file-descriptor limit.
+//! **Pins (Windows):** every folder the descriptor implies is opened pinned
+//! ([`Fs::open_dir_pinned`]: nobody can rename or delete it) before any of
+//! its files is read, and every checked file is pinned (nobody can write,
+//! replace or rename it). The handles come back as [`Pins`], held until the
+//! process has started, so every path the product resolves at start names
+//! what was checked. Unix has no sharing modes, so a pin there would hold
+//! nothing: each file is closed once checked, and each file's folders are
+//! opened for it and closed after, so a build of thousands of files and
+//! hundreds of folders stays within the process's descriptor limit.
+//!
+//! **Which error:** when several files fail, the one reported is the first in
+//! the descriptor's order. After a failure, files after it in that order are
+//! skipped (a read in progress stops at its next buffer), and files before it
+//! are still checked.
 
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::descriptor::{BuildDescriptor, FileEntry};
 use crate::digest::Blake3Digest;
@@ -32,35 +41,39 @@ use super::{LaunchError, at, io_at};
 /// How much one worker reads at a time: large enough for BLAKE3's SIMD to
 /// work on many chunks at once.
 const READ_BUFFER: usize = 1024 * 1024;
-/// The most files checked at once. Reading is mostly bound by the disk, and
-/// past this, more readers only add seeks.
+/// The most files checked at once.
 const MAX_WORKERS: usize = 8;
-
-/// The checked files' handles, held until the product has started (Windows).
-#[derive(Debug, Default)]
-pub(super) struct Pins(#[allow(dead_code)] Vec<File>);
 
 /// Whether a pinned handle protects anything on this platform.
 const PINS_HOLD: bool = cfg!(windows);
 
+/// The checked files' and folders' handles, held until the product has
+/// started (Windows; empty on Unix).
+pub(super) struct Pins<D> {
+    _folders: Vec<D>,
+    _files: Vec<File>,
+}
+
 /// Checks every descriptor file but `skip` (the entry executable, checked
-/// through its own pin) against
-/// the descriptor: its length, its Unix mode, and its BLAKE3 unless it is
-/// `size-only`. The first mismatch in the descriptor's order is returned.
+/// through its own pin) against the descriptor: its length, its Unix mode,
+/// and its BLAKE3 unless it is `size-only`.
 pub(super) fn verify_files<F: Fs>(
     fs: &F,
     build_dir: &F::Dir,
     build_path: &Path,
     descriptor: &BuildDescriptor,
     skip: Option<&FileEntry>,
-) -> Result<Pins, LaunchError> {
+) -> Result<Pins<F::Dir>, LaunchError> {
     let workers = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .clamp(1, MAX_WORKERS);
     verify_files_with(fs, build_dir, build_path, descriptor, skip, workers)
 }
 
-/// [`verify_files`] with `workers` readers.
+/// No failure yet.
+const NONE_FAILED: usize = usize::MAX;
+
+/// [`verify_files`] with at most `workers` readers.
 fn verify_files_with<F: Fs>(
     fs: &F,
     build_dir: &F::Dir,
@@ -68,8 +81,12 @@ fn verify_files_with<F: Fs>(
     descriptor: &BuildDescriptor,
     skip: Option<&FileEntry>,
     workers: usize,
-) -> Result<Pins, LaunchError> {
-    let folders = open_folders(fs, build_dir, build_path, descriptor)?;
+) -> Result<Pins<F::Dir>, LaunchError> {
+    let folders = if PINS_HOLD {
+        Some(pin_folders(fs, build_dir, build_path, descriptor)?)
+    } else {
+        None
+    };
     // The work, largest first, keeping each file's index in the descriptor.
     let mut work: Vec<(usize, &FileEntry)> = descriptor
         .files()
@@ -80,24 +97,34 @@ fn verify_files_with<F: Fs>(
     work.sort_by_key(|(i, f)| (std::cmp::Reverse(checked_bytes(f)), *i));
 
     let next = AtomicUsize::new(0);
-    let failed = AtomicBool::new(false);
+    // The lowest descriptor index that failed so far.
+    let first_failed = AtomicUsize::new(NONE_FAILED);
     let errors: Mutex<Vec<(usize, LaunchError)>> = Mutex::new(Vec::new());
-    let pins: Mutex<Vec<File>> = Mutex::new(Vec::new());
-    let workers = workers.clamp(1, work.len().max(1));
+    let pinned: Mutex<Vec<File>> = Mutex::new(Vec::new());
+    let check = Check {
+        fs,
+        build_dir,
+        build_path,
+        folders: folders.as_ref(),
+    };
     let worker = || {
         let mut buffer = vec![0u8; READ_BUFFER];
-        while !failed.load(Ordering::Relaxed) {
-            let Some(&(index, entry)) = work.get(next.fetch_add(1, Ordering::Relaxed)) else {
-                break;
-            };
-            match verify_one(fs, &folders, build_path, entry, &mut buffer) {
-                Ok(file) => {
+        while let Some(&(index, entry)) = work.get(next.fetch_add(1, Ordering::Relaxed)) {
+            // A file after a failure in the descriptor's order can't be the
+            // one reported.
+            let wanted = || index < first_failed.load(Ordering::Relaxed);
+            if !wanted() {
+                continue;
+            }
+            match check.one(entry, &mut buffer, &wanted) {
+                Ok(Some(file)) => {
                     if PINS_HOLD {
-                        pins.lock().unwrap_or_else(|e| e.into_inner()).push(file);
+                        pinned.lock().unwrap_or_else(|e| e.into_inner()).push(file);
                     }
                 }
+                Ok(None) => {}
                 Err(e) => {
-                    failed.store(true, Ordering::Relaxed);
+                    first_failed.fetch_min(index, Ordering::Relaxed);
                     errors
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
@@ -107,18 +134,29 @@ fn verify_files_with<F: Fs>(
         }
     };
     std::thread::scope(|scope| {
-        for _ in 1..workers {
-            scope.spawn(worker);
+        for _ in 1..workers.clamp(1, work.len().max(1)) {
+            // A thread the OS can't start means fewer readers, not a failure.
+            if std::thread::Builder::new()
+                .name("buildmed-launch-check".into())
+                .spawn_scoped(scope, worker)
+                .is_err()
+            {
+                break;
+            }
         }
         worker();
     });
 
-    let mut errors = errors.into_inner().unwrap_or_else(|e| e.into_inner());
-    errors.sort_by_key(|(i, _)| *i);
-    match errors.into_iter().next() {
-        Some((_, e)) => Err(e),
-        None => Ok(Pins(pins.into_inner().unwrap_or_else(|e| e.into_inner()))),
+    let errors = errors.into_inner().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, e)) = errors.into_iter().min_by_key(|(i, _)| *i) {
+        return Err(e);
     }
+    Ok(Pins {
+        _folders: folders
+            .map(|f| f.into_values().filter_map(|f| f.dir.owned()).collect())
+            .unwrap_or_default(),
+        _files: pinned.into_inner().unwrap_or_else(|e| e.into_inner()),
+    })
 }
 
 /// The bytes checking `entry` reads.
@@ -126,15 +164,15 @@ fn checked_bytes(entry: &FileEntry) -> u64 {
     if entry.size_only() { 0 } else { entry.length() }
 }
 
-/// Every folder the descriptor implies, opened from the build's handle and
-/// keyed by its path from the build root ("" for the root itself).
-fn open_folders<'a, F: Fs>(
+/// Every folder the descriptor implies, opened pinned from the build's
+/// handle, keyed by its path from the build root ("" for the root itself).
+fn pin_folders<'a, F: Fs>(
     fs: &F,
     build_dir: &'a F::Dir,
     build_path: &Path,
     descriptor: &BuildDescriptor,
-) -> Result<BTreeMap<String, Folder<'a, F>>, LaunchError> {
-    let mut folders: BTreeMap<String, Folder<'a, F>> = BTreeMap::new();
+) -> Result<BTreeMap<String, Folder<'a, F::Dir>>, LaunchError> {
+    let mut folders: BTreeMap<String, Folder<'a, F::Dir>> = BTreeMap::new();
     folders.insert(
         String::new(),
         Folder {
@@ -156,7 +194,9 @@ fn open_folders<'a, F: Fs>(
             }
             let parent = &folders[&parent_rel];
             let path = parent.path.join(segment);
-            let dir = fs.open_dir(parent.dir.get(), segment).map_err(at(&path))?;
+            let dir = fs
+                .open_dir_pinned(parent.dir.get(), segment)
+                .map_err(at(&path))?;
             folders.insert(
                 rel.clone(),
                 Folder {
@@ -169,8 +209,8 @@ fn open_folders<'a, F: Fs>(
     Ok(folders)
 }
 
-struct Folder<'a, F: Fs> {
-    dir: Handle<'a, F::Dir>,
+struct Folder<'a, D> {
+    dir: Handle<'a, D>,
     path: PathBuf,
 }
 
@@ -186,24 +226,56 @@ impl<D> Handle<'_, D> {
             Handle::Owned(d) => d,
         }
     }
+
+    fn owned(self) -> Option<D> {
+        match self {
+            Handle::Borrowed(_) => None,
+            Handle::Owned(d) => Some(d),
+        }
+    }
 }
 
-/// Opens, pins and checks one file.
-fn verify_one<F: Fs>(
-    fs: &F,
-    folders: &BTreeMap<String, Folder<'_, F>>,
-    build_path: &Path,
-    entry: &FileEntry,
-    buffer: &mut [u8],
-) -> Result<File, LaunchError> {
-    let segments: Vec<&str> = entry.path().segments().collect();
-    let (name, parents) = segments.split_last().expect("a path has a segment");
-    let folder = &folders[&parents.join("/")];
-    let path = folder.path.join(name);
-    debug_assert!(path.starts_with(build_path));
-    let (file, meta) = fs.open_pinned(folder.dir.get(), name).map_err(at(&path))?;
-    check_file(&file, &meta, entry, &path, buffer)?;
-    Ok(file)
+/// What every worker shares.
+struct Check<'a, 'f, F: Fs> {
+    fs: &'a F,
+    build_dir: &'a F::Dir,
+    build_path: &'a Path,
+    /// The pinned folders (Windows); `None` opens each file's folders for it.
+    folders: Option<&'a BTreeMap<String, Folder<'f, F::Dir>>>,
+}
+
+impl<F: Fs> Check<'_, '_, F> {
+    /// Opens, pins and checks one file: `Ok(None)` if `wanted` turned false
+    /// while it was read.
+    fn one(
+        &self,
+        entry: &FileEntry,
+        buffer: &mut [u8],
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<Option<File>, LaunchError> {
+        let segments: Vec<&str> = entry.path().segments().collect();
+        let (name, parents) = segments.split_last().expect("a path has a segment");
+        let (dir, folder_path) = match self.folders {
+            Some(folders) => {
+                let folder = &folders[&parents.join("/")];
+                (Handle::Borrowed(folder.dir.get()), folder.path.clone())
+            }
+            None => {
+                let mut path = self.build_path.to_owned();
+                let mut dir = Handle::Borrowed(self.build_dir);
+                for segment in parents {
+                    path.push(segment);
+                    let child = self.fs.open_dir(dir.get(), segment).map_err(at(&path))?;
+                    dir = Handle::Owned(child);
+                }
+                (dir, path)
+            }
+        };
+        let path = folder_path.join(name);
+        let (file, meta) = self.fs.open_pinned(dir.get(), name).map_err(at(&path))?;
+        let complete = check_file_while(&file, &meta, entry, &path, buffer, wanted)?;
+        Ok(complete.then_some(file))
+    }
 }
 
 /// The file's length, mode and (unless `size-only`) BLAKE3 against `entry`.
@@ -214,6 +286,18 @@ pub(super) fn check_file(
     path: &Path,
     buffer: &mut [u8],
 ) -> Result<(), LaunchError> {
+    check_file_while(file, meta, entry, path, buffer, &|| true).map(|_| ())
+}
+
+/// [`check_file`], stopping early with `Ok(false)` once `wanted` is false.
+fn check_file_while(
+    mut file: &File,
+    meta: &FileMeta,
+    entry: &FileEntry,
+    path: &Path,
+    buffer: &mut [u8],
+    wanted: &dyn Fn() -> bool,
+) -> Result<bool, LaunchError> {
     let tampered = || LaunchError::Tampered {
         path: path.to_owned(),
     };
@@ -222,14 +306,18 @@ pub(super) fn check_file(
         return Err(tampered());
     }
     if entry.size_only() {
-        return Ok(());
+        return Ok(true);
     }
     let mut hasher = blake3::Hasher::new();
     let mut read = 0u64;
     // One byte past the length, so a file that grew since it was opened fails.
-    let mut limited = file.take(entry.length().saturating_add(1));
-    loop {
-        let n = match limited.read(buffer) {
+    let limit = entry.length().saturating_add(1);
+    while read < limit {
+        if !wanted() {
+            return Ok(false);
+        }
+        let room = (limit - read).min(buffer.len() as u64) as usize;
+        let n = match file.read(&mut buffer[..room]) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -242,7 +330,7 @@ pub(super) fn check_file(
     {
         return Err(tampered());
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -346,6 +434,8 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&self.0);
             }
         }
+        // Created here, so the cleanup only ever removes what this run made.
+        std::fs::create_dir(&root).unwrap();
         let _cleanup = Cleanup(root.clone());
 
         // Per GiB: one 512 MiB pak, eight 32 MiB paks and a thousand 256 KiB
@@ -409,12 +499,29 @@ mod tests {
                 gib_total / s
             );
         }
-        let t = Instant::now();
-        verify_files(&OsFs, &dir, &root, &descriptor, None).unwrap();
-        let s = t.elapsed().as_secs_f64();
-        eprintln!(
-            "warm, default workers: {s:.2} s, {:.2} GiB/s",
-            gib_total / s
-        );
+        // The launch path itself: the entry hashed through its pin, then the
+        // rest in parallel, with the tree listed before and after.
+        let entry = &descriptor.files()[0];
+        let (exe_dir, exe_name) = layout[0].0.rsplit_once('/').unwrap();
+        let mut exe_parent = OsFs.open_path(&root).unwrap();
+        for segment in exe_dir.split('/') {
+            exe_parent = OsFs.open_dir(&exe_parent, segment).unwrap();
+        }
+        for (label, cold) in [("cold", true), ("warm", false)] {
+            if cold {
+                for (path, _, _) in &layout {
+                    evict(&root.join(path));
+                }
+            }
+            let t = Instant::now();
+            super::super::check_tree(&OsFs, &dir, &root, &descriptor).unwrap();
+            let (file, meta) = OsFs.open_pinned(&exe_parent, exe_name).unwrap();
+            check_file(&file, &meta, entry, &root, &mut vec![0; READ_BUFFER]).unwrap();
+            let pins = verify_files(&OsFs, &dir, &root, &descriptor, Some(entry)).unwrap();
+            super::super::check_tree(&OsFs, &dir, &root, &descriptor).unwrap();
+            let s = t.elapsed().as_secs_f64();
+            drop((pins, file));
+            eprintln!("launch path, {label}: {s:.2} s, {:.2} GiB/s", gib_total / s);
+        }
     }
 }
