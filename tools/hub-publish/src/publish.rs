@@ -1,0 +1,445 @@
+//! Publishing one build: chunk every file, store the chunks and the build
+//! descriptor, then sign and store the release record (ADR 0002).
+//!
+//! Every document is checked with the engine's own parser before it is
+//! written, and the record's signature with the engine's verifier, so the
+//! publisher can't write something the hub would refuse. Paths are checked
+//! before any chunk is stored.
+
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, BufReader};
+use std::path::{Path, PathBuf};
+
+use hub_engine::descriptor::{BuildDescriptor, Codec};
+use hub_engine::error::DocumentError;
+use hub_engine::record::{Arch, Os, Position, ReleaseRecord};
+use hub_engine::trust::sig::{self, Purpose};
+use serde::Serialize;
+
+use crate::chunking;
+use crate::key::SigningKey;
+use crate::output::{self, Output};
+
+/// The descriptor and record schema versions this publisher writes.
+const SCHEMA: u64 = 1;
+
+/// What the release record says about the build, apart from the key and the
+/// descriptor, which the publisher fills in.
+#[derive(Debug, Clone)]
+pub struct Release {
+    pub product: String,
+    pub channel: String,
+    pub os: Os,
+    pub arch: Arch,
+    pub build_id: String,
+    pub version: String,
+    pub epoch: u64,
+    pub sequence: u64,
+    /// Unix seconds. Given, never read from the clock here, so the output is reproducible.
+    pub issued_at: u64,
+    pub expires_at: u64,
+    pub min_hub_version: String,
+}
+
+/// How a build's containers are protected (ADR 0004).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContainerMode {
+    FullHash,
+    IostoreRuntimeVerified,
+}
+
+/// How to start the product. The executable is marked executable; no other
+/// file is, so the output doesn't depend on the publishing OS's file modes.
+#[derive(Debug, Clone)]
+pub struct Launch {
+    pub executable: String,
+    pub arguments: Vec<String>,
+    pub working_directory: Option<String>,
+    pub container_mode: ContainerMode,
+}
+
+/// What a publish wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Summary {
+    pub files: usize,
+    pub total_bytes: u64,
+    /// Chunk references in the descriptor, counting repeats.
+    pub chunks: usize,
+    /// Chunk objects this run wrote; the rest were already stored.
+    pub chunks_written: usize,
+    pub stored_bytes_written: u64,
+    pub descriptor: blake3::Hash,
+    pub descriptor_len: usize,
+    pub record: PathBuf,
+    pub signature: PathBuf,
+}
+
+/// Why a publish stopped.
+#[derive(Debug)]
+pub enum PublishError {
+    Io {
+        path: PathBuf,
+        error: io::Error,
+    },
+    /// A file or folder the publisher won't copy: a link or reparse point, a
+    /// device, or a name that isn't UTF-8.
+    Unsupported {
+        path: PathBuf,
+        why: &'static str,
+    },
+    /// The engine would refuse this document.
+    Document {
+        what: &'static str,
+        error: DocumentError,
+    },
+    /// The release key's own signature didn't verify.
+    Signature(sig::SigError),
+    /// A record is already published for this track at this position or a
+    /// higher one, with other bytes. Positions only go up (ADR 0002).
+    Position {
+        stored: Position,
+        new: Position,
+    },
+}
+
+impl fmt::Display for PublishError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, error } => write!(f, "{}: {error}", path.display()),
+            Self::Unsupported { path, why } => write!(f, "{}: {why}", path.display()),
+            Self::Document { what, error } => {
+                write!(f, "the hub would refuse this {what}: {error}")
+            }
+            Self::Signature(error) => write!(f, "the record's signature doesn't verify: {error}"),
+            Self::Position { stored, new } => write!(
+                f,
+                "a release at epoch {} sequence {} is already published; this one is at epoch {} sequence {}, \
+                 and a new release needs a higher position",
+                stored.epoch, stored.sequence, new.epoch, new.sequence
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PublishError {}
+
+fn io_at(path: &Path) -> impl FnOnce(io::Error) -> PublishError + '_ {
+    move |error| PublishError::Io {
+        path: path.to_owned(),
+        error,
+    }
+}
+
+/// Publishes the build in `build` into `out`.
+pub fn publish(
+    build: &Path,
+    out: &Path,
+    release: &Release,
+    launch: &Launch,
+    key: &SigningKey,
+) -> Result<Summary, PublishError> {
+    let files = list_files(build)?;
+    // Check every path, the launch entry and the record's fields before
+    // storing anything, using placeholder lengths and digests.
+    let placeholder = descriptor_json(
+        launch,
+        files.iter().map(|f| FileJson {
+            path: f.name.clone(),
+            length: 0,
+            blake3: "0".repeat(64),
+            executable: f.name == launch.executable,
+            chunks: Vec::new(),
+        }),
+    );
+    check_descriptor(&placeholder)?;
+    check_record(&record_json(release, key, &blake3::hash(b""), 1))?;
+
+    let output = Output::create(out).map_err(io_at(out))?;
+    let mut summary = Summary {
+        files: files.len(),
+        total_bytes: 0,
+        chunks: 0,
+        chunks_written: 0,
+        stored_bytes_written: 0,
+        descriptor: blake3::hash(b""),
+        descriptor_len: 0,
+        record: PathBuf::new(),
+        signature: PathBuf::new(),
+    };
+    let mut entries = Vec::with_capacity(files.len());
+    for file in &files {
+        let source = File::open(&file.path).map_err(io_at(&file.path))?;
+        let mut whole = blake3::Hasher::new();
+        let mut length = 0u64;
+        let mut chunks = Vec::new();
+        for chunk in chunking::chunks(BufReader::new(source)) {
+            let chunk = chunk.map_err(io_at(&file.path))?;
+            whole.update(&chunk);
+            length += chunk.len() as u64;
+            let digest = blake3::hash(&chunk);
+            let stored = output
+                .put_chunk(&digest, &chunk)
+                .map_err(io_at(&output.chunk_path(&digest)))?;
+            if stored.written {
+                summary.chunks_written += 1;
+                summary.stored_bytes_written += stored.encoded_length;
+            }
+            chunks.push(ChunkJson {
+                blake3: digest.to_hex().to_string(),
+                length: chunk.len() as u64,
+                codec: stored.codec,
+                encoded_length: stored.encoded_length,
+            });
+        }
+        summary.total_bytes += length;
+        summary.chunks += chunks.len();
+        entries.push(FileJson {
+            path: file.name.clone(),
+            length,
+            blake3: whole.finalize().to_hex().to_string(),
+            executable: file.name == launch.executable,
+            chunks,
+        });
+    }
+
+    let descriptor = descriptor_json(launch, entries);
+    check_descriptor(&descriptor)?;
+    let digest = output
+        .put_descriptor(&descriptor)
+        .map_err(io_at(&output.root().join("descriptors")))?;
+    summary.descriptor = digest;
+    summary.descriptor_len = descriptor.len();
+
+    let record = record_json(release, key, &digest, descriptor.len() as u64);
+    let parsed = check_record(&record)?;
+    let signature = key.sign(&record, Purpose::Release.trusted_comment());
+    let public = sig::PublicKey::parse(&key.public_key()).map_err(PublishError::Signature)?;
+    sig::verify(&public, Purpose::Release, &record, signature.as_bytes())
+        .map_err(PublishError::Signature)?;
+
+    let dir = output.release_dir(&release.product, &release.channel, release.os, release.arch);
+    let record_path = dir.join("release.json");
+    let signature_path = dir.join("release.sig");
+    match fs::read(&record_path) {
+        Ok(stored) if stored == record => {}
+        Ok(stored) => {
+            let stored = ReleaseRecord::parse(&stored)
+                .map_err(|error| PublishError::Document {
+                    what: "stored release record",
+                    error,
+                })?
+                .position();
+            if parsed.position() <= stored {
+                return Err(PublishError::Position {
+                    stored,
+                    new: parsed.position(),
+                });
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_at(&record_path)(e)),
+    }
+    // The signature goes first: a reader that sees the new record finds its
+    // signature already there.
+    output::replace(&signature_path, signature.as_bytes()).map_err(io_at(&signature_path))?;
+    output::replace(&record_path, &record).map_err(io_at(&record_path))?;
+    summary.record = record_path;
+    summary.signature = signature_path;
+    Ok(summary)
+}
+
+fn check_descriptor(bytes: &[u8]) -> Result<BuildDescriptor, PublishError> {
+    BuildDescriptor::parse(bytes).map_err(|error| PublishError::Document {
+        what: "build descriptor",
+        error,
+    })
+}
+
+fn check_record(bytes: &[u8]) -> Result<ReleaseRecord, PublishError> {
+    ReleaseRecord::parse(bytes).map_err(|error| PublishError::Document {
+        what: "release record",
+        error,
+    })
+}
+
+/// One file to publish: its descriptor path and where it is on disk.
+struct SourceFile {
+    name: String,
+    path: PathBuf,
+}
+
+/// Every regular file under `root`, sorted by descriptor path (byte order), so
+/// the descriptor doesn't depend on the order the OS lists folders in. Links,
+/// junctions and other reparse points are refused rather than followed.
+fn list_files(root: &Path) -> Result<Vec<SourceFile>, PublishError> {
+    let meta = fs::symlink_metadata(root).map_err(io_at(root))?;
+    if !meta.is_dir() || is_link(&meta) {
+        return Err(PublishError::Unsupported {
+            path: root.to_owned(),
+            why: "the build must be a plain folder",
+        });
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![(root.to_owned(), String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        for entry in fs::read_dir(&dir).map_err(io_at(&dir))? {
+            let entry = entry.map_err(io_at(&dir))?;
+            let path = entry.path();
+            let name = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| PublishError::Unsupported {
+                    path: path.clone(),
+                    why: "the name isn't valid Unicode",
+                })?;
+            let meta = fs::symlink_metadata(&path).map_err(io_at(&path))?;
+            let name = format!("{prefix}{name}");
+            if is_link(&meta) {
+                return Err(PublishError::Unsupported {
+                    path,
+                    why: "links, junctions and other reparse points aren't published",
+                });
+            } else if meta.is_dir() {
+                stack.push((path, format!("{name}/")));
+            } else if meta.is_file() {
+                out.push(SourceFile { name, path });
+            } else {
+                return Err(PublishError::Unsupported {
+                    path,
+                    why: "only regular files are published",
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+fn is_link(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    meta.file_type().is_symlink()
+}
+
+// ---- The documents, in the field order of the engine's vectors ----
+
+#[derive(Serialize)]
+struct DescriptorJson<'a> {
+    schema: u64,
+    container_mode: ContainerMode,
+    entry: EntryJson<'a>,
+    files: Vec<FileJson>,
+}
+
+#[derive(Serialize)]
+struct EntryJson<'a> {
+    executable: &'a str,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    arguments: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    working_directory: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct FileJson {
+    path: String,
+    length: u64,
+    blake3: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    executable: bool,
+    chunks: Vec<ChunkJson>,
+}
+
+#[derive(Serialize)]
+struct ChunkJson {
+    blake3: String,
+    length: u64,
+    #[serde(serialize_with = "codec_name")]
+    codec: Codec,
+    encoded_length: u64,
+}
+
+fn codec_name<S: serde::Serializer>(codec: &Codec, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(match codec {
+        Codec::Raw => "raw",
+        Codec::Zstd => "zstd",
+    })
+}
+
+fn descriptor_json(launch: &Launch, files: impl IntoIterator<Item = FileJson>) -> Vec<u8> {
+    let doc = DescriptorJson {
+        schema: SCHEMA,
+        container_mode: launch.container_mode,
+        entry: EntryJson {
+            executable: &launch.executable,
+            arguments: &launch.arguments,
+            working_directory: launch.working_directory.as_deref(),
+        },
+        files: files.into_iter().collect(),
+    };
+    let mut bytes = serde_json::to_vec_pretty(&doc).expect("serialises");
+    bytes.push(b'\n');
+    bytes
+}
+
+#[derive(Serialize)]
+struct RecordJson<'a> {
+    schema: u64,
+    product: &'a str,
+    channel: &'a str,
+    os: Os,
+    arch: Arch,
+    build_id: &'a str,
+    version: &'a str,
+    key_id: String,
+    epoch: u64,
+    sequence: u64,
+    issued_at: u64,
+    expires_at: u64,
+    min_hub_version: &'a str,
+    descriptor: DescriptorRefJson,
+}
+
+#[derive(Serialize)]
+struct DescriptorRefJson {
+    blake3: String,
+    size: u64,
+}
+
+fn record_json(
+    release: &Release,
+    key: &SigningKey,
+    descriptor: &blake3::Hash,
+    size: u64,
+) -> Vec<u8> {
+    let doc = RecordJson {
+        schema: SCHEMA,
+        product: &release.product,
+        channel: &release.channel,
+        os: release.os,
+        arch: release.arch,
+        build_id: &release.build_id,
+        version: &release.version,
+        key_id: key.key_id(),
+        epoch: release.epoch,
+        sequence: release.sequence,
+        issued_at: release.issued_at,
+        expires_at: release.expires_at,
+        min_hub_version: &release.min_hub_version,
+        descriptor: DescriptorRefJson {
+            blake3: descriptor.to_hex().to_string(),
+            size,
+        },
+    };
+    let mut bytes = serde_json::to_vec_pretty(&doc).expect("serialises");
+    bytes.push(b'\n');
+    bytes
+}

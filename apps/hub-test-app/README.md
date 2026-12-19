@@ -27,7 +27,7 @@ cargo build -p hub-test-app --release --locked
 bash scripts/stage-test-app.sh v1 target/release/hub-test-app.exe <empty folder>
 ```
 
-The folder then holds `hub-test-app.exe`, that version's files and `THIRD-PARTY-NOTICES.txt`, ready for the publish tool (#16) to chunk and sign. The app finds its files next to its own executable, so the descriptor's entry is `hub-test-app.exe` at the build root, with no arguments, and the app doesn't depend on the working directory.
+The folder then holds `hub-test-app.exe`, that version's files and `THIRD-PARTY-NOTICES.txt`, ready for the publish tool (`tools/hub-publish`, #10) to chunk and sign. The app finds its files next to its own executable, so the descriptor's entry is `hub-test-app.exe` at the build root, with no arguments, and the app doesn't depend on the working directory.
 
 ## Notices
 

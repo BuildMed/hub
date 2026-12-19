@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Stages one version of the Hub Test App as a build folder: the executable, that version's files from
-# apps/hub-test-app/builds/<version>/, and the app's third-party notices. The publish tool (#16) chunks and signs a
+# apps/hub-test-app/builds/<version>/, and the app's third-party notices. The publish tool (#10) chunks and signs a
 # folder like this; this script only copies files.
 #   cargo build -p hub-test-app --release --locked
 #   bash scripts/stage-test-app.sh <version: v1 | v2> <built executable> <new or empty output folder>

@@ -1,0 +1,31 @@
+# hub-publish
+
+The publisher (#10): turns a build folder into the objects the hub downloads, in a local output folder. Uploading to R2, with the account budget, is #16. It is a developer tool and never ships; it needs no admin rights.
+
+## What it writes
+
+```text
+<out>/chunks/<decoded BLAKE3>                                 one object per distinct chunk, never overwritten
+<out>/descriptors/<BLAKE3 of the bytes>                       the build descriptor, never overwritten
+<out>/releases/<product>/<channel>/<os>-<arch>/release.json   the current release record
+<out>/releases/<product>/<channel>/<os>-<arch>/release.sig    its minisign signature
+```
+
+- **Chunks:** each file is cut with FastCDC v2020 (256 KiB / 1 MiB / 4 MiB, normalisation level 1, the default gear table; ADR 0002). A file no longer than 256 KiB is one chunk, and an empty file has none. Each chunk is one zstd level 3 frame (window at most 4 MiB, content size declared, no dictionary), or raw when zstd saves less than 1/32 of it.
+- **The descriptor and the record** are checked with the engine's own parsers before they are written, and the signature with the engine's verifier.
+- **Publishing again** into the same folder reuses the chunks already there, so a new version stores only what changed. A record replaces the stored one only at a higher (epoch, sequence).
+- **Reproducible:** the same build, options and key give the same bytes, signature included. Pass `--issued-at` to repeat a publish exactly.
+
+## Running it
+
+```sh
+cargo build -p hub-test-app --release --locked
+bash scripts/stage-test-app.sh v1 target/release/hub-test-app.exe <build folder>
+cargo run -p hub-publish --release --locked -- \
+  --build <build folder> --out <output folder> --key <release key file> \
+  --product hub-test-app --channel stable --os windows --arch x86_64 \
+  --build-id 2026.12.19-0001 --version 1.0.0 --epoch 1 --sequence 1 \
+  --entry hub-test-app.exe
+```
+
+`--help` lists every option. The release key is a password-protected minisign Ed25519 secret key file, kept outside any Git working tree (ADR 0003); the tool refuses one inside a clone. It asks for the password on the terminal and never prints, logs or stores it. The real key comes with #17. Tests use throwaway keys made at run time.

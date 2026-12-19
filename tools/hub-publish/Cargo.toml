@@ -1,0 +1,33 @@
+[package]
+name = "hub-publish"
+description = "BuildMed Hub publisher: chunks a build folder and writes a signed release into a local folder. A developer tool; it never ships."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license-file = "../../LICENSE"
+publish.workspace = true
+repository.workspace = true
+
+# A developer tool under tools/: it never ships to players (docs/dependencies.md), but its crates are kept to the
+# shipping licence list all the same. New in this crate: blake2 MIT OR Apache-2.0, ct-codecs MIT, ed25519-compact
+# MIT, fastcdc MIT, minisign MIT (with scrypt, salsa20, pbkdf2, hmac, sha2 and getrandom, all MIT OR Apache-2.0),
+# rpassword Apache-2.0 (with rtoolbox Apache-2.0), zeroize Apache-2.0 OR MIT, zstd and zstd-safe BSD-3-Clause,
+# zstd-sys BSD-3-Clause AND BSD-2-Clause. blake3, serde and serde_json are the engine's.
+[dependencies]
+blake2 = "0.11.0"
+blake3 = "1.8.9"
+ct-codecs = "1.1.8"
+ed25519-compact = { version = "2.6.1", default-features = false, features = ["std"] }
+fastcdc = "5.0.0"
+hub-engine = { path = "../../crates/hub-engine" }
+# Only to read and decrypt the password-protected minisign secret key; signing is done here, deterministically.
+minisign = { version = "0.11.0", default-features = false }
+rpassword = "7.5.5"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+zeroize = "1.8.1"
+zstd = { version = "0.14.5", default-features = false }
+
+[dev-dependencies]
+serde_json = "1.0.157"
