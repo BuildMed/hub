@@ -1,0 +1,57 @@
+{
+  "schema": 1,
+  "container_mode": "full-hash",
+  "entry": {
+    "executable": "Windows/HubTestApp.exe",
+    "arguments": ["--launched-by-hub"],
+    "working_directory": "Windows"
+  },
+  "files": [
+    {
+      "path": "Windows/HubTestApp.exe",
+      "length": 1310720,
+      "blake3": "4e5b1d7a0c3f9e2b8a6d4c1f0e9b7a5c3d2e1f0a9b8c7d6e5f4a3b2c1d0e9f8a",
+      "executable": true,
+      "chunks": [
+        {
+          "blake3": "0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9",
+          "length": 1048576,
+          "codec": "zstd",
+          "encoded_length": 412873
+        },
+        {
+          "blake3": "f9e8d7c6b5a4938271605f4e3d2c1b0af9e8d7c6b5a4938271605f4e3d2c1b0a",
+          "length": 262144,
+          "codec": "raw",
+          "encoded_length": 262144
+        }
+      ]
+    },
+    {
+      "path": "Windows/Content/Movies/Intro.bk2",
+      "length": 5242880,
+      "blake3": "1111111111111111111111111111111111111111111111111111111111111111",
+      "size_only": true,
+      "chunks": [
+        {
+          "blake3": "2222222222222222222222222222222222222222222222222222222222222222",
+          "length": 4194304,
+          "codec": "raw",
+          "encoded_length": 4194304
+        },
+        {
+          "blake3": "3333333333333333333333333333333333333333333333333333333333333333",
+          "length": 1048576,
+          "codec": "zstd",
+          "encoded_length": 1000000
+        }
+      ]
+    },
+    {
+      "path": "Windows/HOW-TO-PLAY.txt",
+      "length": 0,
+      "blake3": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      "chunks": []
+    }
+  ]
+}
