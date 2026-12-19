@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::digest::Blake3Digest;
-use crate::error::{DocumentError, Problem, invalid, parse_json};
+use crate::error::{DocumentError, Problem, Versioned, invalid, parse_json};
 use crate::id::{Channel, ProductId};
 use crate::record::{Arch, Os, Position};
 
@@ -117,12 +117,17 @@ pub struct Embedded {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawEmbedded {
-    #[allow(dead_code)]
     schema: u64,
     root_history: Vec<String>,
     root: StoredRoot,
     revoked_epochs: Vec<u64>,
     positions: Vec<RawPosition>,
+}
+
+impl Versioned for RawEmbedded {
+    fn schema(&self) -> u64 {
+        self.schema
+    }
 }
 
 impl Embedded {
@@ -172,11 +177,16 @@ pub(crate) struct Anchor {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawAnchor {
-    #[allow(dead_code)]
     schema: u64,
     root: StoredRoot,
     revoked_epochs: Vec<u64>,
     positions: Vec<RawPosition>,
+}
+
+impl Versioned for RawAnchor {
+    fn schema(&self) -> u64 {
+        self.schema
+    }
 }
 
 impl Anchor {
@@ -208,6 +218,12 @@ struct RawCheckpoint {
     roots: Vec<StoredRoot>,
     revoked_epochs: Vec<u64>,
     positions: Vec<RawPosition>,
+}
+
+impl Versioned for RawCheckpoint {
+    fn schema(&self) -> u64 {
+        self.schema
+    }
 }
 
 impl Checkpoint {

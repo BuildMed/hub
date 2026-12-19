@@ -6,7 +6,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::digest::{Blake3Digest, decode_hex};
-use crate::error::{DocumentError, Problem, check_text, invalid, parse_json};
+use crate::error::{DocumentError, Problem, Versioned, check_text, invalid, parse_json};
 use crate::id::{BuildId, Channel, ProductId};
 
 /// The release record schema version this hub reads.
@@ -139,7 +139,6 @@ pub struct ReleaseRecord {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawRecord {
-    #[allow(dead_code)]
     schema: u64,
     product: String,
     channel: String,
@@ -154,6 +153,12 @@ struct RawRecord {
     expires_at: u64,
     min_hub_version: String,
     descriptor: RawDescriptorRef,
+}
+
+impl Versioned for RawRecord {
+    fn schema(&self) -> u64 {
+        self.schema
+    }
 }
 
 #[derive(Deserialize)]
@@ -258,6 +263,7 @@ impl ReleaseRecord {
 mod tests {
     use super::*;
     use crate::error::{DocumentError, Problem};
+    use crate::id::IdError;
     use crate::path::PathError;
     use serde_json::{Value, json};
 
@@ -327,11 +333,11 @@ mod tests {
     fn checks_the_product_id_against_the_path_rules() {
         assert_eq!(
             problem("product", |v| v["product"] = json!("con")),
-            Problem::Path(PathError::ReservedName)
+            Problem::Id(IdError::Path(PathError::ReservedName))
         );
         assert_eq!(
             problem("product", |v| v["product"] = json!("../x")),
-            Problem::Path(PathError::ParentSegment)
+            Problem::Id(IdError::Path(PathError::ParentSegment))
         );
     }
 
@@ -339,11 +345,11 @@ mod tests {
     fn checks_the_build_id_and_channel() {
         assert_eq!(
             problem("build_id", |v| v["build_id"] = json!("b:x")),
-            Problem::Path(PathError::Drive)
+            Problem::Id(IdError::Path(PathError::Drive))
         );
         assert_eq!(
             problem("channel", |v| v["channel"] = json!("Beta")),
-            Problem::Path(PathError::IdCharacter)
+            Problem::Id(IdError::Character)
         );
     }
 

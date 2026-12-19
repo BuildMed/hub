@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::digest::Blake3Digest;
-use crate::error::{DocumentError, Problem, invalid, parse_json};
+use crate::error::{DocumentError, Problem, Versioned, invalid, parse_json};
 use crate::id::{BuildId, ProductId};
 
 /// The file's name in the product folder.
@@ -37,6 +37,12 @@ struct RawReceipt {
     volume: String,
     build: String,
     descriptor: String,
+}
+
+impl Versioned for RawReceipt {
+    fn schema(&self) -> u64 {
+        self.schema
+    }
 }
 
 pub(crate) fn check_stored_text(field: &str, text: &str) -> Result<(), DocumentError> {

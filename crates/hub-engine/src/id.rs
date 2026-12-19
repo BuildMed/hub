@@ -1,17 +1,35 @@
 //! Identifiers that become folder names or are compared byte for byte.
 
+use thiserror::Error;
+
 use crate::path::{PathError, RelativePath};
 
 /// The longest ID, in bytes.
 pub const MAX_ID_LEN: usize = 64;
 
+/// Why a product ID, build ID or channel was refused. Kept apart from
+/// [`PathError`] so code that matches errors can tell a bad ID from a bad
+/// path (#50).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum IdError {
+    /// The ID fails a path rule, which every ID must pass first.
+    #[error(transparent)]
+    Path(#[from] PathError),
+    #[error(
+        "the ID may hold only `a`-`z`, `0`-`9`, `-`, `_` and `.`, and must start with a letter or digit"
+    )]
+    Character,
+    #[error("the ID is longer than {MAX_ID_LEN} bytes")]
+    TooLong,
+}
+
 /// Checks an ID that becomes one folder name: every ADR 0002 path rule first,
 /// then a narrow alphabet (`a`-`z`, `0`-`9`, `-`, `_`, `.`, starting with a
 /// letter or digit), so two IDs never differ only by case or normalisation.
-fn parse_id(raw: &str) -> Result<String, PathError> {
+fn parse_id(raw: &str) -> Result<String, IdError> {
     let path = RelativePath::parse(raw)?;
     if path.segments().count() != 1 {
-        return Err(PathError::IdCharacter);
+        return Err(IdError::Character);
     }
     let mut bytes = raw.bytes();
     let first_ok = bytes
@@ -20,10 +38,10 @@ fn parse_id(raw: &str) -> Result<String, PathError> {
     let rest_ok = bytes
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'.'));
     if !(first_ok && rest_ok) {
-        return Err(PathError::IdCharacter);
+        return Err(IdError::Character);
     }
     if raw.len() > MAX_ID_LEN {
-        return Err(PathError::TooLong);
+        return Err(IdError::TooLong);
     }
     Ok(raw.to_owned())
 }
@@ -36,7 +54,7 @@ macro_rules! id_type {
 
         impl $name {
             /// Checks `raw` against the path rules and the ID alphabet.
-            pub fn parse(raw: &str) -> Result<Self, PathError> {
+            pub fn parse(raw: &str) -> Result<Self, IdError> {
                 parse_id(raw).map(Self)
             }
 
@@ -78,25 +96,26 @@ mod tests {
             "hub-test-app"
         );
         assert_eq!(ProductId::parse("medsim").unwrap().as_str(), "medsim");
-        assert_eq!(ProductId::parse("MedSim"), Err(PathError::IdCharacter));
-        assert_eq!(ProductId::parse("-medsim"), Err(PathError::IdCharacter));
-        assert_eq!(ProductId::parse("med sim"), Err(PathError::IdCharacter));
-        assert_eq!(ProductId::parse(&"a".repeat(65)), Err(PathError::TooLong));
+        assert_eq!(ProductId::parse("MedSim"), Err(IdError::Character));
+        assert_eq!(ProductId::parse("-medsim"), Err(IdError::Character));
+        assert_eq!(ProductId::parse("med sim"), Err(IdError::Character));
+        assert_eq!(ProductId::parse(&"a".repeat(65)), Err(IdError::TooLong));
     }
 
     #[test]
     fn product_ids_pass_the_path_rules() {
-        assert_eq!(ProductId::parse(""), Err(PathError::Empty));
-        assert_eq!(ProductId::parse(".."), Err(PathError::ParentSegment));
-        assert_eq!(ProductId::parse("con"), Err(PathError::ReservedName));
-        assert_eq!(ProductId::parse("nul.app"), Err(PathError::ReservedName));
+        let path = |e| Err(IdError::Path(e));
+        assert_eq!(ProductId::parse(""), path(PathError::Empty));
+        assert_eq!(ProductId::parse(".."), path(PathError::ParentSegment));
+        assert_eq!(ProductId::parse("con"), path(PathError::ReservedName));
+        assert_eq!(ProductId::parse("nul.app"), path(PathError::ReservedName));
         assert_eq!(
             ProductId::parse("medsim."),
-            Err(PathError::TrailingDotOrSpace)
+            path(PathError::TrailingDotOrSpace)
         );
-        assert_eq!(ProductId::parse("c:medsim"), Err(PathError::Drive));
-        assert_eq!(ProductId::parse("a/b"), Err(PathError::IdCharacter));
-        assert_eq!(ProductId::parse("ab:c"), Err(PathError::Colon));
+        assert_eq!(ProductId::parse("c:medsim"), path(PathError::Drive));
+        assert_eq!(ProductId::parse("a/b"), Err(IdError::Character));
+        assert_eq!(ProductId::parse("ab:c"), path(PathError::Colon));
     }
 
     #[test]
@@ -105,15 +124,37 @@ mod tests {
             BuildId::parse("2026.12.18-0a1b2c").unwrap().as_str(),
             "2026.12.18-0a1b2c"
         );
-        assert_eq!(BuildId::parse("lpt1"), Err(PathError::ReservedName));
-        assert_eq!(BuildId::parse("b."), Err(PathError::TrailingDotOrSpace));
-        assert_eq!(BuildId::parse("B1"), Err(PathError::IdCharacter));
+        assert_eq!(
+            BuildId::parse("lpt1"),
+            Err(IdError::Path(PathError::ReservedName))
+        );
+        assert_eq!(
+            BuildId::parse("b."),
+            Err(IdError::Path(PathError::TrailingDotOrSpace))
+        );
+        assert_eq!(BuildId::parse("B1"), Err(IdError::Character));
     }
 
     #[test]
     fn channels_pass_the_same_rules() {
         assert_eq!(Channel::parse("stable").unwrap().as_str(), "stable");
-        assert_eq!(Channel::parse("aux"), Err(PathError::ReservedName));
-        assert_eq!(Channel::parse("Stable"), Err(PathError::IdCharacter));
+        assert_eq!(
+            Channel::parse("aux"),
+            Err(IdError::Path(PathError::ReservedName))
+        );
+        assert_eq!(Channel::parse("Stable"), Err(IdError::Character));
+    }
+
+    #[test]
+    fn an_id_error_is_told_apart_from_a_path_error_in_a_document() {
+        use crate::error::Problem;
+        assert_eq!(
+            Problem::from(IdError::Character),
+            Problem::Id(IdError::Character)
+        );
+        assert_ne!(
+            Problem::from(IdError::Path(PathError::Empty)),
+            Problem::Path(PathError::Empty)
+        );
     }
 }

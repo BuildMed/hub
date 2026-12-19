@@ -179,15 +179,23 @@ pub fn publish(
     let files = list_files(build)?;
     refuse_key_copies(&files, key)?;
     // Check every path, the launch entry and the record's fields before
-    // storing anything, using placeholder lengths and digests.
+    // storing anything, using placeholder lengths and digests: one byte in
+    // one chunk per file, since the engine refuses an empty launch file and
+    // wants a one-chunk file's digest to be its chunk's (#50).
+    let zeros = "0".repeat(64);
     let placeholder = descriptor_json(
         launch,
         files.iter().map(|f| FileJson {
             path: f.name.clone(),
-            length: 0,
-            blake3: "0".repeat(64),
+            length: 1,
+            blake3: zeros.clone(),
             executable: f.name == launch.executable,
-            chunks: Vec::new(),
+            chunks: vec![ChunkJson {
+                blake3: zeros.clone(),
+                length: 1,
+                codec: Codec::Raw,
+                encoded_length: 1,
+            }],
         }),
     );
     check_descriptor(&placeholder)?;
