@@ -170,7 +170,11 @@ fi
 grep -aEi -e "$generic" "$tmp/added" > "$tmp/generic"
 [ $? -le 1 ] || die "grep failed"
 shopt -s nocasematch
+# Microsoft's public Common Controls v6 assembly token, which every Windows app manifest that uses them names
+# (apps/hub/src-tauri/windows-app-manifest.xml). Only this exact attribute is exempt; the rest of the line is checked.
+common_controls_token='publicKeyToken="6595b64144ccf1df"'
 while IFS= read -r line || [ -n "$line" ]; do
+    line=${line//"$common_controls_token"/}
     if [[ $line =~ $generic ]]; then
         value=${BASH_REMATCH[2]}
         if [[ $value =~ [0-9] ]] && [[ $value =~ [A-Za-z] ]] && ! [[ $value =~ $placeholder_value ]]; then

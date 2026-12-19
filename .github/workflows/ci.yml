@@ -107,6 +107,31 @@ jobs:
       - name: cargo test
         run: bash scripts/ci-rust.sh test
 
+  nsis:
+    name: Installer run-as-user tests (Windows, elevated)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The runner is an elevated administrator, so this is setup's own path for starting the hub as the desktop user
+      # (#37). The image's NSIS is a developer tool; nothing from it ships here.
+      # The same NSIS that tauri-cli 2.13.1 downloads, pinned by the SHA-1 tauri-cli checks.
+      - name: NSIS 3.13
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/nsis.zip" https://github.com/tauri-apps/binary-releases/releases/download/nsis-3.13/nsis-3.13.zip
+          echo "db14f8af2ea346b786c6ae19343f61aaf5e09b8e  $RUNNER_TEMP/nsis.zip" | sha1sum -c -
+          mkdir "$RUNNER_TEMP/nsis"
+          python -I -c "import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])" "$RUNNER_TEMP/nsis.zip" "$RUNNER_TEMP/nsis"
+          makensis=$(find "$RUNNER_TEMP/nsis" -name makensis.exe | head -n 1)
+          [ -n "$makensis" ] || { echo "no makensis.exe in the NSIS zip" >&2; exit 1; }
+          echo "MAKENSIS=$makensis" >> "$GITHUB_ENV"
+      - name: Run-as-user tests, elevated
+        run: python -I apps/hub/src-tauri/windows/nsis/tests/run_tests.py --elevated --run-as-user-only "$MAKENSIS"
+
   licences:
     name: Licences and notices
     needs: detect
@@ -167,7 +192,7 @@ jobs:
 
   result:
     name: CI result
-    needs: [guard, detect, rust, licences, worker]
+    needs: [guard, detect, rust, nsis, licences, worker]
     if: always()
     runs-on: ubuntu-latest
     steps:

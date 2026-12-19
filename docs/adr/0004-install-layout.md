@@ -89,7 +89,7 @@ Setup refuses the folder unless all of these hold:
 ### The hub runs unelevated
 
 - **Manifest:** requests `asInvoker`.
-- **Relaunch after setup or update:** the installer uses `nsis_tauri_utils::RunAsUser`, a fire-and-forget launch with the desktop shell's token, and checks its return value. If the relaunch fails, the installer shows "Start BuildMed Hub from the Start menu":
+- **Relaunch after setup or update:** the installer starts the hub fire-and-forget with the desktop shell's token, through the first-party `System::Call` sequence the uninstall cleanup uses (steps 1 to 4 under "Uninstall": `SeImpersonatePrivilege`, `GetShellWindow`, `DuplicateTokenEx`, `CreateEnvironmentBlock`, `CreateProcessWithTokenW`, no `ShellExecuteW` fallback), and checks the result. It doesn't use `nsis_tauri_utils::RunAsUser`, which in 0.6.1 retries elevated through `ShellExecuteW` on `ERROR_ELEVATION_REQUIRED` and treats a failed query of setup's own token as unelevated (amended 2026-12-19 by the council on PR #58). If the relaunch fails, the installer shows "Start BuildMed Hub from the Start menu":
   - **at interactive setup:** on the finish page;
   - **in passive update mode:** in a message box, because that mode skips the finish page.
 - **At startup:** the hub applies the elevation check (see "Elevation check").

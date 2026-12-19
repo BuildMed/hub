@@ -56,7 +56,7 @@
  
  ; 2. License Page (if defined)
  !if "${LICENSE}" != ""
-@@ -245,8 +265,16 @@
+@@ -245,8 +265,18 @@
  Page custom PageReinstall PageLeaveReinstall
  
  ; 5. Choose install directory page
@@ -70,12 +70,14 @@
 +!include "${TAURIDIR}\windows\nsis\setup-pages.nsh"
 +; BuildMed: the machine-wide folders (Library, state\, trust\) and their ACLs
 +!include "${TAURIDIR}\windows\nsis\machine-folders.nsh"
++; BuildMed: start the hub as the desktop user and check that it started (#37)
++!include "${TAURIDIR}\windows\nsis\run-as-user.nsh"
 +Page custom SetupPageShow SetupPageLeave
 +Page custom AdvancedPageShow AdvancedPageLeave
  
  ; 6. Start menu shortcut page
  !if "${STARTMENUFOLDER}" != ""
-@@ -262,22 +290,23 @@
+@@ -262,32 +292,42 @@
  
  ; 8. Finish page
  ;
@@ -103,10 +105,16 @@
  !insertmacro MUI_PAGE_FINISH
 +; BuildMed: the finish page's show function, which needs the page's variables
 +!insertmacro BuildMedFinishPageFunctions
++; BuildMed: and its "Run" function, which checks that the hub started
++!insertmacro BuildMedFinishPageRunFunctions
  
  Function RunMainBinary
-   nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
-@@ -285,9 +314,13 @@
+-  nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
++  ; BuildMed: check RunAsUser's result; on failure, say on the finish page to
++  ; start the hub from the Start menu, never start it elevated (#37)
++  Push "$INSTDIR\${MAINBINARYNAME}.exe"
++  Call BuildMedFinishPageRunHub
+ FunctionEnd
  
  ; Uninstaller Pages
  ; 1. Confirm uninstall page
@@ -123,7 +131,7 @@
  !define MUI_PAGE_CUSTOMFUNCTION_PRE un.SkipIfPassive
  !insertmacro MUI_UNPAGE_CONFIRM
  
-@@ -326,6 +359,11 @@
+@@ -326,6 +366,11 @@
    ${IfNot} ${Errors}
      StrCpy $UpdateMode 1
    ${EndIf}
@@ -135,7 +143,7 @@
  
    !if "${DISPLAYLANGUAGESELECTOR}" == "true"
      !insertmacro MUI_LANGDLL_DISPLAY
-@@ -358,6 +396,9 @@
+@@ -358,6 +403,9 @@
      Call RestorePreviousInstallLocation
    ${EndIf}
  
@@ -145,7 +153,7 @@
  
    !if "${INSTALLMODE}" == "both"
      !insertmacro MULTIUSER_INIT
-@@ -402,13 +443,24 @@
+@@ -402,13 +450,24 @@
  Var InstalledDirCount
  
  Section Install
@@ -170,7 +178,7 @@
  
    ; Copy main executable
    File "${MAINBINARYSRCPATH}"
-@@ -444,7 +496,12 @@
+@@ -444,7 +503,12 @@
    {{/each}}
  
    ; Create uninstaller
@@ -183,7 +191,7 @@
  
    ; Save $INSTDIR in registry for future installations
    WriteRegStr SHCTX "${MANUPRODUCTKEY}" "" $INSTDIR
-@@ -487,14 +544,19 @@
+@@ -487,14 +551,19 @@
    !endif
  
    ; Create start menu shortcut
@@ -204,7 +212,24 @@
      Call CreateOrUpdateDesktopShortcut
    ${EndIf}
  
-@@ -552,6 +614,8 @@
+@@ -521,7 +590,15 @@
+     ${GetOptions} $InstallerArgs "/R" $LaunchArgs
+     ${IfNot} ${Errors}
+       ${GetOptions} $InstallerArgs "/ARGS" $LaunchArgs
+-      nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "$LaunchArgs"
++      ; BuildMed: check RunAsUser's result; on failure, a message box naming
++      ; the Start menu, never an elevated start (#37)
++      Push $R0
++      Push $R1
++      StrCpy $R0 "$INSTDIR\${MAINBINARYNAME}.exe"
++      StrCpy $R1 $LaunchArgs
++      Call BuildMedRunHubOrSay
++      Pop $R1
++      Pop $R0
+     ${EndIf}
+   ${EndIf}
+ FunctionEnd
+@@ -552,6 +629,8 @@
    ${IfNot} ${Errors}
      StrCpy $DeleteAppDataCheckboxState 1
    ${EndIf}
@@ -213,7 +238,7 @@
  FunctionEnd
  
  {{#if deep_link_protocols}}
-@@ -608,6 +672,9 @@
+@@ -608,6 +687,9 @@
  
    ; Remove shortcuts if not updating
    ${If} $UpdateMode <> 1
@@ -223,7 +248,7 @@
      !insertmacro DeleteAppUserModelId
  
      ; Remove start menu shortcut
-@@ -648,8 +715,12 @@
+@@ -648,8 +730,12 @@
    ; This ensures the program does not launch automatically after uninstallation if it exists.
    ; If it doesn't exist, it does nothing.
    ; We do this when not updating (to preserve the registry value on updates)

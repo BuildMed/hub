@@ -6,16 +6,21 @@
 //!
 //! | `TokenIsElevated` | `TokenElevationType` | The hub |
 //! |---|---|---|
-//! | 0 | any | runs |
+//! | 0 | `Limited` or `Default` | runs |
 //! | 1 | `Full` | says "Restart BuildMed Hub from the Start menu" and quits |
 //! | 1 | `Default` (UAC off, or the built-in Administrator) | warns once, then runs |
+//! | query failed | | as `Full` |
 //!
-//! A failed query counts as elevated (`Full`): fail closed.
+//! "Query failed" covers a token that can't be opened, either query failing,
+//! and any pair the first three rows don't name (`0` with `Full`, `1` with
+//! `Limited`, an unknown type): fail closed. [`classify`] is the table;
+//! [`elevation_from`] is the seam the tests drive.
+//!
+//! Quitting on the `Full` row is how the hub "refuses to launch products"
+//! (#37): nothing else has started yet, so no download, Library write or
+//! product launch can happen in an elevated hub.
 
 /// How this process's token relates to administrator rights.
-// Only the Windows check reads a token; on macOS and Linux every start is
-// `Standard` until they come into scope (ADR 0001).
-#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Elevation {
     /// A normal, unelevated token.
@@ -27,14 +32,49 @@ pub enum Elevation {
     AlwaysElevated,
 }
 
-/// Reads this process's token.
-#[cfg(windows)]
+/// `TokenElevationType`'s values (`TOKEN_ELEVATION_TYPE`).
+const TYPE_DEFAULT: i32 = 1;
+const TYPE_FULL: i32 = 2;
+const TYPE_LIMITED: i32 = 3;
+
+/// ADR 0004's table: `TokenIsElevated` and `TokenElevationType` read
+/// together. `None` is the "query failed" row: a pair no other row names.
+pub fn classify(is_elevated: u32, elevation_type: i32) -> Option<Elevation> {
+    match (is_elevated, elevation_type) {
+        (0, TYPE_LIMITED | TYPE_DEFAULT) => Some(Elevation::Standard),
+        (1, TYPE_FULL) => Some(Elevation::Elevated),
+        (1, TYPE_DEFAULT) => Some(Elevation::AlwaysElevated),
+        _ => None,
+    }
+}
+
+/// Applies [`classify`] to a token reading. A failed query, or a pair the
+/// table doesn't name, is an error, which the callers treat as elevated.
+pub fn elevation_from(
+    query: impl FnOnce() -> std::io::Result<(u32, i32)>,
+) -> std::io::Result<Elevation> {
+    let (is_elevated, elevation_type) = query()?;
+    classify(is_elevated, elevation_type).ok_or_else(|| {
+        std::io::Error::other(format!(
+            "unexpected token elevation: TokenIsElevated {is_elevated}, \
+            TokenElevationType {elevation_type}"
+        ))
+    })
+}
+
+/// Reads this process's token, from ADR 0004's table.
 pub fn elevation() -> std::io::Result<Elevation> {
+    elevation_from(query_token)
+}
+
+/// Reads `TokenIsElevated` and `TokenElevationType` from this process's token.
+#[cfg(windows)]
+fn query_token() -> std::io::Result<(u32, i32)> {
     use std::mem::size_of;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::Security::{
         GetTokenInformation, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_QUERY, TokenElevation,
-        TokenElevationType, TokenElevationTypeDefault,
+        TokenElevationType,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -77,20 +117,17 @@ pub fn elevation() -> std::io::Result<Elevation> {
     // SAFETY: `token` was opened above and is closed exactly once.
     unsafe { CloseHandle(token) };
 
-    if let Some(error) = error {
-        return Err(error);
+    match error {
+        Some(error) => Err(error),
+        None => Ok((elevation.TokenIsElevated, elevation_type)),
     }
-    Ok(match (elevation.TokenIsElevated != 0, elevation_type) {
-        (false, _) => Elevation::Standard,
-        (true, kind) if kind == TokenElevationTypeDefault => Elevation::AlwaysElevated,
-        (true, _) => Elevation::Elevated,
-    })
 }
 
-/// macOS and Linux are checked when they come into scope (ADR 0001).
+/// macOS and Linux are checked when they come into scope (ADR 0001); until
+/// then they read as a standard user's token.
 #[cfg(not(windows))]
-pub fn elevation() -> std::io::Result<Elevation> {
-    Ok(Elevation::Standard)
+fn query_token() -> std::io::Result<(u32, i32)> {
+    Ok((0, TYPE_DEFAULT))
 }
 
 /// The `Full` row's message. ADR 0004 says "Restart BuildMed Hub from the
@@ -101,7 +138,8 @@ fn restart_message() -> String {
         .map(|path| path.display().to_string())
         .unwrap_or_else(|_| "BuildMed Hub.exe".to_owned());
     format!(
-        "BuildMed Hub doesn't run as administrator.\n\n\
+        "BuildMed Hub is running as administrator, so it won't start. Products \
+        it launched would get full control of this PC.\n\n\
         Restart BuildMed Hub from the Start menu, a desktop shortcut or {exe}, \
         without \"Run as administrator\"."
     )
@@ -188,7 +226,63 @@ fn show_error(message: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Elevation, Startup, startup_for};
+    use super::{
+        Elevation, Startup, TYPE_DEFAULT, TYPE_FULL, TYPE_LIMITED, classify, elevation_from,
+        startup_for,
+    };
+
+    /// Every row of ADR 0004's table, plus the pairs it sends to "query failed".
+    #[test]
+    fn classify_follows_the_adr_table() {
+        let rows = [
+            // Row 1: a split-token admin unelevated, or a standard user.
+            ((0, TYPE_LIMITED), Some(Elevation::Standard)),
+            ((0, TYPE_DEFAULT), Some(Elevation::Standard)),
+            // Row 2: a split-token admin who elevated.
+            ((1, TYPE_FULL), Some(Elevation::Elevated)),
+            // Row 3: UAC off, or the built-in Administrator.
+            ((1, TYPE_DEFAULT), Some(Elevation::AlwaysElevated)),
+            // "Query failed": pairs no row names.
+            ((0, TYPE_FULL), None),
+            ((1, TYPE_LIMITED), None),
+            ((0, 0), None),
+            ((1, 0), None),
+            ((0, 4), None),
+            ((1, 4), None),
+            ((0, -1), None),
+            ((2, TYPE_FULL), None),
+            ((2, TYPE_DEFAULT), None),
+            ((u32::MAX, TYPE_LIMITED), None),
+        ];
+        for ((is_elevated, kind), expected) in rows {
+            assert_eq!(
+                classify(is_elevated, kind),
+                expected,
+                "TokenIsElevated {is_elevated}, TokenElevationType {kind}"
+            );
+        }
+    }
+
+    /// The table end to end, through the seam: what the hub does at startup.
+    #[test]
+    fn startup_follows_the_adr_table_through_the_seam() {
+        let start = |is_elevated, kind| startup_for(elevation_from(|| Ok((is_elevated, kind))));
+        assert_eq!(start(0, TYPE_LIMITED), Startup::Run);
+        assert_eq!(start(0, TYPE_DEFAULT), Startup::Run);
+        assert_eq!(start(1, TYPE_FULL), Startup::Refuse);
+        assert_eq!(start(1, TYPE_DEFAULT), Startup::WarnOnceThenRun);
+        assert_eq!(start(0, TYPE_FULL), Startup::Refuse);
+        assert_eq!(start(1, TYPE_LIMITED), Startup::Refuse);
+        assert_eq!(start(1, 7), Startup::Refuse);
+    }
+
+    /// A token that can't be opened, or a query that fails, is refused.
+    #[test]
+    fn a_failed_query_is_refused() {
+        let failed = elevation_from(|| Err(std::io::Error::from_raw_os_error(5)));
+        assert!(failed.is_err());
+        assert_eq!(startup_for(failed), Startup::Refuse);
+    }
 
     #[test]
     fn elevation_check_answers() {
@@ -196,15 +290,27 @@ mod tests {
         assert!(super::elevation().is_ok());
     }
 
+    /// Run by hand to prove the real token query, unelevated and elevated:
+    /// `BUILDMED_EXPECT_ELEVATION=standard|elevated cargo test -p buildmed-hub
+    /// -- --ignored this_process`.
     #[test]
-    fn startup_follows_the_adr_table() {
-        assert_eq!(startup_for(Ok(Elevation::Standard)), Startup::Run);
-        assert_eq!(startup_for(Ok(Elevation::Elevated)), Startup::Refuse);
-        assert_eq!(
-            startup_for(Ok(Elevation::AlwaysElevated)),
-            Startup::WarnOnceThenRun
-        );
-        let failed = std::io::Error::other("query failed");
-        assert_eq!(startup_for(Err(failed)), Startup::Refuse);
+    #[ignore = "needs BUILDMED_EXPECT_ELEVATION and a prompt of that kind"]
+    fn this_process_reads_as_expected() {
+        let expected = match std::env::var("BUILDMED_EXPECT_ELEVATION").as_deref() {
+            Ok("standard") => Elevation::Standard,
+            Ok("elevated") => Elevation::Elevated,
+            Ok("always-elevated") => Elevation::AlwaysElevated,
+            other => panic!("set BUILDMED_EXPECT_ELEVATION, not {other:?}"),
+        };
+        assert_eq!(super::elevation().unwrap(), expected);
+    }
+
+    /// The `Full` row's message says why, and where to start the hub instead.
+    #[test]
+    fn the_refusal_says_why() {
+        let message = super::restart_message();
+        assert!(message.contains("running as administrator"), "{message}");
+        assert!(message.contains("full control"), "{message}");
+        assert!(message.contains("Start menu"), "{message}");
     }
 }
