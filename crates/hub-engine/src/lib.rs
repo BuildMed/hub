@@ -2,7 +2,13 @@
 //!
 //! Downloads, verifies, installs, repairs, launches and uninstalls products
 //! (ADR 0001). It holds no UI code, so a native shell could be added later.
-//! Empty for now: the first engine work comes with the milestone 1 tickets.
+
+pub mod descriptor;
+pub mod digest;
+pub mod error;
+pub mod id;
+pub mod path;
+pub mod record;
 
 /// The engine's crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

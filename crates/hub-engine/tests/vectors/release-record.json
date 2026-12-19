@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "product": "hub-test-app",
+  "channel": "stable",
+  "os": "windows",
+  "arch": "x86_64",
+  "build_id": "2026.12.18-0001",
+  "version": "0.1.0 (first test build)",
+  "key_id": "8F2A1C3D4E5B6A79",
+  "epoch": 1,
+  "sequence": 3,
+  "issued_at": 1797552000,
+  "expires_at": 1798156800,
+  "min_hub_version": "0.1.0",
+  "descriptor": {
+    "blake3": "5b839cf5086e5b47d94d1385d0014a7fd2e1b6a2be81d7b587e6e38581464e2b",
+    "size": 1615
+  }
+}

@@ -3,3 +3,5 @@
 *.py text eol=lf
 .githooks/* text eol=lf
 licenses/** text eol=lf
+# Test vectors are hashed byte for byte (ADR 0002): never convert their line endings.
+crates/hub-engine/tests/vectors/** -text
