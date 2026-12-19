@@ -331,6 +331,14 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | PR review | **One read-only reviewer from a different model family than the writer, at high effort**, the rule `AGENTS.md` already gave smaller changes (chief of staff on the details): Astra on Codex Hub; Gemini on Antigravity when Codex Hub is out of usage; when both are out, Opus through OpenCode on Jedi plus the chief of staff's check of the diff, with Astra re-reviewing later. The PR merges at 9/10 or better, or after round 2 once every blocker is fixed and the reviewer has confirmed the fixes; CI green; leftovers in one labelled ticket. |
 | Unchanged | Hard-to-reverse decisions (ADRs on the stack, formats, install layout, update signing) still get a second opinion from a different model family before they're recorded. |
 
+## 2026-12-19 (the owner's end goal and the documentation repo)
+
+| Topic | Decision |
+|---|---|
+| End goal | **Accounts and licences replace pasted tester keys after #19**, and a sign-in is required to open the launcher. The plan (licence model, sign-in, hosting, admin dashboard) is in the private `BuildMed/documentation` repo, `platform/` and records 0020–0039, because this repo is public. Order: finish #19, then the launcher features, then the account pieces built provider-neutral. |
+| Documentation | **Big decisions also get a record in the private `BuildMed/documentation` repo**, which explains what was chosen and why. See `AGENTS.md` ("Documentation"). |
+| Parallel work | **Up to five code lanes at once, across this repo and `BuildMed/company-portal`** (owner, 2026-12-19: "We need to work on other stuff", asking for the portal to start now alongside Milestone 1, then "feel free to use another codex"). Lanes run on the Linux PC, Jedi or Andor. Writers may be GPT-6.3 Astra or Claude Opus 5.5, and each is reviewed by the other family. The portal is built against local Supabase; nothing real is created until the owner says so. |
+
 ## 2026-12-19 (tester end-user licence, #73; the owner)
 
 | Topic | Decision |
