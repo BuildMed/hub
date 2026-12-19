@@ -20,8 +20,9 @@
 //! opened for it and closed after, so a build of thousands of files and
 //! hundreds of folders stays within the process's descriptor limit.
 //!
-//! **Which error:** when several files fail, the one reported is the first in
-//! the descriptor's order. After a failure, files after it in that order are
+//! **Which error:** when several of these files fail, the one reported is the
+//! first in the descriptor's order (the entry executable is checked before
+//! all of them, so a change to it is reported first). After a failure, files after it in that order are
 //! skipped (a read in progress stops at its next buffer), and files before it
 //! are still checked.
 

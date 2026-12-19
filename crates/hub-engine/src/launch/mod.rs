@@ -105,9 +105,12 @@ pub enum LaunchError {
     /// Reading the receipt, taking the lock or reaching the Library failed.
     #[error(transparent)]
     Install(InstallError),
-    /// The Library or the product's folder is missing (an unplugged drive),
-    /// is a link or reparse point, or can't be read: nothing in the build is
-    /// at fault, so Repair wouldn't help.
+    /// The Library, the product's folder or its receipt is a link or reparse
+    /// point, or the Library or product folder can't be opened once the
+    /// receipt was read: nothing in the build is at fault, so Repair
+    /// wouldn't help. (A Library already missing, such as an unplugged
+    /// drive, fails reading the receipt: [`LaunchError::Install`], also not
+    /// repairable.)
     #[error("{path:?} can't be reached safely ({message})")]
     Unreachable { path: PathBuf, message: String },
     /// A link, reparse point or unexpected kind of entry in the build or on
@@ -255,7 +258,8 @@ impl From<InstallError> for LaunchError {
     fn from(e: InstallError) -> Self {
         match e {
             InstallError::Busy => Self::Busy,
-            // `state\` or a lock: the hub's, not the build's.
+            // A link at the Library, the product folder, `receipt.json` or
+            // `state\`: above the build, so Repair wouldn't remove it.
             InstallError::Unsafe { path } => Self::Unreachable {
                 path,
                 message: "a link, reparse point or unexpected entry".into(),

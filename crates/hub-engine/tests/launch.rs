@@ -863,14 +863,14 @@ async fn a_file_removed_while_the_build_is_checked_blocks_the_launch() {
 #[cfg(windows)]
 #[tokio::test]
 async fn every_checked_file_and_folder_stays_pinned_until_the_process_has_started() {
-    /// `ERROR_SHARING_VIOLATION` and `ERROR_ACCESS_DENIED`.
+    /// `ERROR_SHARING_VIOLATION`.
     const SHARING: i32 = 32;
-    const DENIED: i32 = 5;
+    /// (path, write refused with, rename refused with)
+    type Probed = (PathBuf, Option<i32>, Option<i32>);
     struct Probe {
         files: Vec<PathBuf>,
         folders: Vec<PathBuf>,
-        /// (path, write refused with, rename refused with)
-        held: Arc<Mutex<Vec<(PathBuf, Option<i32>, Option<i32>)>>>,
+        held: Arc<Mutex<Vec<Probed>>>,
     }
     fn try_rename(from: &Path) -> Option<i32> {
         let to = from.with_extension("moved");
@@ -938,10 +938,9 @@ async fn every_checked_file_and_folder_stays_pinned_until_the_process_has_starte
         if files.contains(path) {
             assert_eq!(*write, Some(SHARING), "{path:?} could be written");
         }
-        assert!(
-            matches!(rename, Some(SHARING | DENIED)),
-            "{path:?} could be renamed: {rename:?}"
-        );
+        // A folder's own pin gives a sharing violation; a folder held only
+        // by pinned files below it would give access denied.
+        assert_eq!(*rename, Some(SHARING), "{path:?} could be renamed");
     }
     launched.wait().unwrap();
     drop(launched);
