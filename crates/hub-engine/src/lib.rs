@@ -15,6 +15,7 @@ pub mod install;
 pub mod launch;
 pub mod path;
 pub mod record;
+mod strict;
 pub mod tester_key;
 pub mod trust;
 

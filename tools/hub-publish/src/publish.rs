@@ -179,15 +179,36 @@ pub fn publish(
     let files = list_files(build)?;
     refuse_key_copies(&files, key)?;
     // Check every path, the launch entry and the record's fields before
-    // storing anything, using placeholder lengths and digests.
+    // storing anything, using placeholders: every file empty, with the digest
+    // of no bytes, except the launch file, which gets one byte in one chunk,
+    // since the engine refuses an empty launch file (#50). Keeping the others
+    // empty keeps the placeholder no larger than the real descriptor.
+    let empty = blake3::hash(b"").to_hex().to_string();
+    let zeros = "0".repeat(64);
     let placeholder = descriptor_json(
         launch,
-        files.iter().map(|f| FileJson {
-            path: f.name.clone(),
-            length: 0,
-            blake3: "0".repeat(64),
-            executable: f.name == launch.executable,
-            chunks: Vec::new(),
+        files.iter().map(|f| {
+            let is_entry = f.name == launch.executable;
+            FileJson {
+                path: f.name.clone(),
+                length: u64::from(is_entry),
+                blake3: if is_entry {
+                    zeros.clone()
+                } else {
+                    empty.clone()
+                },
+                executable: is_entry,
+                chunks: if is_entry {
+                    vec![ChunkJson {
+                        blake3: zeros.clone(),
+                        length: 1,
+                        codec: Codec::Raw,
+                        encoded_length: 1,
+                    }]
+                } else {
+                    Vec::new()
+                },
+            }
         }),
     );
     check_descriptor(&placeholder)?;
