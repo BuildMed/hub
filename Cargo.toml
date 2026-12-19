@@ -5,6 +5,7 @@ members = [
     "apps/hub",
     "apps/hub/src-tauri",
     "apps/hub-test-app",
+    "tools/hub-keys",
     "tools/hub-publish",
 ]
 
@@ -22,3 +23,10 @@ lto = true
 opt-level = "s"
 panic = "abort"
 strip = true
+
+# The key password's KDF (scrypt, through minisign) is slow unoptimised; hub-keys and hub-publish tests run it.
+[profile.dev.package.scrypt]
+opt-level = 3
+
+[profile.dev.package.salsa20]
+opt-level = 3

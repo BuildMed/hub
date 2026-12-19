@@ -32,4 +32,4 @@ cargo run -p hub-publish --release --locked -- \
   --entry hub-test-app.exe
 ```
 
-`--help` lists every option. The release key is a password-protected minisign Ed25519 secret key file, kept outside any Git working tree (ADR 0003); the tool refuses one inside a clone. It asks for the password on the terminal and never prints, logs or stores it. The real key comes with #17. Tests use throwaway keys made at run time.
+`--help` lists every option. The release key is a password-protected minisign Ed25519 secret key file, kept outside any Git working tree (ADR 0003); the tool refuses one inside a clone. It asks for the password on the terminal and never prints, logs or stores it. The real key is made by the key ceremony (`hub-keys`, `docs/keys.md`). Tests use throwaway keys made at run time.

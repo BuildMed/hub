@@ -386,3 +386,15 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Residual risk | **Files inside the pinned build folder can still be changed by another Library writer between their check and the receipt switch** (the folder's identity is pinned, its contents aren't). Launch verification refuses such a build, and Repair restores it from the signed descriptor. Re-checking the tree before the switch, or keeping a recovery build, is #91. |
 | Tests | **A killed hub is simulated by a panic at the rename** (no undo runs), then a fresh `Machine` activates again. The one-letter test checks the files were linked, not moved; the copy test reaches the copy's own space check; the reader test checks the old handle still reads v1. |
 | Dependencies | **No new crates.** |
+
+## 2026-12-19 (key ceremony, #17; the owner's "one script I run", details by the keys lane for the chief of staff to confirm)
+
+| Topic | Decision |
+|---|---|
+| Shape | **One command the owner runs once on their Windows PC** (owner): `hub-keys generate`, a first-party developer tool in `tools/hub-keys`, makes all three key pairs and writes `private-keys` (USB stick and password manager) and `public-keys` (the repo's `keys/`). `hub-keys verify-restore` is the restore test. Procedure and runbooks: `docs/keys.md`. |
+| Password | **One password for all three keys**, at least 12 characters, asked twice and never shown, saved or logged. The owner's password manager makes and holds it. Separate passwords would add hassle without much gain: all three backups sit in the same password manager entry. |
+| Formats | **Ed25519 explicitly** (ADR 0003, 0005). The root and release keys are encrypted minisign secret keys, as `hub-publish` reads them; the Tauri key is written exactly as `tauri signer generate` writes it (base64 of the minisign box), so Tauri's signer reads it unchanged. No plain secret key reaches the disk. |
+| First epoch | **The ceremony also signs root version 1** (root key, epoch 1 = the release key, `authorised`), **the release key's first authorisation**, and `embedded.json`, because the root key is only out during a ceremony. |
+| Scope and validity | **Products `hub-test-app` and `medsim`, channel `stable`, valid 730 days** by default, so MedSim needs no second ceremony. Renewal, new epochs and root rotation need root-signing commands: #97. |
+| Files | **The private folder is owner-only** (Unix `0700`/`0600`; Windows `icacls` for the current user; a FAT or exFAT stick keeps no permissions and the tool says so). The tool never writes over an existing folder or inside a Git clone. |
+| Dependencies | **No new crates**; `scrypt` and `salsa20` build optimised in the dev profile so key tests stay fast. |
