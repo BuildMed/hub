@@ -514,17 +514,34 @@ pub fn read_history(
     let mut out = BTreeMap::new();
     let mut epoch_keys: BTreeMap<u64, (KeyId, PathBuf)> = BTreeMap::new();
     let folder = dir.join("history");
-    let entries = match fs::read_dir(&folder) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
+    // A current pair with no history behind it means the history was lost
+    // or moved, and the floor it set can't be known.
+    let current = ["release.json", "release.sig"]
+        .iter()
+        .find(|name| fs::symlink_metadata(dir.join(name)).is_ok());
+    let lost = |why: &str| corrupt(&dir.join(current.expect("a current file")), why);
+    match fs::symlink_metadata(&folder) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return match current {
+                Some(_) => Err(lost("is published but history/ is missing")),
+                None => Ok(out),
+            };
+        }
         Err(e) => return Err(e),
-    };
-    for entry in entries {
+        Ok(_) => plain_folder(&folder)?,
+    }
+    for entry in fs::read_dir(&folder)? {
         let path = entry?.path();
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        // A temporary file a killed run left behind, never read.
+        // Only a killed run leaves a temporary file here, and one could hide a
+        // record under its name, so it is never skipped silently.
         if name.starts_with('.') && name.ends_with(".tmp") {
-            continue;
+            return Err(corrupt(
+                &path,
+                "is a temporary file an interrupted publish left; if no publish is running, \
+                 check that every <epoch>-<sequence>.json it might have held is still in \
+                 history/, then delete it",
+            ));
         }
         let (stem, is_record) = match (name.strip_suffix(".json"), name.strip_suffix(".sig")) {
             (Some(stem), _) => (stem, true),
@@ -550,6 +567,7 @@ pub fn read_history(
         // A signature is read with its record; one alone is a publish that
         // stopped between the two, which installing that release again completes.
         if !is_record {
+            read_plain(&path, MAX_SIGNATURE_FILE_LEN)?;
             continue;
         }
         let sig_path = path.with_extension("sig");
@@ -597,6 +615,9 @@ pub fn read_history(
             }
         }
         out.insert(position, Published { record, json, sig });
+    }
+    if out.is_empty() && current.is_some() {
+        return Err(lost("is published but history/ holds no record"));
     }
     Ok(out)
 }

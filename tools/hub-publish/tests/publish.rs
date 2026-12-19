@@ -505,6 +505,18 @@ fn a_renamed_history_record_doesnt_lower_the_floor() {
     let err = publish(&tmp.join("v2"), &out, &release("v2", 2), &launch(), &key).unwrap_err();
     assert!(err.to_string().contains("1-9."), "{err}");
     assert!(!history(&out).join("1-2.json").exists());
+
+    // Nor does a temporary file's name.
+    for ext in ["json", "sig"] {
+        fs::rename(
+            history(&out).join(format!("1-9.{}", ext.to_uppercase())),
+            history(&out).join(format!(".1-9.{ext}.1234.0.tmp")),
+        )
+        .unwrap();
+    }
+    let err = publish(&tmp.join("v2"), &out, &release("v2", 2), &launch(), &key).unwrap_err();
+    assert!(err.to_string().contains(".tmp"), "{err}");
+    assert!(!history(&out).join("1-2.json").exists());
 }
 
 #[test]
@@ -673,4 +685,43 @@ fn epochs_and_build_ids_hold_across_channels() {
     let mut linux = reused.clone();
     linux.os = hub_engine::record::Os::Linux;
     publish(&tmp.join("v2"), &out, &linux, &launch(), &a).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn another_tracks_history_must_be_there_and_plain() {
+    let tmp = TempDir::new("siblinghistory");
+    stage_test_app("v1", &tmp.join("v1"));
+    stage_test_app("v2", &tmp.join("v2"));
+    let key = throwaway_key();
+    let out = tmp.join("out");
+    publish(&tmp.join("v1"), &out, &release("v1", 1), &launch(), &key).unwrap();
+    let mut beta = release("v2", 1);
+    beta.channel = "beta".into();
+    beta.build_id = release("v1", 1).build_id;
+    let stable = history(&out);
+    let moved = tmp.join("moved");
+    fs::rename(&stable, &moved).unwrap();
+
+    // Stable's history gone, emptied, or swapped for a link to an empty folder.
+    let err = publish(&tmp.join("v2"), &out, &beta, &launch(), &key).unwrap_err();
+    assert!(err.to_string().contains("history/ is missing"), "{err}");
+    fs::create_dir(&stable).unwrap();
+    let err = publish(&tmp.join("v2"), &out, &beta, &launch(), &key).unwrap_err();
+    assert!(err.to_string().contains("holds no record"), "{err}");
+    fs::remove_dir(&stable).unwrap();
+    fs::create_dir(tmp.join("empty")).unwrap();
+    std::os::unix::fs::symlink(tmp.join("empty"), &stable).unwrap();
+    let err = publish(&tmp.join("v2"), &out, &beta, &launch(), &key).unwrap_err();
+    assert!(err.to_string().contains("link"), "{err}");
+
+    // Restored, the reused build ID is refused as before; a lone signature
+    // that is a link is refused too.
+    fs::remove_file(&stable).unwrap();
+    fs::rename(&moved, &stable).unwrap();
+    let err = publish(&tmp.join("v2"), &out, &beta, &launch(), &key).unwrap_err();
+    assert!(matches!(err, PublishError::BuildId { .. }), "{err}");
+    std::os::unix::fs::symlink(stable.join("1-1.sig"), stable.join("1-5.sig")).unwrap();
+    let err = publish(&tmp.join("v1"), &out, &release("v1", 2), &launch(), &key).unwrap_err();
+    assert!(err.to_string().contains("1-5.sig"), "{err}");
 }
