@@ -2,13 +2,14 @@
 install-folder checks, the machine-wide folders, and starting the hub as the
 desktop user.
 
-Usage: python run_tests.py [--elevated] [path to makensis.exe]
+Usage: python run_tests.py [--elevated [--run-as-user-only]] [path to makensis.exe]
 --elevated runs the machine-wide folder and run-as-user tests, from an
-elevated prompt.
+elevated prompt; with --run-as-user-only (CI), only the run-as-user tests.
 Defaults to the NSIS that tauri-cli downloads (%LOCALAPPDATA%\\tauri\\NSIS).
 """
 
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -76,21 +77,32 @@ def run_machine_folders(makensis: Path, defines: list[str]) -> int:
         return code if code else sum(line.startswith("FAIL") for line in results.splitlines())
 
 
-def tauri_plugins() -> Path:
-    """The folder with Tauri's nsis_tauri_utils.dll, as tauri-cli downloads it."""
-    return Path(os.environ["LOCALAPPDATA"]) / "tauri" / "NSIS" / "Plugins" / "x86-unicode" / "additional"
+def own_temp_dir() -> Path:
+    """A test folder in %TEMP% with %TEMP%'s inherited ACL. tempfile's
+    mkdtemp gives a folder only its owner can use (0o700, Python 3.12.4 and
+    later), and elevated, its owner is Administrators: the de-elevated hub
+    couldn't run or write there."""
+    path = Path(tempfile.gettempdir()) / f"buildmed-run-as-user-{os.getpid()}-{time.time_ns()}"
+    path.mkdir()
+    return path
 
 
 def run_run_as_user(makensis: Path, defines: list[str]) -> int:
-    with tempfile.TemporaryDirectory() as out:
-        exe = Path(out) / "run-as-user-tests.exe"
-        defines = [*defines, f"TAURI_PLUGINS={tauri_plugins()}"]
-        args = [str(makensis), "-V2", f"-DOUTFILE={exe}", *(f"-D{d}" for d in defines)]
-        subprocess.run([*args, str(HERE / "run-as-user.nsi")], check=True)
+    out = own_temp_dir()
+    try:
+        probe = out / "admin-probe.exe"
+        exe = out / "run-as-user-tests.exe"
+        base = [str(makensis), "-V2"]
+        subprocess.run([*base, f"-DOUTFILE={probe}", "-DADMIN_PROBE", str(HERE / "run-as-user.nsi")], check=True)
+        defines = [*defines, f"ADMIN_PROBE_EXE={probe}"]
+        subprocess.run([*base, f"-DOUTFILE={exe}", *(f"-D{d}" for d in defines), str(HERE / "run-as-user.nsi")], check=True)
         code = subprocess.run([str(exe)]).returncode
-        results = (Path(out) / "run-as-user-results.txt").read_text(encoding="mbcs", errors="replace")
+        results = (out / "run-as-user-results.txt").read_text(encoding="mbcs", errors="replace")
         print(results, end="")
         return code if code else sum(line.startswith("FAIL") for line in results.splitlines())
+    finally:
+        time.sleep(1)  # the probe may still be closing its file
+        shutil.rmtree(out, ignore_errors=True)
 
 
 def run_finish_page(makensis: Path) -> int:
@@ -153,8 +165,8 @@ def run_finish_page(makensis: Path) -> int:
 
     with tempfile.TemporaryDirectory() as out:
         exe = Path(out) / "run-as-user-finish-tests.exe"
-        args = [str(makensis), "-V2", f"-DOUTFILE={exe}", f"-DTAURI_PLUGINS={tauri_plugins()}"]
-        subprocess.run([*args, str(HERE / "run-as-user-finish.nsi")], check=True, capture_output=True)
+        args = [str(makensis), "-V2", f"-DOUTFILE={exe}"]
+        subprocess.run([*args, str(HERE / "run-as-user-finish.nsi")], check=True)
         proc = subprocess.Popen([str(exe)])
         try:
             hwnd = None
@@ -195,8 +207,13 @@ def main() -> int:
     sys.stdout.reconfigure(errors="replace")
     args = sys.argv[1:]
     elevated = "--elevated" in args
-    args = [a for a in args if a != "--elevated"]
+    run_as_user_only = "--run-as-user-only" in args
+    args = [a for a in args if a not in ("--elevated", "--run-as-user-only")]
     makensis = Path(args[0]) if args else Path(os.environ["LOCALAPPDATA"]) / "tauri" / "NSIS" / "makensis.exe"
+    if elevated and run_as_user_only:
+        # CI's Windows job: its runner is an administrator, elevated.
+        print("== starting the hub as the desktop user, elevated")
+        return run_run_as_user(makensis, ["ELEVATED"])
     if elevated:
         # Run from an elevated prompt: setup's own path (Administrators,
         # backup privileges, folders owned by other accounts).

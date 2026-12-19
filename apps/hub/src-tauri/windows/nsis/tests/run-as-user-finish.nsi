@@ -11,13 +11,10 @@ RequestExecutionLevel user
 !endif
 OutFile "${OUTFILE}"
 Name "BuildMed Hub finish page test"
-!ifndef TAURI_PLUGINS
-  !error "run_tests.py passes TAURI_PLUGINS, the folder with nsis_tauri_utils.dll"
-!endif
-!addplugindir "${TAURI_PLUGINS}"
 
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
+!include "FileFunc.nsh"
 !include "..\run-as-user.nsh"
 
 !define MUI_FINISHPAGE_RUN

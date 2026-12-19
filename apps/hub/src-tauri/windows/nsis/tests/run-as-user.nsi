@@ -3,24 +3,30 @@
 ;
 ; The exe starts itself as the "hub" with /probe=<file>; the probe writes its
 ; own token's TokenIsElevated and TokenElevationType, and its arguments.
-; Unelevated, RunAsUser starts it directly. Built with -DELEVATED
-; (`run_tests.py --elevated`, from an elevated prompt), it runs setup's own
-; path: the plugin takes the desktop shell's token, and the probe must come
-; back unelevated. What only a standard account can show is in the README's
+; Unelevated, BuildMedRunAsUser starts it with CreateProcessW. Built with
+; -DELEVATED (`run_tests.py --elevated`, from an elevated prompt), it runs
+; setup's own path: the desktop shell's token and CreateProcessWithTokenW,
+; and the probe must come back unelevated. Built with -DADMIN_PROBE, it's a
+; probe that requires administrator: starting it must fail, never elevate. What only a standard account can show is in the README's
 ; "Testing".
 
 Unicode true
 ; "user" is asInvoker: elevated only when started from an elevated prompt.
-RequestExecutionLevel user
+!ifdef ADMIN_PROBE
+  RequestExecutionLevel admin
+!else
+  RequestExecutionLevel user
+!endif
 SilentInstall silent
 !ifndef OUTFILE
   !define OUTFILE "run-as-user-tests.exe"
 !endif
 OutFile "${OUTFILE}"
-!ifndef TAURI_PLUGINS
-  !error "run_tests.py passes TAURI_PLUGINS, the folder with nsis_tauri_utils.dll"
+!ifndef ADMIN_PROBE
+  !ifndef ADMIN_PROBE_EXE
+    !error "run_tests.py passes ADMIN_PROBE_EXE, this file built with -DADMIN_PROBE"
+  !endif
 !endif
-!addplugindir "${TAURI_PLUGINS}"
 
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
@@ -81,11 +87,43 @@ FunctionEnd
 ; "?" when the query fails.
 Function TokenElevation
   Push $0
+  System::Call 'kernel32::GetCurrentProcess()p.r0'
+  Push $0
+  Call ProcessTokenElevation
+  Pop $0
+FunctionEnd
+
+; The same for the desktop shell's process (GetShellWindow), the token setup
+; starts the hub with when it is elevated. "none" when there is no shell.
+Function ShellTokenElevation
+  Push $0
+  Push $1
+  StrCpy $R5 "none"
+  StrCpy $R6 "none"
+  System::Call 'user32::GetShellWindow()p.r0'
+  ${If} $0 P<> 0
+    System::Call 'user32::GetWindowThreadProcessId(p r0, *i .r1)i.r0'
+    ; PROCESS_QUERY_LIMITED_INFORMATION
+    System::Call 'kernel32::OpenProcess(i 0x1000, i 0, i r1)p.r0'
+    StrCpy $R5 "?"
+    StrCpy $R6 "?"
+    ${If} $0 P<> 0
+      Push $0
+      Call ProcessTokenElevation
+      System::Call 'kernel32::CloseHandle(p r0)'
+    ${EndIf}
+  ${EndIf}
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; Stack in: a process handle. Out: $R5, $R6 as above.
+Function ProcessTokenElevation
+  Exch $0
   Push $1
   Push $2
   StrCpy $R5 "?"
   StrCpy $R6 "?"
-  System::Call 'kernel32::GetCurrentProcess()p.r0'
   ; TOKEN_QUERY
   System::Call 'advapi32::OpenProcessToken(p r0, i 8, *p .r1)i.r2'
   ${If} $2 <> 0
@@ -151,29 +189,43 @@ Section
   ; A canary under every call: each must leave the stack as it found it.
   Push "canary"
 
-  ; 1. The "hub" starts, as the desktop user, with its arguments.
+  ; What the hub's token must be. Unelevated, setup's own (inherited).
+  ; Elevated, the desktop shell's: unelevated on a normal PC; elevated where
+  ; UAC is off, as on CI's runners, where the hub then warns (ADR 0004's
+  ; 1/Default row); "none" when there is no shell, and then the start must
+  ; be reported as failed.
+  !ifdef ELEVATED
+    Call ShellTokenElevation
+  !else
+    Call TokenElevation
+  !endif
+  StrCpy $R7 "elevated=$R5 type=$R6 "
+  StrCpy $R8 $R5
+  FileWrite $Results "expected hub token: $R7$\r$\n"
+
+  ; 1. The "hub" starts with that token, and with its arguments.
   StrCpy $R0 "$EXEPATH"
   ; /probe= last: GetOptions reads its value up to the next option.
   StrCpy $R1 '--from-update /probe="$EXEDIR\probe.txt"'
   Delete "$EXEDIR\probe.txt"
   Call BuildMedRunAsUser
-  !insertmacro Check "$R2 == 1" "RunAsUser reports that the hub started" "R2 $R2"
-  StrCpy $R0 "$EXEDIR\probe.txt"
-  Call WaitForFile
-  FileWrite $Results "probe: $R4$\r$\n"
-  StrCpy $0 $R4 11
-  !insertmacro Check "$0 == 'elevated=0 '" "the hub runs unelevated" "$R4"
-  !insertmacro CheckContains "$R4" "--from-update" "the hub gets its arguments"
-  ; Limited (3) for a split-token admin, Default (1) for a standard user.
-  Push "$R4"
-  Push " type=3 "
-  Call Contains
-  StrCpy $0 $R9
-  Push "$R4"
-  Push " type=1 "
-  Call Contains
-  IntOp $0 $0 + $R9
-  !insertmacro Check "$0 == 1" "the hub's token is a normal row of ADR 0004's table" "$R4"
+  ${If} $R8 == "none"
+    !insertmacro Check "$R2 == 0" "with no desktop shell, the start is reported as failed" "R2 $R2"
+  ${Else}
+    !insertmacro Check "$R2 == 1" "BuildMedRunAsUser reports that the hub started" "R2 $R2"
+    StrCpy $R0 "$EXEDIR\probe.txt"
+    Call WaitForFile
+    FileWrite $Results "probe: $R4$\r$\n"
+    StrLen $0 $R7
+    StrCpy $0 $R4 $0
+    !insertmacro Check "$0 == $R7" "the hub runs with the expected token" "$R4"
+    !insertmacro CheckContains "$R4" "--from-update" "the hub gets its arguments"
+    ${If} $R8 == 0
+      !insertmacro CheckContains "$R4" "elevated=0 " "the hub runs unelevated"
+    ${Else}
+      FileWrite $Results "note  UAC is off here: the shell, and so the hub, is elevated (ADR 0004's 1/Default row)$\r$\n"
+    ${EndIf}
+  ${EndIf}
 
   ; 2. A hub that can't start is reported, not assumed.
   StrCpy $R0 "$EXEDIR\missing\BuildMed Hub.exe"
@@ -181,14 +233,37 @@ Section
   Call BuildMedRunAsUser
   !insertmacro Check "$R2 == 0" "a hub that doesn't start is reported" "R2 $R2"
 
-  ; 3. The message names the Start menu and the exe.
+  ; 3. A hub that requires administrator (as with "Run this program as an
+  ; administrator" ticked on the exe) fails with ERROR_ELEVATION_REQUIRED and
+  ; is reported, never started elevated: Tauri's plugin fell back to
+  ; ShellExecuteW here.
+  !ifndef ADMIN_PROBE
+  ${If} $R8 == 1
+    FileWrite $Results "skip  a hub that requires administrator: UAC is off here, so it may start$\r$\n"
+  ${Else}
+    StrCpy $R0 "${ADMIN_PROBE_EXE}"
+    StrCpy $R1 '/probe="$EXEDIR\admin-probe.txt"'
+    Delete "$EXEDIR\admin-probe.txt"
+    Call BuildMedRunAsUser
+    !insertmacro Check "$R2 == 0" "a hub that requires administrator is reported, not elevated" "R2 $R2"
+    Sleep 3000
+    ${If} ${FileExists} "$EXEDIR\admin-probe.txt"
+      StrCpy $0 1
+    ${Else}
+      StrCpy $0 0
+    ${EndIf}
+    !insertmacro Check "$0 == 0" "nothing started it anyway" "admin-probe.txt exists"
+  ${EndIf}
+  !endif
+
+  ; 4. The message names the Start menu and the exe.
   StrCpy $R0 "C:\Program Files\BuildMed Hub\BuildMed Hub.exe"
   Call BuildMedHubNotStartedMessage
   !insertmacro CheckContains "$R3" "Start menu" "the message names the Start menu"
   !insertmacro CheckContains "$R3" '"C:\Program Files\BuildMed Hub\BuildMed Hub.exe"' "the message names the exe"
   !insertmacro CheckContains "$R3" "won't start it as administrator" "the message says setup won't elevate it"
 
-  ; 4. Passive and silent setup: a failure doesn't stop setup (the message
+  ; 5. Passive and silent setup: a failure doesn't stop setup (the message
   ; box is skipped in silent mode) and leaves the registers alone.
   StrCpy $R0 "$EXEDIR\missing\BuildMed Hub.exe"
   StrCpy $R1 "--x"

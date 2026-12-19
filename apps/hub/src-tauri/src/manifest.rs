@@ -36,9 +36,32 @@ mod tests {
         }
     }
 
+    /// The manifest without its XML comments, which Windows ignores: a
+    /// commented-out `requestedExecutionLevel` must not pass.
+    fn without_comments(manifest: &str) -> String {
+        let mut rest = manifest;
+        let mut kept = String::new();
+        while let Some(start) = rest.find("<!--") {
+            kept.push_str(&rest[..start]);
+            rest = rest[start..]
+                .find("-->")
+                .map_or("", |end| &rest[start + end + 3..]);
+        }
+        kept.push_str(rest);
+        kept
+    }
+
+    #[test]
+    fn comments_are_ignored() {
+        let commented =
+            r#"<a><!-- <requestedExecutionLevel level="asInvoker" uiAccess="false" /> --></a>"#;
+        assert!(!without_comments(commented).contains("requestedExecutionLevel"));
+        assert_eq!(without_comments("a<!-- x -->b<!-- y"), "ab");
+    }
+
     #[test]
     fn the_exe_asks_to_run_as_invoker() {
-        let manifest = embedded_manifest();
+        let manifest = without_comments(&embedded_manifest());
         let level = manifest
             .split("<requestedExecutionLevel")
             .nth(1)
@@ -53,7 +76,7 @@ mod tests {
     /// declared; replacing it must keep that dependency.
     #[test]
     fn the_manifest_keeps_common_controls_v6() {
-        let manifest = embedded_manifest();
+        let manifest = without_comments(&embedded_manifest());
         assert!(manifest.contains("Microsoft.Windows.Common-Controls"));
         assert!(manifest.contains(r#"version="6.0.0.0""#));
     }
