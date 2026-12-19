@@ -120,6 +120,12 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 |---|---|
 | Council length | **Capped at 4 rounds.** After round 4, a PR merges once at least 2 of the 3 seats score 9/10 or better and every blocker raised so far is fixed. The remaining findings go into one labelled ticket. PR #39 (installer, round 6) is the first case. Owner's choice, 2026-12-18. |
 
+## 2026-12-19 (council cap lowered)
+
+| Topic | Decision |
+|---|---|
+| Council length | **Capped at 2 rounds**, replacing the 4-round cap of 2026-12-18. After round 2, a PR merges once at least 2 of the 3 seats score 9/10 or better and every blocker raised so far is fixed. The remaining findings go into one labelled ticket. PRs already past round 2 apply the rule at their next round. Owner's choice, 2026-12-19. |
+
 ## 2026-12-18 (download Worker, #15)
 
 | Topic | Decision |
