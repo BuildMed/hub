@@ -459,6 +459,11 @@ Section
   FileClose $1
   !insertmacro SetSddl "$PD\BuildMed\Hub\state\locks\explicit.lock" "D:(A;;FA;;;$Me)"
 
+  ; The hard link's other name, as it is before the repair.
+  StrCpy $R0 "$Fixtures\protected.txt"
+  Call TestSddl
+  StrCpy $R7 $R2
+
   ; No cleaning while a hub runs.
   !insertmacro RunSetup 0
   !insertmacro ExpectOk "state: left alone while a hub runs" 0
@@ -481,13 +486,14 @@ Section
   !insertmacro ExpectExists "$PD\BuildMed\Hub\state\locks\busy.lock" 1
   !insertmacro ExpectLeft "busy.lock" 1
   FileClose $0
-  ; The protected file the hard link pointed at kept its own ACL.
+  ; The hard link's other name: removing the link changed nothing on it.
   StrCpy $R0 "$Fixtures\protected.txt"
   Call TestSddl
-  ${If} $R2 S== "$R8D:P(A;;FA;;;$Me)(A;;FR;;;BU)"
-    FileWrite $Results "pass  hard link's other name keeps its ACL (it was set through the link)$\r$\n"
+  ${If} $R2 S== $R7
+    FileWrite $Results "pass  hard link's other name keeps its ACL$\r$\n"
   ${Else}
-    FileWrite $Results "note  protected.txt: $R2$\r$\n"
+    IntOp $Failures $Failures + 1
+    FileWrite $Results "FAIL  hard link's other name changed: $R2 (was $R7)$\r$\n"
   ${EndIf}
   RMDir "$R9\sub\deeper"
   !insertmacro RunSetup 1
@@ -531,16 +537,42 @@ Section
   !insertmacro ExpectSddl "$PD\BuildMed\Hub\state" "${WANT_PARENT}"
 !endif
 
-  ; --- No CREATOR OWNER anywhere, and Users named by SID (BU is S-1-5-32-545).
-  StrCpy $R0 "$PF\BuildMed\Library"
-  Call TestSddl
-  System::Call 'kernel32::FindStringOrdinal(i 0, w R2, i -1, w ";CO)", i -1, i 1)i.R3'
-  ${If} $R3 < 0
-    FileWrite $Results "pass  no CREATOR OWNER entry$\r$\n"
+  ; --- The walk from the volume root looks at every component, even one
+  ; NSIS's linguistic != would take for nothing (a lone soft hyphen).
+  IntFmt $R5 "%c" 0xAD ; U+00AD, built at run time
+  CreateDirectory "$Fixtures\shy"
+  FileOpen $0 "$Fixtures\shy\$R5" w
+  FileClose $0
+  StrCpy $R0 "$Fixtures\shy\$R5"
+  Call BuildMedOpenPath
+  ${If} $R1 != ""
+    FileWrite $Results "pass  walk checks a soft-hyphen component  [$R1]$\r$\n"
+  ${Else}
+    System::Call 'ntdll::NtClose(p $BMNtHandle)'
+    IntOp $Failures $Failures + 1
+    FileWrite $Results "FAIL  walk accepted a file named with a soft hyphen$\r$\n"
+  ${EndIf}
+  Delete "$Fixtures\shy\$R5"
+  CreateDirectory "$Fixtures\shy\$R5"
+  StrCpy $R0 "$Fixtures\shy\$R5"
+  Call BuildMedOpenPath
+  ${If} $R1 == ""
+    System::Call 'ntdll::NtClose(p $BMNtHandle)'
+    FileWrite $Results "pass  walk opens a soft-hyphen folder$\r$\n"
   ${Else}
     IntOp $Failures $Failures + 1
-    FileWrite $Results "FAIL  CREATOR OWNER entry: $R2$\r$\n"
+    FileWrite $Results "FAIL  walk refused a soft-hyphen folder: $R1$\r$\n"
   ${EndIf}
+
+  ; --- A user holding a machine folder open with no sharing can't stop
+  ; setup: its folder handles ask for no right that counts for sharing.
+  !insertmacro FreshRoots
+  !insertmacro RunSetup 1
+  ; GENERIC_READ, share 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS.
+  System::Call 'kernel32::CreateFileW(w "$PF\BuildMed\Library", i 0x80000000, i 0, p 0, i 3, i 0x02000000, p 0)p.R6'
+  !insertmacro RunSetup 1
+  !insertmacro ExpectOk "Library held open with no sharing" 0
+  System::Call 'kernel32::CloseHandle(p R6)'
 
   RMDir /r $Fixtures
   FileWrite $Results "failures $Failures$\r$\n"
