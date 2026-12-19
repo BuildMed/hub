@@ -1,6 +1,6 @@
 # ADR 0004: Install layout on disk
 
-- **Status:** accepted, 2026-12-18, by the owner's call after three council rounds (two of three seats passed). The findings still open are tracked in issue #40, and each must be settled before the work it affects ships. **Revised the same day:** per-machine, replacing the first per-user version (see "History").
+- **Status:** accepted, 2026-12-18, by the owner's call after three council rounds (two of three seats passed). The findings still open then were settled in this text by #40 (2026-12-18). **Revised the same day:** per-machine, replacing the first per-user version (see "History").
 - **Decided by:** the owner (per-machine install to Program Files with admin; a Library folder under Program Files that the hub can write to; the folder name "Library", not "Games"; the uninstall choice). Layout details are set by the chief of staff.
 - **Second opinion:**
   - The first version had Codex GPT-6.2 Sol and GPT-6.3 Astra (on PR #1).
@@ -12,26 +12,31 @@ These apply to every section below.
 
 ### Elevation check (`IsElevated`)
 
-The engine reads `TokenElevation.TokenIsElevated` and `TokenElevationType` together. If either query fails, it treats the token as elevated (fail closed).
+The engine reads `TokenElevation.TokenIsElevated` and `TokenElevationType` together. If the token can't be opened, either query fails, or the two answers match none of the first three rows (for example `0` with `Full`, `1` with `Limited`, or an unknown type), the result is the last row, "query failed": the hub and the cleanup commands treat it as elevated (fail closed), and `--reset-permissions` refuses.
 
-| `TokenIsElevated` | `TokenElevationType` | Meaning | The hub | The cleanup commands |
-|---|---|---|---|---|
-| 0 | `Limited` or `Default` | Normal: a split-token admin running unelevated, or a standard user | runs | run |
-| 1 | `Full` | A split-token admin who elevated | shows "Restart BuildMed Hub from the Start menu" and does nothing else: no downloads, no Library writes, no product launches | refuse |
-| 1 | `Default` | UAC is off, or this is the built-in Administrator account: always elevated, so restarting wouldn't help | shows a one-time warning ("Windows is set to run apps as administrator") and carries on | refuse |
+| `TokenIsElevated` | `TokenElevationType` | Meaning | The hub | The cleanup commands | `--reset-permissions` |
+|---|---|---|---|---|---|
+| 0 | `Limited` or `Default` | Normal: a split-token admin running unelevated, or a standard user | runs | run | refuses |
+| 1 | `Full` | A split-token admin who elevated | shows "Restart BuildMed Hub from the Start menu" and does nothing else: no downloads, no Library writes, no product launches | refuse | runs |
+| 1 | `Default` | UAC is off, or this is the built-in Administrator account: always elevated, so restarting wouldn't help | shows a one-time warning ("Windows is set to run apps as administrator") and carries on | refuse | runs |
+| query failed | | Unknown | as `Full` | refuse | refuses |
+
+**`--reset-permissions` is the only exception** to the refusal to run elevated ("Reset permissions"). It needs elevation, so it is the one command that runs on the elevated rows and refuses on the others, including a failed query. It is headless: it creates no window, starts no webview, opens no network connection and launches nothing, and it exits when its one job is done. No other argument or mode of `buildmed-hub.exe` is exempt.
+
+**Headless commands are handled first.** `main()` recognises `--reset-permissions` and the cleanup commands (`--remove-products`, `--delete-app-data`) before it builds Tauri or starts any plugin, so the single-instance plugin can't forward them to a running hub and report a false success. Their exit code is the command's own result. They read no settings from the running account's `%APPDATA%`.
 
 ### Safe path handling
 
-**Reparse points:** for every filesystem operation (install, update, repair, launch, move, remove, setup and uninstall), the engine and the installer refuse any reparse point (junction, symlink, mount point) in any component of the path. That covers the whole path from the **volume root** to the target, including a custom Library's own parents.
+**Where these rules apply:** to paths under the hub's install folder, `%ProgramData%\BuildMed\`, the default Library (`%ProgramFiles%\BuildMed\`) and every custom Library, covering every filesystem operation on them (install, update, repair, launch, move, remove, setup, uninstall and Reset permissions). They don't apply to the per-user folders found with `SHGetKnownFolderPath` (`%APPDATA%`, `%LOCALAPPDATA%`), which an administrator may legitimately redirect to another drive or a network share. Below such a folder, inside `org.buildmed.hub\`, the rules apply again, with traversal starting at a handle to the resolved known folder rather than at the volume root.
+
+**Reparse points:** the engine and the installer refuse any reparse point (junction, symlink, mount point) in any component of a path the rules apply to. That covers the whole path from the **volume root** to the target, including a custom Library's own parents.
 
 **Handle-based traversal:** checks are made on open handles, never re-resolved by name, so another user can't swap a folder for a junction between check and use:
-1. Each component is opened with `FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS` (or `NtCreateFile` with `OBJ_DONT_REPARSE`) and checked through that handle.
-2. Children are opened relative to the parent handle.
+1. The volume root is opened by name. Every component below it is opened **relative to its parent's handle** with `NtCreateFile`, passing the parent handle as `ObjectAttributes.RootDirectory`, a single-component name, `OBJ_DONT_REPARSE` and `FILE_OPEN_REPARSE_POINT`. The component is then checked through that handle (attributes, owner, and the link count where a rule needs it).
+2. A component that turns out to be a reparse point is refused, never followed.
 3. Recursive deletion uses Rust's `std::fs::remove_dir_all` (1.58.1 or later, which is handle-based after CVE-2022-21658) or the same technique.
 
-**Owners:**
-- **OS-managed roots** may keep the owner Windows gives them: drive roots, `%ProgramFiles%` and `%ProgramData%` may be owned by TrustedInstaller, SYSTEM or Administrators.
-- **Everything BuildMed creates** must be owned by Administrators or SYSTEM.
+**Owners:** the "owned by Administrators or SYSTEM" rule applies to exactly two kinds of object: the machine-wide folders setup creates ("Machine-wide folders": `%ProgramFiles%\BuildMed\`, `Library\` itself, `%ProgramData%\BuildMed\`, `Hub\`, `state\`, `state\index\`, `state\locks\`, `trust\`), and the hub's install folder with everything in it, including any parents setup creates for a custom install folder. OS-managed roots may keep the owner Windows gives them: drive roots, `%ProgramFiles%` and `%ProgramData%` may be owned by TrustedInstaller, SYSTEM or Administrators. Some objects are created unelevated, so they are owned by whichever user made them, and the rule doesn't apply to them: product folders and everything inside them, custom Libraries and their parents, the files in `state\index\` and `state\locks\`, and per-user checkpoints. Their safety comes from the signed evidence checked before launch, not from their owner.
 
 **Writing protected files:** they're always written as a new temporary file (`CREATE_NEW`) in the same folder, then renamed into place with `MoveFileEx(MOVEFILE_REPLACE_EXISTING)`. An existing protected file is never opened for writing.
 
@@ -45,20 +50,41 @@ The engine reads `TokenElevation.TokenIsElevated` and `TokenElevationType` toget
   - the one-page Riot-style setup;
   - the default folder `%ProgramFiles%\BuildMed Hub`;
   - "Advanced options" with the folder picker and the shortcuts.
-- **Custom install folder:** the elevated uninstaller and updater run files from it, so setup checks effective access for a standard-user token (Users, Authenticated Users, Everyone, INTERACTIVE) with `AuthzAccessCheck`. It doesn't just look for the Users SID. Setup refuses the folder unless:
-  - **the drive root is skipped**, because Windows lets users create folders there;
-  - **every existing folder below the drive root** isn't a reparse point and has an allowed owner (see "Owners");
-  - **each parent** gives standard users no `FILE_DELETE_CHILD`, `WRITE_DAC` or `WRITE_OWNER`, and no `DELETE`, `WRITE_DAC` or `WRITE_OWNER` on the next folder down, so they can't rename or replace anything below it;
-  - **the install folder itself** gives standard users no write or create rights;
-  - **the folder isn't inside a Library.**
-
-  Setup creates any missing folders with inheritance cut, and gives write access to Administrators and SYSTEM only.
+- **Custom install folder:** see "Custom install folder" below.
 - **Machine-wide folders:** setup creates them and sets their permissions (see "Machine-wide folders").
 - **Uninstall entry:** written under `HKLM\...\Uninstall`, so the hub shows in Settings → Apps for every user.
 - **Keeping the template safe:**
   - it is pinned to and diffed against Tauri's upstream template;
   - the bundle identifier and product name are kept;
   - downgrades are refused by both the installer and the updater.
+
+### Custom install folder
+
+The elevated uninstaller and updater run files from the install folder, so nobody but an administrator may be able to change it or anything on the path to it.
+
+**For now (PR #39, on `main`):** setup accepts only a folder of its own **directly inside** `%ProgramFiles%` or `%ProgramFiles(x86)%` on a local fixed drive: missing, empty, or an existing BuildMed Hub install. Program Files itself is admin-only, so its parents need no ACL check. #34 lifts this limit by adding the parent checks below; until then, nothing outside Program Files is accepted. PR #39's reparse-point check is by name; #34 moves it to handle-based traversal ("Safe path handling").
+
+**The install folder's own DACL** is settled now, whatever the parent (see "The install folder itself" below). An existing empty folder inside Program Files may carry another vendor's grants, such as `Users:(OI)(CI)F`. PR #39's code doesn't apply this rule yet; #45 tracks it, and it must ship before the first public release.
+
+**After #34: a static DACL check over all untrusted principals.** Setup doesn't simulate one standard-user token: it reads the owner and the DACL of each folder and judges every ACE, so an explicit grant to any other account or group counts.
+- **Trusted principals:** SYSTEM (`S-1-5-18`), Administrators (`S-1-5-32-544`) and TrustedInstaller (`S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464`). **Every other SID is untrusted**, including Users, Authenticated Users, Everyone, INTERACTIVE, CREATOR OWNER, OWNER RIGHTS, app-package SIDs, named users and domain groups.
+- **Which ACEs count:** every allow ACE of any type (plain, object, callback or conditional) for an untrusted SID that applies to the folder itself, meaning it isn't inherit-only. Generic rights are mapped with the file generic mapping before the mask is compared. Deny ACEs are ignored, since ignoring them can only make the check stricter. A null DACL grants everyone everything, so it fails.
+- **Fail closed:** if an owner or a DACL can't be read, or a folder can't be opened by handle, setup refuses the folder.
+
+Setup refuses the folder unless all of these hold:
+- **it is on a local fixed NTFS volume,** opened through its volume path (`GetVolumePathNameW`, then `\\?\Volume{GUID}\`). UNC paths, mapped network drives and `subst` drives are refused (`QueryDosDeviceW` on the drive letter must give a `\Device\HarddiskVolume…` target; a `subst` drive gives a `\??\` path): their owners and SIDs may belong to another machine, and drive letters differ between elevated and unelevated tokens;
+- **it isn't the drive root;**
+- **the drive root** is owned by TrustedInstaller, SYSTEM or Administrators, and gives untrusted principals no `FILE_DELETE_CHILD`, `WRITE_DAC` or `WRITE_OWNER`. Creating folders there is allowed, as Windows allows it by default;
+- **every existing folder below the drive root, down to and including the install folder,** isn't a reparse point, is owned by a trusted principal, and gives untrusted principals no `DELETE`, `FILE_DELETE_CHILD`, `WRITE_DAC` or `WRITE_OWNER`, so none of them can be renamed, replaced or re-permissioned;
+- **the folder isn't inside a Library,** and no Library is inside it. Custom Libraries are known only from the user-writable Hub index, so this is defence in depth: the owner and DACL checks are what make the folder safe;
+- **it is missing, empty, or an existing BuildMed Hub install,** as now.
+
+**The install folder itself** must hold the final security descriptor below before setup writes any file, because the files it writes inherit from it:
+- **missing:** setup creates it with that descriptor;
+- **existing (empty, or an existing install):** setup first **refuses** it unless it is owned by Administrators or SYSTEM (deliberately stricter than the parents, which may also be owned by TrustedInstaller) and every ACE that applies to the folder itself (not inherit-only) gives untrusted principals at most read and execute (`FILE_GENERIC_READ | FILE_GENERIC_EXECUTE`). Rewriting the DACL can't make a folder safe that untrusted users could already write to or re-permission: a handle opened earlier keeps the rights it was granted, and a file planted after an emptiness check survives the rewrite. Only a folder that passes is given the final descriptor, through its handle with `NtSetSecurityObject`. That replaces its inherit-only ACEs, such as the `CREATOR OWNER` one every Program Files folder inherits;
+- **then, by handle,** setup lists the folder again. An "empty" folder that now has children is refused. In an existing install, every file and subfolder, recursively, must be owned by Administrators or SYSTEM, must not be a reparse point, and must have a hard-link count of 1. No ACE for an untrusted principal on it may grant more than read and execute; on subfolders this includes inherit-only ACEs, because new files inherit them. Otherwise setup refuses and names the item.
+
+**The final security descriptor:** folders setup creates (the install folder and any missing parents) are created from the top down with it (see "Machine-wide folders", "Creating folders"): owner Administrators, inheritance cut, Administrators and SYSTEM Full, and **Users read and execute** `(OI)(CI)RX`, so every user can reach and run the hub. The checks above then run again on the created folders.
 
 ### The hub runs unelevated
 
@@ -109,38 +135,60 @@ Installer and updater files are published together in an immutable GitHub Releas
 Setup runs elevated and builds these folders from the top down, applying "Safe path handling" to each path component. Every BuildMed folder that already exists (`%ProgramData%\BuildMed\`, `Hub\`, `state\`, `state\index\`, `state\locks\`, `trust\`, `%ProgramFiles%\BuildMed\`, `Library\`) must:
 - not be a reparse point;
 - be owned by Administrators or SYSTEM;
-- carry no unexpected explicit grants.
+- grant untrusted principals ("Custom install folder") no more, in any ACE that applies to the folder itself, than the table below gives Users. Inherited and explicit ACEs both count.
 
 Otherwise **setup stops** and names the folder. A typical cause is a standard user who created `%ProgramData%\BuildMed\` before setup ran. The same check runs on reinstall and on every update.
 
-Setup then sets permissions with Windows' own `icacls`, so no extra dependency ships:
-- `/L` acts on the link itself;
-- `/T` and `/reset` are never used on `state\` or the Library.
+**Creating folders:** setup creates each missing folder with `CreateDirectoryW` and a `SECURITY_ATTRIBUTES` that already holds its final security descriptor (owner and protected DACL from the table below, built from SDDL with `ConvertStringSecurityDescriptorToSecurityDescriptorW` through NSIS's `System::Call`). So a new folder never exists with inherited permissions, and nothing can be planted in it before it is protected.
+
+**Existing folders:** only folders that passed the check above get here. Setup compares each one's owner and DACL with the table. A folder that already matches is left alone. One that doesn't is rewritten **through its own handle** with `NtSetSecurityObject` (through NSIS's `System::Call`, so no extra dependency ships), which changes that folder only. Setup never uses `icacls`, `SetNamedSecurityInfo` or `SetSecurityInfo` on these folders: they propagate inheritable ACEs to existing children by name, so a hard link a user planted in the Library would have the Library's ACEs written onto the file it points to (the CVE-2019-0841 pattern). Existing children keep the ACEs they had; "Reset permissions" fixes a product folder.
 
 **After setting permissions, setup checks again:**
 - it reads the resulting ACLs back;
-- it lists the children of every protected folder (the parents and `trust\`). Each child must be owned by Administrators or SYSTEM, must not be a reparse point, and must have a hard-link count of 1. That catches anything planted in the moment between creating a folder and protecting it.
+- it lists the children of every **protected folder**: the three parents, `state\` and `trust\`. Each child must be owned by Administrators or SYSTEM, must not be a reparse point, and must have a hard-link count of 1. The parents' children are only the folders in this table; `state\`'s are only `index\` and `locks\`, so a child of `state\` with any other name fails the check;
+- the contents of `state\index\` and `state\locks\` are users' untrusted data and don't fail setup. When no hub runs in any session (setup checks this at every install, reinstall and update), setup enables the privileges as in "Reset permissions" step 2 and deletes, by handle as in step 5, every reparse point, every subfolder, and every file whose DACL isn't the inherited one or can't be read. Anything it can't delete is listed, and setup carries on. The hub rebuilds the index and recreates its locks. This is how a locked-out index or lock file is repaired.
 
 **If any ACL step or check fails, setup fails.**
 
 | Folder | Owner | Access | Holds |
 |---|---|---|---|
-| `%ProgramFiles%\BuildMed\`, `%ProgramData%\BuildMed\`, `%ProgramData%\BuildMed\Hub\` | Administrators | Inheritance cut. Administrators and SYSTEM: Full. Users: read and traverse only | Nothing users write to, so nothing below can be renamed away or replaced |
+| `%ProgramFiles%\BuildMed\`, `%ProgramData%\BuildMed\`, `%ProgramData%\BuildMed\Hub\` | Administrators | Protected: inheritance cut. Administrators and SYSTEM: Full. Users: read and traverse only | Nothing users write to, so nothing below can be renamed away or replaced |
 | `%ProgramFiles%\BuildMed\Library\` | Administrators | Inheritance cut. Administrators and SYSTEM: Full. **On the root itself,** Users (`*S-1-5-32-545`) can read, traverse and create folders only (no delete, no change permissions). **On descendants:** Users get inherit-only Modify `(OI)(CI)(IO)M`, and `OWNER RIGHTS` (`*S-1-3-4`) gets inherit-only Modify, which takes away a creator's implicit right to change permissions | The default product library |
-| `%ProgramData%\BuildMed\Hub\state\` | Administrators | Same as the Library. Setup also creates `state\index\` and `state\locks\`, so the hub writes only inside those subfolders | Untrusted operational data: the Hub index (`state\index\index.json`, replaced atomically inside `index\`) and per-product locks |
-| `%ProgramData%\BuildMed\Hub\trust\` | Administrators | Inheritance cut. Users: **read only**. Administrators and SYSTEM: Full | The machine trust anchor (next section) |
+| `%ProgramData%\BuildMed\Hub\state\` | Administrators | Protected, like the parents: inheritance cut. Administrators and SYSTEM: Full. Users: read and traverse only, so they can't create, rename or delete anything in it | Only `index\` and `locks\` |
+| `state\index\`, `state\locks\` | Administrators | Protected: inheritance cut. Administrators and SYSTEM: Full. **On the folder itself,** Users can read, traverse and create files only: no `DELETE`, `FILE_DELETE_CHILD`, `WRITE_DAC` or `WRITE_OWNER`, and no subfolders. **On files:** Users and `OWNER RIGHTS` get inherit-only Modify `(OI)(IO)M` | Untrusted operational data: the Hub index (`index\index.json`, replaced atomically inside `index\`) and per-product lock files |
+| `%ProgramData%\BuildMed\Hub\trust\` | Administrators | Protected: inheritance cut. Users: **read only**. Administrators and SYSTEM: Full | The machine trust anchor (next section) |
 
 There are no CREATOR OWNER grants.
 
-**What OWNER RIGHTS can't prevent:** a user who can create a folder in the Library or in `state\` can still give it their own protected permissions *when they create it*. Inherited permissions don't apply then, so other users may be locked out of that folder. The ADR doesn't promise this can't happen. Instead:
+**What OWNER RIGHTS can't prevent:** a user who can create a folder in the Library, or a file in `state\index\` or `state\locks\`, can still give it their own protected permissions *when they create it*. Inherited permissions don't apply then, so other users may be locked out of it. The ADR doesn't promise this can't happen. Instead:
 - **the hub detects it** and reports the product as "inaccessible: needs an administrator to reset permissions", rather than failing silently;
-- **"Reset permissions"** (under Repair) runs `buildmed-hub.exe --reset-permissions <ProductId>` elevated, by absolute path from the protected install folder, after a UAC prompt. Using handle-based traversal, it makes Administrators the owner of that one product folder only, then re-applies the inherited permissions;
+- **"Reset permissions"** puts a product folder right (next section); running setup again puts `state\index\` and `state\locks\` right (above);
 - **the uninstaller** lists any folders it couldn't remove for this reason.
+
+### Reset permissions
+
+"Reset permissions" (under Repair) runs `buildmed-hub.exe --reset-permissions <ProductId>` elevated. That is the command's only form: exactly two arguments after the program name, the second a product ID that passes ADR 0002's checks and doesn't start with `-`; anything else is refused. It runs after a UAC prompt. The hub starts it with `ShellExecuteExW` and the `runas` verb, by the absolute path of `buildmed-hub.exe` in the install folder named by the HKLM uninstall entry, and waits for its exit code. The hub holds the product's lock while it runs; the elevated command itself never opens anything in `state\`.
+
+**What it may touch:** only the direct child of the **default** Library named by `<ProductId>`: `<ProgramFiles>\BuildMed\Library\<ProductId>\`, where `<ProgramFiles>` comes from `SHGetKnownFolderPath(FOLDERID_ProgramFiles)` in the elevated process. It never reads a path from its arguments, the environment, the Hub index or a receipt. `<ProductId>` must pass ADR 0002's path checks as a single component. **Custom Libraries are refused**: a standard user created them, so an elevated process has no trusted record of where they are. For a product there, the hub shows the folder and says an administrator must fix its permissions by hand. A trusted registration for custom Libraries is a separate ticket (#46).
+
+**How it repairs:**
+1. It applies the elevation check ("Elevation check") and runs only on the two elevated rows.
+2. It enables `SeBackupPrivilege`, `SeRestorePrivilege` and `SeTakeOwnershipPrivilege`, and refuses if any of them isn't granted (`AdjustTokenPrivileges` reports `ERROR_NOT_ALL_ASSIGNED`). It opens the path by handle under "Safe path handling", with `FILE_OPEN_FOR_BACKUP_INTENT` from the product folder itself down, since that folder may deny Administrators. `%ProgramFiles%\BuildMed\` and `Library\` must be owned by Administrators and carry the table's ACLs; otherwise it refuses and tells the player to repair the hub by running its setup again.
+3. It walks the product folder depth-first, opening every child relative to its parent's handle with `NtCreateFile` as in "Safe path handling", adding `FILE_OPEN_FOR_BACKUP_INTENT` so the privileges apply. It never follows a reparse point.
+4. **Directories, including the product folder itself:** it sets the owner to Administrators and replaces the DACL through the open handle with `NtSetSecurityObject`, which, unlike `SetSecurityInfo` and `SetNamedSecurityInfo`, doesn't walk children by name. The new DACL is exactly what a folder created in the Library inherits: Administrators and SYSTEM Full, Users and `OWNER RIGHTS` Modify, all `(OI)(CI)` and marked inherited, with `SE_DACL_AUTO_INHERITED` set.
+5. **Files and reparse points: it never changes their security.** A file can be a hard link to a protected file elsewhere on the volume, and writing its DACL would change that file's too (the CVE-2019-0841 pattern). A file whose DACL isn't exactly the inherited one (any explicit ACE, or a protected DACL), and every reparse point, is **deleted** instead: opened relative to its parent with `DELETE`, `FILE_OPEN_FOR_BACKUP_INTENT` and `FILE_OPEN_REPARSE_POINT`, then removed with `FileDispositionInfoEx` (`FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE`). Deleting removes only that name, and never touches a hard link's other names or a reparse point's target. A file that can't be deleted (open elsewhere) is left and listed.
+6. It reads no file contents and starts nothing.
+
+The hub, unelevated again, then runs **Repair** on the product. When only build files were deleted, Repair puts them back from the build's signed descriptor. When a folder was locked at creation, every file in it inherited the lock, so `receipt.json` and the `.hub\` evidence are usually gone too. The product then shows as "needs reinstall", and Repair is a reinstall of the channel's current release under the normal accepting rules, which needs the network. Player data lives outside the product folder and isn't touched.
+
+Reset permissions doesn't repair `state\`: running setup again does ("After setting permissions").
 
 Tests, run as two standard accounts:
 - create, replace and delete files;
 - try to delete or rename each root and parent (must fail);
 - have one user lock a product folder at creation: the other user's hub reports it, and "Reset permissions" fixes it;
+- plant a hard link to a protected file in a product folder, then run "Reset permissions": the link is deleted, and the protected file and its DACL are unchanged;
+- run `--reset-permissions` unelevated, with a product ID that isn't a single valid component (`..`, `a\b`, `CON`), and on a product folder that is a junction: each must refuse;
 - pre-create `%ProgramData%\BuildMed\` as a standard user before setup: setup must stop;
 - plant a file or a hard link in `trust\` while setup is running: setup must stop;
 - check the resulting ACLs.
@@ -155,11 +203,14 @@ Tests, run as two standard accounts:
   - the highest accepted position for each product, channel and platform.
 
   The installer raises it from the values embedded in the release and never lowers it, writing with the rule in "Writing protected files".
-- **Per-user checkpoints** (`%LOCALAPPDATA%\org.buildmed.hub\trust\`) hold the same fields. Other standard users can't write there, and the unelevated hub raises them every time it accepts newer metadata.
+- **Per-user checkpoints** (`%LOCALAPPDATA%\org.buildmed.hub\trust\`) hold the same fields, plus the bytes of **every root version above the newest embedded one**, so the chain to the newest can be walked. Other standard users can't write there, and the unelevated hub raises them every time it accepts newer metadata.
 
 **Rules:**
-- **Newest wins:** the engine uses the newest root and the highest positions among three sources: the embedded values, the anchor and the user's checkpoint.
-- **Revocations add up:** the revoked-epoch set is the **union** across all three sources.
+- **Roots are verified forward from a known root, never backwards.** A root at or below the newest embedded version is accepted only if its hash matches the embedded history. A root above it is accepted only by walking forward one version at a time from the newest embedded root, each new version signed by both the previous root's key and its own (ADR 0003). The intermediate versions may come from any local source (the user's checkpoint or a build's `.hub\roots\`), since each step is checked by signature. The anchor is raised only from embedded values, so its root always matches the history by hash.
+- **The newest local root** is the highest root version that verifies this way among the embedded root, the anchor and the user's checkpoint; at launch, also the build's own `.hub\roots\` (next section). Positions are the highest among the embedded values, the anchor and the checkpoint.
+- **Epoch status is cumulative and signed:** every root lists every release-key epoch ever authorised, with its key ID and its status: authorised, retired or revoked. A status only moves forward (authorised, then retired, then revoked; or straight to revoked), and no epoch is ever dropped. The engine refuses a new root that drops an epoch or moves one backwards, so the newest root's revoked list holds every revocation so far.
+- **A newer root found at launch is kept.** When a build's `.hub\roots\` holds a root newer than the newest root held by the embedded values, the anchor and the checkpoint, and it verifies forward, the engine raises the user's checkpoint with it (its bytes, the intermediate versions and its epoch statuses) **before** judging the build, whatever the verdict. So a revocation learnt from a shared build isn't forgotten if that build is later removed.
+- **Revocations add up:** the engine also keeps the revoked-epoch set as the **union** across the embedded values, the anchor and the checkpoint, and an epoch in it is revoked whatever a root says.
 - **Missing bytes:** if the anchor names a root version whose signed bytes aren't present, the engine refuses to accept metadata or launch until the hub is repaired or updated.
 - **Root version:** it only goes up.
 - **Release position:** the pair (epoch, sequence), compared epoch first. A newly authorised epoch starts its own sequence, so a sequence reset in a new epoch is accepted.
@@ -183,23 +234,25 @@ Tests, run as two standard accounts:
 **Signed evidence that works offline:** each installed build keeps everything needed to verify it with no network, in the reserved folder `builds\<buildId>\.hub\` (ADR 0002). Only these files may be there:
 - `release.json` and `release.sig` (the signed release record);
 - `descriptor.json` (the build descriptor);
-- `roots\<version>.json` and `.sig` (the root chain);
+- `roots\<version>.json` and `.sig` (the root chain: **every version from 1 up to the root that signed the key authorisation**, so a user whose hub is older can still walk forward to it);
 - `key-auth.json` and `.sig` (the release key's authorisation).
 
 Anything else under `.hub\` blocks the launch. Every Windows user can launch offline without a per-user cache.
 
 **Before every launch:**
 1. **Authenticate the descriptor.** The receipt's descriptor digest is never trusted on its own. The engine:
-   - matches the build's root chain against the embedded root history by hash. It accepts a chain that ends at any known root version, older or newer, without walking backwards from the embedded root;
-   - checks the release key's authorisation and the record's signature;
-   - refuses the build if its epoch is in the revoked set;
+   - verifies the build's root chain (`.hub\roots\`) forward from a known root ("Who advances trust state"). These roots are **only chain links**: they prove which root signed the key authorisation, not whether the key may still be used;
+   - checks that `key-auth.json` is signed by a root in that verified chain, and that the record is signed by the key it authorises, with the same key ID and epoch;
+   - checks the record's epoch and key ID against the **newest local root**, counting any newer root from the build's chain that verifies forward. The newest local root must list that epoch and key ID as authorised or retired. The build is refused if the epoch is revoked there, is in the revoked-epoch union, or isn't listed at all;
    - checks that the descriptor's digest matches the record.
 
    Expiry and the position floor are ignored for launching.
-2. **Refuse extra files.** The engine lists `builds\<buildId>\` and refuses to launch if any file isn't in the descriptor, or isn't one of the allowed `.hub\` evidence files. Player data lives outside `builds\`, so a build tree has no legitimate extra files.
-3. **Hash everything, with a short, explicit exception list.** Before every launch, the engine fully hashes (BLAKE3, in parallel) **every file in the descriptor except those marked `size-only`**. The descriptor may mark a file `size-only` only if it is:
-   - a `.ucas`, when the descriptor declares `iostore-runtime-verified`;
-   - or declared large media (`.bk2`, `.mp4`, `.wem` and the like).
+2. **Refuse extra files.** The engine lists `builds\<buildId>\` recursively, and refuses to launch if any file belongs to neither the descriptor nor the allowed `.hub\` evidence set above. Player data lives outside `builds\`, so a build tree has no legitimate extra files.
+3. **Hash everything, with a short, closed exception list.** Before every launch, the engine fully hashes (BLAKE3, in parallel) **every file in the descriptor except those marked `size-only`**. The descriptor may mark a file `size-only` only if its extension is one of (ADR 0002):
+   - `.ucas`, when the descriptor declares `iostore-runtime-verified`;
+   - `.bk2`, `.mp4` or `.wem` (video and audio media).
+
+   The engine rejects a descriptor that marks any other file `size-only`. Adding an extension needs a change to ADR 0002.
 
    So code, `.pak`, `.sig`, `.utoc`, `.ini`, `.uplugin`, `.uproject` and manifests are always hashed. Unreal's pak chunk hashes are CRC32, which isn't cryptographic, and a missing `.sig` only logs a warning by default.
 
@@ -269,12 +322,12 @@ The hub's uninstaller offers two choices, both unchecked by default:
 1. Enable `SeImpersonatePrivilege` (`AdjustTokenPrivileges`).
 2. Get the desktop shell (`GetShellWindow`), and duplicate its token (`DuplicateTokenEx`). **If there's no shell window** (no Explorer running), skip cleanup, remove nothing, and list the products and data that were left.
 3. Build the user's environment with `CreateEnvironmentBlock` for that token.
-4. Start `buildmed-hub.exe` with `CreateProcessWithTokenW`. Pass `--remove-products`, `--delete-app-data` or both, and use the absolute path from the protected install folder, an explicit protected working directory and that environment. There is **no `ShellExecuteW` fallback**.
+4. Start `buildmed-hub.exe` with `CreateProcessWithTokenW`. Pass `--remove-products`, `--delete-app-data` or both, and use the absolute path from the protected install folder, an explicit protected working directory and that environment. There is **no `ShellExecuteW` fallback**. **If any step from 1 to 4 fails** (for example, the Secondary Logon service that `CreateProcessWithTokenW` needs is disabled), the uninstaller does what it does with no shell window: it skips cleanup, removes nothing, and lists what was left. It names the desktop user's app-data folders as in the elevated-refusal case below when step 2 gave it the shell token. Without one it can't resolve them, so it names them generically (`%APPDATA%\org.buildmed.hub\` and `%LOCALAPPDATA%\org.buildmed.hub\` in each user's profile).
 5. Wait with `WaitForSingleObject`, and read `GetExitCodeProcess`.
 6. Never run this in update mode.
 
 **What the cleanup command does:**
-- **It applies the elevation check first.** If it's elevated, it does nothing and exits with a distinct code. The uninstaller then tells the player to remove products from inside the hub before uninstalling.
+- **It applies the elevation check first.** If it's elevated, it does nothing and exits with a distinct code. The uninstaller then tells the player to remove products from inside the hub before uninstalling, and, if "Delete my BuildMed Hub settings and logs" was ticked, lists the app-data folders left behind: the desktop user's `%APPDATA%\org.buildmed.hub\` and `%LOCALAPPDATA%\org.buildmed.hub\`, resolved with `SHGetKnownFolderPath` for the shell token from step 2.
 - **It treats the index, the receipts and the library paths as untrusted,** and uses "Safe path handling" throughout.
 - **`--remove-products`:**
   - deletes only product folders whose receipt matches signed evidence, and keeps player data;
@@ -308,6 +361,16 @@ The hub's uninstaller offers two choices, both unchecked by default:
   - They were told that the big launchers install per-machine but rely on code signing and a privileged service to avoid repeated prompts.
   - They chose per-machine with admin now.
   - For products, they chose Program Files with a writable folder created by setup, and renamed "Games" to "Library".
+- **2026-12-18, #40 (the council's round 3 findings on PR #33):**
+  - `--reset-permissions` covers the default Library only (custom Libraries: #46), is the one elevated exception, re-ACLs directories only and deletes files instead;
+  - setup never propagates ACLs by name: existing folders are rewritten through their own handle, and `state\` files are repaired by setup, not by Reset permissions;
+  - the install folder's own DACL, including inheritable ACEs, is set before any file is written (PR #39's code: #45);
+  - the custom install folder check judges every ACE for all untrusted principals, keeps the drive-root checks and refuses the drive root; until #34 only folders directly inside Program Files are accepted (PR #39);
+  - `state\`, `state\index\` and `state\locks\` are protected, and new folders are created with their final security descriptor;
+  - the owner rule's scope, the reparse rule's scope and `NtCreateFile` traversal are spelled out;
+  - launch authorisation reads the newest local root, roots are verified forward, and epoch statuses are cumulative (ADR 0003);
+  - the `size-only` extension list is closed (ADR 0002);
+  - uninstall lists what it leaves when it can't start cleanup or cleanup refuses.
 
 ## Rejected
 
