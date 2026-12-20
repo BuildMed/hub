@@ -385,8 +385,27 @@ Section
   Call TestMySid
   Pop $Me
   !ifdef ELEVATED
-    ; Setup's real owner. Files an elevated administrator creates are owned
-    ; by Administrators too.
+    ; Existing-install fixtures need Administrators as owner. Even elevated,
+    ; Windows can default to the individual account (as on the CI runner).
+    ; Set TokenOwner on this test process only, before creating fixtures.
+    System::Call 'advapi32::OpenProcessToken(p -1, i 0x80, *p .r1)i.r0 ?e' ; TOKEN_ADJUST_DEFAULT
+    Pop $3
+    ${If} $0 <> 0
+      System::Call 'advapi32::ConvertStringSidToSidW(w "${BM_SID_ADMINS}", *p .r2)i.r0 ?e'
+      Pop $3
+      ${If} $0 <> 0
+        System::Call 'advapi32::SetTokenInformation(p r1, i 4, *p r2, i ${NSIS_PTR_SIZE})i.r0 ?e'
+        Pop $3
+        System::Call 'kernel32::LocalFree(p r2)'
+      ${EndIf}
+      System::Call 'kernel32::CloseHandle(p r1)'
+    ${EndIf}
+    ${If} $0 = 0
+      FileWrite $Results "FAIL  fixture: can't set default owner to Administrators (error $3)$\r$\n"
+      FileClose $Results
+      SetErrorLevel 1
+      Return
+    ${EndIf}
     StrCpy $Me "BA"
   !endif
   StrCpy $R8 "O:$Me" ; kept for the whole test: "$R8D:..." is owner and DACL
