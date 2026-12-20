@@ -7,11 +7,14 @@
 
 use js_sys::futures::JsFuture;
 use js_sys::{Object, Promise, Reflect};
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use wasm_bindgen::prelude::*;
 use worker::{Context, Env, event};
 
 use crate::handler::{self, Backend, BackendError, Fetched, Method, ObjectMeta, ReplyBody};
 use crate::http::{ByteRange, ServedRange};
+use crate::index;
 
 /// Binding names, as in `worker/wrangler.toml`.
 const BUCKET_BINDING: &str = "BUILDS";
@@ -38,6 +41,8 @@ extern "C" {
     fn range(this: &R2ObjectRef) -> JsValue;
     #[wasm_bindgen(method, getter)]
     fn body(this: &R2ObjectRef) -> JsValue;
+    #[wasm_bindgen(method, catch, js_name = arrayBuffer)]
+    fn array_buffer(this: &R2ObjectRef) -> Result<Promise, JsValue>;
 
     /// The Workers KV binding, with only `get` declared.
     type KeyNamespace;
@@ -48,6 +53,7 @@ extern "C" {
 struct Bindings {
     bucket: ReadOnlyBucket,
     keys: KeyNamespace,
+    pass_keys: Option<Object>,
 }
 
 impl Bindings {
@@ -60,6 +66,7 @@ impl Bindings {
         Some(Self {
             bucket: binding(BUCKET_BINDING)?.unchecked_into(),
             keys: binding(KEYS_BINDING)?.unchecked_into(),
+            pass_keys: binding("LICENCE_PASS_KEYS").map(JsCast::unchecked_into),
         })
     }
 }
@@ -128,8 +135,75 @@ fn log_failure(what: &str, error: &JsValue) {
     worker::console_error!("{what} failed: {message}");
 }
 
+// One cache per isolate. Only a positive lookup can skip R2, so a new
+// release is accessible immediately even with an older shard in memory.
+struct Cached {
+    key: String,
+    bytes: Vec<u8>,
+    loaded: u64,
+}
+
+thread_local! {
+    static CACHE: RefCell<VecDeque<Cached>> = const { RefCell::new(VecDeque::new()) };
+}
+
 impl Backend for Bindings {
     type Body = web_sys::ReadableStream;
+
+    fn now(&self) -> u64 {
+        (js_sys::Date::now() / 1000.0) as u64
+    }
+
+    fn pinned_key(&self, kid: &str) -> Option<String> {
+        let keys = self.pass_keys.as_ref()?;
+        let name = JsValue::from_str(kid);
+        if !Object::has_own(keys, &name) {
+            return None;
+        }
+        Reflect::get(keys, &name).ok()?.as_string()
+    }
+
+    async fn member(&self, key: &str, digest: &[u8; 32], now: u64) -> Result<bool, BackendError> {
+        if CACHE.with_borrow(|cache| {
+            cache.iter().any(|item| {
+                item.key == key
+                    && now.saturating_sub(item.loaded) < 30
+                    && crate::pass::contains(key, &item.bytes, digest, now)
+            })
+        }) {
+            return Ok(true);
+        }
+        let value = settle(self.bucket.r2_get(key, &JsValue::UNDEFINED))
+            .await
+            .map_err(|_| BackendError)?;
+        if value.is_null() || value.is_undefined() {
+            return Ok(false);
+        }
+        let object: &R2ObjectRef = value.unchecked_ref();
+        if object.size() > index::MAX_BYTES as f64 {
+            return Ok(false);
+        }
+        let buffer = settle(object.array_buffer())
+            .await
+            .map_err(|_| BackendError)?;
+        let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
+        if !crate::pass::contains(key, &bytes, digest, now) {
+            return Ok(false);
+        }
+        CACHE.with_borrow_mut(|cache| {
+            cache.retain(|item| item.key != key);
+            let mut size = bytes.len() + cache.iter().map(|item| item.bytes.len()).sum::<usize>();
+            while cache.len() >= 256 || size > 4 * 1024 * 1024 {
+                size -= cache.pop_front().unwrap().bytes.len();
+            }
+            cache.push_back(Cached {
+                key: key.to_owned(),
+                bytes,
+                loaded: now,
+            });
+        });
+        Ok(true)
+    }
 
     async fn key_entry(&self, kv_name: &str) -> Result<Option<String>, BackendError> {
         let value = settle(self.keys.kv_get(kv_name)).await.map_err(|e| {

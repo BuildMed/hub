@@ -165,6 +165,56 @@ fn assert_bucket_holds(s3: &FakeS3, out: &Path) {
 }
 
 #[test]
+fn membership_is_derived_from_signed_content_and_verified_before_release() {
+    let s3 = FakeS3::start();
+    let src = Source::new("membership");
+    src.publish("v1", 1);
+    let store = s3.store();
+    let req = request(&src.out());
+    let budget = Budget::default();
+    s3.fault("PUT", "membership/", Action::Status(500), 100);
+    assert!(upload::upload(&store, &usage(), &budget, &req).is_err());
+    assert!(s3.get(&format!("{PREFIX}/release.json")).is_none());
+    s3.clear_faults();
+    upload::upload(&store, &usage(), &budget, &req).unwrap();
+
+    let log = s3.log();
+    let publish = log
+        .iter()
+        .position(|l| l.method == "PUT" && l.key.ends_with("/release.json"))
+        .unwrap();
+    let mut expected_rows = std::collections::BTreeMap::new();
+    for (object, _) in expected(&src.out()) {
+        let (kind, hex) = object.split_once('/').unwrap();
+        if !matches!(kind, "chunks" | "descriptors") {
+            continue;
+        }
+        let key = format!(
+            "membership/v1/hub-test-app/stable/windows-x86_64/{kind}/{}",
+            &hex[..2]
+        );
+        let digest = hub_engine::digest::Blake3Digest::parse_hex(hex).unwrap();
+        expected_rows
+            .entry(key)
+            .or_insert_with(std::collections::BTreeSet::new)
+            .insert(digest);
+    }
+    for (key, digests) in expected_rows {
+        let mut bytes = format!("{key}\n").into_bytes();
+        for digest in digests {
+            bytes.extend_from_slice(digest.as_bytes());
+            bytes.extend_from_slice(&(NOW + 7 * 86_400).to_be_bytes());
+        }
+        assert_eq!(s3.get(&key), Some(bytes), "{key}");
+        assert!(
+            log[..publish]
+                .iter()
+                .any(|l| l.method == "GET" && l.key == key && l.status == 200)
+        );
+    }
+}
+
+#[test]
 fn uploads_every_object_before_the_record_and_never_overwrites() {
     let s3 = FakeS3::start();
     let src = Source::new("upload-order");
@@ -240,7 +290,10 @@ fn the_next_release_uploads_only_new_objects_and_replaces_the_pair_by_etag() {
     // Objects v1 stored keep their bytes and ETags.
     let after = s3.objects();
     for (key, obj) in &before {
-        if !key.ends_with("/release.json") && !key.ends_with("/release.sig") {
+        if !key.starts_with("membership/")
+            && !key.ends_with("/release.json")
+            && !key.ends_with("/release.sig")
+        {
             assert_eq!(after.get(key), Some(obj), "{key}");
         }
     }

@@ -12,6 +12,10 @@ routes = [{ pattern = "dl.buildmed.org", custom_domain = true }]
 [build]
 command = "worker-build --release"
 
+[vars]
+# Pinned Ed25519 public keys, indexed by kid. Empty until go-live (DEPLOY.md).
+LICENCE_PASS_KEYS = {}
+
 [[r2_buckets]]
 binding = "BUILDS"
 bucket_name = "buildmed-hub-builds"

@@ -39,6 +39,7 @@ export async function startWorker(options = {}) {
                 { type: "CompiledWasm", path: `${root}/build/index_bg.wasm` },
               ],
             }),
+        ...(options.keys && { bindings: { LICENCE_PASS_KEYS: options.keys } }),
         compatibilityDate: COMPATIBILITY_DATE,
         ...(!options.noBindings && {
           r2Buckets: { BUILDS: "buildmed-hub-builds" },
