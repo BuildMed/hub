@@ -17,6 +17,116 @@ use super::*;
 use crate::trust::{Embedded, Trust, TrustError};
 use common::{NOW, Publisher, temp::TempDir, test_track};
 
+/// run_tests.py builds a silent installer beside these throwaway roots. CI
+/// runs it elevated with real Administrators ownership. Local standard-user
+/// runs use the fixture SID and must fail the production ownership check.
+#[test]
+#[ignore = "run tests/run_tests.py --anchor-only with NSIS on Windows"]
+fn silent_setup_anchor() {
+    use crate::elevation::{Elevation, elevation};
+    use crate::trust::state::Anchor;
+    use std::os::windows::fs::OpenOptionsExt;
+    let exe = PathBuf::from(std::env::var_os("BUILDMED_ANCHOR_FIXTURE").unwrap());
+    let base = exe.parent().unwrap();
+    let store = WindowsTrustStore {
+        program_data: base.join("pd"),
+        local_app_data: base.join("user"),
+    };
+    fs::create_dir(base.join("pf")).unwrap();
+    fs::create_dir(&store.program_data).unwrap();
+    let trust = store.program_data.join(r"BuildMed\Hub\trust");
+    let path = trust.join("anchor.json");
+    let tmp = trust.join("anchor.tmp");
+    let setup = |failure: Option<&str>| {
+        let message_file = base.join("error.txt");
+        if message_file.exists() {
+            fs::remove_file(&message_file).unwrap();
+        }
+        let status = Command::new(&exe).arg("/S").status().unwrap();
+        let message = fs::read_to_string(message_file).unwrap_or_default();
+        if let Some(reason) = failure {
+            assert!(
+                !status.success() && message.contains(reason),
+                "{status} {message}"
+            );
+        } else {
+            assert!(status.success(), "{status} {message}");
+        }
+        assert!(!tmp.exists());
+        assert_eq!(
+            fs::read_dir(base.join("pf/BuildMed Hub")).unwrap().count(),
+            0
+        );
+    };
+    let read = || {
+        if elevation().unwrap() == Elevation::Standard {
+            assert!(store.read_anchor().is_err());
+            fs::read(&path).unwrap()
+        } else {
+            store.read_anchor().unwrap().unwrap()
+        }
+    };
+    let embedded = Embedded::parse(include_bytes!("../../../../../keys/embedded.json")).unwrap();
+    setup(None);
+    let first = read();
+    assert!(first == embedded.raised_anchor(None).unwrap().unwrap());
+    let mut old: serde_json::Value = serde_json::from_slice(&first).unwrap();
+    old["revoked_epochs"] = json!([99]);
+    old["positions"] = json!([common::position(u64::MAX, u64::MAX)]);
+    let bytes = serde_json::to_vec_pretty(&old).unwrap();
+    fs::write(&path, &bytes).unwrap();
+    let dir = OsFs.open_path(&trust).unwrap();
+    let reader = open_anchor(&dir).unwrap().unwrap();
+    setup(None);
+    assert!(crate::trust::read_bounded(reader).unwrap() == bytes);
+    let raised = read();
+    assert!(raised != bytes);
+    let floors = Anchor::parse(&raised).unwrap().floors;
+    assert!(floors.revoked.contains(&99));
+    assert_eq!(floors.positions[&test_track()].sequence, u64::MAX);
+
+    let key = common::TestKey::new("future");
+    let root = common::root_json(embedded.root_version() + 1, &key, &[]);
+    old["root"] = common::stored(&common::sign_root(&root, Some(&key), &key));
+    let newer = serde_json::to_vec_pretty(&old).unwrap();
+    fs::write(&path, &newer).unwrap();
+    setup(None);
+    assert!(read() == newer);
+    for bad in [b"".as_slice(), b"{", b"{}"] {
+        fs::write(&path, bad).unwrap();
+        setup(Some("verify anchor.json"));
+        assert!(read() == bad);
+    }
+    // An exclusive live writer must block a second setup. After the writer
+    // exits the next setup can safely discard its orphan by handle.
+    fs::rename(&path, &tmp).unwrap();
+    let writer = File::options()
+        .write(true)
+        .share_mode(0)
+        .open(&tmp)
+        .unwrap();
+    assert!(!Command::new(&exe).arg("/S").status().unwrap().success());
+    assert!(!path.exists() && tmp.exists());
+    drop(writer);
+    setup(None);
+    assert!(read() == first);
+    let link = base.join("other");
+    fs::hard_link(&path, &link).unwrap();
+    setup(Some("hard link"));
+    assert!(fs::read(&link).unwrap() == first);
+    fs::remove_file(link).unwrap();
+    let target = base.join("target");
+    fs::create_dir(&target).unwrap();
+    junction(&tmp, &target);
+    assert!(!Command::new(&exe).arg("/S").status().unwrap().success());
+    assert!(read() == first && tmp.exists());
+    assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+    fs::remove_dir(&tmp).unwrap();
+    fs::write(trust.join("unexpected"), b"").unwrap();
+    setup(Some("unexpected"));
+    assert!(read() == first);
+}
+
 fn fixture() -> (TempDir, WindowsTrustStore) {
     let root = TempDir::new("trust");
     let store = WindowsTrustStore {

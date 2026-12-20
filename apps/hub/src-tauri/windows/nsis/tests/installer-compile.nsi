@@ -25,6 +25,8 @@ Name "BuildMed Hub compile check"
 !include "nsDialogs.nsh"
 
 !define TAURIDIR "..\..\.."
+; Compile-only payload. The anchor fixture exercises the real Rust helper.
+!define BM_ANCHOR_EXE "installer-compile.nsi"
 !define PRODUCTNAME "BuildMed Hub"
 !define MAINBINARYNAME "BuildMed Hub"
 !define UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\BuildMed Hub"

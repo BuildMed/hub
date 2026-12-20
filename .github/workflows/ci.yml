@@ -154,6 +154,8 @@ jobs:
         run: python -I apps/hub/src-tauri/windows/nsis/tests/run_tests.py --install-dir-only "$MAKENSIS"
       - name: Machine-wide folders and install-dir-by-handle tests, elevated
         run: python -I apps/hub/src-tauri/windows/nsis/tests/run_tests.py --elevated --machine-folders-only "$MAKENSIS"
+      - name: Machine trust anchor and WindowsTrustStore, elevated
+        run: python -I apps/hub/src-tauri/windows/nsis/tests/run_tests.py --elevated --anchor-only "$MAKENSIS"
       - name: Non-test installer/uninstaller compile and uninstall tests
         run: python -I apps/hub/src-tauri/windows/nsis/tests/run_tests.py --compile-only "$MAKENSIS"
       - name: Run-as-user tests, elevated

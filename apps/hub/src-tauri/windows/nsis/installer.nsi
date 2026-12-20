@@ -273,7 +273,14 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 ; 4. Custom page to ask user if he wants to reinstall/uninstall
 ;    only if a previous installation was detected
 !include "pages\reinstall.nsh"
-Page custom PageReinstall PageLeaveReinstall
+; BuildMed: an NSIS upgrade or reinstall must keep the existing anchor.
+; Upstream's default "uninstall first" deletes it before the merge.
+Function BuildMedReinstall
+  Call FindWixInstall
+  ${IfThen} $WixSearchResult == "" ${|} Abort ${|}
+  Call PageReinstall
+FunctionEnd
+Page custom BuildMedReinstall PageLeaveReinstall
 
 ; 5. Choose install directory page
 ; BuildMed: a one-page setup with an Install button, and "Advanced options"
@@ -283,6 +290,7 @@ Page custom PageReinstall PageLeaveReinstall
 !endif
 !include "${TAURIDIR}\windows\nsis\setup-pages.nsh"
 ; BuildMed: the machine-wide folders (Library, state\, trust\) and their ACLs
+!include "${TAURIDIR}\windows\nsis\anchor-build.nsh"
 !include "${TAURIDIR}\windows\nsis\machine-folders.nsh"
 ; BuildMed: start the hub as the desktop user and check that it started (#37)
 !include "${TAURIDIR}\windows\nsis\run-as-user.nsh"
@@ -425,12 +433,8 @@ Function .onInit
     !insertmacro MULTIUSER_INIT
   !endif
 
-  ; Abort downgrades if they are disabled, in the modes that skip the reinstall page choice:
-  ; silent, passive and update
+  ; BuildMed: reject downgrades in interactive setup as well.
   !if "${ALLOWDOWNGRADES}" == "false"
-  ${If} ${Silent}
-  ${OrIf} $PassiveMode = 1
-  ${OrIf} $UpdateMode = 1
     ; Compare with the same installation the reinstall page would: a WiX one first
     Call FindWixInstall
     ${If} $WixSearchResult != ""
@@ -449,7 +453,6 @@ Function .onInit
       ${EndIf}
       Abort
     ${EndIf}
-  ${EndIf}
   !endif
 FunctionEnd
 

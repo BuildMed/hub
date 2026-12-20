@@ -73,8 +73,19 @@
  
  ; 3. Install mode (if it is set to `both`)
  !if "${INSTALLMODE}" == "both"
-@@ -245,8 +276,18 @@
- Page custom PageReinstall PageLeaveReinstall
+@@ -242,11 +273,29 @@
+ ; 4. Custom page to ask user if he wants to reinstall/uninstall
+ ;    only if a previous installation was detected
+ !include "pages\reinstall.nsh"
+-Page custom PageReinstall PageLeaveReinstall
++; BuildMed: an NSIS upgrade or reinstall must keep the existing anchor.
++; Upstream's default "uninstall first" deletes it before the merge.
++Function BuildMedReinstall
++  Call FindWixInstall
++  ${IfThen} $WixSearchResult == "" ${|} Abort ${|}
++  Call PageReinstall
++FunctionEnd
++Page custom BuildMedReinstall PageLeaveReinstall
  
  ; 5. Choose install directory page
 -!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipIfPassive
@@ -86,6 +97,7 @@
 +!endif
 +!include "${TAURIDIR}\windows\nsis\setup-pages.nsh"
 +; BuildMed: the machine-wide folders (Library, state\, trust\) and their ACLs
++!include "${TAURIDIR}\windows\nsis\anchor-build.nsh"
 +!include "${TAURIDIR}\windows\nsis\machine-folders.nsh"
 +; BuildMed: start the hub as the desktop user and check that it started (#37)
 +!include "${TAURIDIR}\windows\nsis\run-as-user.nsh"
@@ -94,7 +106,7 @@
  
  ; 6. Start menu shortcut page
  !if "${STARTMENUFOLDER}" != ""
-@@ -262,32 +303,42 @@
+@@ -262,32 +311,42 @@
  
  ; 8. Finish page
  ;
@@ -148,7 +160,7 @@
  !define MUI_PAGE_CUSTOMFUNCTION_PRE un.SkipIfPassive
  !insertmacro MUI_UNPAGE_CONFIRM
  
-@@ -326,6 +377,11 @@
+@@ -326,6 +385,11 @@
    ${IfNot} ${Errors}
      StrCpy $UpdateMode 1
    ${EndIf}
@@ -160,7 +172,7 @@
  
    !if "${DISPLAYLANGUAGESELECTOR}" == "true"
      !insertmacro MUI_LANGDLL_DISPLAY
-@@ -358,6 +414,12 @@
+@@ -358,17 +422,19 @@
      Call RestorePreviousInstallLocation
    ${EndIf}
  
@@ -173,7 +185,27 @@
  
    !if "${INSTALLMODE}" == "both"
      !insertmacro MULTIUSER_INIT
-@@ -402,13 +464,25 @@
+   !endif
+ 
+-  ; Abort downgrades if they are disabled, in the modes that skip the reinstall page choice:
+-  ; silent, passive and update
++  ; BuildMed: reject downgrades in interactive setup as well.
+   !if "${ALLOWDOWNGRADES}" == "false"
+-  ${If} ${Silent}
+-  ${OrIf} $PassiveMode = 1
+-  ${OrIf} $UpdateMode = 1
+     ; Compare with the same installation the reinstall page would: a WiX one first
+     Call FindWixInstall
+     ${If} $WixSearchResult != ""
+@@ -387,7 +453,6 @@
+       ${EndIf}
+       Abort
+     ${EndIf}
+-  ${EndIf}
+   !endif
+ FunctionEnd
+ 
+@@ -402,13 +467,25 @@
  Var InstalledDirCount
  
  Section Install
@@ -201,7 +233,7 @@
  
    ; Copy main executable
    File "${MAINBINARYSRCPATH}"
-@@ -444,10 +518,17 @@
+@@ -444,10 +521,17 @@
    {{/each}}
  
    ; Create uninstaller
@@ -219,7 +251,7 @@
  
    !if "${INSTALLMODE}" == "both"
      ; Save install mode to be selected by default for the next installation such as updating
-@@ -487,14 +568,19 @@
+@@ -487,14 +571,19 @@
    !endif
  
    ; Create start menu shortcut
@@ -240,7 +272,7 @@
      Call CreateOrUpdateDesktopShortcut
    ${EndIf}
  
-@@ -521,7 +607,15 @@
+@@ -521,7 +610,15 @@
      ${GetOptions} $InstallerArgs "/R" $LaunchArgs
      ${IfNot} ${Errors}
        ${GetOptions} $InstallerArgs "/ARGS" $LaunchArgs
@@ -257,7 +289,7 @@
      ${EndIf}
    ${EndIf}
  FunctionEnd
-@@ -552,6 +646,8 @@
+@@ -552,6 +649,8 @@
    ${IfNot} ${Errors}
      StrCpy $DeleteAppDataCheckboxState 1
    ${EndIf}
@@ -266,7 +298,7 @@
  FunctionEnd
  
  {{#if deep_link_protocols}}
-@@ -608,6 +704,9 @@
+@@ -608,6 +707,9 @@
  
    ; Remove shortcuts if not updating
    ${If} $UpdateMode <> 1
@@ -276,7 +308,7 @@
      !insertmacro DeleteAppUserModelId
  
      ; Remove start menu shortcut
-@@ -648,8 +747,12 @@
+@@ -648,8 +750,12 @@
    ; This ensures the program does not launch automatically after uninstallation if it exists.
    ; If it doesn't exist, it does nothing.
    ; We do this when not updating (to preserve the registry value on updates)

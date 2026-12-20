@@ -1167,8 +1167,8 @@ Function BuildMedCheckChildren
   Exch $0
 FunctionEnd
 
-; Recursively checks every descendant of a protected folder (trust\, or an
-; existing install folder), by handle: not a reparse point, owned by
+; Checks the files in trust\ or the existing install tree, by handle:
+; not a reparse point, owned by
 ; Administrators or SYSTEM, hard-link count of 1, and DACL granting untrusted
 ; principals at most $BMTreeAllow (including inherit-only ACEs on subfolders,
 ; because new files inherit them).
@@ -1242,7 +1242,25 @@ Function BuildMedCheckTreeChild
     StrCpy $BMLStop "$BMCPath\$R4 $4. Setup stops rather than trust it."
     Goto tree_child_close
   ${EndIf}
-  ; Recurse into subfolders by handle.
+  ; trust\ contains just the anchor and, during a write or after a
+  ; crash, its temporary sibling. No subfolders or short-name aliases.
+  ${If} $BMTreeAllow = ${BM_ALLOW_TRUST}
+    Push $R4
+    Push "anchor.json"
+    Call BuildMedExact
+    Pop $2
+    Push $R4
+    Push "anchor.tmp"
+    Call BuildMedExact
+    Pop $3
+    IntOp $2 $2 | $3
+    ${If} $2 = 0
+    ${OrIf} $1 <> 0
+      StrCpy $BMLStop "Unexpected item in $BMCPath: $R4. Setup stopped."
+    ${EndIf}
+    Goto tree_child_close
+  ${EndIf}
+  ; Recurse into install subfolders by handle.
   ${If} $1 <> 0
     ${If} $BMTreeDepth >= ${BM_MAX_TREE_DEPTH}
       StrCpy $BMLStop "$BMCPath\$R4 is nested too deeply for setup to check."
@@ -1319,6 +1337,12 @@ FunctionEnd
   System::Call 'kernel32::SetFileInformationByHandle(p ${handle}, i ${BM_FILE_DISPOSITION_INFO_EX}, *i ${BM_DELETE_FLAGS}, i 4)i.${result} ?e'
   Pop ${error}
 !macroend
+
+!ifdef BM_ANCHOR_EXE
+  !include "${TAURIDIR}\windows\nsis\anchor.nsh"
+!else ifndef BUILDMED_MACHINE_FOLDERS_TEST
+  !error "BuildMed setup requires the machine trust helper"
+!endif
 
 ; BuildMedCleanStore's callback: deletes one child if it must go.
 Function BuildMedCleanChild
@@ -1635,9 +1659,8 @@ Function BuildMedSetUpMachineFolders
   !insertmacro BuildMedFolder $BMHHub "trust" "$BuildMedPD\BuildMed\Hub\trust" $BMSDTrust $BMWantTrust ${BM_ALLOW_TRUST} $BMHTrust
 
   ; After setting permissions: the protected folders hold only what setup
-  ; made, and nothing in them is a link or owned by a user. trust\ is checked
-  ; recursively, including its descendants' DACLs (and inherit-only ACEs on
-  ; subfolders).
+  ; made, and nothing in them is a link or owned by a user. In trust\
+  ; only the anchor and its temporary sibling may exist.
   !macro BuildMedChildren handle path names
     Push ${handle}
     Push "${path}"
@@ -1656,6 +1679,11 @@ Function BuildMedSetUpMachineFolders
   Call BuildMedCheckTree
   Pop $R1
   ${IfThen} $R1 != "" ${|} Goto machine_done ${|}
+
+  !ifdef BM_ANCHOR_EXE
+    Call BuildMedRaiseAnchor
+    ${IfThen} $R1 != "" ${|} Goto machine_done ${|}
+  !endif
 
   ; Users' data in index\ and locks\: repaired only when no hub runs.
   ${If} $BuildMedCleanState = 1

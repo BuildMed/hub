@@ -1,0 +1,19 @@
+[package]
+name = "hub-anchor"
+description = "BuildMed Hub installer helper for merging machine trust metadata."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license-file = "../../LICENSE"
+publish.workspace = true
+repository.workspace = true
+
+[package.metadata.buildmed]
+targets = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
+
+[dependencies]
+hub-engine = { path = "../../crates/hub-engine" }
+
+[build-dependencies]
+static_vcruntime = "3.0.0"

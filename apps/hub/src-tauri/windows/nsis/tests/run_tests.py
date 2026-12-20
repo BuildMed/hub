@@ -3,7 +3,7 @@ install-folder checks, the machine-wide folders, the non-test installer/uninstal
 compile and uninstall checks, starting the hub as the desktop user, and the
 tester licence page.
 
-Usage: python run_tests.py [--elevated] [--install-dir-only | --machine-folders-only | --compile-only | --run-as-user-only | --eula-only | --finish-only] [path to makensis.exe]
+Usage: python run_tests.py [--elevated] [--install-dir-only | --machine-folders-only | --anchor-only | --compile-only | --run-as-user-only | --eula-only | --finish-only] [path to makensis.exe]
 --elevated runs the machine-wide folder and run-as-user tests, from an
 elevated prompt.
 Defaults to the NSIS that tauri-cli downloads (%LOCALAPPDATA%\\tauri\\NSIS).
@@ -85,6 +85,25 @@ def run_machine_folders(makensis: Path, defines: list[str]) -> int:
         results = (Path(out) / "machine-folders-results.txt").read_text(encoding="mbcs", errors="replace")
         print(results, end="")
         return code if code else sum(line.startswith("FAIL") for line in results.splitlines())
+
+
+def run_anchor(makensis: Path, elevated: bool) -> int:
+    """Run the real merge helper and the engine reader against the same files."""
+    with tempfile.TemporaryDirectory() as out:
+        exe = Path(out) / "anchor-tests.exe"
+        args = [str(makensis), "-V2", f"-DOUTFILE={exe}"]
+        if not elevated:
+            import csv
+            user = subprocess.check_output(["whoami", "/user", "/fo", "csv", "/nh"], encoding="mbcs")
+            sid = next(csv.reader(user.splitlines()))[1]
+            args.append(f"-DTEST_SID={sid}")
+        subprocess.run([*args, str(HERE / "anchor.nsi")], check=True)
+        return subprocess.run(
+            ["cargo", "test", "--locked", "-p", "hub-engine", "--lib",
+             "trust::windows::tests::silent_setup_anchor", "--", "--ignored", "--exact", "--nocapture"],
+            cwd=HERE,
+            env={**os.environ, "BUILDMED_ANCHOR_FIXTURE": str(exe)},
+        ).returncode
 
 
 def own_temp_dir() -> Path:
@@ -447,6 +466,7 @@ def main() -> int:
         "--elevated",
         "--install-dir-only",
         "--machine-folders-only",
+        "--anchor-only",
         "--compile-only",
         "--run-as-user-only",
         "--eula-only",
@@ -467,6 +487,8 @@ def main() -> int:
             return run_machine_folders(makensis, ["ELEVATED"])
         print("== machine-wide folders")
         return run_machine_folders(makensis, [])
+    if "--anchor-only" in only:
+        return run_anchor(makensis, elevated)
     if "--compile-only" in only:
         print("== non-test installer/uninstaller compile and uninstall checks")
         return run_installer_compile(makensis)
@@ -489,6 +511,7 @@ def main() -> int:
         # backup privileges, folders owned by other accounts).
         print("== machine-wide folders, elevated")
         failures = run_machine_folders(makensis, ["ELEVATED"])
+        failures += run_anchor(makensis, True)
         print("== starting the hub as the desktop user, elevated")
         return failures + run_run_as_user(makensis, ["ELEVATED"])
     print("== installer build (Program Files only)")
@@ -497,6 +520,7 @@ def main() -> int:
     failures += run(makensis, ["BUILDMED_TEST_ANY_FOLDER"])
     print("== machine-wide folders")
     failures += run_machine_folders(makensis, [])
+    failures += run_anchor(makensis, False)
     print("== non-test installer/uninstaller compile and uninstall checks")
     failures += run_installer_compile(makensis)
     print("== starting the hub as the desktop user")
