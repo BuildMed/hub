@@ -38,7 +38,7 @@ use minisign::{KeyAlgorithm, KeyPair, PublicKeyBox, SecretKeyBox};
 use serde_json::json;
 use zeroize::Zeroize;
 
-pub use files::Lockdown;
+pub use files::{Lockdown, check_out};
 pub use time::utc_date;
 
 /// The folder for the USB stick and the password manager.
