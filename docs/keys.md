@@ -100,61 +100,96 @@ cargo run -p hub-keys --release --locked -- verify-restore --private E:\BuildMed
 
 4. Delete the folder afterwards, and empty the Recycle Bin.
 
-Then tell the chief of staff the test passed, with the three key IDs it printed (they're public). Repeat the test about once a year and whenever the stick or password manager changes. The test also warns when root version 1 has less than 90 days left.
+Then tell the chief of staff the test passed, with the three key IDs it printed (they're public). Repeat the test about once a year and whenever the stick or password manager changes. The test also warns when the current root has less than 90 days left.
 
 ## Using the keys
 
 - **Product releases:** `hub-publish --key E:\BuildMed-keys\private-keys\product-release.key ...` (see `tools/hub-publish/README.md`). It asks for the password.
 - **Launcher updates:** Tauri's signer reads `tauri-updater.key` as it is, with the same password, and signs each release with `--app-version` so `requireSignedVersion` can check it (ADR 0003). The exact steps come with the release workflow (#25).
 
+## Before renewing or replacing a key
+
+Build the tool as in step 1, check the clock and disconnect from the network. Run these PowerShell examples from the repo folder. Each example starts **independently** at root 1, epoch 1. Substitute the current version, epoch and drive letter. Use the **latest trusted** public folder for `--public` and the folder holding the matching `product-root.key` for `--private`.
+
+- Use a fresh output folder outside Git for every command. Keep one signed history on the USB stick. Check the latest version against what has already been published. An offline tool can't detect a whole folder rolled back to an earlier valid snapshot. **Never sign two different roots with the same version.** If a later step fails, reuse the signed root folder.
+- For replacement pairs use the ceremony password. Back up the encrypted file in `private-keys` before signing with it. Test the USB copy and the password manager copy with `verify-restore --kind`, using the appropriate private folder each time. Keep each pair in its own folder.
+- `next-root` writes only public files, including the complete `roots` folder and updated `embedded.json`. It omits the old authorisation. `authorise` takes that folder and writes a complete **public** folder for `hub-publish upload --evidence`. Run it once per live epoch with that epoch's entire intended product and channel lists. Every product in the list can use every listed channel.
+- Put the final public files in the `keys/` pull request. Keep **every** earlier root and signature byte for byte. Update the public-file checks in `crates/hub-engine/tests/real_keys.rs` for the new version and scope when replacing the original ceremony files. Ship a hub update containing the new `embedded.json`. Use the matching evidence for each product and channel when publishing (see [hub-publish](../tools/hub-publish/README.md)). Keep private folders off the network.
+
 ## Renewing before expiry
 
-Root version 1 and the key authorisation stop accepting **new** releases on the date the tool printed. Installed builds keep launching. Before that date, the root key signs root version 2 (the same epochs, a later expiry) and a new key authorisation, and a hub update embeds the new root. The `hub-keys` command for this is #97. Start renewal at least three months before expiry.
+Start at least three months before expiry. A root can be renewed earlier. The new expiry must extend the current one. Without `--valid-days`, a rotation keeps the root's expiry and an authorisation expires with the root. Expired roots block new signing and new releases. Installed builds keep launching. If you missed the deadline, stop and plan recovery with the chief of staff.
+
+```powershell
+.\target\release\hub-keys.exe next-root --public keys --private E:\BuildMed-keys\private-keys --version 2 --valid-days 730 --out E:\renewed-root
+.\target\release\hub-keys.exe authorise --public E:\renewed-root --private E:\BuildMed-keys\private-keys --epoch 1 --product hub-test-app --product medsim --channel stable --out E:\renewed-public
+```
+
+To renew only an authorisation or change its scope, sign against the current root. For example, this also allows the beta channel for both products for 90 days. Choose a duration that fits inside the remaining root lifetime.
+
+```powershell
+.\target\release\hub-keys.exe authorise --public keys --private E:\BuildMed-keys\private-keys --epoch 1 --product hub-test-app --product medsim --channel stable --channel beta --valid-days 90 --out E:\new-scope
+```
 
 ## Recovery runbooks
 
-Each runbook needs the root key, so keep it safe above all. The commands that sign a new root version, add an epoch or re-sign an authorisation are #97. Until it lands, ask the chief of staff to run this procedure with you.
+### A lost or leaked release key
 
-### A lost release key (not leaked)
+Make and back up a replacement, then test the copies.
 
-The key is gone (the stick broke and the backup is unreadable), but nobody else has it.
+```powershell
+.\target\release\hub-keys.exe generate-key --kind release --out E:\release-2
+.\target\release\hub-keys.exe verify-restore --kind release --private E:\release-2\private-keys --public E:\release-2\public-keys
+```
 
-1. Make a new release key, offline.
-2. With the root key, sign the next root version: the old epoch becomes **retired**, and a new epoch (the next number) names the new key as **authorised**. Every earlier epoch stays listed.
-3. Sign a key authorisation for the new epoch with the root key.
-4. Publish the new root version, the new key authorisation, and the next release with the new epoch, starting at sequence 1.
-5. Back up the new key (USB stick and password manager) and run the restore test.
+Choose **one** of these next-root commands. Each adds the next numbered epoch and keeps all earlier epochs.
 
-Builds signed under the retired epoch keep launching. Only new releases need the new key.
+**Lost, with no leak, or a planned change.** Retirement leaves existing builds launchable.
 
-### A leaked release key
+```powershell
+.\target\release\hub-keys.exe next-root --public keys --private E:\BuildMed-keys\private-keys --version 2 --retire 1 --new-release E:\release-2 --out E:\root-2
+```
 
-Someone else may have it. Act at once.
+**Leaked or possibly leaked.** Revoke immediately. Once a hub learns this root, old builds stop launching and players must update or repair. Revocation can also advance a previously retired epoch.
 
-1. Make a new release key, offline.
-2. With the root key, sign the next root version: the leaked key's epoch becomes **revoked**, and a new epoch names the new key as **authorised**.
-3. Sign a key authorisation for the new epoch, and **re-publish the current build of every product and channel** with the new key and epoch, so players have something to update to.
-4. Publish the new root version together with those releases.
-5. Back up the new key and run the restore test.
+```powershell
+.\target\release\hub-keys.exe next-root --public keys --private E:\BuildMed-keys\private-keys --version 2 --revoke 1 --new-release E:\release-2 --out E:\root-2
+```
 
-Once a hub learns the new root, builds signed under the revoked epoch **stop launching** and players must update or repair. That's the point: a build signed with a leaked key can't be trusted.
+In either case, sign the authorisation for the new epoch.
+
+```powershell
+.\target\release\hub-keys.exe authorise --public E:\root-2 --private E:\BuildMed-keys\private-keys --epoch 2 --product hub-test-app --product medsim --channel stable --out E:\epoch-2-public
+```
+
+Publish with `E:\release-2\private-keys\product-release.key`, epoch 2, starting at sequence 1, and `--evidence E:\epoch-2-public`. After a leak, **republish the current build of every affected product and channel immediately**.
 
 ### Root rotation (planned, or a leaked root key)
 
-1. Make a new root key, offline. Back it up like the others.
-2. Sign the next root version with **both** keys: the old root key first, then the new one (ADR 0005, "Signature files"). It names the new root key in `key` and keeps every epoch with its key and status.
-3. Re-sign every live key authorisation with the new root key: new metadata needs an authorisation from the current root.
-4. Publish the new root version and authorisations, keeping every earlier root version published, so a hub that missed rotations can step through them in order.
-5. Ship a hub update that embeds the new root.
-6. Run the restore test on the new root key.
+Make and back up the new root pair. The next version needs the old root's signature first and the new root's second. Use the **old** private folder for `next-root` and the **new** one for every subsequent authorisation.
+
+```powershell
+.\target\release\hub-keys.exe generate-key --kind root --out E:\replacement-root
+.\target\release\hub-keys.exe verify-restore --kind root --private E:\replacement-root\private-keys --public E:\replacement-root\public-keys
+.\target\release\hub-keys.exe next-root --public keys --private E:\BuildMed-keys\private-keys --version 2 --new-root E:\replacement-root --out E:\rotated
+.\target\release\hub-keys.exe authorise --public E:\rotated --private E:\replacement-root\private-keys --epoch 1 --product hub-test-app --product medsim --channel stable --out E:\rotated-public
+```
+
+Re-sign every live authorisation and publish the complete chain with each. Ship the hub update with the new embedded values and repeat the restore test against the published public files.
 
 If the old root key **leaked**, do this at once. A hub that already accepted a root the attacker signed reports a conflict until the hub update arrives, and its checkpoint may need a repair (ADR 0005, "Residual risk"; #54).
 
-If the old root key is **lost**, it can't sign step 2, so no hub can verify a new root from the one it trusts. Recovering needs a hub update that embeds a new root history, and a reset of each machine's trust state (#53, #54). That path isn't built: plan it with the chief of staff. This is why the root key has two copies.
+If the old root key is **lost**, it can't sign the next version, so no hub can verify a new root from the one it trusts. Recovering needs a hub update that embeds a new root history, and a reset of each machine's trust state (#53, #54). That path isn't built: plan it with the chief of staff. This is why the root key has two copies.
 
 ### Tauri updater key rotation, with a bridge release
 
-1. Make a new Tauri key, offline. Back it up like the others.
+1. Make a new Tauri key offline. Back it up and test the copies.
+
+   ```powershell
+   .\target\release\hub-keys.exe generate-key --kind tauri --out E:\updater-2
+   .\target\release\hub-keys.exe verify-restore --kind tauri --private E:\updater-2\private-keys --public E:\updater-2\public-keys
+   ```
+
 2. Build the **bridge release**: the next launcher version, whose `tauri.conf.json` carries the **new** public key, signed with the **old** key. Old launchers trust it because the old key signed it; after installing it, they trust the new key.
 3. Test updating to the bridge from the **oldest launcher version still supported**, not just the last one.
 4. Sign every later release with the new key.

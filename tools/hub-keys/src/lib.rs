@@ -12,6 +12,9 @@
 //!   by the root key (authorising the release key as epoch 1), the release
 //!   key's first authorisation, and the trust values the hub embeds (ADR 0005).
 //!
+//! [`generate_key`] replaces one pair. [`next_root`] advances the signed history,
+//! and [`authorise`] issues fresh public evidence for one live epoch.
+//!
 //! [`verify_restore`] is the restore test: it decrypts every key in a private
 //! folder, checks each matches its public key, signs and verifies a test
 //! message with each, and checks the signed root and key authorisation.
@@ -24,21 +27,22 @@
 //! Nothing here prints, logs or formats a secret key or the password.
 
 mod files;
+mod signing;
 mod time;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 use ct_codecs::{Base64, Decoder, Encoder};
-use hub_engine::trust::Embedded;
-use hub_engine::trust::documents::{EpochStatus, KeyAuthorisation, Root};
-use hub_engine::trust::sig::{PublicKey as EnginePublicKey, Purpose, verify};
+use hub_engine::trust::documents::KeyAuthorisation;
+use hub_engine::trust::sig::{PublicKey, Purpose};
 use hub_publish::key::{KeyError, SigningKey, in_git_tree};
 use minisign::{KeyAlgorithm, KeyPair, PublicKeyBox, SecretKeyBox};
 use serde_json::json;
 use zeroize::Zeroize;
 
 pub use files::{Lockdown, check_out};
+pub use signing::{Authorisation, RootChange, authorise, next_root};
 pub use time::utc_date;
 
 /// The folder for the USB stick and the password manager.
@@ -175,7 +179,7 @@ pub struct Restored {
     pub tauri: KeyInfo,
     pub root: KeyInfo,
     pub release: KeyInfo,
-    /// When root version 1 stops accepting new releases.
+    /// When the current root stops accepting new releases.
     pub expires_at: u64,
 }
 
@@ -196,12 +200,68 @@ pub fn generate(out: &Path, password: &str, options: &Options) -> Result<Generat
             "the validity must be 1 to {MAX_VALID_DAYS} days"
         )));
     }
-    let lockdown = files::create_out(out)?;
-    let result = generate_into(out, password, options, lockdown);
-    if result.is_err() {
-        let _ = std::fs::remove_dir_all(out);
+    files::with_output(out, || {
+        generate_into(out, password, options, files::create_private(out)?)
+    })
+}
+
+/// Key pairs share the ceremony's encryption, file names and restore checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Root,
+    Release,
+    Tauri,
+}
+
+impl Kind {
+    fn files(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Root => (ROOT_KEY, ROOT_PUB),
+            Self::Release => (RELEASE_KEY, RELEASE_PUB),
+            Self::Tauri => (TAURI_KEY, TAURI_PUB),
+        }
     }
-    result
+}
+
+fn make_pair(password: &str) -> Result<(String, String), Error> {
+    let pair =
+        KeyPair::generate_encrypted_keypair(KeyAlgorithm::Ed25519, Some(password.to_owned()))
+            .map_err(|e| Error::Check(format!("couldn't make a key pair: {e}")))?;
+    if !pair.sk.is_encrypted() {
+        return Err(Error::Check("the generated key isn't encrypted".into()));
+    }
+    PublicKey::parse(&pair.pk.to_base64()).map_err(|e| Error::Check(e.to_string()))?;
+    let sk = pair
+        .sk
+        .to_box(None)
+        .map_err(|e| Error::Check(e.to_string()))?
+        .to_string();
+    let pk = pair
+        .pk
+        .to_box()
+        .map_err(|e| Error::Check(e.to_string()))?
+        .to_string();
+    Ok((sk, pk))
+}
+
+/// Make one replacement pair and test it from disk.
+pub fn generate_key(out: &Path, kind: Kind, password: &str) -> Result<(KeyInfo, Lockdown), Error> {
+    check_password(password)?;
+    files::with_output(out, || {
+        let lockdown = files::create_private(out)?;
+        let private = out.join(PRIVATE_DIR);
+        let public = out.join(PUBLIC_DIR);
+        files::create_public_dir(&public)?;
+        let (secret_name, public_name) = kind.files();
+        let (mut sk, mut pk) = make_pair(password)?;
+        if kind == Kind::Tauri {
+            sk = base64(sk.as_bytes());
+            pk = base64(pk.as_bytes());
+        }
+        files::write_private(&private.join(secret_name), sk.as_bytes())?;
+        files::write_public(&public.join(public_name), pk.as_bytes())?;
+        Ok((verify_key(&private, &public, kind, password)?, lockdown))
+    })
 }
 
 fn generate_into(
@@ -213,28 +273,9 @@ fn generate_into(
     let private = out.join(PRIVATE_DIR);
     let public = out.join(PUBLIC_DIR);
 
-    // Ed25519 is chosen explicitly: minisign's default is now SLH-DSA, which
-    // neither the engine nor Tauri's updater accepts (ADR 0003, ADR 0005).
-    let mut boxes = Vec::new();
-    for _ in 0..3 {
-        let pair =
-            KeyPair::generate_encrypted_keypair(KeyAlgorithm::Ed25519, Some(password.to_owned()))
-                .map_err(|e| Error::Check(format!("couldn't make a key pair: {e}")))?;
-        debug_assert!(pair.sk.is_encrypted());
-        let sk = pair
-            .sk
-            .to_box(None)
-            .map_err(|e| Error::Check(e.to_string()))?
-            .to_string();
-        let pk = pair
-            .pk
-            .to_box()
-            .map_err(|e| Error::Check(e.to_string()))?
-            .to_string();
-        boxes.push((sk, pk));
-    }
-    let [(tauri_sk, tauri_pk), (root_sk, _), (release_sk, _)] =
-        <[(String, String); 3]>::try_from(boxes).expect("three pairs");
+    let (tauri_sk, tauri_pk) = make_pair(password)?;
+    let (root_sk, _) = make_pair(password)?;
+    let (release_sk, _) = make_pair(password)?;
 
     files::write_private(
         &private.join(TAURI_KEY),
@@ -325,46 +366,39 @@ fn generate_into(
 /// each against the public keys in `public`, signs and verifies a test
 /// message with each, and checks the signed root and key authorisation.
 pub fn verify_restore(private: &Path, public: &Path, password: &str) -> Result<Restored, Error> {
-    // Product keys: the same reader hub-publish uses.
-    let root = load_product_key(&private.join(ROOT_KEY), password)?;
-    let release = load_product_key(&private.join(RELEASE_KEY), password)?;
-    let root_pub = read_pub_file(&public.join(ROOT_PUB))?;
-    let release_pub = read_pub_file(&public.join(RELEASE_PUB))?;
-    if root.public_key() != root_pub {
-        return Err(Error::Check(format!(
-            "{ROOT_KEY} doesn't belong to {ROOT_PUB} (key {} against {})",
-            root.key_id(),
-            key_id_of(&root_pub)
-        )));
-    }
-    if release.public_key() != release_pub {
-        return Err(Error::Check(format!(
-            "{RELEASE_KEY} doesn't belong to {RELEASE_PUB} (key {} against {})",
-            release.key_id(),
-            key_id_of(&release_pub)
-        )));
-    }
-    for (name, key) in [(ROOT_KEY, &root), (RELEASE_KEY, &release)] {
-        let sig = key.sign(TEST_MESSAGE, TEST_COMMENT);
-        check_minisign(name, &key.public_key(), &sig)?;
-    }
+    let root = verify_key(private, public, Kind::Root, password)?;
+    let release = verify_key(private, public, Kind::Release, password)?;
+    let tauri = verify_key(private, public, Kind::Tauri, password)?;
+    let history = signing::History::read(public)?;
+    history.check_auth(
+        &read_bytes(&public.join(KEY_AUTH_JSON))?,
+        &read_bytes(&public.join(KEY_AUTH_SIG))?,
+        &release.public,
+    )?;
+    Ok(Restored {
+        tauri,
+        root,
+        release,
+        expires_at: history.current.expires_at(),
+    })
+}
 
-    // The Tauri key, as `tauri signer sign` reads it.
-    let tauri_path = private.join(TAURI_KEY);
-    let tauri_pub_path = public.join(TAURI_PUB);
-    let tauri_line = read_text(&tauri_pub_path)?;
-    let tauri_pk_box = String::from_utf8(
-        unbase64(tauri_line.trim())
-            .ok_or_else(|| Error::Check(format!("{TAURI_PUB} isn't one line of base64")))?,
-    )
-    .map_err(|_| Error::Check(format!("{TAURI_PUB} isn't text")))?;
-    let tauri = tauri_info(&tauri_pk_box)?;
-    if tauri.config_line != tauri_line.trim() {
-        return Err(Error::Check(format!("{TAURI_PUB} isn't in Tauri's form")));
+/// Test a single backup, including a replacement before it enters the chain.
+pub fn verify_key(
+    private: &Path,
+    public: &Path,
+    kind: Kind,
+    password: &str,
+) -> Result<KeyInfo, Error> {
+    if kind != Kind::Tauri {
+        let key = checked_product(private, public, kind, password)?;
+        return Ok(KeyInfo {
+            id: key.key_id(),
+            public: key.public_key(),
+        });
     }
-    let tauri_pk = PublicKeyBox::from_string(&tauri_pk_box)
-        .and_then(PublicKeyBox::into_public_key)
-        .map_err(|e| Error::Check(format!("{TAURI_PUB}: {e}")))?;
+    let tauri_path = private.join(TAURI_KEY);
+    let (tauri, tauri_pk) = read_tauri(public)?;
     let tauri_sk = load_tauri_key(&tauri_path, password)?;
     let sig = minisign::sign(
         Some(&tauri_pk),
@@ -390,81 +424,27 @@ pub fn verify_restore(private: &Path, public: &Path, password: &str) -> Result<R
     )
     .map_err(|e| Error::Check(format!("{TAURI_KEY}'s test signature: {e}")))?;
 
-    let keys = [&tauri.info.public, &root_pub, &release_pub];
-    let ids = [&tauri.info.id, &root.key_id(), &release.key_id()].map(|s| s.to_string());
-    if keys[0] == keys[1]
-        || keys[0] == keys[2]
-        || keys[1] == keys[2]
-        || ids[0] == ids[1]
-        || ids[0] == ids[2]
-        || ids[1] == ids[2]
-    {
-        return Err(Error::Check(
-            "two of the three keys are the same; each key must be its own".into(),
-        ));
-    }
+    Ok(tauri.info)
+}
 
-    // The signed trust documents the hub will embed and download.
-    let root_json = read_bytes(&public.join(ROOT_JSON))?;
-    let root_sig = read_bytes(&public.join(ROOT_SIG))?;
-    let engine_root =
-        EnginePublicKey::parse(&root_pub).map_err(|e| Error::Check(format!("{ROOT_PUB}: {e}")))?;
-    verify(&engine_root, Purpose::Root, &root_json, &root_sig)
-        .map_err(|e| Error::Check(format!("{ROOT_SIG} doesn't verify: {e}")))?;
-    let parsed_root =
-        Root::parse(&root_json).map_err(|e| Error::Check(format!("{ROOT_JSON}: {e}")))?;
-    if parsed_root.version() != 1 || parsed_root.key() != &engine_root {
+fn checked_product(
+    private: &Path,
+    public: &Path,
+    kind: Kind,
+    password: &str,
+) -> Result<SigningKey, Error> {
+    let (secret, name) = kind.files();
+    let key = load_product_key(&private.join(secret), password)?;
+    let expected = read_pub_file(&public.join(name))?;
+    if key.public_key() != expected {
         return Err(Error::Check(format!(
-            "{ROOT_JSON} isn't version 1 of the root key in {ROOT_PUB}"
+            "{secret} doesn't belong to {name} (key {} against {})",
+            key.key_id(),
+            key_id_of(&expected)
         )));
     }
-    let engine_release = EnginePublicKey::parse(&release_pub)
-        .map_err(|e| Error::Check(format!("{RELEASE_PUB}: {e}")))?;
-    match parsed_root.epoch(1) {
-        Some(epoch) if epoch.key == engine_release && epoch.status == EpochStatus::Authorised => {}
-        _ => {
-            return Err(Error::Check(format!(
-                "{ROOT_JSON} doesn't authorise the release key in {RELEASE_PUB} as epoch 1"
-            )));
-        }
-    }
-    let key_auth = read_bytes(&public.join(KEY_AUTH_JSON))?;
-    let key_auth_sig = read_bytes(&public.join(KEY_AUTH_SIG))?;
-    verify(&engine_root, Purpose::KeyAuth, &key_auth, &key_auth_sig)
-        .map_err(|e| Error::Check(format!("{KEY_AUTH_SIG} doesn't verify: {e}")))?;
-    let parsed_auth = KeyAuthorisation::parse(&key_auth)
-        .map_err(|e| Error::Check(format!("{KEY_AUTH_JSON}: {e}")))?;
-    if parsed_auth.key() != &engine_release || parsed_auth.epoch() != 1 {
-        return Err(Error::Check(format!(
-            "{KEY_AUTH_JSON} doesn't authorise the release key as epoch 1"
-        )));
-    }
-    let embedded_bytes = read_bytes(&public.join(EMBEDDED_JSON))?;
-    Embedded::parse(&embedded_bytes).map_err(|e| Error::Check(format!("{EMBEDDED_JSON}: {e}")))?;
-    let embedded: serde_json::Value = serde_json::from_slice(&embedded_bytes)
-        .map_err(|e| Error::Check(format!("{EMBEDDED_JSON}: {e}")))?;
-    let history_ok = embedded["root_history"]
-        == json!([blake3::hash(&root_json).to_hex().to_string()])
-        && embedded["root"]["json"].as_str().map(str::as_bytes) == Some(&root_json[..])
-        && embedded["root"]["sig"].as_str().map(str::as_bytes) == Some(&root_sig[..]);
-    if !history_ok {
-        return Err(Error::Check(format!(
-            "{EMBEDDED_JSON} doesn't hold {ROOT_JSON} and its signature"
-        )));
-    }
-
-    Ok(Restored {
-        tauri: tauri.info,
-        root: KeyInfo {
-            id: root.key_id(),
-            public: root_pub,
-        },
-        release: KeyInfo {
-            id: release.key_id(),
-            public: release_pub,
-        },
-        expires_at: parsed_root.expires_at(),
-    })
+    check_minisign(secret, &expected, &key.sign(TEST_MESSAGE, TEST_COMMENT))?;
+    Ok(key)
 }
 
 fn pretty(value: &serde_json::Value) -> Vec<u8> {
@@ -530,6 +510,24 @@ struct TauriPublic {
     info: KeyInfo,
     /// The public key box, base64-encoded as one line (Tauri's `pubkey`).
     config_line: String,
+}
+
+fn read_tauri(public: &Path) -> Result<(TauriPublic, minisign::PublicKey), Error> {
+    let tauri_pub_path = public.join(TAURI_PUB);
+    let tauri_line = read_text(&tauri_pub_path)?;
+    let tauri_pk_box = String::from_utf8(
+        unbase64(tauri_line.trim())
+            .ok_or_else(|| Error::Check(format!("{TAURI_PUB} isn't one line of base64")))?,
+    )
+    .map_err(|_| Error::Check(format!("{TAURI_PUB} isn't text")))?;
+    let tauri = tauri_info(&tauri_pk_box)?;
+    if tauri.config_line != tauri_line.trim() {
+        return Err(Error::Check(format!("{TAURI_PUB} isn't in Tauri's form")));
+    }
+    let tauri_pk = PublicKeyBox::from_string(&tauri_pk_box)
+        .and_then(PublicKeyBox::into_public_key)
+        .map_err(|e| Error::Check(format!("{TAURI_PUB}: {e}")))?;
+    Ok((tauri, tauri_pk))
 }
 
 fn tauri_info(pk_box: &str) -> Result<TauriPublic, Error> {
