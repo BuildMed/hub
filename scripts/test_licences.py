@@ -64,9 +64,12 @@ class NoticeTextTest(unittest.TestCase):
         self.assertFalse(licences.is_placeholder("Apache-2.0", "Copyright [yyyy] [name of copyright owner]"))
 
 
-def package(name, folder, buildmed=None):
+def package(name, folder, buildmed=None, features=None):
     manifest = licences.ROOT / folder / "Cargo.toml"
-    return {"name": name, "manifest_path": str(manifest), "metadata": {"buildmed": buildmed} if buildmed else None}
+    pkg = {"name": name, "manifest_path": str(manifest), "metadata": {"buildmed": buildmed} if buildmed else None}
+    if features is not None:
+        pkg["features"] = features
+    return pkg
 
 
 class NoticeFilesTest(unittest.TestCase):
@@ -98,6 +101,96 @@ class NoticeFilesTest(unittest.TestCase):
                                    package("hub-ui", "apps/hub")])
         with self.assertRaises(licences.GateError):
             licences.notice_files([package("hub-ui", "apps/hub")])
+
+    def test_launcher_executable_may_declare_targets_without_product(self):
+        files = licences.notice_files([
+            package("buildmed-hub", "apps/hub/src-tauri", {"targets": ["x86_64-pc-windows-msvc"]}),
+            package("hub-ui", "apps/hub", {"targets": ["wasm32-unknown-unknown"]}),
+        ])
+        self.assertEqual(files, {licences.NOTICES: ("BuildMed Hub", ["buildmed-hub", "hub-ui"], True)})
+
+    def test_per_app_targets_and_features_are_validated(self):
+        deny_targets = licences.load_deny()[1]
+        cfg = licences.app_config(
+            package("app", "apps/nonexistent", {
+                "targets": ["x86_64-pc-windows-msvc"],
+                "features": ["release-only"],
+                "no-default-features": True,
+            }, features={"default": [], "release-only": []}),
+            deny_targets,
+        )
+        self.assertEqual(cfg["targets"], ("x86_64-pc-windows-msvc",))
+        self.assertEqual(cfg["features"], ("release-only",))
+        self.assertTrue(cfg["no_default_features"])
+
+        for bad in [
+            {"targets": []},
+            {"targets": ["x86_64-pc-windows-msvc", "x86_64-pc-windows-msvc"]},
+            {"targets": ["sparc-unknown-none"]},
+            {"features": ["missing"]},
+            {"features": ["release-only", "release-only"]},
+            {"no-default-features": "yes"},
+        ]:
+            with self.assertRaises(licences.GateError, msg=bad):
+                licences.app_config(
+                    package("app", "apps/nonexistent", bad, features={"release-only": []}),
+                    deny_targets,
+                )
+
+    def test_packaging_config_features_must_be_covered_by_metadata(self):
+        deny_targets = licences.load_deny()[1]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "tauri.conf.json").write_text('{"build": {"features": ["updater"]}}', encoding="utf-8")
+            pkg = {"name": "desktop", "manifest_path": str(root / "Cargo.toml"),
+                   "metadata": {"buildmed": {"targets": ["x86_64-pc-windows-msvc"]}},
+                   "features": {"default": [], "updater": []}}
+            with self.assertRaisesRegex(licences.GateError, "tauri.conf.json"):
+                licences.app_config(pkg, deny_targets)
+            pkg["metadata"]["buildmed"]["features"] = ["updater"]
+            self.assertEqual(licences.app_config(pkg, deny_targets)["features"], ("updater",))
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "index.html").write_text(
+                '<link data-trunk rel="rust" data-cargo-features="ssr,metrics" />', encoding="utf-8")
+            pkg = {"name": "web", "manifest_path": str(root / "Cargo.toml"),
+                   "metadata": {"buildmed": {"targets": ["x86_64-pc-windows-msvc"]}},
+                   "features": {"default": [], "ssr": [], "metrics": []}}
+            with self.assertRaisesRegex(licences.GateError, "wasm32-unknown-unknown"):
+                licences.app_config(pkg, deny_targets)
+            pkg["metadata"]["buildmed"]["targets"] = ["wasm32-unknown-unknown"]
+            with self.assertRaisesRegex(licences.GateError, "index.html"):
+                licences.app_config(pkg, deny_targets)
+            pkg["metadata"]["buildmed"]["features"] = ["ssr", "metrics"]
+            self.assertEqual(licences.app_config(pkg, deny_targets)["features"], ("ssr", "metrics"))
+            pkg["metadata"]["buildmed"]["no-default-features"] = True
+            with self.assertRaisesRegex(licences.GateError, "no-default-features"):
+                licences.app_config(pkg, deny_targets)
+            (root / "index.html").write_text(
+                '<link data-trunk rel="rust" data-cargo-features="ssr,metrics" data-cargo-no-default-features />',
+                encoding="utf-8")
+            self.assertTrue(licences.app_config(pkg, deny_targets)["no_default_features"])
+
+    def test_member_tree_passes_per_app_targets_and_features(self):
+        seen = []
+        saved_run = licences.run
+        licences.member_tree.cache_clear()
+        try:
+            def fake_run(args, **kwargs):
+                seen.append(args)
+                return "app v0.1.0\tMIT\n"
+
+            licences.run = fake_run
+            licences.member_tree("app", ("wasm32-unknown-unknown",), ("csr", "extra"), True)
+        finally:
+            licences.run = saved_run
+            licences.member_tree.cache_clear()
+        self.assertEqual(len(seen), 1)
+        self.assertIn("--no-default-features", seen[0])
+        self.assertIn("--features", seen[0])
+        self.assertEqual(seen[0][seen[0].index("--features") + 1], "csr,extra")
+        self.assertIn("wasm32-unknown-unknown", seen[0])
 
     def test_only_committed_product_notices_nobody_produces_are_strays(self):
         files = {licences.NOTICES: None, licences.ROOT / "apps/hub-test-app/THIRD-PARTY-NOTICES.txt": None}
@@ -169,6 +262,23 @@ class RustStdTest(unittest.TestCase):
         finally:
             licences.rustc_version, licences.shipping_crates, licences.rust_std = saved
 
+    def test_release_check_fails_when_rust_std_regeneration_differs(self):
+        _, std_toolchain, _ = licences.load_rust_std()
+        saved = (licences.rustc_version, licences.shipping_crates, licences.rust_std, licences.build_sections)
+        calls = []
+        try:
+            licences.rustc_version = lambda: std_toolchain
+            licences.shipping_crates = lambda targets: (["app"], {})
+            licences.rust_std = lambda check_only: (calls.append(check_only), 1)[1]
+            licences.build_sections = lambda *a, **kw: self.fail("should stop once rust_std(True) fails")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(licences.check(False), 0)
+                self.assertEqual(calls, [])
+                self.assertEqual(licences.check(True), 1)
+                self.assertEqual(calls, [True])
+        finally:
+            licences.rustc_version, licences.shipping_crates, licences.rust_std, licences.build_sections = saved
+
     def test_the_rust_std_check_compares_only_on_the_same_toolchain(self):
         original, saved = licences.RUST_STD, (licences.generate_rust_std, licences.rustc_version)
         with tempfile.TemporaryDirectory() as folder:
@@ -186,9 +296,13 @@ class RustStdTest(unittest.TestCase):
                     licences.generate_rust_std = lambda: (made.replace("text", "other text"), 1)
                     self.assertEqual(licences.rust_std(True), 1)
                     licences.rustc_version = lambda: "rustc 2.0.0"
+                    licences.generate_rust_std = lambda: self.fail(
+                        "rust-std --check must compare toolchain before regenerating"
+                    )
                     self.assertEqual(licences.rust_std(True), 0)
             finally:
                 licences.RUST_STD = original
+                licences.generate_rust_std, licences.rustc_version = saved
 
     def test_in_tree_entries_join_nested_exceptions_to_their_parent(self):
         page = """<h2 id="in-tree-files">In-tree files</h2>

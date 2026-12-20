@@ -48,6 +48,21 @@ fn main() {
             app.manage(Arc::new(library));
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if window.label() == "main"
+                && let tauri::WindowEvent::CloseRequested { api, .. } = event
+            {
+                // WM_CLOSE and the title bar both come here. Keep the window
+                // alive until writes finish, then ask Tauri to exit explicitly.
+                api.prevent_close();
+                let app = window.app_handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    if app.state::<commands::Lib>().shutdown().await {
+                        app.exit(0);
+                    }
+                });
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             tester_key::tester_key_status,
             tester_key::tester_key_set,

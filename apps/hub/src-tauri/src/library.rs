@@ -20,7 +20,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -36,7 +36,7 @@ use hub_engine::launch::{LaunchError, Launcher, OsSpawner, Spawn, this_platform}
 use hub_engine::tester_key::{KeyStore, StoreError, TesterKeys};
 use hub_engine::trust::{AcceptedRelease, Signed, Trust, TrustError};
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use crate::config::{Config, Setup, SourceConfig};
 use crate::trust_store::DevTrustStore;
@@ -426,6 +426,20 @@ enum Stop {
     Cancel,
 }
 
+impl Job {
+    fn request_stop(&mut self, stop: Stop) -> Result<(), UiError> {
+        if self.activating {
+            return Err(UiError::new(ErrorKind::Busy, NOT_STOPPABLE));
+        }
+        // Cancel wins over an earlier pause, never the other way round.
+        if self.stop != Stop::Cancel {
+            self.stop = stop;
+        }
+        self.cancel.cancel();
+        Ok(())
+    }
+}
+
 /// The product service behind the Tauri commands.
 pub struct Library<P: Spawn = OsSpawner> {
     setup: Result<Setup, String>,
@@ -439,6 +453,8 @@ pub struct Library<P: Spawn = OsSpawner> {
     options: Options,
     now: fn() -> u64,
     entries: Mutex<BTreeMap<String, Entry>>,
+    closing: AtomicBool,
+    job_finished: Notify,
     /// Serialises this hub's trust-state reads and writes (accepting a
     /// release, learning roots, authorising a launch).
     trust_lock: Mutex<()>,
@@ -504,6 +520,8 @@ impl<P: Spawn + 'static> Library<P> {
             options: Options::default(),
             now: unix_now,
             entries: Mutex::new(BTreeMap::new()),
+            closing: AtomicBool::new(false),
+            job_finished: Notify::new(),
             trust_lock: Mutex::new(()),
             emit,
         }
@@ -834,6 +852,30 @@ impl<P: Spawn + 'static> Library<P> {
 
     // ---- Install, pause, resume, cancel ----
 
+    /// Only the first close request should exit the app. Stop taking work
+    /// under the same lock as claim and discard, including quota resumes.
+    /// Pause keeps staging. An activation or an explicit Cancel runs to completion.
+    pub async fn shutdown(&self) -> bool {
+        {
+            let mut entries = self.entries();
+            if self.closing.swap(true, Ordering::Relaxed) {
+                return false;
+            }
+            for job in entries.values_mut().filter_map(|entry| entry.job.as_mut()) {
+                let _ = job.request_stop(Stop::Pause);
+            }
+        }
+        // notify_one retains a permit if a job ends between the check and await.
+        while self
+            .entries()
+            .values()
+            .any(|e| e.job.is_some() || e.discarding)
+        {
+            self.job_finished.notified().await;
+        }
+        true
+    }
+
     /// Checks an install can start and claims it. Run [`Library::run_install`]
     /// with what it returns. `library` is `None` to resume where a stopped
     /// download was, or to use the default Library.
@@ -870,7 +912,8 @@ impl<P: Spawn + 'static> Library<P> {
         let setup = self.setup()?;
         let mut entries = self.entries();
         let entry = entries.entry(product.to_owned()).or_default();
-        if entry.job.is_some()
+        if self.closing.load(Ordering::Relaxed)
+            || entry.job.is_some()
             || entry.launching
             || entry.discarding
             || matches!(entry.state, Some(ProductState::Running { .. }))
@@ -1018,6 +1061,7 @@ impl<P: Spawn + 'static> Library<P> {
                 return;
             }
             entry.job = None;
+            self.job_finished.notify_one();
             entry.partial = keep;
             if !matches!(state, ProductState::Paused { .. }) {
                 entry.progress = None;
@@ -1184,14 +1228,7 @@ impl<P: Spawn + 'static> Library<P> {
         let Some(job) = entry.job.as_mut() else {
             return Ok(false);
         };
-        if job.activating {
-            return Err(UiError::new(ErrorKind::Busy, NOT_STOPPABLE));
-        }
-        // Cancel wins over an earlier pause, never the other way round.
-        if job.stop != Stop::Cancel {
-            job.stop = stop;
-        }
-        job.cancel.cancel();
+        job.request_stop(stop)?;
         if job.stop == Stop::Pause {
             let (done_bytes, total_bytes) = entry.progress.unwrap_or((0, 0));
             entry.state = Some(ProductState::Paused {
@@ -1224,7 +1261,7 @@ impl<P: Spawn + 'static> Library<P> {
                 entry.state,
                 Some(ProductState::Paused { .. } | ProductState::Failed { partial: true, .. })
             );
-            if !stopped || entry.discarding {
+            if self.closing.load(Ordering::Relaxed) || !stopped || entry.discarding {
                 return Ok(());
             }
             // Bumping the generation stops a pending quota timer; nothing
@@ -1242,6 +1279,7 @@ impl<P: Spawn + 'static> Library<P> {
             let mut entries = self.entries();
             let entry = entries.entry(product.to_owned()).or_default();
             entry.discarding = false;
+            self.job_finished.notify_one();
             if let Err(error) = &result {
                 entry.partial = partial;
                 let folder = entry.installed.as_ref().map(|l| display(&l.join(product)));
