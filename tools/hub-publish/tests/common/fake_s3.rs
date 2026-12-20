@@ -25,8 +25,12 @@ pub const BUCKET: &str = "buildmed-hub-builds";
 pub fn credentials() -> Credentials {
     Credentials {
         access_key_id: ["fake", "access", "id"].join("-"),
-        secret: Secret::new(["fake", "secret", "for", "tests", "only"].join("-")),
+        secret: Secret::new(fake_secret()),
     }
+}
+
+pub fn fake_secret() -> String {
+    ["fake", "secret", "for", "tests", "only"].join("-")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

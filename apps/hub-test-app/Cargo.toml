@@ -12,6 +12,13 @@ repository.workspace = true
 # The test app ships to testers on its own, so it gets its own THIRD-PARTY-NOTICES.txt (scripts/licences.py).
 [package.metadata.buildmed]
 product = "Hub Test App"
+targets = [
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-unknown-linux-gnu",
+]
 
 # No [dependencies]: the app uses only the standard library and user32.dll, so no third-party crate ships in it.
 

@@ -10,16 +10,19 @@
   python3 -I scripts/licences.py rust-std --check fail if it differs from what this toolchain generates
 
 What ships: every crate in the normal (not build, dev or proc-macro) dependency graph of each workspace member under
-apps/, for every target in deny.toml's [graph] targets, with default features. The allow list is deny.toml's
-[licenses] allow, with no exceptions: deny.toml's exceptions cover build-only crates, and this check proves they
-don't ship. Crates in licenses/shipping-exceptions.toml are approved by name by the owner and pass. Crates in
-licenses/pending-owner.toml await the owner's decision: `check` warns about them, and
-`check --release` refuses them. Notices come from cargo-about's licence texts for exactly those crates.
+apps/, for that member's release targets and features (from [package.metadata.buildmed], defaulting to deny.toml's
+[graph] targets and default features, and cross-checked against tauri.conf.json / index.html). The allow list is
+deny.toml's [licenses] allow, with no exceptions: deny.toml's exceptions cover build-only crates, and this check
+proves they don't ship. Crates in licenses/shipping-exceptions.toml are approved by name by the owner and pass.
+Crates in licenses/pending-owner.toml await the owner's decision: `check` warns about them, and `check --release`
+refuses them. Notices come from cargo-about's licence texts for exactly those crates.
 Each product that ships gets its own notices file. The launcher's is licenses/THIRD-PARTY-NOTICES.txt, which covers
-every member under apps/ that isn't a product of its own, followed by licenses/extra/*.txt. A member that ships on
-its own (the Hub Test App) names its product in Cargo.toml, and gets THIRD-PARTY-NOTICES.txt in its own folder:
-  [package.metadata.buildmed]
-  product = "Hub Test App"
+every member under apps/ that isn't a product of its own, followed by licenses/extra/*.txt. A member under apps/ may
+configure [package.metadata.buildmed] with:
+  product = "Hub Test App"      # ships on its own -> THIRD-PARTY-NOTICES.txt in its folder (not buildmed-hub)
+  targets = ["..."]             # subset of deny.toml [graph] targets this member ships on
+  features = ["..."]            # Cargo features enabled in release builds
+  no-default-features = true    # release builds disable default features
 Every Rust executable also contains the Rust standard library and the crates built into it, so every notices file
 carries licenses/rust-std.txt. `rust-std` generates that file from the toolchain's COPYRIGHT-library.html (the
 in-tree files), the standard library's own dependency graph and its crates' sources in the rust-src component
@@ -32,6 +35,7 @@ How to add a dependency: docs/dependencies.md.
 import functools
 import hashlib
 import html
+from html.parser import HTMLParser
 import json
 import os
 import re
@@ -55,6 +59,7 @@ LAUNCHER = "BuildMed Hub"
 LAUNCHER_EXE = "buildmed-hub"
 # A product's notices file, in its member's folder.
 PRODUCT_NOTICES = "THIRD-PARTY-NOTICES.txt"
+METADATA_KEYS = {"product", "targets", "features", "no-default-features"}
 
 
 class GateError(Exception):
@@ -153,32 +158,152 @@ def ships(package):
     return Path(package["manifest_path"]).resolve().relative_to(ROOT).parts[0] == SHIPPING_DIR
 
 
-def shipping_members():
-    workspace = workspace_metadata()
-    members = sorted(p["name"] for p in workspace if ships(p))
-    if not members:
-        raise GateError(f"the workspace has no member under {SHIPPING_DIR}/, so nothing would be checked")
-    return members, {(p["name"], p["version"]) for p in workspace}
+class TrunkLinkParser(HTMLParser):
+    """Extract `<link data-trunk rel="rust" ...>` attributes from a Trunk index.html."""
+
+    def __init__(self):
+        super().__init__()
+        self.rust_links = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() != "link":
+            return
+        attr_map = {k.lower(): v for k, v in attrs}
+        if "data-trunk" in attr_map and (attr_map.get("rel") or "").lower() == "rust":
+            self.rust_links.append(attr_map)
 
 
-def notice_files(workspace):
+def check_packaging_config(package, targets, features, no_default, where):
+    """Cross-check `[package.metadata.buildmed]` against Tauri/Trunk packaging configs next to Cargo.toml, so a
+    release-only feature in packaging config can't bypass the licence gate."""
+    folder = Path(package["manifest_path"]).resolve().parent
+    effective = set(features)
+    if not no_default:
+        effective.add("default")
+
+    tauri_conf = folder / "tauri.conf.json"
+    if tauri_conf.is_file():
+        try:
+            cfg = json.loads(tauri_conf.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as error:
+            raise GateError(f"can't read {tauri_conf}: {error}") from error
+        build_features = (cfg.get("build") or {}).get("features") or []
+        if not isinstance(build_features, list) or any(not isinstance(f, str) for f in build_features):
+            raise GateError(f"{tauri_conf}: build.features must be a list of strings")
+        missing = [f for f in build_features if f not in effective]
+        if missing:
+            raise GateError(
+                f"{package['name']}'s tauri.conf.json enables release feature(s) not covered by {where}.features: "
+                f"{', '.join(missing)}"
+            )
+
+    index_html = folder / "index.html"
+    if index_html.is_file():
+        parser = TrunkLinkParser()
+        parser.feed(index_html.read_text(encoding="utf-8"))
+        for attrs in parser.rust_links:
+            if "wasm32-unknown-unknown" not in targets:
+                raise GateError(
+                    f"{where}.targets must include wasm32-unknown-unknown because {index_html.name} builds a "
+                    "Trunk Rust app"
+                )
+            if "data-cargo-all-features" in attrs:
+                declared = sorted(k for k in (package.get("features") or {}) if k != "default")
+                missing = [f for f in declared if f not in effective]
+                if missing:
+                    raise GateError(
+                        f"{package['name']}'s index.html sets data-cargo-all-features, but {where}.features "
+                        f"misses: {', '.join(missing)}"
+                    )
+            raw_features = attrs.get("data-cargo-features") or ""
+            trunk_features = [f for f in re.split(r"[,\s]+", raw_features.strip()) if f]
+            missing = [f for f in trunk_features if f not in effective]
+            if missing:
+                raise GateError(
+                    f"{package['name']}'s index.html enables release feature(s) not covered by {where}.features: "
+                    f"{', '.join(missing)}"
+                )
+            if no_default and "data-cargo-no-default-features" not in attrs:
+                raise GateError(
+                    f"{where} sets no-default-features = true, but {package['name']}'s index.html builds default "
+                    "features"
+                )
+
+
+def app_config(package, deny_targets):
+    """Parse and validate `[package.metadata.buildmed]` for a shipping workspace member."""
+    where = f"{package['name']}'s [package.metadata.buildmed]"
+    own = (package.get("metadata") or {}).get("buildmed")
+    if own is None:
+        own = {}
+    if not isinstance(own, dict):
+        raise GateError(f"{where} must be a table")
+    unknown = sorted(set(own) - METADATA_KEYS)
+    if unknown:
+        raise GateError(f"{where} has unknown key(s): {', '.join(unknown)}")
+
+    product = None
+    if "product" in own:
+        if package["name"] == LAUNCHER_EXE:
+            raise GateError(f"{where}: the launcher's executable always uses {NOTICES.relative_to(ROOT).as_posix()}")
+        product = own["product"]
+        if not isinstance(product, str) or not product.strip():
+            raise GateError(f"{where}.product must be a non-empty string")
+
+    if "targets" in own:
+        raw_targets = own["targets"]
+        if (not isinstance(raw_targets, list) or not raw_targets
+                or any(not isinstance(t, str) or not t.strip() for t in raw_targets)):
+            raise GateError(f"{where}.targets must be a non-empty list of target triples")
+        if len(set(raw_targets)) != len(raw_targets):
+            raise GateError(f"{where}.targets lists a target more than once")
+        bad_targets = [t for t in raw_targets if t not in deny_targets]
+        if bad_targets:
+            raise GateError(f"{where}.targets names target(s) not in deny.toml [graph] targets: "
+                            f"{', '.join(bad_targets)}")
+        targets = tuple(raw_targets)
+    else:
+        targets = tuple(deny_targets)
+
+    if "features" in own:
+        raw_features = own["features"]
+        if not isinstance(raw_features, list) or any(not isinstance(f, str) or not f.strip() for f in raw_features):
+            raise GateError(f"{where}.features must be a list of feature names")
+        if len(set(raw_features)) != len(raw_features):
+            raise GateError(f"{where}.features lists a feature more than once")
+        if "features" in package:
+            declared = set(package["features"])
+            bad_features = [f for f in raw_features if f not in declared]
+            if bad_features:
+                raise GateError(f"{where}.features names unknown feature(s): {', '.join(bad_features)}")
+        features = tuple(raw_features)
+    else:
+        features = ()
+
+    no_default = own.get("no-default-features", False)
+    if not isinstance(no_default, bool):
+        raise GateError(f"{where}.no-default-features must be a boolean")
+
+    check_packaging_config(package, targets, features, no_default, where)
+    return {"product": product, "targets": targets, "features": features, "no_default_features": no_default}
+
+
+def notice_files(workspace, deny_targets=None):
     """Map each notices file to (product, the shipping members it covers, whether licenses/extra/ belongs in it).
     `workspace` is the workspace members' `cargo metadata` packages. A member that names a product gets
     THIRD-PARTY-NOTICES.txt in its own folder."""
+    if deny_targets is None:
+        deny_targets = load_deny()[1]
     files = {NOTICES: (LAUNCHER, [], True)}
     for package in sorted(workspace, key=lambda p: p["name"]):
         if not ships(package):
             continue
-        own = ((package.get("metadata") or {}).get("buildmed") or {})
-        if not own:
+        cfg = app_config(package, deny_targets)
+        product = cfg["product"]
+        if product is None:
             files[NOTICES][1].append(package["name"])
             continue
-        product = own.get("product")
         where = f"{package['name']}'s [package.metadata.buildmed]"
-        if package["name"] == LAUNCHER_EXE:
-            raise GateError(f"{where}: the launcher's executable always uses {NOTICES.relative_to(ROOT).as_posix()}")
-        if set(own) != {"product"} or not isinstance(product, str) or not product.strip():
-            raise GateError(f"{where} must hold exactly one key, product, naming the product")
         path = Path(package["manifest_path"]).resolve().parent / PRODUCT_NOTICES
         if path in files:
             raise GateError(f"{where}: another member in the same folder already names a product")
@@ -205,22 +330,44 @@ def shipping_crates(targets, only=None):
     """Map (name, version) to the declared licence for every third-party crate that ships, in every shipping member
     or only in the members named by `only`. Only workspace members are first-party: a vendored or patched crate on
     a path inside the repo is checked like any other."""
-    members, workspace = shipping_members()
+    workspace = workspace_metadata()
+    shipping = [p for p in sorted(workspace, key=lambda p: p["name"]) if ships(p)]
+    if not shipping:
+        raise GateError(f"the workspace has no member under {SHIPPING_DIR}/, so nothing would be checked")
+    workspace_ids = {(p["name"], p["version"]) for p in workspace}
     if only is not None:
-        members = [m for m in members if m in only]
+        shipping = [p for p in shipping if p["name"] in only]
+    members = [p["name"] for p in shipping]
     crates = {}
-    for member in members:
-        crates.update((crate, licence) for crate, licence in member_tree(member, tuple(targets))
-                      if crate not in workspace)
+    for package in shipping:
+        cfg = app_config(package, targets)
+        tree = member_tree(package["name"], cfg["targets"], cfg["features"], cfg["no_default_features"])
+        crates.update((crate, licence) for crate, licence in tree if crate not in workspace_ids)
     return members, crates
 
 
+def shipping_extra_features(targets):
+    """Qualified `member/feature` names for every release feature declared by shipping members, for cargo-about."""
+    extra = []
+    for package in sorted(workspace_metadata(), key=lambda p: p["name"]):
+        if not ships(package):
+            continue
+        cfg = app_config(package, targets)
+        for feature in cfg["features"]:
+            extra.append(f"{package['name']}/{feature}")
+    return tuple(extra)
+
+
 @functools.cache
-def member_tree(member, targets):
+def member_tree(member, targets, features=(), no_default_features=False):
     """((name, version), licence) for every package in `member`'s normal dependency graph, itself included. Cached:
     the gate and every notices file share one `cargo tree` run per member."""
     args = ["cargo", "tree", "-p", member, "-e", "normal,no-proc-macro", "--prefix", "none", "--color", "never",
             "--format", "{p}\t{l}", *locked()]
+    if no_default_features:
+        args.append("--no-default-features")
+    if features:
+        args += ["--features", ",".join(features)]
     for target in targets:
         args += ["--target", target]
     return tuple(parse_tree(run(args)))
@@ -317,11 +464,13 @@ def check(release):
     return 0
 
 
-def about_json(targets):
+def about_json(targets, extra_features=()):
     if shutil.which("cargo-about") is None:
         raise GateError("cargo-about is not installed: cargo install --locked cargo-about --features cli")
     args = ["cargo", "about", "generate", "--format", "json", "--workspace", "--fail",
             "-c", str(ABOUT_CONFIG), *locked()]
+    if extra_features:
+        args += ["--features", " ".join(extra_features)]
     for target in targets:
         args += ["--target", target]
     return json.loads(run(args))
@@ -432,7 +581,7 @@ def build_sections(only=None, about=None):
     _, targets, _ = load_deny()
     _, crates = shipping_crates(targets, only)
     if about is None:
-        about = about_json(targets)
+        about = about_json(targets, shipping_extra_features(targets))
     packages = package_info()
     named = load_shipping_exceptions()
     overrides = load_overrides()
@@ -478,8 +627,9 @@ def build_sections(only=None, about=None):
 def notices(check_only):
     rust_std_text = load_rust_std()[0]
     if has_workspace():
-        files = notice_files(workspace_metadata())
-        about = about_json(load_deny()[1])
+        targets = load_deny()[1]
+        files = notice_files(workspace_metadata(), targets)
+        about = about_json(targets, shipping_extra_features(targets))
     else:
         files = {NOTICES: (LAUNCHER, None, True)}
     stale = 0
@@ -695,8 +845,8 @@ def rust_std(check_only):
     """Regenerate licenses/rust-std.txt from the local toolchain, or with `check_only` compare it with the committed
     file: a difference fails when the file names this toolchain and deny.toml's targets, and only warns otherwise,
     since another toolchain gives other notices."""
-    output, count = generate_rust_std()
     if not check_only:
+        output, count = generate_rust_std()
         RUST_STD.write_text(output, encoding="utf-8", newline="\n")
         print(f"licences: wrote {label(RUST_STD, ROOT)} ({count} crates built into std).")
         return 0
@@ -706,6 +856,7 @@ def rust_std(check_only):
         print(f"licences: WARNING: {label(RUST_STD, ROOT)} is for {toolchain} and {targets}, not {current[0]} and "
               f"{current[1]}, so it can't be compared here. Run: python3 -I scripts/licences.py rust-std")
         return 0
+    output, _ = generate_rust_std()
     if RUST_STD.read_text(encoding="utf-8").replace("\r\n", "\n") != output:
         print(f"licences: {label(RUST_STD, ROOT)} differs from what this toolchain generates. "
               "Run: python3 -I scripts/licences.py rust-std")
