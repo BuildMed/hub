@@ -463,6 +463,12 @@ struct Faults {
     fail_probe_file: Option<String>,
     /// Folder name `dir_in_use` reports as in use.
     in_use_dir: Option<String>,
+    /// Report a sharing violation from the first listing after retirement.
+    busy_after_rename: bool,
+    #[cfg(windows)]
+    open_before_rename: Option<PathBuf>,
+    #[cfg(windows)]
+    held: Option<std::fs::File>,
 }
 
 impl Faults {
@@ -517,10 +523,22 @@ impl Fs for Faulty {
         OsFs.list(dir)
     }
     fn list_strict(&self, dir: &Self::Dir) -> Result<Vec<DirEntry>, FsError> {
+        let mut f = self.0.lock().unwrap();
+        if f.busy_after_rename && f.renames.last().is_some_and(|n| n.starts_with("~trash-")) {
+            f.busy_after_rename = false;
+            return Err(FsError::InUse);
+        }
+        drop(f);
         OsFs.list_strict(dir)
     }
     fn open_dir_pinned(&self, parent: &Self::Dir, name: &str) -> Result<Self::Dir, FsError> {
         OsFs.open_dir_pinned(parent, name)
+    }
+    fn open_dir_for_removal(&self, parent: &Self::Dir, name: &str) -> Result<Self::Dir, FsError> {
+        OsFs.open_dir_for_removal(parent, name)
+    }
+    fn remove_leaf(&self, parent: &Self::Dir, name: &str) -> Result<(), FsError> {
+        OsFs.remove_leaf(parent, name)
     }
     fn create_dir_pinned(&self, parent: &Self::Dir, name: &str) -> Result<Self::Dir, FsError> {
         OsFs.create_dir_pinned(parent, name)
@@ -559,6 +577,20 @@ impl Fs for Faulty {
             let mut f = self.0.lock().unwrap();
             f.swap(parent, name);
             f.rename_to(to_name)?;
+            #[cfg(windows)]
+            if to_name.starts_with("~trash-")
+                && let Some(path) = f.open_before_rename.take()
+            {
+                // File::open shares read, write AND delete. The first probe
+                // has already finished, so only the rename can stop us here.
+                f.held = Some(std::fs::File::open(path).unwrap());
+                let result = OsFs.rename_open_dir(dir, parent, name, to, to_name);
+                assert!(
+                    result.is_err(),
+                    "NTFS renamed a tree with an open descendant"
+                );
+                return result;
+            }
         }
         OsFs.rename_open_dir(dir, parent, name, to, to_name)
     }
@@ -1361,6 +1393,63 @@ mod windows {
     use super::*;
     use std::os::windows::fs::OpenOptionsExt;
 
+    #[test]
+    fn query_excludes_only_its_own_open() {
+        let world = World::new("install-win-query");
+        let root = OsFs.open_path(&world.library).unwrap();
+        let path = world.library.join("file");
+        std::fs::write(&path, b"data").unwrap();
+        assert!(!OsFs.dir_in_use(&root).unwrap());
+        assert!(!OsFs.file_in_use(&root, "file").unwrap());
+        // A second, independent open in the very same process counts.
+        let dir = OsFs.open_path(&world.library).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        assert!(OsFs.dir_in_use(&root).unwrap());
+        assert!(OsFs.file_in_use(&root, "file").unwrap());
+        drop((dir, file));
+        assert!(!OsFs.dir_in_use(&root).unwrap());
+        assert!(!OsFs.file_in_use(&root, "file").unwrap());
+    }
+
+    #[tokio::test]
+    async fn delete_shared_open_between_probe_and_rename_preserves_the_build() {
+        let world = World::new("install-win-rename-race");
+        let machine = world.machine_with(Faulty::new(Faults::default()));
+        activate_v1(&world, &machine).await;
+        let (staged, accepted) = world.stage(&v2(), "v2").await;
+        let lock = machine.lock(&product()).unwrap();
+        machine
+            .activate(&lock, &world.library, &staged, &accepted, &[build("v1")])
+            .unwrap();
+
+        let path = world.build_dir("v1").join("data/greeting.txt");
+        machine.fs().0.lock().unwrap().open_before_rename = Some(path.clone());
+        let result = machine
+            .collect_old_builds(&lock, &world.library, &[])
+            .unwrap();
+        assert_eq!(result.kept, [("v1".into(), KeptBecause::InUse)]);
+        assert!(machine.fs().0.lock().unwrap().held.take().is_some());
+        assert_build(&world, "v1", &v1());
+        drop(lock);
+
+        // Replacing a kept target must use the same guarded operation.
+        let (staged, accepted) = world.stage(&v1(), "v1").await;
+        let lock = machine.lock(&product()).unwrap();
+        machine.fs().0.lock().unwrap().open_before_rename = Some(path);
+        let err = machine
+            .activate(&lock, &world.library, &staged, &accepted, &[])
+            .unwrap_err();
+        assert!(matches!(err, InstallError::BuildInUse { .. }), "{err:?}");
+        assert!(machine.fs().0.lock().unwrap().held.take().is_some());
+        assert_build(&world, "v1", &v1());
+        assert_eq!(world.receipt().build(), &build("v2"));
+        let result = machine
+            .collect_old_builds(&lock, &world.library, &[])
+            .unwrap();
+        assert_eq!(result.removed, ["v1"]);
+        assert_build(&world, "v2", &v2());
+    }
+
     #[tokio::test]
     async fn an_old_build_in_use_is_kept_until_its_files_are_released() {
         let world = World::new("install-win-inuse");
@@ -1380,10 +1469,7 @@ mod windows {
             .activate(&lock, &world.library, &staged, &accepted, &[])
             .unwrap();
         assert_eq!(world.receipt().build(), &build("v2"));
-        assert_eq!(
-            done.collected.kept,
-            [("v1".to_owned(), KeptBecause::Running)]
-        );
+        assert_eq!(done.collected.kept, [("v1".to_owned(), KeptBecause::InUse)]);
         assert_build(&world, "v1", &v1());
         drop(held);
         let collected = machine
@@ -1487,17 +1573,14 @@ mod windows {
             .activate(&lock, &world.library, &staged_v2, &accepted_v2, &[])
             .unwrap();
         assert_eq!(world.receipt().build(), &build("v2"));
-        assert_eq!(
-            done.collected.kept,
-            [("v1".to_owned(), KeptBecause::Running)]
-        );
+        assert_eq!(done.collected.kept, [("v1".to_owned(), KeptBecause::InUse)]);
         assert_build(&world, "v1", &v1());
 
         // A later `collect_old_builds` still keeps v1 whole.
         let collected = machine
             .collect_old_builds(&lock, &world.library, &[])
             .unwrap();
-        assert_eq!(collected.kept, [("v1".to_owned(), KeptBecause::Running)]);
+        assert_eq!(collected.kept, [("v1".to_owned(), KeptBecause::InUse)]);
         assert_build(&world, "v1", &v1());
         drop(lock);
 
@@ -1592,10 +1675,7 @@ mod windows {
         let done = machine
             .activate(&lock, &world.library, &staged_v2, &accepted_v2, &[])
             .unwrap();
-        assert_eq!(
-            done.collected.kept,
-            [("v1".to_owned(), KeptBecause::Running)]
-        );
+        assert_eq!(done.collected.kept, [("v1".to_owned(), KeptBecause::InUse)]);
         assert_build(&world, "v1", &pub_v1);
 
         running_exe.stop();
@@ -1642,10 +1722,7 @@ mod windows {
         let done = machine
             .activate(&lock, &world.library, &staged, &accepted, &[])
             .unwrap();
-        assert_eq!(
-            done.collected.kept,
-            [("v1".to_owned(), KeptBecause::Running)]
-        );
+        assert_eq!(done.collected.kept, [("v1".to_owned(), KeptBecause::InUse)]);
         assert_build(&world, "v1", &v1());
 
         holder.stop();
@@ -1930,17 +2007,14 @@ async fn build_in_use_checks_running_list_missing_builds_and_probed_files() {
     let done = machine
         .activate(&lock, &world.library, &staged_v2, &accepted_v2, &[])
         .unwrap();
-    assert_eq!(
-        done.collected.kept,
-        [("v1".to_owned(), KeptBecause::Running)]
-    );
+    assert_eq!(done.collected.kept, [("v1".to_owned(), KeptBecause::InUse)]);
     assert_build(&world, "v1", &v1());
 
     // `collect_old_builds` also keeps v1 whole.
     let collected = machine
         .collect_old_builds(&lock, &world.library, &[])
         .unwrap();
-    assert_eq!(collected.kept, [("v1".to_owned(), KeptBecause::Running)]);
+    assert_eq!(collected.kept, [("v1".to_owned(), KeptBecause::InUse)]);
     assert_build(&world, "v1", &v1());
     drop(lock);
 
@@ -1972,13 +2046,63 @@ async fn build_in_use_checks_running_list_missing_builds_and_probed_files() {
 }
 
 #[tokio::test]
+async fn a_sharing_violation_after_rename_restores_the_untouched_build() {
+    let world = World::new("install-retire-busy");
+    let machine = world.machine_with(Faulty::new(Faults {
+        busy_after_rename: true,
+        ..Default::default()
+    }));
+    activate_v1(&world, &machine).await;
+    let (staged, accepted) = world.stage(&v2(), "v2").await;
+    let lock = machine.lock(&product()).unwrap();
+    let done = machine
+        .activate(&lock, &world.library, &staged, &accepted, &[])
+        .unwrap();
+    assert_eq!(done.collected.kept, [("v1".into(), KeptBecause::InUse)]);
+    assert!(!world.build_dir("~trash-v1").exists());
+    assert_build(&world, "v1", &v1());
+    assert_build(&world, "v2", &v2());
+}
+
+#[tokio::test]
+async fn collection_retries_leftover_trash_without_replacing_it() {
+    let world = World::new("install-retire-retry");
+    let machine = world.machine_with(Faulty::new(Faults::default()));
+    activate_v1(&world, &machine).await;
+    let trash = world.build_dir("~trash-v1");
+    std::fs::create_dir(&trash).unwrap();
+    std::fs::write(trash.join("busy"), b"leftover").unwrap();
+    machine.fs().0.lock().unwrap().in_use_file = Some("busy".into());
+    let (staged, accepted) = world.stage(&v2(), "v2").await;
+    let lock = machine.lock(&product()).unwrap();
+    let done = machine
+        .activate(&lock, &world.library, &staged, &accepted, &[])
+        .unwrap();
+    assert!(done.collected.removed.is_empty());
+    assert!(
+        done.collected
+            .kept
+            .contains(&("~trash-v1".into(), KeptBecause::InUse))
+    );
+    assert_eq!(std::fs::read(trash.join("busy")).unwrap(), b"leftover");
+    assert_build(&world, "v1", &v1());
+    machine.fs().0.lock().unwrap().in_use_file = None;
+    let result = machine
+        .collect_old_builds(&lock, &world.library, &[])
+        .unwrap();
+    assert_eq!(result.removed, ["v1", "~trash-v1"]);
+    assert_eq!(names(&world.product_dir().join("builds")), ["v2"]);
+    assert_build(&world, "v2", &v2());
+}
+
+#[tokio::test]
 async fn a_probed_subfolder_or_probe_error_keeps_the_old_build_whole() {
     let world = World::new("install-inuse-dir-err");
     let plain = world.machine();
     activate_v1(&world, &plain).await;
     let (staged_v2, accepted_v2) = world.stage(&v2(), "v2").await;
 
-    // A subfolder reported in use keeps v1 whole with `KeptBecause::Running`.
+    // A subfolder reported in use keeps v1 whole with `KeptBecause::InUse`.
     let faulty = Faulty::new(Faults {
         in_use_dir: Some("data".into()),
         ..Default::default()
@@ -1988,10 +2112,7 @@ async fn a_probed_subfolder_or_probe_error_keeps_the_old_build_whole() {
     let done = machine
         .activate(&lock, &world.library, &staged_v2, &accepted_v2, &[])
         .unwrap();
-    assert_eq!(
-        done.collected.kept,
-        [("v1".to_owned(), KeptBecause::Running)]
-    );
+    assert_eq!(done.collected.kept, [("v1".to_owned(), KeptBecause::InUse)]);
     assert_build(&world, "v1", &v1());
 
     // A probe error fails closed: `collect_old_builds` keeps v1 whole with

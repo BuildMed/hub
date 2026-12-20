@@ -27,7 +27,9 @@
 //!   #13, knows them: [`crate::launch::RunningBuilds`]). Before removing any
 //!   build folder, the engine also probes it on disk ([`build_in_use`], #69)
 //!   so a build started by another Windows user or before a hub restart is
-//!   kept whole rather than partly deleted.
+//!   kept whole. A pinned rename to `builds\~trash-<buildId>` closes the
+//!   old path before a final probe and recursive removal. A later collection
+//!   retries leftover trash.
 //! - **Links are never followed:** every operation goes through [`fs::Fs`],
 //!   from a handle to the folder above. A link or reparse point where the
 //!   engine writes is refused ([`InstallError::Unsafe`]); one in a build or
@@ -76,13 +78,12 @@ const INDEX_LOCK: &str = "index.lock";
 /// A build folder being filled: `~` is outside the build ID alphabet, so it
 /// never names a real build.
 const PENDING: char = '~';
+/// A retired build, outside the build ID alphabet even after a crash.
+const TRASH: &str = "~trash-";
 /// Free space kept back beyond what a copy needs.
 pub const SPACE_RESERVE: u64 = 64 * 1024 * 1024;
-/// The most folder entries [`Machine::build_size`] counts.
+/// The entry limit for [`Machine::build_size`] and [`build_in_use`].
 pub const MAX_SIZE_ENTRIES: usize = 200_000;
-/// The most folder entries [`build_in_use`] inspects in one build before
-/// failing closed.
-pub const MAX_PROBE_ENTRIES: usize = MAX_SIZE_ENTRIES;
 /// How often, and how long apart, the finished build folder's rename is
 /// tried again (an antivirus scan may hold a file in it for a moment).
 const RENAME_RETRIES: u32 = 10;
@@ -172,10 +173,10 @@ impl ProductLock {
 /// Why an old build was kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeptBecause {
-    /// The product is running from it (in this hub's
-    /// [`RunningBuilds`](crate::launch::RunningBuilds), or detected in use on
-    /// disk across users and hub restarts by [`build_in_use`]). Kept whole.
+    /// This hub tracks a running product in this build.
     Running,
+    /// The filesystem reports a user of this build, possibly just a scanner.
+    InUse,
     /// Probing or removing it failed (for example, an inaccessible subfolder
     /// or a file opened after the probe). It is never the active build, and
     /// is tried again by the next collection.
@@ -510,50 +511,41 @@ impl<F: Fs> Machine<F> {
                 build: build.clone(),
             });
         }
-        // Left by an earlier try that didn't commit: never active, so not
-        // running. Or kept because it was in use (#69), or because an earlier
-        // switch away from it wasn't known to be on disk
-        // (`KeptBecause::DurabilityUncertain`): probe it before touching
-        // anything, then flush the receipt so it stays if the flush fails (#77).
+        // A previous switch away from this target may not have reached
+        // disk (#77). Flush the receipt before moving the target aside.
         let pending = format!("{PENDING}{build}");
+        let pending_path = builds_path.join(&pending);
         let target_path = builds_path.join(build.as_str());
-        let target_dir = match self.fs.open_dir(&builds, build.as_str()) {
-            Ok(dir) => Some(dir),
-            Err(FsError::NotFound | FsError::Unsafe) => None,
-            Err(e) if fs::is_sharing_violation(&e) => {
-                return Err(InstallError::BuildInUse {
-                    build: build.clone(),
-                });
-            }
-            Err(e) => return Err(at(&target_path)(e)),
+        let target_error = |e| match e {
+            FsError::InUse => InstallError::BuildInUse {
+                build: build.clone(),
+            },
+            other => at(&target_path)(other),
         };
-        if let Some(dir) = target_dir {
-            let in_use = build_in_use(&self.fs, &dir).map_err(at(&target_path))?;
-            drop(dir);
-            if in_use {
-                return Err(InstallError::BuildInUse {
-                    build: build.clone(),
-                });
-            }
-            if previous.is_some() {
-                self.fs
-                    .sync_file(&product_dir, RECEIPT_FILE)
-                    .map_err(|e| InstallError::Io {
-                        path: product_path.join(RECEIPT_FILE),
-                        message: format!(
-                            "the receipt can't be flushed, so build {build} is kept: {e}"
-                        ),
-                    })?;
-            }
+        let target = self
+            .open_for_removal(&builds, build.as_str())
+            .map_err(target_error)?;
+        if target.is_some() && previous.is_some() {
+            self.fs
+                .sync_file(&product_dir, RECEIPT_FILE)
+                .map_err(|e| InstallError::Io {
+                    path: product_path.join(RECEIPT_FILE),
+                    message: format!("the receipt can't be flushed, so build {build} is kept: {e}"),
+                })?;
         }
-        for name in [pending.as_str(), build.as_str()] {
-            match self.fs.remove(&builds, name) {
-                Ok(()) | Err(FsError::NotFound) => {}
-                Err(e) => return Err(at(&builds_path.join(name))(e)),
-            }
+        // A pending name can also be leftover trash (build ID "trash-...").
+        if let Some(dir) = self
+            .open_for_removal(&builds, &pending)
+            .map_err(at(&pending_path))?
+        {
+            self.remove_build(&builds, &pending, dir)
+                .map_err(at(&pending_path))?;
+        }
+        if let Some(dir) = target {
+            self.remove_build(&builds, build.as_str(), dir)
+                .map_err(target_error)?;
         }
 
-        let pending_path = builds_path.join(&pending);
         // Pinned from here until the receipt is switched: nobody else can
         // rename, delete or replace the build folder, and it is renamed into
         // place through this handle, never found again by name (#77).
@@ -610,7 +602,7 @@ impl<F: Fs> Machine<F> {
                 .fs
                 .rename_open_dir(&pending_dir, &builds, &pending, &builds, to)
             {
-                Err(FsError::Io(_)) if tries < RENAME_RETRIES => {
+                Err(FsError::Io(_) | FsError::InUse) if tries < RENAME_RETRIES => {
                     tries += 1;
                     std::thread::sleep(RENAME_RETRY_WAIT);
                 }
@@ -1115,6 +1107,46 @@ impl<F: Fs> Machine<F> {
         })
     }
 
+    /// Pin a real directory for the entire operation. A stray file or
+    /// junction is unlinked without ever recursing into a replacement.
+    fn open_for_removal(&self, builds: &F::Dir, name: &str) -> Result<Option<F::Dir>, FsError> {
+        match self.fs.open_dir_for_removal(builds, name) {
+            Ok(dir) => Ok(Some(dir)),
+            Err(FsError::NotFound) => Ok(None),
+            Err(FsError::Unsafe) => {
+                self.fs.remove_leaf(builds, name)?;
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// On NTFS the rename fails if a descendant is open, even with
+    /// FILE_SHARE_DELETE. Once it succeeds no new open via the build ID
+    /// can reach this tree. Probe both sides for mappings and hard links.
+    fn remove_build(&self, builds: &F::Dir, name: &str, dir: F::Dir) -> Result<(), FsError> {
+        require_idle(&self.fs, &dir)?;
+        if name.starts_with(TRASH) {
+            // A crash or failed deletion left this tree already detached.
+            return self.fs.remove_open_dir(dir, builds, name);
+        }
+        let trash = format!("{TRASH}{name}");
+        if let Err(e) = self.fs.rename_open_dir(&dir, builds, name, builds, &trash) {
+            // NTFS can report access denied for an open descendant. Only
+            // classify it as in use if the probe confirms it.
+            require_idle(&self.fs, &dir)?;
+            return Err(e);
+        }
+        if let Err(e) = require_idle(&self.fs, &dir) {
+            // No deletion has started. Restore the name if possible, never
+            // replacing another entry. Otherwise retry as trash next time.
+            self.fs
+                .rename_open_dir(&dir, builds, &trash, builds, name)?;
+            return Err(e);
+        }
+        self.fs.remove_open_dir(dir, builds, &trash)
+    }
+
     fn collect_in(
         &self,
         builds: &F::Dir,
@@ -1122,63 +1154,35 @@ impl<F: Fs> Machine<F> {
         running: &[BuildId],
     ) -> Result<Collected, FsError> {
         let mut entries = self.fs.list(builds)?;
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        // Reclaim an abandoned destination before retiring the same ID again.
+        entries.sort_by_key(|e| !e.name.starts_with(TRASH));
         let mut collected = Collected::default();
         // Windows compares names without case, so do the same everywhere.
         let same = |name: &str, build: &BuildId| name.eq_ignore_ascii_case(build.as_str());
         for entry in entries {
-            if same(&entry.name, active) {
+            let name = entry.name;
+            if same(&name, active) {
                 continue;
             }
-            if entry.kind == EntryKind::Dir {
-                if running.iter().any(|b| same(&entry.name, b)) {
-                    collected.kept.push((entry.name, KeptBecause::Running));
-                    continue;
-                }
-                match self.fs.open_dir(builds, &entry.name) {
-                    Ok(dir) => {
-                        let probed = build_in_use(&self.fs, &dir);
-                        drop(dir);
-                        match probed {
-                            Ok(true) => {
-                                collected.kept.push((entry.name, KeptBecause::Running));
-                                continue;
-                            }
-                            Ok(false) => {}
-                            Err(e) => {
-                                collected
-                                    .kept
-                                    .push((entry.name, KeptBecause::Failed(e.to_string())));
-                                continue;
-                            }
-                        }
-                    }
-                    Err(FsError::NotFound) => {
-                        collected.removed.push(entry.name);
-                        continue;
-                    }
-                    Err(e) if fs::is_sharing_violation(&e) => {
-                        collected.kept.push((entry.name, KeptBecause::Running));
-                        continue;
-                    }
-                    // Replaced with a link or file since `list`: `remove`
-                    // deletes a link itself without following it.
-                    Err(FsError::Unsafe) => {}
-                    Err(e) => {
-                        collected
-                            .kept
-                            .push((entry.name, KeptBecause::Failed(e.to_string())));
-                        continue;
-                    }
-                }
+            if running.iter().any(|b| same(&name, b)) {
+                collected.kept.push((name, KeptBecause::Running));
+                continue;
             }
-            match self.fs.remove(builds, &entry.name) {
-                Ok(()) | Err(FsError::NotFound) => collected.removed.push(entry.name),
+            let result = match self.open_for_removal(builds, &name) {
+                Ok(Some(dir)) => self.remove_build(builds, &name, dir),
+                Ok(None) => Ok(()),
+                Err(e) => Err(e),
+            };
+            match result {
+                Ok(()) => collected.removed.push(name),
+                Err(FsError::InUse) => collected.kept.push((name, KeptBecause::InUse)),
                 Err(e) => collected
                     .kept
-                    .push((entry.name, KeptBecause::Failed(e.to_string()))),
+                    .push((name, KeptBecause::Failed(e.to_string()))),
             }
         }
+        collected.removed.sort();
+        collected.kept.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(collected)
     }
 
@@ -1293,6 +1297,17 @@ impl<F: Fs> Machine<F> {
         Ok(canonical)
     }
 
+    fn open_build(
+        &self,
+        lib: &F::Dir,
+        product: &ProductId,
+        build: &BuildId,
+    ) -> Result<F::Dir, FsError> {
+        let product_dir = self.fs.open_dir(lib, product.as_str())?;
+        let builds = self.fs.open_dir(&product_dir, BUILDS)?;
+        self.fs.open_dir(&builds, build.as_str())
+    }
+
     /// The bytes in `product`'s build `build` in `library`, counted through
     /// the `Fs` seam: a link or reparse point in the tree is skipped, never
     /// followed. At most [`MAX_SIZE_ENTRIES`] entries are counted, so a
@@ -1304,18 +1319,7 @@ impl<F: Fs> Machine<F> {
         build: &BuildId,
     ) -> Result<u64, InstallError> {
         let lib = self.fs.open_path(library).map_err(at(library))?;
-        let product_dir = self
-            .fs
-            .open_dir(&lib, product.as_str())
-            .map_err(at(library))?;
-        let builds = self
-            .fs
-            .open_dir(&product_dir, BUILDS)
-            .map_err(at(library))?;
-        let root = self
-            .fs
-            .open_dir(&builds, build.as_str())
-            .map_err(at(library))?;
+        let root = self.open_build(&lib, product, build).map_err(at(library))?;
         let mut total = 0u64;
         let mut seen = 0usize;
         let mut stack = vec![root];
@@ -1367,23 +1371,14 @@ impl<F: Fs> Machine<F> {
             return Ok(true);
         }
         let lib = self.fs.open_path(library).map_err(at(library))?;
-        let product_path = library.join(product.as_str());
-        let product_dir = match self.fs.open_dir(&lib, product.as_str()) {
+        let build_path = library
+            .join(product.as_str())
+            .join(BUILDS)
+            .join(build.as_str());
+        let build_dir = match self.open_build(&lib, product, build) {
             Ok(dir) => dir,
             Err(FsError::NotFound) => return Ok(false),
-            Err(e) => return Err(at(&product_path)(e)),
-        };
-        let builds_path = product_path.join(BUILDS);
-        let builds = match self.fs.open_dir(&product_dir, BUILDS) {
-            Ok(dir) => dir,
-            Err(FsError::NotFound) => return Ok(false),
-            Err(e) => return Err(at(&builds_path)(e)),
-        };
-        let build_path = builds_path.join(build.as_str());
-        let build_dir = match self.fs.open_dir(&builds, build.as_str()) {
-            Ok(dir) => dir,
-            Err(FsError::NotFound) => return Ok(false),
-            Err(e) if fs::is_sharing_violation(&e) => return Ok(true),
+            Err(FsError::InUse) => return Ok(true),
             Err(e) => return Err(at(&build_path)(e)),
         };
         build_in_use(&self.fs, &build_dir).map_err(at(&build_path))
@@ -1744,16 +1739,20 @@ fn check_evidence(staged: &StagedBuild, accepted: &AcceptedRelease) -> Result<()
 /// open-file query and unlinking an open file does not disturb its readers, so
 /// this walks the tree without following symlinks and returns `Ok(false)`.
 pub fn build_in_use<F: Fs>(fs: &F, build_dir: &F::Dir) -> Result<bool, FsError> {
+    match require_idle(fs, build_dir) {
+        Ok(()) => Ok(false),
+        Err(FsError::InUse) => Ok(true),
+        Err(e) => Err(e),
+    }
+}
+
+/// A positive query and an incompatible sharing mode both stop the walk.
+fn require_idle<F: Fs>(fs: &F, build_dir: &F::Dir) -> Result<(), FsError> {
     if fs.dir_in_use(build_dir)? {
-        return Ok(true);
+        return Err(FsError::InUse);
     }
     let mut seen = 0usize;
-    let entries = match fs.list_strict(build_dir) {
-        Ok(entries) => entries,
-        Err(e) if fs::is_sharing_violation(&e) => return Ok(true),
-        Err(e) => return Err(e),
-    };
-    let mut stack = vec![entries.into_iter()];
+    let mut stack = vec![fs.list_strict(build_dir)?.into_iter()];
     let mut open_dirs: Vec<F::Dir> = Vec::new();
     while let Some(next) = stack.last_mut().map(Iterator::next) {
         let Some(entry) = next else {
@@ -1762,7 +1761,7 @@ pub fn build_in_use<F: Fs>(fs: &F, build_dir: &F::Dir) -> Result<bool, FsError> 
             continue;
         };
         seen += 1;
-        if seen > MAX_PROBE_ENTRIES {
+        if seen > MAX_SIZE_ENTRIES {
             return Err(FsError::Io(std::io::Error::other(
                 "too many entries in the build folder to check whether it is in use",
             )));
@@ -1770,34 +1769,25 @@ pub fn build_in_use<F: Fs>(fs: &F, build_dir: &F::Dir) -> Result<bool, FsError> 
         let dir = open_dirs.last().unwrap_or(build_dir);
         match entry.kind {
             EntryKind::File => match fs.file_in_use(dir, &entry.name) {
-                Ok(true) => return Ok(true),
+                Ok(true) => return Err(FsError::InUse),
                 Ok(false) | Err(FsError::NotFound) => {}
-                Err(e) if fs::is_sharing_violation(&e) => return Ok(true),
                 Err(e) => return Err(e),
             },
             EntryKind::Dir => {
                 let child = match fs.open_dir(dir, &entry.name) {
-                    Ok(child) => child,
                     Err(FsError::NotFound) => continue,
-                    Err(e) if fs::is_sharing_violation(&e) => return Ok(true),
-                    Err(e) => return Err(e),
+                    other => other?,
                 };
                 if fs.dir_in_use(&child)? {
-                    return Ok(true);
+                    return Err(FsError::InUse);
                 }
-                let child_entries = match fs.list_strict(&child) {
-                    Ok(entries) => entries,
-                    Err(e) if fs::is_sharing_violation(&e) => return Ok(true),
-                    Err(e) => return Err(e),
-                };
+                stack.push(fs.list_strict(&child)?.into_iter());
                 open_dirs.push(child);
-                stack.push(child_entries.into_iter());
             }
-            // A link or reparse point is never followed.
             EntryKind::Other => {}
         }
     }
-    Ok(false)
+    Ok(())
 }
 
 /// A path as stored in a receipt or the index: valid Unicode only.

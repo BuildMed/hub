@@ -275,6 +275,17 @@ impl Fs for OsFs {
         self.open_dir(parent, name)
     }
 
+    fn open_dir_for_removal(&self, parent: &Dir, name: &str) -> Result<Dir, FsError> {
+        self.open_dir(parent, name)
+    }
+
+    fn remove_leaf(&self, parent: &Dir, name: &str) -> Result<(), FsError> {
+        let name = cname(name)?;
+        // SAFETY: a valid descriptor and name. No AT_REMOVEDIR.
+        check(unsafe { libc::unlinkat(parent.fd.as_raw_fd(), name.as_ptr(), 0) })?;
+        Ok(())
+    }
+
     fn create_dir_pinned(&self, parent: &Dir, name: &str) -> Result<Dir, FsError> {
         self.create_dir(parent, name)
     }

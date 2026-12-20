@@ -70,12 +70,10 @@ struct FileProcessIdsUsingFileInformationBuf {
     process_id_list: [usize; 1],
 }
 
-pub(super) fn is_sharing_violation(err: &FsError) -> bool {
+pub(super) fn is_in_use(error: &io::Error) -> bool {
     matches!(
-        err,
-        FsError::Io(io)
-            if io.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
-                || io.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32)
+        error.raw_os_error().map(|code| code as u32),
+        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
     )
 }
 
@@ -105,6 +103,7 @@ fn wide(name: &str) -> Result<Vec<u16>, FsError> {
 
 fn status_error(status: NTSTATUS) -> FsError {
     match status {
+        STATUS_SHARING_VIOLATION | STATUS_DELETE_PENDING => FsError::InUse,
         STATUS_REPARSE_POINT_ENCOUNTERED
         | STATUS_STOPPED_ON_SYMLINK
         | STATUS_NOT_A_DIRECTORY
@@ -118,16 +117,15 @@ fn last_error() -> FsError {
     io::Error::last_os_error().into()
 }
 
-/// Opens `name` relative to `parent` without following any reparse point,
-/// returning the raw `NTSTATUS` on failure.
-fn nt_open_raw(
+/// Opens `name` relative to `parent` without following any reparse point.
+fn nt_open(
     parent: HANDLE,
     name: &[u16],
     access: u32,
     share: u32,
     disposition: u32,
     options: u32,
-) -> Result<OwnedHandle, NTSTATUS> {
+) -> Result<OwnedHandle, FsError> {
     let bytes = (name.len() * 2) as u16;
     let unicode = UNICODE_STRING {
         Length: bytes,
@@ -161,27 +159,22 @@ fn nt_open_raw(
         )
     };
     if status < 0 {
-        return Err(status);
+        return Err(status_error(status));
     }
     // SAFETY: NtCreateFile succeeded, so `handle` is a new handle we own.
     Ok(unsafe { OwnedHandle::from_raw_handle(handle as _) })
 }
 
-/// Opens `name` relative to `parent` without following any reparse point.
-fn nt_open(
-    parent: HANDLE,
-    name: &[u16],
-    access: u32,
-    share: u32,
-    disposition: u32,
-    options: u32,
-) -> Result<OwnedHandle, FsError> {
-    nt_open_raw(parent, name, access, share, disposition, options).map_err(status_error)
-}
-
 /// Whether any open handle or mapped image/data section other than `handle`
 /// itself currently references the file or folder `handle` points to, across
 /// all processes, Windows users and sessions (#69).
+///
+/// The [WDK] reserves class 47 for system use and does not specify which
+/// opens it excludes.
+/// For the observed NTFS behaviour see the Windows test
+/// `query_excludes_only_its_own_open` in tests/install.rs.
+///
+/// [WDK]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ne-wdm-_file_information_class
 fn handle_in_use(handle: HANDLE) -> Result<bool, FsError> {
     let mut out = FileProcessIdsUsingFileInformationBuf {
         number_of_process_ids_in_list: 0,
@@ -563,6 +556,22 @@ fn check_drive(letter: u8) -> Result<(), FsError> {
     }
 }
 
+/// Deny other renames while pinned. Request DELETE when the caller will
+/// rename or delete the directory through this handle.
+fn pin_dir(parent: &Dir, name: &str, access: u32, disposition: u32) -> Result<Dir, FsError> {
+    let handle = nt_open(
+        parent.raw(),
+        &wide(name)?,
+        access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        disposition,
+        FILE_DIRECTORY_FILE,
+    )?;
+    Ok(Dir {
+        handle: checked(handle, true)?.0,
+    })
+}
+
 impl Fs for OsFs {
     type Dir = Dir;
 
@@ -649,35 +658,32 @@ impl Fs for OsFs {
     }
 
     fn open_dir_pinned(&self, parent: &Dir, name: &str) -> Result<Dir, FsError> {
-        // No FILE_SHARE_DELETE: nobody can rename or delete the folder (or
-        // replace it with a junction) while this handle is open.
+        pin_dir(parent, name, DIR_ACCESS, FILE_OPEN)
+    }
+
+    fn open_dir_for_removal(&self, parent: &Dir, name: &str) -> Result<Dir, FsError> {
+        pin_dir(parent, name, DIR_ACCESS | DELETE, FILE_OPEN)
+    }
+
+    fn remove_leaf(&self, parent: &Dir, name: &str) -> Result<(), FsError> {
         let handle = nt_open(
             parent.raw(),
             &wide(name)?,
-            DIR_ACCESS,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            DELETE | FILE_READ_ATTRIBUTES,
+            SHARE_ALL,
             FILE_OPEN,
-            FILE_DIRECTORY_FILE,
+            0,
         )?;
-        Ok(Dir {
-            handle: checked(handle, true)?.0,
-        })
+        let raw = handle.as_raw_handle() as HANDLE;
+        let i = info(raw)?;
+        if i.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 && !is_reparse(&i) {
+            return Err(FsError::Unsafe);
+        }
+        dispose(raw)
     }
 
     fn create_dir_pinned(&self, parent: &Dir, name: &str) -> Result<Dir, FsError> {
-        // DELETE so `rename_open_dir` can rename it by this handle; no
-        // FILE_SHARE_DELETE, so nobody else can.
-        let handle = nt_open(
-            parent.raw(),
-            &wide(name)?,
-            DIR_ACCESS | DELETE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            FILE_CREATE,
-            FILE_DIRECTORY_FILE,
-        )?;
-        Ok(Dir {
-            handle: checked(handle, true)?.0,
-        })
+        pin_dir(parent, name, DIR_ACCESS | DELETE, FILE_CREATE)
     }
 
     fn rename_open_dir(
@@ -934,18 +940,14 @@ impl Fs for OsFs {
     }
 
     fn file_in_use(&self, dir: &Dir, name: &str) -> Result<bool, FsError> {
-        let handle = match nt_open_raw(
+        let handle = nt_open(
             dir.raw(),
             &wide(name)?,
             FILE_READ_ATTRIBUTES,
             SHARE_ALL,
             FILE_OPEN,
             FILE_NON_DIRECTORY_FILE,
-        ) {
-            Ok(h) => h,
-            Err(STATUS_SHARING_VIOLATION | STATUS_DELETE_PENDING) => return Ok(true),
-            Err(status) => return Err(status_error(status)),
-        };
+        )?;
         let (handle, _) = checked(handle, false)?;
         handle_in_use(handle.as_raw_handle() as HANDLE)
     }
@@ -958,6 +960,19 @@ impl Fs for OsFs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharing_errors_are_in_use_but_permission_errors_are_not() {
+        for status in [STATUS_SHARING_VIOLATION, STATUS_DELETE_PENDING] {
+            assert!(matches!(status_error(status), FsError::InUse));
+        }
+        for code in [ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION] {
+            let err = io::Error::from_raw_os_error(code as i32);
+            assert!(matches!(FsError::from(err), FsError::InUse));
+        }
+        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+        assert!(matches!(FsError::from(denied), FsError::Io(_)));
+    }
 
     #[test]
     fn only_ntfs_passes() {
