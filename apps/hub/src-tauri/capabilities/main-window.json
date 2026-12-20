@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main-window",
-  "description": "The packaged main window. Only the window controls behind the custom title bar (internal-toggle-maximize is the drag region's double-click), the tester key commands, which answer only whether a key is set (#14), and the product commands and their `hub://product` event (#18), which never carry the key, and the Settings commands (#36): Libraries, download choices and starting with Windows.",
+  "description": "The packaged main window. Only sign-in and its hub://sign-in status event (#87), the window controls behind the custom title bar (internal-toggle-maximize is the drag region's double-click), the tester key commands, which answer only whether a key is set (#14), and the product commands and their `hub://product` event (#18), which never carry the key, and the Settings commands (#36): Libraries, download choices and starting with Windows.",
   "windows": ["main"],
   "permissions": [
     "core:window:allow-start-dragging",
@@ -9,6 +9,10 @@
     "core:window:allow-toggle-maximize",
     "core:window:allow-internal-toggle-maximize",
     "core:window:allow-close",
+    "allow-sign-in-status",
+    "allow-sign-in",
+    "allow-sign-in-cancel",
+    "allow-sign-out",
     "allow-tester-key-status",
     "allow-tester-key-set",
     "allow-tester-key-remove",

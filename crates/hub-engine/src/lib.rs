@@ -3,6 +3,8 @@
 //! Downloads, verifies, installs, repairs, launches and uninstalls products
 //! (ADR 0001). It holds no UI code, so a native shell could be added later.
 
+#[cfg(windows)]
+mod credentials;
 pub mod descriptor;
 pub mod digest;
 pub mod download;
@@ -13,10 +15,14 @@ pub mod id;
 pub mod install;
 #[cfg(any(unix, windows))]
 pub mod launch;
+#[cfg(not(target_family = "wasm"))]
+mod net;
 pub mod path;
 pub mod record;
 #[cfg(any(unix, windows))]
 pub mod repair;
+#[cfg(not(target_family = "wasm"))]
+pub mod sign_in;
 mod strict;
 pub mod tester_key;
 pub mod trust;
