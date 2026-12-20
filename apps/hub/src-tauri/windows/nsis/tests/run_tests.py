@@ -47,17 +47,20 @@ def run(makensis: Path, defines: list[str]) -> int:
         ]
         for extra, raw, expected in cases:
             # /D= must come last and unquoted, as NSIS requires.
-            command = subprocess.list2cmdline([str(exe)])
             if extra == "<nospace-exe>":
-                command += f"/D={raw}"
+                # Always test '"setup.exe"/D=...' even when TEMP has no spaces.
+                command = f'"{exe}"/D={raw}'
             else:
+                command = subprocess.list2cmdline([str(exe)])
                 if extra:
                     command += " " + extra
                 if raw == "<empty>":
                     command += " /D="
                 elif raw:
                     command += f" /D={raw}"
-            code = subprocess.run(command).returncode
+            # Give CreateProcess the image path separately so it doesn't have
+            # to infer it from the intentionally malformed command line.
+            code = subprocess.run(command, executable=exe).returncode
             # NSIS's FileWrite writes the system ANSI code page.
             results = results_file.read_text(encoding="mbcs", errors="replace")
             first = results.splitlines()[0]
