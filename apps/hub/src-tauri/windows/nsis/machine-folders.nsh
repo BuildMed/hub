@@ -30,9 +30,14 @@
 ; Setup's folder handles carry only rights that Windows doesn't check sharing
 ; for, so a user holding a folder open can't make setup fail to open it; the
 ; price is that those handles don't stop a rename either. What stops one is
-; the ACLs: every managed folder and its parent is checked to give untrusted
-; principals no DELETE or FILE_DELETE_CHILD, and setup does all its work
-; through the handles, never by name again.
+; the ACLs: every managed BuildMed folder (including the BuildMed parents
+; %ProgramFiles%\BuildMed\, %ProgramData%\BuildMed\, %ProgramData%\BuildMed\Hub\
+; and state\) is checked to give untrusted principals no DELETE or
+; FILE_DELETE_CHILD, and setup does all its work through the handles, never by
+; name again. The OS roots (%ProgramFiles%, %ProgramData% and the drive root
+; above them) are walked by handle (refusing reparse points) rather than
+; DACL-checked; they rely on Windows' default ACLs, which give Users no
+; FILE_DELETE_CHILD there.
 
 !define BM_READ_CONTROL 0x20000
 !define BM_FILE_LIST_DIRECTORY 0x1
@@ -60,10 +65,16 @@
 !define BM_FILE_OPEN_FOR_BACKUP_INTENT 0x4000
 !define BM_FILE_OPEN 1
 !define BM_FILE_CREATE 2
+!define BM_STATUS_OBJECT_NAME_NOT_FOUND 0xC0000034
+!define BM_STATUS_OBJECT_PATH_NOT_FOUND 0xC000003A
 !define BM_STATUS_OBJECT_NAME_COLLISION 0xC0000035
 !define BM_STATUS_NOT_A_DIRECTORY 0xC0000103
 !define BM_ATTR_DIRECTORY 0x10
 !define BM_ATTR_REPARSE_POINT 0x400
+!define /math BM_ATTR_DIRECTORY_OR_REPARSE ${BM_ATTR_DIRECTORY} | ${BM_ATTR_REPARSE_POINT}
+!define BM_FILE_DISPOSITION_INFO_EX 21
+; FILE_DISPOSITION_FLAG_DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE
+!define BM_DELETE_FLAGS 0x13
 ; OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
 !define BM_SI_OWNER_DACL 5
 !define BM_SI_DACL 4
@@ -83,6 +94,38 @@
 !define BM_SID_ADMINS "S-1-5-32-544"
 !define BM_SID_TRUSTED_INSTALLER "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
 !define BM_LISTING_SIZE 65536
+!define BM_LIST_RETRIES 5
+!define BM_LIST_RETRY_MS 250
+!define BM_MAX_TREE_DEPTH 32
+!define BM_SDDL_TOO_LONG "<TOO_LONG>"
+
+!macro BuildMedExactFunction un
+Function ${un}BuildMedExact
+  Exch $0 ; second string
+  Exch
+  Exch $1 ; first string
+  Push $2
+  System::Call 'kernel32::CompareStringOrdinal(w r1, i -1, w r0, i -1, i 0) i .r2'
+  ${If} $2 = 2
+    StrCpy $0 1
+  ${Else}
+    StrCpy $0 0
+  ${EndIf}
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+!macroend
+!ifndef BUILDMED_EXACT_DEFINED
+  !define BUILDMED_EXACT_DEFINED
+  !insertmacro BuildMedExactFunction ""
+!endif
+!ifndef BUILDMED_MACHINE_FOLDERS_TEST
+  !ifndef BUILDMED_UN_EXACT_DEFINED
+    !define BUILDMED_UN_EXACT_DEFINED
+    !insertmacro BuildMedExactFunction "un."
+  !endif
+!endif
 
 ; Inputs of BuildMedSetUpMachineFolders.
 Var BuildMedPF          ; %ProgramFiles% (the 64-bit one)
@@ -114,6 +157,28 @@ Var BMNtStatus
 ; BuildMedHandleInfo's outputs.
 Var BMAttrs
 Var BMLinks
+Var BMVolSerial
+Var BMFileIdHi
+Var BMFileIdLo
+
+; Checked install folder's identity (volume serial + file ID), used to reject
+; NTFS short-name aliases of %ProgramFiles%\BuildMed.
+Var BMInstIdValid
+Var BMInstVol
+Var BMInstIdHi
+Var BMInstIdLo
+Var BuildMedInstDir
+Var BuildMedMainExe
+Var BuildMedInstDirRewritten
+
+; Bitmask of privileges enabled by the current setup operation (1=Backup,
+; 2=Restore, 4=TakeOwnership), so cleanup disables only what was enabled and
+; checks every disable result.
+Var BMPrivEnabled
+Var BMCheckIO
+Var BMTreeAllow
+Var BMTreeDepth
+Var BMChildCount
 
 ; BuildMedMachineFolder's inputs.
 Var BMFParent
@@ -197,26 +262,40 @@ FunctionEnd
   !insertmacro BuildMedNtOpenFunction "un."
 !endif
 
-; Stack in: a handle. Out: $BMAttrs and $BMLinks (its attributes and its
-; hard-link count), both -1 if Windows can't say.
+; Stack in: a handle. Out: $BMAttrs, $BMLinks, $BMVolSerial, $BMFileIdHi and
+; $BMFileIdLo, with $BMAttrs and $BMLinks set to -1 if Windows can't say.
 !macro BuildMedHandleInfoFunction un
 Function ${un}BuildMedHandleInfo
   Exch $0
   Push $1
   Push $2
   Push $3
+  Push $4
+  Push $5
+  Push $6
   System::Call '*(&i52)p.r1'
   System::Call 'kernel32::GetFileInformationByHandle(p r0, p r1)i.r2'
   ${If} $2 <> 0
-    ; dwFileAttributes at 0, nNumberOfLinks at 40.
-    System::Call '*$1(i.r2, i, i, i, i, i, i, i, i, i, i.r3)'
+    ; BY_HANDLE_FILE_INFORMATION: dwFileAttributes at 0,
+    ; dwVolumeSerialNumber at 28, nNumberOfLinks at 40,
+    ; nFileIndexHigh at 44, nFileIndexLow at 48.
+    System::Call '*$1(i.r2, i, i, i, i, i, i, i.r4, i, i, i.r3, i.r5, i.r6)'
     StrCpy $BMAttrs $2
     StrCpy $BMLinks $3
+    StrCpy $BMVolSerial $4
+    StrCpy $BMFileIdHi $5
+    StrCpy $BMFileIdLo $6
   ${Else}
     StrCpy $BMAttrs -1
     StrCpy $BMLinks -1
+    StrCpy $BMVolSerial 0
+    StrCpy $BMFileIdHi 0
+    StrCpy $BMFileIdLo 0
   ${EndIf}
   System::Free $1
+  Pop $6
+  Pop $5
+  Pop $4
   Pop $3
   Pop $2
   Pop $1
@@ -251,16 +330,36 @@ FunctionEnd
 ; Administrators, TrustedInstaller, and the tests' own user), else 0.
 Function BuildMedIsTrustedSid
   Exch $0
-  ${If} $0 S== "${BM_SID_SYSTEM}"
-  ${OrIf} $0 S== "${BM_SID_ADMINS}"
-  ${OrIf} $0 S== "${BM_SID_TRUSTED_INSTALLER}"
-    StrCpy $0 1
-  ${ElseIf} $BuildMedTestSid != ""
-  ${AndIf} $0 S== $BuildMedTestSid
-    StrCpy $0 1
-  ${Else}
-    StrCpy $0 0
+  Push $1
+  Push $0
+  Push "${BM_SID_SYSTEM}"
+  Call BuildMedExact
+  Pop $1
+  ${If} $1 <> 1
+    Push $0
+    Push "${BM_SID_ADMINS}"
+    Call BuildMedExact
+    Pop $1
   ${EndIf}
+  ${If} $1 <> 1
+    Push $0
+    Push "${BM_SID_TRUSTED_INSTALLER}"
+    Call BuildMedExact
+    Pop $1
+  ${EndIf}
+  ${If} $1 <> 1
+    StrLen $1 $BuildMedTestSid
+    ${If} $1 > 0
+      Push $0
+      Push $BuildMedTestSid
+      Call BuildMedExact
+      Pop $1
+    ${Else}
+      StrCpy $1 0
+    ${EndIf}
+  ${EndIf}
+  StrCpy $0 $1
+  Pop $1
   Exch $0
 FunctionEnd
 
@@ -268,15 +367,30 @@ FunctionEnd
 ; (Administrators or SYSTEM, and the tests' own user), else 0.
 Function BuildMedIsTrustedOwner
   Exch $0
-  ${If} $0 S== "${BM_SID_SYSTEM}"
-  ${OrIf} $0 S== "${BM_SID_ADMINS}"
-    StrCpy $0 1
-  ${ElseIf} $BuildMedTestSid != ""
-  ${AndIf} $0 S== $BuildMedTestSid
-    StrCpy $0 1
-  ${Else}
-    StrCpy $0 0
+  Push $1
+  Push $0
+  Push "${BM_SID_SYSTEM}"
+  Call BuildMedExact
+  Pop $1
+  ${If} $1 <> 1
+    Push $0
+    Push "${BM_SID_ADMINS}"
+    Call BuildMedExact
+    Pop $1
   ${EndIf}
+  ${If} $1 <> 1
+    StrLen $1 $BuildMedTestSid
+    ${If} $1 > 0
+      Push $0
+      Push $BuildMedTestSid
+      Call BuildMedExact
+      Pop $1
+    ${Else}
+      StrCpy $1 0
+    ${EndIf}
+  ${EndIf}
+  StrCpy $0 $1
+  Pop $1
   Exch $0
 FunctionEnd
 
@@ -347,8 +461,9 @@ Function BuildMedSddlNormalize
 FunctionEnd
 
 ; Stack in: a handle, then the security information wanted (5: owner and
-; DACL, 4: DACL only) on top. Out: its SDDL, normalized, or "" if it can't
-; be read or is too long to compare.
+; DACL, 4: DACL only) on top. Out: its SDDL, normalized, "${BM_SDDL_TOO_LONG}"
+; if the descriptor was readable but its SDDL is NSIS_MAX_STRLEN or longer,
+; or "" if it can't be read.
 Function BuildMedSddlOf
   Exch $0 ; information
   Exch
@@ -368,6 +483,8 @@ Function BuildMedSddlOf
       ${If} $3 < ${NSIS_MAX_STRLEN}
         System::Call 'kernel32::lstrcpynW(w .R2, p r4, i ${NSIS_MAX_STRLEN})'
         Call BuildMedSddlNormalize
+      ${Else}
+        StrCpy $R2 "${BM_SDDL_TOO_LONG}"
       ${EndIf}
       System::Call 'kernel32::LocalFree(p r4)'
     ${EndIf}
@@ -422,14 +539,16 @@ Function BuildMedMakeSD
   Exch
 FunctionEnd
 
-; Stack in: a pointer to a DACL (0 for a null DACL), then the most an
-; untrusted principal may have on the folder itself, on top. Out: "" when no
-; ACE that applies to the folder itself gives an untrusted principal more, or
-; else the reason. Every allow ACE type counts (plain, object, callback and
-; conditional), generic rights are mapped first, inherit-only ACEs don't
-; apply to the folder itself, and deny ACEs are ignored (counting them could
-; only make the check looser). An ACE type it doesn't know fails.
+; Stack in: a pointer to a DACL (0 for a null DACL), the most an untrusted
+; principal may have, then 1 to also check inherit-only ACEs (for subfolders
+; setup doesn't rewrite) or 0 to skip them (for folders setup is about to
+; rewrite) on top. Out: "" when every counted allow ACE gives an untrusted
+; principal no more than allowed, or else the reason. Every allow ACE type
+; counts (plain, object, callback and conditional), generic rights are mapped
+; first, and deny ACEs are ignored (counting them could only make the check
+; looser). An ACE type it doesn't know fails.
 Function BuildMedCheckDacl
+  Pop $BMCheckIO ; 1: also check INHERIT_ONLY_ACE
   Exch $0 ; allowed
   Exch
   Exch $1 ; DACL
@@ -485,11 +604,13 @@ Function BuildMedCheckDacl
         StrCpy $0 "has an access entry of a type setup doesn't know ($5)"
         Goto checkdacl_free
     ${EndSelect}
-    ; INHERIT_ONLY_ACE: doesn't apply to the folder itself.
-    IntOp $5 $6 & 0x08
-    ${If} $5 <> 0
-      IntOp $3 $3 + 1
-      ${Continue}
+    ; INHERIT_ONLY_ACE: skipped when $BMCheckIO is 0.
+    ${If} $BMCheckIO = 0
+      IntOp $5 $6 & 0x08
+      ${If} $5 <> 0
+        IntOp $3 $3 + 1
+        ${Continue}
+      ${EndIf}
     ${EndIf}
     IntOp $8 $4 + $8
     Push $8
@@ -569,7 +690,7 @@ Function BuildMedCheckExisting
   Pop $3
   ${If} $3 = 0
     StrCpy $0 "$0 is owned by $2, not by Administrators or SYSTEM. Someone may have created it before setup ran."
-    Goto existing_done
+    Goto existing_unsafe
   ${EndIf}
   StrCpy $2 0
   StrCpy $3 0
@@ -580,14 +701,19 @@ Function BuildMedCheckExisting
   ${EndIf}
   Push $2
   Push $BMFAllow
+  Push 0
   Call BuildMedCheckDacl
   Pop $4
   System::Call 'kernel32::LocalFree(p r3)'
   ${If} $4 != ""
     StrCpy $0 "$0 $4. Setup stops rather than take it over."
-    Goto existing_done
+    Goto existing_unsafe
   ${EndIf}
   StrCpy $0 ""
+  Goto existing_done
+  existing_unsafe:
+  ; Only an existing folder with an unsafe owner or DACL needs this advice.
+  StrCpy $0 "$0$\r$\n$\r$\nAn administrator must fix or delete that folder before setup can continue."
   existing_done:
   Pop $4
   Pop $3
@@ -641,16 +767,22 @@ Function BuildMedMachineFolder
     Goto folder_done
   ${EndIf}
 
-  ; Compare with the table; rewrite through the handle only if it differs.
+  ; Compare with the table; rewrite through the handle only if it differs
+  ; (including when the existing SDDL was too long to hold in an NSIS string).
   Push $BMNtHandle
   Push ${BM_SI_OWNER_DACL}
   Call BuildMedSddlOf
   Pop $0
-  ${If} $0 == ""
+  StrLen $1 $0
+  ${If} $1 = 0
     StrCpy $R1 "Setup can't read the permissions of $BMFPath."
     Goto folder_done
   ${EndIf}
-  ${If} $0 S!= $BMFWant
+  Push $0
+  Push $BMFWant
+  Call BuildMedExact
+  Pop $1
+  ${If} $1 <> 1
     System::Call 'ntdll::NtSetSecurityObject(p $BMNtHandle, i ${BM_SI_OWNER_DACL}, p $BMFSD)i.r1'
     ${If} $1 <> 0
       IntFmt $1 "0x%08X" $1
@@ -663,7 +795,11 @@ Function BuildMedMachineFolder
     Push ${BM_SI_OWNER_DACL}
     Call BuildMedSddlOf
     Pop $0
-    ${If} $0 S!= $BMFWant
+    Push $0
+    Push $BMFWant
+    Call BuildMedExact
+    Pop $1
+    ${If} $1 <> 1
       StrCpy $R1 "$BMFPath doesn't have the permissions setup gave it ($0)."
       Goto folder_done
     ${EndIf}
@@ -726,7 +862,11 @@ Function ${un}BuildMedOpenPath
   StrCpy $R1 ""
   StrCpy $2 0
   StrCpy $0 $R0 2 1
-  ${If} $0 S!= ":\"
+  Push $0
+  Push ":\"
+  Call ${un}BuildMedExact
+  Pop $1
+  ${If} $1 <> 1
     StrCpy $R1 "Setup can't use $R0: it isn't a full local path."
     Goto openpath_done
   ${EndIf}
@@ -752,11 +892,15 @@ Function ${un}BuildMedOpenPath
   ${Do}
     StrLen $5 $4
     ${IfThen} $5 = 0 ${|} ${ExitDo} ${|}
-    ; The next component, up to a backslash.
+    ; The next component, up to an exact backslash (ordinal).
     StrCpy $0 0
     ${DoWhile} $0 < $5
       StrCpy $1 $4 1 $0
-      ${IfThen} $1 S== "\" ${|} ${ExitDo} ${|}
+      Push $1
+      Push "\"
+      Call ${un}BuildMedExact
+      Pop $1
+      ${IfThen} $1 = 1 ${|} ${ExitDo} ${|}
       IntOp $0 $0 + 1
     ${Loop}
     StrCpy $1 $4 $0
@@ -764,8 +908,20 @@ Function ${un}BuildMedOpenPath
     StrCpy $4 $4 "" $0
     StrLen $5 $1
     ${If} $5 = 0
-    ${OrIf} $1 S== "."
-    ${OrIf} $1 S== ".."
+      StrCpy $R1 "Setup can't use $R0: it isn't a plain path."
+      Goto openpath_done
+    ${EndIf}
+    Push $1
+    Push "."
+    Call ${un}BuildMedExact
+    Pop $0
+    ${If} $0 <> 1
+      Push $1
+      Push ".."
+      Call ${un}BuildMedExact
+      Pop $0
+    ${EndIf}
+    ${If} $0 = 1
       StrCpy $R1 "Setup can't use $R0: it isn't a plain path."
       Goto openpath_done
     ${EndIf}
@@ -814,17 +970,19 @@ FunctionEnd
 !endif
 
 ; Visits every child of a folder, by handle, with no limit on how many there
-; are. In: $BMLHandle (a folder handle with FILE_LIST_DIRECTORY) and
-; $BMLCallback (from GetFunctionAddress). For each child but "." and ".."
-; (matched by length and exactly, since NSIS's == is linguistic), it sets
-; $R4 to the name and $R5 to the attributes and calls the callback, which
-; must keep every other register and may set $BMLStop to end the walk. Sets
-; the error flag if the folder can't be listed.
+; are. In: $BMLHandle (a folder handle) and $BMLCallback (from
+; GetFunctionAddress). Retries briefly if opening the listing handle hits
+; STATUS_SHARING_VIOLATION (a transient holder). For each child except exact
+; "." and ".." (ordinal comparison, never NSIS's linguistic S==), it sets $R4
+; to the name and $R5 to the attributes and calls the callback, which must
+; keep every other register and may set $BMLStop to end the walk. Sets the
+; error flag if the folder can't be listed.
 Var BMLHandle
 Var BMLCallback
 Var BMLStop
 Var BMLList
-Function BuildMedForEachChild
+!macro BuildMedForEachChildFunction un
+Function ${un}BuildMedForEachChild
   Push $0
   Push $1
   Push $2
@@ -837,14 +995,24 @@ Function BuildMedForEachChild
   StrCpy $6 0  ; error
   ; A second handle to the same folder (an empty name relative to the
   ; first), just for listing: the folder handles carry no listing right.
-  StrCpy $BMNtParent $BMLHandle
-  StrCpy $BMNtName ""
-  StrCpy $BMNtAccess ${BM_LIST_ACCESS}
-  StrCpy $BMNtShare 7
-  StrCpy $BMNtDisp ${BM_FILE_OPEN}
-  IntOp $BMNtOpts ${BM_OPT_DIR_NOFOLLOW} | $BuildMedIntent
-  StrCpy $BMNtSD 0
-  Call BuildMedNtOpen
+  ; Retry briefly on STATUS_SHARING_VIOLATION for transient holders (AV,
+  ; indexer, a hub finishing exit), then fail cleanly so setup never hangs.
+  StrCpy $0 0
+  ${Do}
+    StrCpy $BMNtParent $BMLHandle
+    StrCpy $BMNtName ""
+    StrCpy $BMNtAccess ${BM_LIST_ACCESS}
+    StrCpy $BMNtShare 7
+    StrCpy $BMNtDisp ${BM_FILE_OPEN}
+    IntOp $BMNtOpts ${BM_OPT_DIR_NOFOLLOW} | $BuildMedIntent
+    StrCpy $BMNtSD 0
+    Call ${un}BuildMedNtOpen
+    ${IfThen} $BMNtStatus = 0 ${|} ${ExitDo} ${|}
+    ${IfThen} $BMNtStatus <> ${BM_STATUS_SHARING_VIOLATION} ${|} ${ExitDo} ${|}
+    ${IfThen} $0 >= ${BM_LIST_RETRIES} ${|} ${ExitDo} ${|}
+    IntOp $0 $0 + 1
+    Sleep ${BM_LIST_RETRY_MS}
+  ${Loop}
   ${If} $BMNtStatus <> 0
     Pop $6
     Pop $5
@@ -877,14 +1045,15 @@ Function BuildMedForEachChild
       IntOp $5 $2 + 68
       IntOp $4 $4 + 1
       System::Call 'kernel32::lstrcpynW(w .R4, p r5, i r4)'
-      IntOp $4 $4 - 1
-      StrCpy $5 0
-      ${If} $4 = 1
-      ${AndIf} $R4 S== "."
-        StrCpy $5 1
-      ${ElseIf} $4 = 2
-      ${AndIf} $R4 S== ".."
-        StrCpy $5 1
+      Push $R4
+      Push "."
+      Call ${un}BuildMedExact
+      Pop $5
+      ${If} $5 <> 1
+        Push $R4
+        Push ".."
+        Call ${un}BuildMedExact
+        Pop $5
       ${EndIf}
       ${If} $5 = 0
         Call $BMLCallback
@@ -907,6 +1076,11 @@ Function BuildMedForEachChild
   Pop $1
   Pop $0
 FunctionEnd
+!macroend
+!insertmacro BuildMedForEachChildFunction ""
+!ifndef BUILDMED_MACHINE_FOLDERS_TEST
+  !insertmacro BuildMedForEachChildFunction "un."
+!endif
 
 ; BuildMedCheckChildren's state, and its callback.
 Var BMCPath
@@ -915,7 +1089,11 @@ Var BMCHandle
 Function BuildMedCheckChild
   Push $0
   Push $1
-  ${If} $BMCNames S!= "*"
+  Push $BMCNames
+  Push "*"
+  Call BuildMedExact
+  Pop $1
+  ${If} $1 <> 1
     StrCpy $0 "|$R4|"
     System::Call 'kernel32::FindStringOrdinal(i 0, w "$BMCNames", i -1, w r0, i -1, i 1)i.r1'
     ${If} $1 < 0
@@ -989,6 +1167,159 @@ Function BuildMedCheckChildren
   Exch $0
 FunctionEnd
 
+; Recursively checks every descendant of a protected folder (trust\, or an
+; existing install folder), by handle: not a reparse point, owned by
+; Administrators or SYSTEM, hard-link count of 1, and DACL granting untrusted
+; principals at most $BMTreeAllow (including inherit-only ACEs on subfolders,
+; because new files inherit them).
+Function BuildMedCheckTreeChild
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  StrCpy $BMNtParent $BMCHandle
+  StrCpy $BMNtName $R4
+  StrCpy $BMNtAccess ${BM_INSPECT_ACCESS}
+  StrCpy $BMNtShare 7
+  StrCpy $BMNtDisp ${BM_FILE_OPEN}
+  IntOp $BMNtOpts ${BM_OPT_ANY} | $BuildMedIntent
+  StrCpy $BMNtSD 0
+  Call BuildMedNtOpen
+  ${If} $BMNtStatus <> 0
+    Push "$BMCPath\$R4"
+    Call BuildMedOpenError
+    Pop $BMLStop
+    Goto tree_child_done
+  ${EndIf}
+  StrCpy $0 $BMNtHandle
+  Push $0
+  Call BuildMedHandleInfo
+  IntOp $1 $BMAttrs & ${BM_ATTR_REPARSE_POINT}
+  ${If} $BMAttrs = -1
+  ${OrIf} $1 <> 0
+    StrCpy $BMLStop "$BMCPath\$R4 is a link or junction. Setup stops; remove it and run setup again."
+    Goto tree_child_close
+  ${EndIf}
+  ${If} $BMLinks <> 1
+    StrCpy $BMLStop "$BMCPath\$R4 is a hard link ($BMLinks names). Setup stops; remove it and run setup again."
+    Goto tree_child_close
+  ${EndIf}
+  Push $0
+  Call BuildMedOwnerOf
+  Pop $1
+  ${If} $1 == ""
+    StrCpy $BMLStop "Setup can't read the owner of $BMCPath\$R4."
+    Goto tree_child_close
+  ${EndIf}
+  Push $1
+  Call BuildMedIsTrustedOwner
+  Pop $2
+  ${If} $2 = 0
+    StrCpy $BMLStop "$BMCPath\$R4 is owned by $1, not by Administrators or SYSTEM. Setup stops; remove it and run setup again."
+    Goto tree_child_close
+  ${EndIf}
+  StrCpy $2 0
+  StrCpy $3 0
+  System::Call 'advapi32::GetSecurityInfo(p r0, i ${BM_SE_FILE_OBJECT}, i ${BM_SI_DACL}, p 0, p 0, *p .r2, p 0, *p .r3)i.r4'
+  ${If} $4 <> 0
+    StrCpy $BMLStop "Setup can't read the permissions of $BMCPath\$R4 (error $4)."
+    Goto tree_child_close
+  ${EndIf}
+  IntOp $1 $BMAttrs & ${BM_ATTR_DIRECTORY}
+  ${If} $1 <> 0
+    StrCpy $4 1 ; subfolder: include inherit-only ACEs
+  ${Else}
+    StrCpy $4 0
+  ${EndIf}
+  Push $2
+  Push $BMTreeAllow
+  Push $4
+  Call BuildMedCheckDacl
+  Pop $4
+  System::Call 'kernel32::LocalFree(p r3)'
+  ${If} $4 != ""
+    StrCpy $BMLStop "$BMCPath\$R4 $4. Setup stops rather than trust it."
+    Goto tree_child_close
+  ${EndIf}
+  ; Recurse into subfolders by handle.
+  ${If} $1 <> 0
+    ${If} $BMTreeDepth >= ${BM_MAX_TREE_DEPTH}
+      StrCpy $BMLStop "$BMCPath\$R4 is nested too deeply for setup to check."
+      Goto tree_child_close
+    ${EndIf}
+    Push $BMCHandle
+    Push $BMCPath
+    Push $BMTreeAllow
+    Push $BMTreeDepth
+    Push $BMLHandle
+    Push $BMLCallback
+    Push $BMLList
+    Push $R4
+    Push $R5
+    StrCpy $BMCHandle $0
+    StrCpy $BMCPath "$BMCPath\$R4"
+    IntOp $BMTreeDepth $BMTreeDepth + 1
+    Call BuildMedCheckTreeRun
+    Pop $R5
+    Pop $R4
+    Pop $BMLList
+    Pop $BMLCallback
+    Pop $BMLHandle
+    Pop $BMTreeDepth
+    Pop $BMTreeAllow
+    Pop $BMCPath
+    Pop $BMCHandle
+  ${EndIf}
+  tree_child_close:
+  System::Call 'ntdll::NtClose(p r0)'
+  tree_child_done:
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
+Function BuildMedCheckTreeRun
+  Push $0
+  StrCpy $BMLHandle $BMCHandle
+  GetFunctionAddress $BMLCallback BuildMedCheckTreeChild
+  Call BuildMedForEachChild
+  ${If} ${Errors}
+    ${If} $BMNtStatus <> 0
+      Push $BMCPath
+      Call BuildMedOpenError
+      Pop $0
+    ${Else}
+      StrCpy $0 "Setup can't list $BMCPath."
+    ${EndIf}
+    StrCpy $BMLStop $0
+  ${EndIf}
+  Pop $0
+FunctionEnd
+
+; Stack in: folder handle, folder path, then allowed untrusted mask on top.
+; Out: "" if the whole tree passes, else the reason.
+Function BuildMedCheckTree
+  Pop $BMTreeAllow
+  Pop $BMCPath
+  Pop $BMCHandle
+  Push $0
+  StrCpy $BMTreeDepth 0
+  StrCpy $BMLStop ""
+  Call BuildMedCheckTreeRun
+  StrCpy $0 $BMLStop
+  Exch $0
+FunctionEnd
+
+; Delete only the opened name, leaving other hard links and reparse targets
+; intact. The first two arguments are System plug-in register names.
+!macro BuildMedDeleteByHandle handle result error
+  System::Call 'kernel32::SetFileInformationByHandle(p ${handle}, i ${BM_FILE_DISPOSITION_INFO_EX}, *i ${BM_DELETE_FLAGS}, i 4)i.${result} ?e'
+  Pop ${error}
+!macroend
+
 ; BuildMedCleanStore's callback: deletes one child if it must go.
 Function BuildMedCleanChild
   Push $0
@@ -1014,7 +1345,7 @@ Function BuildMedCleanChild
   Push $0
   Call BuildMedHandleInfo
   StrCpy $1 0 ; delete it?
-  IntOp $2 $BMAttrs & 0x410 ; a reparse point or a folder
+  IntOp $2 $BMAttrs & ${BM_ATTR_DIRECTORY_OR_REPARSE} ; a reparse point or a folder
   ${If} $BMAttrs = -1
   ${OrIf} $2 <> 0
     StrCpy $1 1
@@ -1023,16 +1354,14 @@ Function BuildMedCleanChild
     Push ${BM_SI_DACL}
     Call BuildMedSddlOf
     Pop $2
-    ${IfThen} $2 S!= $BMWantFile ${|} StrCpy $1 1 ${|}
+    Push $2
+    Push $BMWantFile
+    Call BuildMedExact
+    Pop $2
+    ${IfThen} $2 <> 1 ${|} StrCpy $1 1 ${|}
   ${EndIf}
   ${If} $1 = 1
-    ; FileDispositionInfoEx (21): DELETE | POSIX_SEMANTICS |
-    ; IGNORE_READONLY_ATTRIBUTE. Only this name goes: a hard link's other
-    ; names and a reparse point's target stay.
-    System::Call '*(i 0x13)p.r2'
-    System::Call 'kernel32::SetFileInformationByHandle(p r0, i 21, p r2, i 4)i.r1 ?e'
-    Pop $3
-    System::Free $2
+    !insertmacro BuildMedDeleteByHandle r0 r1 $3
     ${If} $1 = 0
       StrCpy $BuildMedLeft "$BuildMedLeft$BMCPath\$R4 (error $3)$\n"
       DetailPrint "Couldn't remove $BMCPath\$R4 (error $3)"
@@ -1080,12 +1409,14 @@ Function BuildMedSetPrivilege
   System::Call 'advapi32::OpenProcessToken(p -1, i 0x28, *p .r2)i.r3 ?e'
   Pop $4
   ${If} $3 = 0
+    ${IfThen} $4 = 0 ${|} StrCpy $4 1 ${|}
     StrCpy $0 $4
     Goto privilege_done
   ${EndIf}
   System::Call 'advapi32::LookupPrivilegeValueW(p 0, w r1, *l .r3)i.r4 ?e'
   Pop $1
   ${If} $4 = 0
+    ${IfThen} $1 = 0 ${|} StrCpy $1 1 ${|}
     StrCpy $0 $1
     Goto privilege_close
   ${EndIf}
@@ -1093,6 +1424,10 @@ Function BuildMedSetPrivilege
   System::Call 'advapi32::AdjustTokenPrivileges(p r2, i 0, p r4, i 0, p 0, p 0)i.r3 ?e'
   Pop $1
   System::Free $4
+  ${If} $3 = 0
+  ${AndIf} $1 = 0
+    StrCpy $1 1
+  ${EndIf}
   StrCpy $0 $1 ; the error, 0, or ERROR_NOT_ALL_ASSIGNED (1300)
   privilege_close:
   System::Call 'kernel32::CloseHandle(p r2)'
@@ -1104,30 +1439,78 @@ Function BuildMedSetPrivilege
   Exch $0
 FunctionEnd
 
-!macro BuildMedPrivileges attributes result
-  Push "SeBackupPrivilege"
-  Push ${attributes}
-  Call BuildMedSetPrivilege
-  Pop ${result}
-  ${If} ${result} = 0
-    Push "SeRestorePrivilege"
-    Push ${attributes}
+; Enables SeBackupPrivilege, SeRestorePrivilege and SeTakeOwnershipPrivilege
+; when running as setup ($BuildMedTestSid == ""), recording each enabled
+; privilege in $BMPrivEnabled. Out: $0 = 0 on success or Windows error.
+!macro BuildMedEnablePrivileges result
+  StrCpy $BMPrivEnabled 0
+  StrCpy ${result} 0
+  ${If} $BuildMedTestSid == ""
+    Push "SeBackupPrivilege"
+    Push 2
     Call BuildMedSetPrivilege
     Pop ${result}
-  ${EndIf}
-  ${If} ${result} = 0
-    Push "SeTakeOwnershipPrivilege"
-    Push ${attributes}
-    Call BuildMedSetPrivilege
-    Pop ${result}
+    ${If} ${result} = 0
+      IntOp $BMPrivEnabled $BMPrivEnabled | 1
+      Push "SeRestorePrivilege"
+      Push 2
+      Call BuildMedSetPrivilege
+      Pop ${result}
+    ${EndIf}
+    ${If} ${result} = 0
+      IntOp $BMPrivEnabled $BMPrivEnabled | 2
+      Push "SeTakeOwnershipPrivilege"
+      Push 2
+      Call BuildMedSetPrivilege
+      Pop ${result}
+    ${EndIf}
+    ${If} ${result} = 0
+      IntOp $BMPrivEnabled $BMPrivEnabled | 4
+      StrCpy $BuildMedIntent ${BM_FILE_OPEN_FOR_BACKUP_INTENT}
+    ${EndIf}
   ${EndIf}
 !macroend
 
+; Disables every privilege that BuildMedEnablePrivileges enabled, checking
+; every result. If any disable fails, logs it and sets $R1 when $R1 is empty.
+Function BuildMedDisablePrivileges
+  Push $0
+  Push $1
+  Push $2
+  ; Bits 0, 1 and 2 follow the order in BuildMedEnablePrivileges.
+  ${For} $0 0 2
+    IntOp $2 $BMPrivEnabled & 1
+    IntOp $BMPrivEnabled $BMPrivEnabled >> 1
+    ${If} $2 <> 0
+      ${If} $0 = 0
+        StrCpy $1 "SeBackupPrivilege"
+      ${ElseIf} $0 = 1
+        StrCpy $1 "SeRestorePrivilege"
+      ${Else}
+        StrCpy $1 "SeTakeOwnershipPrivilege"
+      ${EndIf}
+      Push $1
+      Push 0
+      Call BuildMedSetPrivilege
+      Pop $2
+      ${If} $2 <> 0
+        DetailPrint "Setup couldn't disable $1 (error $2)."
+        ${If} $R1 == ""
+          StrCpy $R1 "Setup couldn't disable $1 (error $2)."
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+  ${Next}
+  StrCpy $BuildMedIntent 0
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
 ; Builds or checks every machine-wide folder (see the top of this file). In:
 ; $BuildMedPF, $BuildMedPD, $BuildMedCleanState, $BuildMedAdmin and
-; $BuildMedTestSid (both set by BuildMedMachineFoldersInit). Out: $R1 "" on
-; success, or the reason setup must stop; $BuildMedRewrites and
-; $BuildMedLeft. Leaves no handle open.
+; $BuildMedTestSid. Out: $R1 "" on success, or the reason setup must stop;
+; $BuildMedRewrites and $BuildMedLeft. Leaves no handle open.
 Function BuildMedSetUpMachineFolders
   Push $0
   Push $1
@@ -1156,13 +1539,10 @@ Function BuildMedSetUpMachineFolders
   ; permissions" step 2: they let setup open a folder whose DACL shuts
   ; Administrators out, and delete what users left in state\. The tests run
   ; unelevated, without them.
-  ${If} $BuildMedTestSid == ""
-    !insertmacro BuildMedPrivileges 2 $0
-    ${If} $0 <> 0
-      StrCpy $R1 "Setup can't enable the backup and restore privileges (error $0)."
-      Goto machine_done
-    ${EndIf}
-    StrCpy $BuildMedIntent ${BM_FILE_OPEN_FOR_BACKUP_INTENT}
+  !insertmacro BuildMedEnablePrivileges $0
+  ${If} $0 <> 0
+    StrCpy $R1 "Setup can't enable the backup, restore and take-ownership privileges (error $0)."
+    Goto machine_done
   ${EndIf}
 
   ; The table (ADR 0004). No CREATOR OWNER entries anywhere.
@@ -1229,6 +1609,23 @@ Function BuildMedSetUpMachineFolders
     StrCpy ${handle} $BMNtHandle
   !macroend
   !insertmacro BuildMedFolder $BMHPFRoot "BuildMed" "$BuildMedPF\BuildMed" $BMSDParent $BMWantParent ${BM_ALLOW_PARENT} $BMHPFBuildMed
+  ; Guard against an NTFS short-name alias: if BuildMedPrepareInstallDir has
+  ; already opened the install folder, make sure %ProgramFiles%\BuildMed isn't
+  ; the same folder on disk before creating Library\ inside it.
+  ${If} $BMInstIdValid = 1
+    Push $BMHPFBuildMed
+    Call BuildMedHandleInfo
+    ${If} $BMAttrs = -1
+      StrCpy $R1 "Setup can't identify $BuildMedPF\BuildMed."
+      Goto machine_done
+    ${EndIf}
+    ${If} $BMVolSerial = $BMInstVol
+    ${AndIf} $BMFileIdHi = $BMInstIdHi
+    ${AndIf} $BMFileIdLo = $BMInstIdLo
+      StrCpy $R1 "$BuildMedInstDir is the same folder as $BuildMedPF\BuildMed, which holds the BuildMed Library. Choose another folder."
+      Goto machine_done
+    ${EndIf}
+  ${EndIf}
   !insertmacro BuildMedFolder $BMHPFBuildMed "Library" "$BuildMedPF\BuildMed\Library" $BMSDLibrary $BMWantLibrary ${BM_ALLOW_LIBRARY} $BMHLibrary
   !insertmacro BuildMedFolder $BMHPDRoot "BuildMed" "$BuildMedPD\BuildMed" $BMSDParent $BMWantParent ${BM_ALLOW_PARENT} $BMHPDBuildMed
   !insertmacro BuildMedFolder $BMHPDBuildMed "Hub" "$BuildMedPD\BuildMed\Hub" $BMSDParent $BMWantParent ${BM_ALLOW_PARENT} $BMHHub
@@ -1238,7 +1635,9 @@ Function BuildMedSetUpMachineFolders
   !insertmacro BuildMedFolder $BMHHub "trust" "$BuildMedPD\BuildMed\Hub\trust" $BMSDTrust $BMWantTrust ${BM_ALLOW_TRUST} $BMHTrust
 
   ; After setting permissions: the protected folders hold only what setup
-  ; made, and nothing in them is a link or owned by a user.
+  ; made, and nothing in them is a link or owned by a user. trust\ is checked
+  ; recursively, including its descendants' DACLs (and inherit-only ACEs on
+  ; subfolders).
   !macro BuildMedChildren handle path names
     Push ${handle}
     Push "${path}"
@@ -1251,7 +1650,12 @@ Function BuildMedSetUpMachineFolders
   !insertmacro BuildMedChildren $BMHPDBuildMed "$BuildMedPD\BuildMed" "|Hub|"
   !insertmacro BuildMedChildren $BMHHub "$BuildMedPD\BuildMed\Hub" "|state|trust|"
   !insertmacro BuildMedChildren $BMHState "$BuildMedPD\BuildMed\Hub\state" "|index|locks|"
-  !insertmacro BuildMedChildren $BMHTrust "$BuildMedPD\BuildMed\Hub\trust" "*"
+  Push $BMHTrust
+  Push "$BuildMedPD\BuildMed\Hub\trust"
+  Push ${BM_ALLOW_TRUST}
+  Call BuildMedCheckTree
+  Pop $R1
+  ${IfThen} $R1 != "" ${|} Goto machine_done ${|}
 
   ; Users' data in index\ and locks\: repaired only when no hub runs.
   ${If} $BuildMedCleanState = 1
@@ -1292,54 +1696,365 @@ Function BuildMedSetUpMachineFolders
   !insertmacro BuildMedFreeSD $BMSDLibrary
   !insertmacro BuildMedFreeSD $BMSDStore
   !insertmacro BuildMedFreeSD $BMSDTrust
-  ; Off again, even after a partial failure to turn them on.
-  ${If} $BuildMedTestSid == ""
-    Push "SeBackupPrivilege"
-    Push 0
-    Call BuildMedSetPrivilege
-    Pop $0
-    Push "SeRestorePrivilege"
-    Push 0
-    Call BuildMedSetPrivilege
-    Pop $0
-    Push "SeTakeOwnershipPrivilege"
-    Push 0
-    Call BuildMedSetPrivilege
-    Pop $0
-  ${EndIf}
-  StrCpy $BuildMedIntent 0
+  ; Off again, even after a partial failure to turn them on, checking every
+  ; disable result.
+  Call BuildMedDisablePrivileges
   Pop $R0
   Pop $1
   Pop $0
 FunctionEnd
 
-; Setup's and the uninstaller's own parts. The tests define
-; BUILDMED_MACHINE_FOLDERS_TEST and set the inputs themselves.
-!ifndef BUILDMED_MACHINE_FOLDERS_TEST
+; BuildMedPrepareInstallDir's tiny callback: notes whether a folder has any
+; child at all and stops immediately.
+Function BuildMedHasAnyChild
+  StrCpy $BMChildCount 1
+  StrCpy $BMLStop "has_child"
+FunctionEnd
 
-; Stack out: %ProgramData%, from SHGetKnownFolderPath (FOLDERID_ProgramData),
-; or "" if Windows can't say.
-!macro BuildMedProgramDataFunction un
-Function ${un}BuildMedProgramData
+; Check one executable relative to $BMNtParent. A missing $BMNtName is
+; reported in $BMNtStatus so the caller can allow a missing uninstaller.
+; All other failures set $R1. Close the child before returning.
+Function BuildMedCheckInstallFile
+  Push $0
+  StrCpy $BMNtAccess ${BM_INSPECT_ACCESS}
+  StrCpy $BMNtShare 7
+  StrCpy $BMNtDisp ${BM_FILE_OPEN}
+  IntOp $BMNtOpts ${BM_OPT_ANY} | $BuildMedIntent
+  StrCpy $BMNtSD 0
+  Call BuildMedNtOpen
+  ${If} $BMNtStatus = 0
+    Push $BMNtHandle
+    Call BuildMedHandleInfo
+    System::Call 'ntdll::NtClose(p $BMNtHandle)'
+    IntOp $0 $BMAttrs & ${BM_ATTR_DIRECTORY_OR_REPARSE}
+    ${If} $BMAttrs = -1
+    ${OrIf} $0 <> 0
+      StrCpy $R1 "$BuildMedInstDir\$BMNtName isn't a regular file. Choose another folder."
+    ${EndIf}
+  ${ElseIf} $BMNtStatus <> ${BM_STATUS_OBJECT_NAME_NOT_FOUND}
+    Push "$BuildMedInstDir\$BMNtName"
+    Call BuildMedOpenError
+    Pop $R1
+  ${EndIf}
+  Pop $0
+FunctionEnd
+
+; Prepares and checks the install folder by handle (ADR 0004, "The install
+; folder itself"), before any file is copied:
+; - opens the parent from the volume root (refusing reparse points);
+; - creates the install folder with its final SD (owner Administrators,
+;   inheritance cut, Admins/SYSTEM Full, Users (OI)(CI)RX), or opens an
+;   existing one and refuses unless it is a plain folder owned by Admins or
+;   SYSTEM whose non-inherit-only untrusted ACEs grant at most RX, then
+;   rewrites its SD through the handle with NtSetSecurityObject and verifies
+;   the readback;
+; - compares its volume serial and file ID against $BuildMedPF\BuildMed (if it
+;   exists) to catch NTFS short-name aliases, and saves its identity for
+;   BuildMedSetUpMachineFolders;
+; - re-lists the folder by handle: a newly created folder must be empty; an
+;   existing folder must be empty or hold a valid BuildMed Hub install whose
+;   main exe and optional uninstall.exe are regular files and whose whole tree
+;   passes BuildMedCheckTree (owner, no reparse, link count 1, DACL <= RX,
+;   including inherit-only ACEs on subfolders).
+;
+; In: $BuildMedInstDir, $BuildMedPF, $BuildMedAdmin, $BuildMedTestSid,
+; $BuildMedMainExe. Out: $R1 "" on success or the reason;
+; $BuildMedInstDirRewritten (0 or 1); $BMInstIdValid/$BMInstVol/$BMInstIdHi/$BMInstIdLo.
+Function BuildMedPrepareInstallDir
   Push $0
   Push $1
   Push $2
-  StrCpy $1 0
-  System::Call 'shell32::SHGetKnownFolderPath(g "{62AB5D82-FDC1-4DC3-A9DD-070D1D495D97}", i 0, p 0, *p .r1)i.r2'
-  StrCpy $0 ""
-  ${If} $2 = 0
-    System::Call 'kernel32::lstrcpynW(w .r0, p r1, i ${NSIS_MAX_STRLEN})'
+  Push $3
+  Push $4
+  Push $5
+  Push $R0
+  StrCpy $R1 ""
+  StrCpy $BuildMedInstDirRewritten 0
+  StrCpy $BMInstIdValid 0
+  StrCpy $BMInstVol 0
+  StrCpy $BMInstIdHi 0
+  StrCpy $BMInstIdLo 0
+  StrCpy $BMSDParent 0
+  StrCpy $BuildMedIntent 0
+  StrCpy $2 0 ; parent handle
+  StrCpy $3 0 ; install folder handle
+  StrCpy $4 0 ; 1 when newly created
+
+  !insertmacro BuildMedEnablePrivileges $0
+  ${If} $0 <> 0
+    StrCpy $R1 "Setup can't enable the backup, restore and take-ownership privileges (error $0)."
+    Goto prep_done
   ${EndIf}
-  ${If} $1 <> 0
-    System::Call 'ole32::CoTaskMemFree(p r1)'
+
+  ; Final descriptor for the install folder (same as parent: O:BA D:P Admins/SY
+  ; Full, Users (OI)(CI)RX).
+  StrCpy $0 "O:$BuildMedAdmin"
+  StrCpy $0 "$0D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;$BuildMedAdmin)(A;OICI;0x1200a9;;;BU)"
+  Push $0
+  Call BuildMedMakeSD
+  Pop $BMSDParent
+  Pop $BMWantParent
+  ${If} $BMSDParent = 0
+    StrCpy $R1 "Setup can't build the install folder's permissions."
+    Goto prep_done
   ${EndIf}
+
+  ; Split $BuildMedInstDir on the last exact "\" into parent ($0) and leaf ($1).
+  StrLen $5 "$BuildMedInstDir"
+  IntOp $5 $5 - 1
+  ${DoWhile} $5 >= 0
+    StrCpy $0 "$BuildMedInstDir" 1 $5
+    Push $0
+    Push "\"
+    Call BuildMedExact
+    Pop $0
+    ${IfThen} $0 = 1 ${|} ${ExitDo} ${|}
+    IntOp $5 $5 - 1
+  ${Loop}
+  ${If} $5 < 2
+    StrCpy $R1 "Setup can't use $BuildMedInstDir: it isn't a plain folder path."
+    Goto prep_done
+  ${EndIf}
+  StrCpy $0 "$BuildMedInstDir" $5
+  ${If} $5 = 2
+    StrCpy $0 "$0\" ; drive root parent
+  ${EndIf}
+  IntOp $5 $5 + 1
+  StrCpy $1 "$BuildMedInstDir" "" $5
+  StrLen $5 $1
+  ${If} $5 = 0
+    StrCpy $R1 "Setup can't use $BuildMedInstDir: it isn't a plain folder path."
+    Goto prep_done
+  ${EndIf}
+  Push $1
+  Push "."
+  Call BuildMedExact
+  Pop $5
+  ${If} $5 <> 1
+    Push $1
+    Push ".."
+    Call BuildMedExact
+    Pop $5
+  ${EndIf}
+  ${If} $5 = 1
+    StrCpy $R1 "Setup can't use $BuildMedInstDir: it isn't a plain folder path."
+    Goto prep_done
+  ${EndIf}
+
+  ; Open the parent from the volume root (refusing reparse points everywhere).
+  StrCpy $R0 $0
+  Call BuildMedOpenPath
+  ${IfThen} $R1 != "" ${|} Goto prep_done ${|}
+  StrCpy $2 $BMNtHandle
+
+  ; Create the install folder with its final descriptor, or open it if it exists.
+  StrCpy $BMNtParent $2
+  StrCpy $BMNtName $1
+  StrCpy $BMNtAccess ${BM_FOLDER_ACCESS}
+  StrCpy $BMNtShare 7
+  StrCpy $BMNtDisp ${BM_FILE_CREATE}
+  IntOp $BMNtOpts ${BM_OPT_DIR_NOFOLLOW} | $BuildMedIntent
+  StrCpy $BMNtSD $BMSDParent
+  Call BuildMedNtOpen
+  StrCpy $BMNtSD 0
+  ${If} $BMNtStatus = 0
+    StrCpy $3 $BMNtHandle
+    StrCpy $4 1
+    DetailPrint "Created $BuildMedInstDir"
+  ${ElseIf} $BMNtStatus = ${BM_STATUS_OBJECT_NAME_COLLISION}
+    StrCpy $BMNtDisp ${BM_FILE_OPEN}
+    Call BuildMedNtOpen
+    ${If} $BMNtStatus = ${BM_STATUS_NOT_A_DIRECTORY}
+      StrCpy $R1 "$BuildMedInstDir is a file, not a folder."
+      Goto prep_done
+    ${ElseIf} $BMNtStatus <> 0
+      Push $BuildMedInstDir
+      Call BuildMedOpenError
+      Pop $R1
+      Goto prep_done
+    ${EndIf}
+    StrCpy $3 $BMNtHandle
+    StrCpy $BMFAllow ${BM_ALLOW_PARENT}
+    Push $3
+    Push $BuildMedInstDir
+    Call BuildMedCheckExisting
+    Pop $R1
+    ${IfThen} $R1 != "" ${|} Goto prep_done ${|}
+  ${Else}
+    IntFmt $0 "0x%08X" $BMNtStatus
+    StrCpy $R1 "Setup can't create $BuildMedInstDir (status $0)."
+    Goto prep_done
+  ${EndIf}
+  System::Call 'ntdll::NtClose(p r2)'
+  StrCpy $2 0
+
+  ; Compare with the final descriptor; rewrite through the handle if it differs
+  ; (including a very long existing DACL) and verify the readback.
+  Push $3
+  Push ${BM_SI_OWNER_DACL}
+  Call BuildMedSddlOf
+  Pop $0
+  StrLen $5 $0
+  ${If} $5 = 0
+    StrCpy $R1 "Setup can't read the permissions of $BuildMedInstDir."
+    Goto prep_done
+  ${EndIf}
+  Push $0
+  Push $BMWantParent
+  Call BuildMedExact
+  Pop $5
+  ${If} $5 <> 1
+    System::Call 'ntdll::NtSetSecurityObject(p r3, i ${BM_SI_OWNER_DACL}, p $BMSDParent)i.r5'
+    ${If} $5 <> 0
+      IntFmt $5 "0x%08X" $5
+      StrCpy $R1 "Setup can't set the permissions of $BuildMedInstDir (status $5)."
+      Goto prep_done
+    ${EndIf}
+    StrCpy $BuildMedInstDirRewritten 1
+    DetailPrint "Set the permissions of $BuildMedInstDir"
+    Push $3
+    Push ${BM_SI_OWNER_DACL}
+    Call BuildMedSddlOf
+    Pop $0
+    Push $0
+    Push $BMWantParent
+    Call BuildMedExact
+    Pop $5
+    ${If} $5 <> 1
+      StrCpy $R1 "$BuildMedInstDir doesn't have the permissions setup gave it ($0)."
+      Goto prep_done
+    ${EndIf}
+  ${EndIf}
+
+  ; Confirm it is still a plain folder and record its volume + file ID.
+  Push $3
+  Call BuildMedHandleInfo
+  IntOp $0 $BMAttrs & ${BM_ATTR_REPARSE_POINT}
+  IntOp $5 $BMAttrs & ${BM_ATTR_DIRECTORY}
+  ${If} $BMAttrs = -1
+  ${OrIf} $0 <> 0
+  ${OrIf} $5 = 0
+    StrCpy $R1 "$BuildMedInstDir isn't a plain folder."
+    Goto prep_done
+  ${EndIf}
+  StrCpy $BMInstVol $BMVolSerial
+  StrCpy $BMInstIdHi $BMFileIdHi
+  StrCpy $BMInstIdLo $BMFileIdLo
+  StrCpy $BMInstIdValid 1
+
+  ; Guard against an NTFS short-name alias of %ProgramFiles%\BuildMed: open
+  ; $BuildMedPF\BuildMed by handle if it exists and compare volume + file ID.
+  StrLen $5 $BuildMedPF
+  ${If} $5 > 0
+    StrCpy $R0 $BuildMedPF
+    Call BuildMedOpenPath
+    ${If} $R1 != ""
+      Goto prep_done
+    ${EndIf}
+    StrCpy $2 $BMNtHandle
+    StrCpy $BMNtParent $2
+    StrCpy $BMNtName "BuildMed"
+    StrCpy $BMNtAccess ${BM_TRAVERSE_ACCESS}
+    StrCpy $BMNtShare 7
+    StrCpy $BMNtDisp ${BM_FILE_OPEN}
+    IntOp $BMNtOpts ${BM_OPT_ANY} | $BuildMedIntent
+    StrCpy $BMNtSD 0
+    Call BuildMedNtOpen
+    System::Call 'ntdll::NtClose(p r2)'
+    StrCpy $2 0
+    ${If} $BMNtStatus = 0
+      StrCpy $5 $BMNtHandle
+      Push $5
+      Call BuildMedHandleInfo
+      System::Call 'ntdll::NtClose(p r5)'
+      ${If} $BMAttrs = -1
+        StrCpy $R1 "Setup can't identify $BuildMedPF\BuildMed."
+        Goto prep_done
+      ${EndIf}
+      ${If} $BMVolSerial = $BMInstVol
+      ${AndIf} $BMFileIdHi = $BMInstIdHi
+      ${AndIf} $BMFileIdLo = $BMInstIdLo
+        StrCpy $R1 "$BuildMedInstDir is the same folder as $BuildMedPF\BuildMed, which holds the BuildMed Library. Choose another folder."
+        Goto prep_done
+      ${EndIf}
+    ${ElseIf} $BMNtStatus <> ${BM_STATUS_OBJECT_NAME_NOT_FOUND}
+    ${AndIf} $BMNtStatus <> ${BM_STATUS_OBJECT_PATH_NOT_FOUND}
+      Push "$BuildMedPF\BuildMed"
+      Call BuildMedOpenError
+      Pop $R1
+      Goto prep_done
+    ${EndIf}
+  ${EndIf}
+
+  ; Re-list the install folder by handle: a new folder must be empty; an
+  ; existing folder must be empty or a valid BuildMed Hub install checked
+  ; recursively.
+  StrCpy $BMChildCount 0
+  StrCpy $BMLHandle $3
+  GetFunctionAddress $BMLCallback BuildMedHasAnyChild
+  Call BuildMedForEachChild
+  ${If} ${Errors}
+    ${If} $BMNtStatus <> 0
+      Push $BuildMedInstDir
+      Call BuildMedOpenError
+      Pop $R1
+    ${Else}
+      StrCpy $R1 "Setup can't list $BuildMedInstDir."
+    ${EndIf}
+    Goto prep_done
+  ${EndIf}
+
+  ${If} $4 = 1
+    ${If} $BMChildCount <> 0
+      StrCpy $R1 "$BuildMedInstDir isn't empty. Choose another folder."
+      Goto prep_done
+    ${EndIf}
+  ${ElseIf} $BMChildCount <> 0
+    ; Existing non-empty folder: must hold the main exe as a regular file,
+    ; uninstall.exe (if present) as a regular file, and pass BuildMedCheckTree.
+    StrCpy $BMNtParent $3
+    StrCpy $BMNtName $BuildMedMainExe
+    Call BuildMedCheckInstallFile
+    ${If} $BMNtStatus = ${BM_STATUS_OBJECT_NAME_NOT_FOUND}
+      StrCpy $R1 "$BuildMedInstDir already has other files in it. Choose an empty folder or a new one."
+    ${EndIf}
+    ${IfThen} $R1 != "" ${|} Goto prep_done ${|}
+
+    StrCpy $BMNtName "uninstall.exe"
+    Call BuildMedCheckInstallFile
+    ${IfThen} $R1 != "" ${|} Goto prep_done ${|}
+
+    Push $3
+    Push $BuildMedInstDir
+    Push ${BM_ALLOW_PARENT}
+    Call BuildMedCheckTree
+    Pop $R1
+    ${IfThen} $R1 != "" ${|} Goto prep_done ${|}
+  ${EndIf}
+
+  prep_done:
+  ${If} $3 <> 0
+    System::Call 'ntdll::NtClose(p r3)'
+  ${EndIf}
+  ${If} $2 <> 0
+    System::Call 'ntdll::NtClose(p r2)'
+  ${EndIf}
+  ${If} $BMSDParent <> 0
+    System::Call 'kernel32::LocalFree(p $BMSDParent)'
+    StrCpy $BMSDParent 0
+  ${EndIf}
+  ${If} $R1 != ""
+    StrCpy $BMInstIdValid 0
+  ${EndIf}
+  Call BuildMedDisablePrivileges
+  Pop $R0
+  Pop $5
+  Pop $4
+  Pop $3
   Pop $2
   Pop $1
-  Exch $0
+  Pop $0
 FunctionEnd
-!macroend
-!insertmacro BuildMedProgramDataFunction ""
-!insertmacro BuildMedProgramDataFunction "un."
 
 ; Stack in: the hub's exe. Stack out: 0 when Restart Manager finds no process
 ; using it in any session, else 1 (also when it can't tell).
@@ -1369,19 +2084,221 @@ Function BuildMedHubRunning
   Exch $R0
 FunctionEnd
 
-; From `Section Install`, after SetOutPath has created the install folder:
-; opens it by handle from the volume root, refusing a reparse point in any
-; component (ADR 0004, "Safe path handling"), and stops setup if that fails.
-; .onInit's checks (install-dir.nsh) look at the same path by name.
-Function BuildMedCheckInstallDirByHandle
+; Recursive handle-based removal of trust\ from Hub\ down, with no reparse
+; following. Instantiated for "" (unit tests) and "un." (uninstaller).
+Var BMRHandle
+Var BMRPath
+Var BMRDepth
+Var BMRErrors
+Var BMRLastErr
+!macro BuildMedRemoveTrustFunctions un
+Function ${un}BuildMedRemoveChild
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  StrCpy $BMNtParent $BMRHandle
+  StrCpy $BMNtName $R4
+  StrCpy $BMNtAccess ${BM_DELETE_ACCESS}
+  StrCpy $BMNtShare 7
+  StrCpy $BMNtDisp ${BM_FILE_OPEN}
+  StrCpy $BMNtOpts ${BM_OPT_ANY}
+  StrCpy $BMNtSD 0
+  Call ${un}BuildMedNtOpen
+  ${If} $BMNtStatus <> 0
+    IntOp $BMRErrors $BMRErrors + 1
+    IntFmt $0 "0x%08X" $BMNtStatus
+    StrCpy $BMRLastErr "$BMRPath\$R4 (status $0)"
+    Goto rm_child_done
+  ${EndIf}
+  StrCpy $0 $BMNtHandle
+  Push $0
+  Call ${un}BuildMedHandleInfo
+  ; Recurse into real subfolders only; never follow a reparse point (the
+  ; disposition below deletes the link itself and leaves its target untouched).
+  IntOp $1 $BMAttrs & ${BM_ATTR_DIRECTORY}
+  IntOp $2 $BMAttrs & ${BM_ATTR_REPARSE_POINT}
+  ${If} $BMAttrs <> -1
+  ${AndIf} $1 <> 0
+  ${AndIf} $2 = 0
+    ${If} $BMRDepth >= ${BM_MAX_TREE_DEPTH}
+      IntOp $BMRErrors $BMRErrors + 1
+      StrCpy $BMRLastErr "$BMRPath\$R4 (nested too deeply)"
+      Goto rm_child_close
+    ${Else}
+      Push $BMRHandle
+      Push $BMRPath
+      Push $BMRDepth
+      Push $BMLHandle
+      Push $BMLCallback
+      Push $BMLList
+      Push $R4
+      Push $R5
+      StrCpy $BMRHandle $0
+      StrCpy $BMRPath "$BMRPath\$R4"
+      IntOp $BMRDepth $BMRDepth + 1
+      Call ${un}BuildMedRemoveDirContents
+      Pop $R5
+      Pop $R4
+      Pop $BMLList
+      Pop $BMLCallback
+      Pop $BMLHandle
+      Pop $BMRDepth
+      Pop $BMRPath
+      Pop $BMRHandle
+    ${EndIf}
+  ${EndIf}
+  !insertmacro BuildMedDeleteByHandle r0 r1 $3
+  ${If} $1 = 0
+    IntOp $BMRErrors $BMRErrors + 1
+    StrCpy $BMRLastErr "$BMRPath\$R4 (error $3)"
+  ${EndIf}
+  rm_child_close:
+  System::Call 'ntdll::NtClose(p r0)'
+  rm_child_done:
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
+Function ${un}BuildMedRemoveDirContents
+  StrCpy $BMLHandle $BMRHandle
+  GetFunctionAddress $BMLCallback ${un}BuildMedRemoveChild
+  Call ${un}BuildMedForEachChild
+  ${If} ${Errors}
+    IntOp $BMRErrors $BMRErrors + 1
+    StrCpy $BMRLastErr "$BMRPath (can't be listed)"
+  ${EndIf}
+FunctionEnd
+
+; $R0: ProgramData root path. Removes $R0\BuildMed\Hub\trust recursively by
+; handle from Hub\ down, refusing any reparse point on the way and never
+; following a reparse point inside trust\. Out: $R1 "" if removed or already
+; absent, else a "Left in place: ..." message.
+Function ${un}BuildMedRemoveTrustAt
+  Push $0
+  Push $1
   Push $R0
-  Push $R1
+  StrCpy $R1 ""
   StrCpy $BuildMedIntent 0
-  StrCpy $R0 $INSTDIR
-  Call BuildMedOpenPath
-  ${If} $R1 == ""
-    System::Call 'ntdll::NtClose(p $BMNtHandle)'
+  StrCpy $0 "$R0\BuildMed\Hub\trust"
+  StrCpy $R0 "$R0\BuildMed\Hub"
+  Call ${un}BuildMedOpenPath
+  ${If} $R1 != ""
+    ; Nothing there (never installed, or already gone) is fine. Told by the
+    ; failed open's status, never by looking the path up again by name.
+    ${If} $BMNtStatus = ${BM_STATUS_OBJECT_NAME_NOT_FOUND}
+    ${OrIf} $BMNtStatus = ${BM_STATUS_OBJECT_PATH_NOT_FOUND}
+      StrCpy $R1 ""
+      Goto trust_at_done
+    ${EndIf}
+    StrCpy $R1 "Left in place: $0. $R1"
+    Goto trust_at_done
+  ${EndIf}
+  StrCpy $1 $BMNtHandle
+  StrCpy $BMNtParent $1
+  StrCpy $BMNtName "trust"
+  StrCpy $BMNtAccess ${BM_DELETE_ACCESS}
+  StrCpy $BMNtShare 7
+  StrCpy $BMNtDisp ${BM_FILE_OPEN}
+  StrCpy $BMNtOpts ${BM_OPT_DIR_NOFOLLOW}
+  StrCpy $BMNtSD 0
+  Call ${un}BuildMedNtOpen
+  System::Call 'ntdll::NtClose(p r1)'
+  ${If} $BMNtStatus = ${BM_STATUS_OBJECT_NAME_NOT_FOUND}
+    Goto trust_at_done
+  ${ElseIf} $BMNtStatus <> 0
+    Push $0
+    Call ${un}BuildMedOpenError
+    Pop $R1
+    StrCpy $R1 "Left in place: $0. $R1"
+    Goto trust_at_done
+  ${EndIf}
+  StrCpy $1 $BMNtHandle
+  Push $1
+  Call ${un}BuildMedHandleInfo
+  IntOp $R1 $BMAttrs & ${BM_ATTR_REPARSE_POINT}
+  ${If} $BMAttrs = -1
+  ${OrIf} $R1 <> 0
+    StrCpy $R1 "Left in place: $0, because it is a link or junction."
   ${Else}
+    StrCpy $BMRHandle $1
+    StrCpy $BMRPath $0
+    StrCpy $BMRDepth 0
+    StrCpy $BMRErrors 0
+    StrCpy $BMRLastErr ""
+    Call ${un}BuildMedRemoveDirContents
+    ; Remove trust\ itself through its own handle.
+    !insertmacro BuildMedDeleteByHandle r1 R0 $R1
+    ${If} $R0 = 0
+      ${If} $BMRErrors > 0
+        StrCpy $R0 "Left in place: $0 (error $R1; couldn't remove $BMRLastErr)."
+      ${Else}
+        StrCpy $R0 "Left in place: $0 (error $R1)."
+      ${EndIf}
+    ${Else}
+      StrCpy $R0 ""
+    ${EndIf}
+    StrCpy $R1 $R0
+  ${EndIf}
+  System::Call 'ntdll::NtClose(p r1)'
+  trust_at_done:
+  Pop $R0
+  Pop $1
+  Pop $0
+FunctionEnd
+!macroend
+!ifdef BUILDMED_MACHINE_FOLDERS_TEST
+  !insertmacro BuildMedRemoveTrustFunctions ""
+!else
+  !insertmacro BuildMedRemoveTrustFunctions "un."
+!endif
+
+; Setup's and the uninstaller's own parts. The tests define
+; BUILDMED_MACHINE_FOLDERS_TEST and set the inputs themselves.
+!ifndef BUILDMED_MACHINE_FOLDERS_TEST
+
+; Stack out: %ProgramData%, from SHGetKnownFolderPath (FOLDERID_ProgramData),
+; or "" if Windows can't say.
+!macro BuildMedProgramDataFunction un
+Function ${un}BuildMedProgramData
+  Push $0
+  Push $1
+  Push $2
+  StrCpy $1 0
+  System::Call 'shell32::SHGetKnownFolderPath(g "{62AB5D82-FDC1-4DC3-A9DD-070D1D495D97}", i 0, p 0, *p .r1)i.r2'
+  StrCpy $0 ""
+  ${If} $2 = 0
+    System::Call 'kernel32::lstrcpynW(w .r0, p r1, i ${NSIS_MAX_STRLEN})'
+  ${EndIf}
+  ${If} $1 <> 0
+    System::Call 'ole32::CoTaskMemFree(p r1)'
+  ${EndIf}
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+!macroend
+!insertmacro BuildMedProgramDataFunction ""
+!insertmacro BuildMedProgramDataFunction "un."
+
+; From `Section Install`, before SetOutPath or copying any file: creates or
+; checks the install folder by handle (reparse points, owner, DACL rewrite,
+; short-name check against %ProgramFiles%\BuildMed, and recursive content
+; check for an existing install). Stops setup if that fails (without
+; relaunching the hub, since $INSTDIR itself didn't pass verification).
+Function BuildMedCheckInstallDirByHandle
+  Push $R1
+  Push $R4
+  Push $R5
+  StrCpy $BuildMedInstDir $INSTDIR
+  StrCpy $BuildMedPF $PROGRAMFILES64
+  StrCpy $BuildMedAdmin "BA"
+  StrCpy $BuildMedTestSid ""
+  StrCpy $BuildMedMainExe "${MAINBINARYNAME}.exe"
+  Call BuildMedPrepareInstallDir
+  ${If} $R1 != ""
     DetailPrint "$R1"
     ${If} ${Silent}
       !insertmacro WriteErrorToConsole "$R1$\n"
@@ -1390,13 +2307,37 @@ Function BuildMedCheckInstallDirByHandle
     ${EndIf}
     Abort "Setup couldn't check $INSTDIR."
   ${EndIf}
+  Pop $R5
+  Pop $R4
   Pop $R1
-  Pop $R0
 FunctionEnd
 
-; Setup's entry point, from `Section Install`: sets the roots, checks whether
-; a hub runs anywhere, builds the folders, and stops setup if that fails.
+; Relaunches the intact old hub unelevated when BuildMedMachineFolders aborts
+; in update mode ($UpdateMode = 1), forwarding /ARGS if present.
+Function BuildMedRelaunchOldHub
+  ${If} $UpdateMode = 1
+    Push $R0
+    Push $R1
+    StrCpy $R0 "$INSTDIR\${MAINBINARYNAME}.exe"
+    ClearErrors
+    ${GetOptions} $InstallerArgs "/ARGS" $R1
+    ${If} ${Errors}
+      StrCpy $R1 ""
+    ${EndIf}
+    Call BuildMedRunHubOrSay
+    Pop $R1
+    Pop $R0
+  ${EndIf}
+FunctionEnd
+
+; Setup's entry point, from `Section Install` (after
+; BuildMedCheckInstallDirByHandle has verified $INSTDIR): sets the roots,
+; checks whether a hub runs anywhere, builds the machine-wide folders, and
+; stops setup if that fails. On abort in update mode, relaunches the old
+; (already verified, untouched) hub unelevated so the player isn't left
+; without one.
 Function BuildMedMachineFolders
+  Push $R0
   Push $R1
   Push $R4
   Push $R5
@@ -1427,89 +2368,33 @@ Function BuildMedMachineFolders
     ${Else}
       MessageBox MB_ICONSTOP "$R1" /SD IDOK
     ${EndIf}
+    Call BuildMedRelaunchOldHub
     Abort "Setup couldn't prepare BuildMed's folders."
   ${EndIf}
   Pop $R5
   Pop $R4
   Pop $R1
+  Pop $R0
 FunctionEnd
 
 ; The uninstaller's part (not in update mode): trust\ only, which users can't
-; write. By handle, as "Safe path handling" asks: %ProgramData%\BuildMed\Hub
-; is opened one component at a time from the volume root (a reparse point
-; anywhere stops it), then trust\ relative to it, checked to be a plain
-; folder, and deleted through its handle. Not recursive: a trust\ with
-; anything in it stays and is listed. state\, the Library and the parents
-; stay with the products until "Also remove installed BuildMed products"
-; exists (#23).
+; write, removed recursively by handle from Hub\ down with no reparse
+; following. state\, the Library and the parents stay with the products until
+; "Also remove installed BuildMed products" exists (#23).
 Function un.BuildMedRemoveTrust
-  Push $0
-  Push $1
   Push $R0
   Push $R1
-  StrCpy $BuildMedIntent 0
   Call un.BuildMedProgramData
   Pop $R0
   ${If} $R0 == ""
     DetailPrint "Left in place: BuildMed Hub's trust folder (setup can't find ProgramData)."
-    Goto trust_done
-  ${EndIf}
-  StrCpy $0 "$R0\BuildMed\Hub\trust"
-  StrCpy $R0 "$R0\BuildMed\Hub"
-  Call un.BuildMedOpenPath
-  ${If} $R1 != ""
-    ; Nothing there (never installed, or already gone) is fine. Told by the
-    ; failed open's status, never by looking the path up again by name.
-    ${If} $BMNtStatus = 0xC0000034 ; STATUS_OBJECT_NAME_NOT_FOUND
-    ${OrIf} $BMNtStatus = 0xC000003A ; STATUS_OBJECT_PATH_NOT_FOUND
-      Goto trust_done
-    ${EndIf}
-    DetailPrint "Left in place: $0. $R1"
-    Goto trust_done
-  ${EndIf}
-  StrCpy $1 $BMNtHandle
-  StrCpy $BMNtParent $1
-  StrCpy $BMNtName "trust"
-  StrCpy $BMNtAccess ${BM_DELETE_ACCESS}
-  StrCpy $BMNtShare 7
-  StrCpy $BMNtDisp ${BM_FILE_OPEN}
-  StrCpy $BMNtOpts ${BM_OPT_DIR_NOFOLLOW}
-  StrCpy $BMNtSD 0
-  Call un.BuildMedNtOpen
-  System::Call 'ntdll::NtClose(p r1)'
-  ${If} $BMNtStatus = 0xC0000034 ; STATUS_OBJECT_NAME_NOT_FOUND
-    Goto trust_done
-  ${ElseIf} $BMNtStatus <> 0
-    Push $0
-    Call un.BuildMedOpenError
-    Pop $R1
-    DetailPrint "Left in place: $0. $R1"
-    Goto trust_done
-  ${EndIf}
-  StrCpy $1 $BMNtHandle
-  Push $1
-  Call un.BuildMedHandleInfo
-  IntOp $R1 $BMAttrs & ${BM_ATTR_REPARSE_POINT}
-  ${If} $BMAttrs = -1
-  ${OrIf} $R1 <> 0
-    DetailPrint "Left in place: $0, because it is a link or junction."
   ${Else}
-    ; FileDispositionInfoEx: DELETE | POSIX_SEMANTICS. A folder that isn't
-    ; empty refuses (STATUS_DIRECTORY_NOT_EMPTY).
-    System::Call '*(i 0x3)p.R1'
-    System::Call 'kernel32::SetFileInformationByHandle(p r1, i 21, p R1, i 4)i.R0 ?e'
-    Exch $R1 ; $R1: the Windows error; the buffer's address on the stack
-    ${If} $R0 = 0
-      DetailPrint "Left in place: $0 (error $R1; it isn't empty, or is in use)."
+    Call un.BuildMedRemoveTrustAt
+    ${If} $R1 != ""
+      DetailPrint "$R1"
     ${EndIf}
-    Pop $R1
-    System::Free $R1
   ${EndIf}
-  System::Call 'ntdll::NtClose(p r1)'
-  trust_done:
   Pop $R1
   Pop $R0
-  Pop $1
-  Pop $0
 FunctionEnd
 !endif

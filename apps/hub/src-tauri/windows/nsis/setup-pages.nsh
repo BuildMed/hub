@@ -218,6 +218,7 @@ FunctionEnd
 ; checks as "Advanced options", without adding a "BuildMed Hub" folder.
 ; Abort in .onInit quits setup before anything is written.
 Function BuildMedCheckInitInstallDir
+  Push $0
   StrCpy $R1 ""
   StrCpy $R6 0 ; 1 when the command line has a /D= option
   ; `/D=` as typed. NSIS removes it from $CMDLINE before .onInit, strips
@@ -235,7 +236,8 @@ Function BuildMedCheckInitInstallDir
     StrCpy $R6 $R1
     StrCpy $R1 ""
     ${If} $R6 = 1
-      ${If} $R0 == ""
+      StrLen $0 "$R0"
+      ${If} $0 = 0
         StrCpy $R1 "/D= needs a folder, such as /D=$PROGRAMFILES64\${PRODUCTNAME}."
       ${Else}
         Call BuildMedCheckInstallDir
@@ -274,17 +276,24 @@ Function BuildMedCheckInitInstallDir
     ; Only a restored folder (no /D=) gets the "uninstall it first" advice.
     ${If} $R6 <> 1
     ${AndIf} $PreviousInstallDir != ""
-    ${AndIf} $INSTDIR == $PreviousInstallDir
-      StrCpy $R1 "${PRODUCTNAME} is installed in $INSTDIR, which setup can't use any more:$\r$\n$R1$\r$\n$\r$\nUninstall it from Settings > Apps, then run setup again."
+      Push "$INSTDIR"
+      Push "$PreviousInstallDir"
+      Call BuildMedSamePath
+      Pop $0
+      ${If} $0 = 1
+        StrCpy $R1 "${PRODUCTNAME} is installed in $INSTDIR, which setup can't use any more:$\r$\n$R1$\r$\n$\r$\nUninstall it from Settings > Apps, then run setup again."
+      ${EndIf}
     ${EndIf}
     ${If} ${Silent}
       !insertmacro WriteErrorToConsole "$R1$\n"
     ${Else}
       MessageBox MB_ICONSTOP|MB_OK "$R1"
     ${EndIf}
+    Pop $0
     Abort
   ${EndIf}
   StrCpy $INSTDIR "$R0"
+  Pop $0
 FunctionEnd
 
 Function AdvancedPageLeave
@@ -302,7 +311,11 @@ Function AdvancedPageLeave
     ; path that doesn't goes straight to BuildMedCheckInstallDir, which says so.
     StrCpy $R1 ""
     StrCpy $0 "$R0" 2 1
-    ${If} $0 == ":\"
+    Push $0
+    Push ":\"
+    Call BuildMedExact
+    Pop $1
+    ${If} $1 = 1
       Call BuildMedCheckNames
     ${EndIf}
     ${If} $R1 == ""

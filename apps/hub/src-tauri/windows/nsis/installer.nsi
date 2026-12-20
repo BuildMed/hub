@@ -464,24 +464,25 @@ Var InstalledFileCount
 Var InstalledDirCount
 
 Section Install
-  ; BuildMed: stop before copying anything if the folder can't be created
-  ClearErrors
-  SetOutPath $INSTDIR
-  ${If} ${Errors}
-    Abort "Setup couldn't create $INSTDIR."
-  ${EndIf}
-
   !ifmacrodef NSIS_HOOK_PREINSTALL
     !insertmacro NSIS_HOOK_PREINSTALL
   !endif
 
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 
-  ; BuildMed: the install folder again, by handle this time, then the
-  ; machine-wide folders with their ACLs, in every mode (install, reinstall,
-  ; update). Either one failing stops setup before it copies a file.
+  ; BuildMed: create or check the install folder by handle (owner, DACL,
+  ; reparse points, short-name collision with BuildMed\, contents), then build
+  ; the machine-wide folders with their ACLs, in every mode (install,
+  ; reinstall, update). Either one failing stops setup before it copies a file.
   Call BuildMedCheckInstallDirByHandle
   Call BuildMedMachineFolders
+
+  ; BuildMed: select the already-verified install folder, stopping if that fails
+  ClearErrors
+  SetOutPath $INSTDIR
+  ${If} ${Errors}
+    Abort "Setup couldn't create $INSTDIR."
+  ${EndIf}
 
   ; Copy main executable
   File "${MAINBINARYSRCPATH}"
