@@ -37,6 +37,14 @@ enum State {
 /// Calls a tester key command. `Ok` is whether a key is set now; `Err` is
 /// the engine's message (its `kind` and `message`, never the key).
 async fn call(command: &str, key: Option<String>) -> Result<bool, (String, String)> {
+    // In a plain browser (the demo) there's no hub to ask; calling the
+    // missing `invoke` would throw past `catch` and stall the section.
+    if !crate::bridge::in_tauri() {
+        return Err((
+            "unavailable".to_owned(),
+            "Tester access works only in the BuildMed Hub app.".to_owned(),
+        ));
+    }
     let args = js_sys::Object::new();
     if let Some(key) = key {
         let _ = js_sys::Reflect::set(&args, &"key".into(), &key.into());
