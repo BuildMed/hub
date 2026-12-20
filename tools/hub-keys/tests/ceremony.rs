@@ -214,6 +214,31 @@ fn the_restore_test_refuses_a_changed_root() {
 }
 
 #[test]
+fn generate_cli_rejects_bad_folders_before_the_password_prompt() {
+    let tmp = TempDir::new("before-prompt");
+    let existing = tmp.join("existing");
+    fs::create_dir(&existing).unwrap();
+    fs::create_dir_all(tmp.join("clone/.git")).unwrap();
+    let in_repo = tmp.join("clone/keys");
+    for (out, reason) in [
+        (&existing, "already exists"),
+        (&in_repo, "inside a copy of a Git repository"),
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_hub-keys"))
+            .args(["generate", "--out"])
+            .arg(out)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(reason), "{stderr}");
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("Choose the key password"));
+        assert!(!stderr.contains("Key password:"));
+    }
+    assert!(!in_repo.exists());
+}
+
+#[test]
 fn generate_refuses_short_passwords_existing_folders_and_the_repo() {
     let tmp = TempDir::new("refuse");
     let out = tmp.join("keys");

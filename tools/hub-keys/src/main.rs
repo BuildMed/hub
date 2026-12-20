@@ -5,8 +5,8 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hub_keys::{
-    Error, Generated, Lockdown, MIN_PASSWORD_LEN, Options, PRIVATE_DIR, Restored, check_password,
-    generate, utc_date, verify_restore,
+    Error, Generated, Lockdown, MIN_PASSWORD_LEN, Options, PRIVATE_DIR, Restored, check_out,
+    check_password, generate, utc_date, verify_restore,
 };
 use zeroize::Zeroize;
 
@@ -160,6 +160,9 @@ fn main() -> ExitCode {
     };
     match command {
         Command::Generate { out, options } => {
+            if let Err(e) = check_out(&out) {
+                return fail(&e);
+            }
             println!("BuildMed Hub key ceremony\n");
             println!("The keys go in a new folder: {}\n", out.display());
             let mut password = match new_password() {
