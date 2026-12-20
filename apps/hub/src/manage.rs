@@ -113,9 +113,22 @@ pub fn ManageMenu(hub: Hub, running: Signal<bool>, name: Signal<String>) -> impl
             close(false);
         }
     });
-    // Esc closes it from anywhere, and puts an armed Uninstall back.
+    // However the menu closes (a choice, a press outside, Esc, Tab, a
+    // phase change), an armed Uninstall goes back to its first press, so
+    // reopening the menu never uninstalls on one press.
+    Effect::new(move |_| {
+        if !open.get() {
+            hub.confirm_uninstall.disarm();
+        }
+    });
+    // Esc closes it from anywhere, and puts an armed Uninstall back, unless
+    // the Install dialog or Settings is open and Esc is theirs.
     let escape = window_event_listener(ev::keydown, move |ev| {
-        if open.get_untracked() && ev.key() == "Escape" {
+        if open.get_untracked()
+            && ev.key() == "Escape"
+            && !hub.dialog.get_untracked()
+            && !hub.settings_open.get_untracked()
+        {
             ev.prevent_default();
             close(true);
         }
@@ -141,8 +154,11 @@ pub fn ManageMenu(hub: Hub, running: Signal<bool>, name: Signal<String>) -> impl
             "ArrowUp" => Move::Previous,
             "Home" => Move::First,
             "End" => Move::Last,
-            // Tab leaves the menu, and closes it on the way.
+            // Tab leaves the menu, and closes it on the way. Focus goes back
+            // to the trigger first, so Tab moves on from there instead of
+            // from a removed item (which would drop focus to the page).
             "Tab" => {
+                focus_by_id(TRIGGER_ID);
                 close(false);
                 return;
             }
@@ -163,7 +179,8 @@ pub fn ManageMenu(hub: Hub, running: Signal<bool>, name: Signal<String>) -> impl
                 type="button"
                 aria-haspopup="menu"
                 aria-expanded=move || open.get().to_string()
-                aria-controls=MENU_ID
+                // Only while the menu exists, so it never names a missing element.
+                aria-controls=move || open.get().then_some(MENU_ID)
                 aria-label=move || format!("Manage {}", name.get())
                 title="Repair or uninstall"
                 on:keydown=on_trigger_key

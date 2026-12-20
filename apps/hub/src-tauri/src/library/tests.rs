@@ -399,7 +399,8 @@ fn install_to_then_play() {
     assert_eq!(
         state(&lib),
         ProductState::Installed {
-            folder: folder.clone()
+            folder: folder.clone(),
+            repaired: false,
         }
     );
     let seen = views.lock().unwrap().clone();
@@ -421,7 +422,10 @@ fn install_to_then_play() {
     let (again, _, _) = library(&world, MemoryStore::new());
     assert_eq!(
         again.products()[0].state,
-        ProductState::Installed { folder }
+        ProductState::Installed {
+            folder,
+            repaired: false,
+        }
     );
     assert!(!again.products()[0].auto_update);
 
@@ -454,13 +458,17 @@ fn a_custom_library_is_used_and_remembered() {
     assert_eq!(
         state(&lib),
         ProductState::Installed {
-            folder: folder.clone()
+            folder: folder.clone(),
+            repaired: false,
         }
     );
     let (again, _, _) = library(&world, MemoryStore::new());
     assert_eq!(
         again.products()[0].state,
-        ProductState::Installed { folder }
+        ProductState::Installed {
+            folder,
+            repaired: false,
+        }
     );
 }
 
@@ -1060,7 +1068,8 @@ fn a_pause_before_the_release_is_known_resumes_in_the_chosen_library() {
     assert_eq!(
         state(&lib),
         ProductState::Installed {
-            folder: display(&custom.join(PRODUCT))
+            folder: display(&custom.join(PRODUCT)),
+            repaired: false,
         }
     );
     assert!(!world.library.join(PRODUCT).exists());
@@ -1332,13 +1341,43 @@ fn repair_restores_corrupted_file_emits_progress_and_launches() {
         .join("data")
         .join("greeting.txt");
     std::fs::write(&greeting, b"corrupted").unwrap();
+    views.lock().unwrap().clear();
     assert_eq!(lib.play(PRODUCT).unwrap_err().kind, ErrorKind::Verification);
+    // The refusal is the product's state, with its folder, so the webview
+    // shows the error and its Repair beside Play (#117).
+    let folder = display(&world.library.join(PRODUCT));
+    let ProductState::Failed {
+        error,
+        folder: Some(failed_in),
+        partial: false,
+    } = state(&lib)
+    else {
+        panic!("{:?}", state(&lib));
+    };
+    assert_eq!(error.kind, ErrorKind::Verification);
+    assert!(error.message.contains("Repair"), "{}", error.message);
+    assert_eq!(failed_in, folder);
+    assert!(
+        views
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|v| matches!(v.state, ProductState::Failed { .. })),
+        "the refusal is emitted"
+    );
 
     views.lock().unwrap().clear();
     let (target, run) = lib.start_repair(PRODUCT).unwrap();
     rt.block_on(lib.clone().run_repair(PRODUCT.into(), target, run));
 
-    assert!(matches!(state(&lib), ProductState::Installed { .. }));
+    // A finished repair says so.
+    assert_eq!(
+        state(&lib),
+        ProductState::Installed {
+            folder,
+            repaired: true,
+        }
+    );
     assert_eq!(std::fs::read(&greeting).unwrap(), b"hello");
 
     let emitted: Vec<ProductState> = views
@@ -1390,6 +1429,91 @@ fn a_paused_repair_says_it_is_a_repair_and_resumes_as_one() {
     let (target, run) = lib.start_repair(PRODUCT).unwrap();
     rt.block_on(lib.clone().run_repair(PRODUCT.into(), target, run));
     assert!(matches!(state(&lib), ProductState::Installed { .. }));
+}
+
+#[test]
+fn a_cancelled_repair_leaves_the_product_installed_but_not_repaired() {
+    // Repairing -> Cancel -> Installed must not read as a finished repair.
+    let world = World::new("tauri-repair-cancel");
+    let (lib, views, _) = library(&world, MemoryStore::new());
+    let rt = rt();
+    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+
+    views.lock().unwrap().clear();
+    let (target, run) = lib.start_repair(PRODUCT).unwrap();
+    rt.block_on(lib.cancel(PRODUCT)).unwrap();
+    rt.block_on(lib.clone().run_repair(PRODUCT.into(), target, run));
+    assert_eq!(
+        state(&lib),
+        ProductState::Installed {
+            folder: display(&world.library.join(PRODUCT)),
+            repaired: false,
+        }
+    );
+    assert!(
+        views
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|v| !matches!(v.state, ProductState::Installed { repaired: true, .. })),
+        "nothing said it was repaired"
+    );
+    // On the wire, `repaired` appears only when it's true.
+    let wire = serde_json::to_value(ProductState::Installed {
+        folder: "x".into(),
+        repaired: false,
+    })
+    .unwrap();
+    assert!(wire.get("repaired").is_none(), "{wire}");
+}
+
+#[test]
+fn kept_entries_say_why_in_a_kind_the_webview_reads() {
+    assert_eq!(
+        KeptKind::of("unmanaged entry in product folder"),
+        KeptKind::Unmanaged
+    );
+    assert_eq!(
+        KeptKind::of("not a managed product folder"),
+        KeptKind::Unmanaged
+    );
+    // The engine's own `FsError::InUse` text, whatever it says.
+    assert_eq!(
+        KeptKind::of(&hub_engine::install::fs::FsError::InUse.to_string()),
+        KeptKind::InUse
+    );
+    assert_eq!(
+        KeptKind::of("Access is denied. (os error 5)"),
+        KeptKind::Other
+    );
+    let wire = serde_json::to_value(LeftBehindView {
+        path: r"C:\x".into(),
+        kind: KeptKind::InUse,
+        reason: "r".into(),
+    })
+    .unwrap();
+    assert_eq!(wire["kind"], "in_use");
+}
+
+#[test]
+fn only_refusals_the_build_is_to_blame_for_offer_repair() {
+    // A damaged receipt is the build's: Repair.
+    let receipt = launch_error(&LaunchError::Install(InstallError::BadReceipt {
+        path: "receipt.json".into(),
+        message: "x".into(),
+    }));
+    assert_eq!(receipt.kind, ErrorKind::Verification);
+    // The hub's own trust state isn't: no Repair, and not worded as a download.
+    for e in [TrustError::CheckpointLimit] {
+        let ui = launch_error(&LaunchError::Trust(e));
+        assert_ne!(ui.kind, ErrorKind::Verification, "{}", ui.message);
+        assert!(!ui.message.contains("Repair"), "{}", ui.message);
+    }
+    assert_eq!(
+        launch_error(&LaunchError::Moved).kind,
+        ErrorKind::Verification
+    );
 }
 
 #[test]

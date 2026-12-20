@@ -123,6 +123,8 @@ pub enum Status {
     },
     Installed {
         folder: String,
+        /// A repair just finished (the hub says so; a cancelled one doesn't).
+        repaired: bool,
     },
     Running {
         folder: String,
@@ -174,6 +176,7 @@ impl ProductView {
             },
             "installed" => Status::Installed {
                 folder: text(value, "folder").unwrap_or_default(),
+                repaired: flag(value, "repaired").unwrap_or(false),
             },
             "running" => Status::Running {
                 folder: text(value, "folder").unwrap_or_default(),
@@ -310,7 +313,19 @@ pub async fn repair(product: &str) -> Result<(), HubError> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Kept {
     pub path: String,
+    pub kind: KeptKind,
+    /// The engine's own reason.
     pub reason: String,
+}
+
+/// Why uninstall kept an entry, as the hub classifies it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeptKind {
+    /// The hub didn't install it (player data, say).
+    Unmanaged,
+    /// Something had it open.
+    InUse,
+    Other,
 }
 
 /// What an uninstall did (#22).
@@ -337,6 +352,11 @@ impl UninstallReport {
                 .filter_map(|v| {
                     Some(Kept {
                         path: text(v, "path")?,
+                        kind: match text(v, "kind").as_deref() {
+                            Some("unmanaged") => KeptKind::Unmanaged,
+                            Some("in_use") => KeptKind::InUse,
+                            _ => KeptKind::Other,
+                        },
                         reason: text(v, "reason").unwrap_or_default(),
                     })
                 })

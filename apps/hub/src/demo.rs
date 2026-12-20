@@ -7,7 +7,8 @@
 
 use crate::account::{Code, Message, Model, Phase};
 use crate::bridge::{
-    DownloadPrefs, HubError, Kept, LibraryInfo, Offer, Prefs, Status, Step, UninstallReport,
+    DownloadPrefs, HubError, Kept, KeptKind, LibraryInfo, Offer, Prefs, Status, Step,
+    UninstallReport,
 };
 use crate::install::{Action, Done};
 
@@ -253,6 +254,7 @@ pub fn status(data: Data, state: &str) -> (Status, bool) {
         "uninstalled" => Status::NotInstalled,
         "menu" | "uninstall-confirm" | "repaired" => Status::Installed {
             folder: folder(data),
+            repaired: state == "repaired",
         },
         "running-menu" => Status::Running {
             folder: folder(data),
@@ -279,6 +281,7 @@ pub fn status(data: Data, state: &str) -> (Status, bool) {
         ),
         "installed" | "sign-out-failed" | "no-accounts" => Status::Installed {
             folder: folder(data),
+            repaired: false,
         },
         "running" => Status::Running {
             folder: folder(data),
@@ -309,8 +312,7 @@ pub fn scene(data: Data, state: &str) -> Scene {
         _ => None,
     };
     let done = match state {
-        "repaired" => Some(Done::Repaired),
-        "uninstalled" => Some(Done::Uninstalled {
+        "uninstalled" => Some(Done {
             report: uninstall_report(data),
             folder: Some(folder(data)),
         }),
@@ -328,8 +330,16 @@ pub fn scene(data: Data, state: &str) -> Scene {
 /// made; the worst case keeps many entries with long, non-Latin paths and a
 /// warning.
 pub fn uninstall_report(data: Data) -> UninstallReport {
+    // The kind as the hub classifies the engine's reason.
     let kept = |path: String, reason: &str| Kept {
         path,
+        kind: if reason.contains("unmanaged") {
+            KeptKind::Unmanaged
+        } else if reason.contains("in use") {
+            KeptKind::InUse
+        } else {
+            KeptKind::Other
+        },
         reason: reason.to_owned(),
     };
     let root = folder(data);
@@ -354,7 +364,7 @@ pub fn uninstall_report(data: Data) -> UninstallReport {
                     format!(
                         r"{root}\builds\2026.12.19-0001\Binaries\Win64\MedSim-Win64-Shipping.exe"
                     ),
-                    "The process cannot access the file because it is being used by another process. (os error 32)",
+                    "file or folder in use",
                 ),
                 kept(
                     format!(r"{root}\医学シミュレーション\🩺 メモ.txt"),
@@ -367,6 +377,10 @@ pub fn uninstall_report(data: Data) -> UninstallReport {
                     "unmanaged folder in builds",
                 ),
             ];
+            list.push(kept(
+                format!(r"{root}\Saved\Config\Windows\GameUserSettings.ini"),
+                "Access is denied. (os error 5)",
+            ));
             for n in 1..=60 {
                 list.push(kept(
                     format!(r"{root}\Saved\Logs\MedSim-backup-2026.12.{n:02}-04.17.52.log"),
