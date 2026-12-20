@@ -1,0 +1,41 @@
+name: Guard branch push
+
+on:
+  push:
+    branches-ignore: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: guard-push-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  guard:
+    name: Guard branch push
+    # A branch deletion (land.sh deletes merged branches) has nothing to guard.
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Guard pushed commits (secrets, keys, large files, screenshots)
+        env:
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |
+          zero=0000000000000000000000000000000000000000
+          if [ -n "$BEFORE" ] && [ "$BEFORE" != "$zero" ] \
+              && git cat-file -e "$BEFORE^{commit}" 2>/dev/null \
+              && git merge-base --is-ancestor "$BEFORE" "$AFTER" 2>/dev/null; then
+            range="$BEFORE..$AFTER"
+          elif base=$(git merge-base origin/main "$AFTER" 2>/dev/null); then
+            range="$base..$AFTER"
+          else
+            echo "guard-push: pushed branch shares no history with origin/main; refusing unguarded orphan branch." >&2
+            exit 1
+          fi
+          bash scripts/guard.sh --range "$range"
