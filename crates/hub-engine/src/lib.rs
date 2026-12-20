@@ -7,6 +7,8 @@
 #[cfg(all(test, windows))]
 extern crate self as hub_engine;
 
+#[cfg(windows)]
+mod credentials;
 pub mod descriptor;
 pub mod digest;
 pub mod download;
@@ -19,8 +21,12 @@ pub mod install;
 pub mod known_folders;
 #[cfg(any(unix, windows))]
 pub mod launch;
+#[cfg(not(target_family = "wasm"))]
+mod net;
 pub mod path;
 pub mod record;
+#[cfg(not(target_family = "wasm"))]
+pub mod sign_in;
 mod strict;
 pub mod tester_key;
 pub mod trust;
