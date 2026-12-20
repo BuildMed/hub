@@ -5,7 +5,10 @@
 //! chosen with `?data=demo|worst&state=<state>` and a small switcher at the
 //! bottom of the window. The switcher never renders inside the app.
 
-use crate::bridge::{DownloadPrefs, HubError, LibraryInfo, Offer, Prefs, Status, Step};
+use crate::bridge::{
+    DownloadPrefs, HubError, Kept, LibraryInfo, Offer, Prefs, Status, Step, UninstallReport,
+};
+use crate::install::{Action, Done};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Data {
@@ -23,7 +26,7 @@ impl Data {
 }
 
 /// The states the switcher offers, by URL key and label.
-pub const STATES: [(&str, &str); 16] = [
+pub const STATES: [(&str, &str); 28] = [
     ("empty", "Empty library"),
     ("not-installed", "Not installed"),
     ("dialog", "Install to"),
@@ -40,6 +43,19 @@ pub const STATES: [(&str, &str); 16] = [
     ("verification", "Verification"),
     ("installed", "Installed"),
     ("running", "Running"),
+    // Repair and Uninstall (#117).
+    ("menu", "Manage menu"),
+    ("running-menu", "Manage menu: running"),
+    ("uninstall-confirm", "Uninstall: confirm"),
+    ("repairing", "Repairing"),
+    ("repair-paused", "Repair paused"),
+    ("repaired", "Repaired"),
+    ("repair-failed", "Repair: offline"),
+    ("launch-failed", "Play: files damaged"),
+    ("in-use", "Uninstall: in use"),
+    ("needs-reinstall", "Needs reinstall"),
+    ("uninstalling", "Uninstalling"),
+    ("uninstalled", "Uninstalled"),
 ];
 
 fn query() -> web_sys::UrlSearchParams {
@@ -155,6 +171,12 @@ pub fn status(data: Data, state: &str) -> (Status, bool) {
         folder: None,
         partial: false,
     };
+    // An installed product's failure: Play still works.
+    let failed_installed = |kind, message| Status::Failed {
+        error: error(kind, message, data),
+        folder: Some(folder(data)),
+        partial: false,
+    };
     let resume_at = {
         let now = (js_sys::Date::now() / 1000.0) as u64;
         now - now % 86_400 + 86_400 + 60
@@ -178,11 +200,48 @@ pub fn status(data: Data, state: &str) -> (Status, bool) {
             done,
             total,
             resume_at: None,
+            repair: false,
         },
         "quota" => Status::Paused {
             done,
             total,
             resume_at: Some(resume_at),
+            repair: false,
+        },
+        "repairing" => Status::Repairing {
+            step: Step::Downloading,
+            done,
+            total,
+        },
+        "repair-paused" => Status::Paused {
+            done,
+            total,
+            resume_at: None,
+            repair: true,
+        },
+        "repair-failed" => failed_installed(
+            "offline",
+            "BuildMed Hub can't reach the download service. Check your internet connection, then try again.",
+        ),
+        "launch-failed" => failed_installed(
+            "verification",
+            "The installed files failed their security check, so the product wasn't started. Repair it to restore them.",
+        ),
+        "in-use" => failed_installed(
+            "in_use",
+            "The product is still running, or something it started still has its files open. Close it, then try again.",
+        ),
+        "needs-reinstall" => failed_installed(
+            "needs_reinstall",
+            "The installed files can't be checked against their signed record, so they can't be repaired. Uninstall the product, then install it again.",
+        ),
+        "uninstalling" => Status::Uninstalling,
+        "uninstalled" => Status::NotInstalled,
+        "menu" | "uninstall-confirm" | "repaired" => Status::Installed {
+            folder: folder(data),
+        },
+        "running-menu" => Status::Running {
+            folder: folder(data),
         },
         "no-key" => failed(
             "no_key",
@@ -213,6 +272,102 @@ pub fn status(data: Data, state: &str) -> (Status, bool) {
         _ => Status::NotInstalled,
     };
     (status, state.starts_with("dialog"))
+}
+
+/// What else a switcher state shows besides the product's status (#117).
+pub struct Scene {
+    /// The Manage menu is open.
+    pub menu: bool,
+    /// Uninstall is armed for its second press.
+    pub armed: bool,
+    pub done: Option<Done>,
+    /// What the player last asked for, which titles the error.
+    pub action: Option<Action>,
+}
+
+pub fn scene(data: Data, state: &str) -> Scene {
+    let action = match state {
+        "repairing" | "repair-paused" | "repaired" | "repair-failed" | "needs-reinstall" => {
+            Some(Action::Repair)
+        }
+        "in-use" | "uninstalling" | "uninstalled" => Some(Action::Uninstall),
+        "launch-failed" => Some(Action::Play),
+        _ => None,
+    };
+    let done = match state {
+        "repaired" => Some(Done::Repaired),
+        "uninstalled" => Some(Done::Uninstalled {
+            report: uninstall_report(data),
+            folder: Some(folder(data)),
+        }),
+        _ => None,
+    };
+    Scene {
+        menu: matches!(state, "menu" | "running-menu" | "uninstall-confirm"),
+        armed: state == "uninstall-confirm",
+        done,
+        action,
+    }
+}
+
+/// What an uninstall reports: the demo keeps a saves folder the player
+/// made; the worst case keeps many entries with long, non-Latin paths and a
+/// warning.
+pub fn uninstall_report(data: Data) -> UninstallReport {
+    let kept = |path: String, reason: &str| Kept {
+        path,
+        reason: reason.to_owned(),
+    };
+    let root = folder(data);
+    match data {
+        Data::Demo => UninstallReport {
+            folder_removed: false,
+            kept: vec![kept(
+                format!(r"{root}\Saved"),
+                "unmanaged entry in product folder",
+            )],
+            warnings: Vec::new(),
+        },
+        Data::Worst => {
+            let mut list = vec![
+                kept(
+                    format!(
+                        r"{root}\Saved\Profiles\Aleksandra Wiśniewska-Kowalczyk\Laparoscopic Cholecystectomy Trainer – session recordings (do not delete)"
+                    ),
+                    "unmanaged entry in product folder",
+                ),
+                kept(
+                    format!(
+                        r"{root}\builds\2026.12.19-0001\Binaries\Win64\MedSim-Win64-Shipping.exe"
+                    ),
+                    "The process cannot access the file because it is being used by another process. (os error 32)",
+                ),
+                kept(
+                    format!(r"{root}\医学シミュレーション\🩺 メモ.txt"),
+                    "unmanaged entry in product folder",
+                ),
+                kept(
+                    format!(
+                        r"{root}\ScreenshotsFromTheTrainingSessionWithNoSpacesAnywhereSoItCannotWrapAtAWordBoundary"
+                    ),
+                    "unmanaged folder in builds",
+                ),
+            ];
+            for n in 1..=60 {
+                list.push(kept(
+                    format!(r"{root}\Saved\Logs\MedSim-backup-2026.12.{n:02}-04.17.52.log"),
+                    "unmanaged entry in product folder",
+                ));
+            }
+            UninstallReport {
+                folder_removed: false,
+                kept: list,
+                warnings: vec![
+                    r"updating the Hub index: C:\ProgramData\BuildMed\Hub\state\index\index.json: Access is denied. (os error 5)".to_owned(),
+                ],
+            }
+        }
+    }
 }
 
 // ---- Settings (#36) ----

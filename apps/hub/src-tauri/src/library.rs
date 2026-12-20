@@ -95,11 +95,14 @@ pub enum ProductState {
     /// Removing an installed product's managed files and updating the index (#22).
     Uninstalling,
     /// Stopped by the player (`resume_at` is `None`) or by the daily quota
-    /// until `resume_at` (Unix seconds).
+    /// until `resume_at` (Unix seconds). `repair` is set when the stopped run
+    /// is a repair, so Resume calls `product_repair` rather than
+    /// `install_start` (#117).
     Paused {
         done_bytes: u64,
         total_bytes: u64,
         resume_at: Option<u64>,
+        repair: bool,
     },
     Installed {
         folder: String,
@@ -191,6 +194,12 @@ pub enum ErrorKind {
     NotFound,
     /// Another operation on this product is running.
     Busy,
+    /// The product (or something it started) is still running or holds its
+    /// files open: close it, then try again (#117).
+    InUse,
+    /// The installed build can't be checked against its signed record, so
+    /// it can't be repaired in place: uninstall it and install it again (#117).
+    NeedsReinstall,
     /// The chosen folder can't be used.
     Folder,
     /// The machine folders setup makes are missing or unsafe.
@@ -230,6 +239,8 @@ const NOT_FOUND: &str = "This product isn't available for download yet.";
 const BUSY: &str = "BuildMed Hub is already working on this product. Wait for it to finish.";
 const SETUP: &str =
     "BuildMed Hub's folders are missing or damaged. Run BuildMed Hub's setup again to repair them.";
+/// The product is running, or something still holds its files open.
+const IN_USE: &str = "The product is still running, or something it started still has its files open. Close it, then try again.";
 const OTHER: &str = "Something went wrong. Try again; if it keeps happening, tell BuildMed.";
 
 /// Whether an I/O message is Windows' or Unix's "disk full".
@@ -295,9 +306,7 @@ pub fn install_error(error: &InstallError) -> UiError {
     use ErrorKind as K;
     let e = match error {
         InstallError::Busy => UiError::new(K::Busy, BUSY),
-        InstallError::BuildInUse { .. } => {
-            UiError::new(K::Busy, "Close the product before continuing.")
-        }
+        InstallError::BuildInUse { .. } => UiError::new(K::InUse, IN_USE),
         InstallError::NoSpace { .. } => UiError::new(K::DiskFull, DISK_FULL),
         InstallError::Io { message, .. } if is_disk_full(message) => {
             UiError::new(K::DiskFull, DISK_FULL)
@@ -344,7 +353,7 @@ pub fn launch_error(error: &LaunchError) -> UiError {
         | LaunchError::MissingFile { .. }
         | LaunchError::Tampered { .. } => UiError::new(
             K::Verification,
-            "The installed files failed their security check, so the product wasn't started. Install it again.",
+            "The installed files failed their security check, so the product wasn't started. Repair it to restore them.",
         ),
         _ => UiError::new(K::Other, OTHER),
     };
@@ -357,9 +366,7 @@ fn repair_error(error: &RepairError) -> Failure {
         RepairError::Download(e) => Failure::Download(e.clone()),
         RepairError::Install(e) => Failure::Ui(install_error(e)),
         RepairError::Trust(e) => Failure::Ui(trust_error(e)),
-        RepairError::BuildInUse { .. } => {
-            Failure::Ui(UiError::new(K::Busy, "Close the product before repairing it.").with(error))
-        }
+        RepairError::BuildInUse { .. } => Failure::Ui(UiError::new(K::InUse, IN_USE).with(error)),
         RepairError::NotInstalled => {
             Failure::Ui(UiError::new(K::Other, "This product isn't installed.").with(error))
         }
@@ -368,8 +375,8 @@ fn repair_error(error: &RepairError) -> Failure {
         ),
         RepairError::NeedsReinstall(_) => Failure::Ui(
             UiError::new(
-                K::Verification,
-                "The installed build couldn't be verified and must be reinstalled.",
+                K::NeedsReinstall,
+                "The installed files can't be checked against their signed record, so they can't be repaired. Uninstall the product, then install it again.",
             )
             .with(error),
         ),
@@ -391,9 +398,7 @@ pub fn uninstall_error(error: &UninstallError) -> UiError {
         UninstallError::NotInstalled => {
             UiError::new(K::Other, "This product isn't installed.").with(error)
         }
-        UninstallError::BuildInUse { .. } => {
-            UiError::new(K::Busy, "Close the product before uninstalling it.").with(error)
-        }
+        UninstallError::BuildInUse { .. } => UiError::new(K::InUse, IN_USE).with(error),
         UninstallError::Unverified { .. } => UiError::new(
             K::Verification,
             "This product folder couldn't be verified as a BuildMed install, so nothing was removed.",
@@ -1003,9 +1008,11 @@ impl<P: Spawn + 'static> Library<P> {
             || entry.launching
             || entry.discarding
             || entry.uninstalling
-            || matches!(entry.state, Some(ProductState::Running { .. }))
         {
             return Err(UiError::new(ErrorKind::Busy, BUSY));
+        }
+        if matches!(entry.state, Some(ProductState::Running { .. })) {
+            return Err(UiError::new(ErrorKind::InUse, IN_USE));
         }
         if let Some(generation) = expect
             && (entry.generation != generation
@@ -1116,6 +1123,7 @@ impl<P: Spawn + 'static> Library<P> {
                     done_bytes,
                     total_bytes,
                     resume_at: None,
+                    repair: kind == JobKind::Repair,
                 },
                 Some(stopped),
             ),
@@ -1126,6 +1134,7 @@ impl<P: Spawn + 'static> Library<P> {
                         done_bytes,
                         total_bytes,
                         resume_at: Some(resume_at),
+                        repair: kind == JobKind::Repair,
                     },
                     Some(stopped),
                 )
@@ -1339,11 +1348,13 @@ impl<P: Spawn + 'static> Library<P> {
         };
         job.request_stop(stop)?;
         if job.stop == Stop::Pause {
+            let repair = job.kind == JobKind::Repair;
             let (done_bytes, total_bytes) = entry.progress.unwrap_or((0, 0));
             entry.state = Some(ProductState::Paused {
                 done_bytes,
                 total_bytes,
                 resume_at: None,
+                repair,
             });
             self.emit(product, &entries);
         }
@@ -1734,9 +1745,11 @@ impl<P: Spawn + 'static> Library<P> {
                 || entry.launching
                 || entry.discarding
                 || entry.uninstalling
-                || matches!(entry.state, Some(ProductState::Running { .. }))
             {
                 return Err(UiError::new(ErrorKind::Busy, BUSY));
+            }
+            if matches!(entry.state, Some(ProductState::Running { .. })) {
+                return Err(UiError::new(ErrorKind::InUse, IN_USE));
             }
             entry.uninstalling = true;
             entry.state = Some(ProductState::Uninstalling);

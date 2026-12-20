@@ -427,10 +427,10 @@ fn install_to_then_play() {
 
     lib.play(PRODUCT).unwrap();
     assert!(matches!(state(&lib), ProductState::Running { .. }));
-    // Installing again while it runs is refused.
+    // Installing again while it runs is refused: close it first.
     assert_eq!(
         lib.start_install(PRODUCT, None, None).unwrap_err().kind,
-        ErrorKind::Busy
+        ErrorKind::InUse
     );
     let after = wait_for(&lib, |s| matches!(s, ProductState::Installed { .. }));
     assert!(matches!(after, ProductState::Installed { .. }), "{after:?}");
@@ -586,6 +586,7 @@ fn pause_then_resume() {
         state(&lib),
         ProductState::Paused {
             resume_at: None,
+            repair: false,
             ..
         }
     ));
@@ -828,6 +829,7 @@ fn errors_map_to_the_kinds_the_ui_shows() {
             done_bytes: 1,
             total_bytes: 2,
             resume_at: Some(3),
+            repair: false,
         },
         auto_update: true,
     };
@@ -835,7 +837,7 @@ fn errors_map_to_the_kinds_the_ui_shows() {
         serde_json::to_value(&view).unwrap(),
         serde_json::json!({
             "product": PRODUCT, "state": "paused", "done_bytes": 1, "total_bytes": 2,
-            "resume_at": 3, "auto_update": true
+            "resume_at": 3, "repair": false, "auto_update": true
         })
     );
 }
@@ -1362,6 +1364,35 @@ fn repair_restores_corrupted_file_emits_progress_and_launches() {
 }
 
 #[test]
+fn a_paused_repair_says_it_is_a_repair_and_resumes_as_one() {
+    // The webview's Resume must call `product_repair`, not `install_start`,
+    // so a paused repair says what it was (#117).
+    let world = World::new("tauri-repair-pause");
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    let rt = rt();
+    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+
+    let (target, run) = lib.start_repair(PRODUCT).unwrap();
+    lib.pause(PRODUCT).unwrap();
+    assert!(matches!(
+        state(&lib),
+        ProductState::Paused { repair: true, .. }
+    ));
+    rt.block_on(lib.clone().run_repair(PRODUCT.into(), target, run));
+    assert!(
+        matches!(state(&lib), ProductState::Paused { repair: true, .. }),
+        "{:?}",
+        state(&lib)
+    );
+
+    // Resume is a repair again, and finishes installed.
+    let (target, run) = lib.start_repair(PRODUCT).unwrap();
+    rt.block_on(lib.clone().run_repair(PRODUCT.into(), target, run));
+    assert!(matches!(state(&lib), ProductState::Installed { .. }));
+}
+
+#[test]
 fn repair_reinstalls_when_hub_evidence_is_damaged() {
     let world = World::new("tauri-repair-reinstall");
     let (lib, _, _) = library(&world, MemoryStore::new());
@@ -1476,10 +1507,14 @@ fn repair_and_uninstall_refuse_while_product_is_running() {
     rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
 
     lib.play(PRODUCT).unwrap();
-    assert_eq!(lib.start_repair(PRODUCT).unwrap_err().kind, ErrorKind::Busy);
+    // A running product is "close it first" (#117), not "the hub is busy".
+    assert_eq!(
+        lib.start_repair(PRODUCT).unwrap_err().kind,
+        ErrorKind::InUse
+    );
     assert_eq!(
         rt.block_on(lib.uninstall(PRODUCT)).unwrap_err().kind,
-        ErrorKind::Busy
+        ErrorKind::InUse
     );
 
     // Release the running product so the waiter thread exits cleanly.

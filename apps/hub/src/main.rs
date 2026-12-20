@@ -10,6 +10,7 @@ mod confirm;
 mod demo;
 mod format;
 mod install;
+mod manage;
 mod products;
 mod settings;
 mod tester_key;
