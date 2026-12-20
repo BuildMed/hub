@@ -208,9 +208,9 @@ describe("read-only binding use", () => {
     const declared = [...runtime.matchAll(/#\[wasm_bindgen\(([^\]]*)\)\]\s*fn (\w+)/g)]
       .filter((m) => /\bmethod\b/.test(m[1]))
       .map((m) => m[2]);
-    assert.deepEqual(declared.sort(), ["body", "http_etag", "http_metadata", "kv_get", "r2_get", "r2_head", "range", "size"]);
+    assert.deepEqual(declared.sort(), ["array_buffer", "body", "http_etag", "http_metadata", "kv_get", "r2_get", "r2_head", "range", "size"]);
     const jsNames = [...runtime.matchAll(/js_name = (\w+)/g)].map((m) => m[1]);
-    assert.deepEqual([...new Set(jsNames)].sort(), ["get", "head", "httpEtag", "httpMetadata"]);
+    assert.deepEqual([...new Set(jsNames)].sort(), ["arrayBuffer", "get", "head", "httpEtag", "httpMetadata"]);
     assert.doesNotMatch(runtime, /worker::(Bucket|KvStore)|\.bucket\(|\.kv\(/);
   });
 });

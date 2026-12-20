@@ -1,28 +1,31 @@
 # Download Worker
 
-ADR 0003's Cloudflare Worker, on the Free plan at the custom domain `dl.buildmed.org` (`DEPLOY.md`). It checks a tester key against Workers KV, then streams exactly one object from the R2 bucket `buildmed-hub-builds` per request. It **authorises** downloads and nothing more: integrity comes from the signed release records and chunk hashes (ADR 0002), so a compromised Worker or bucket still can't make the launcher install tampered files.
+ADR 0003's Cloudflare Worker runs on the Free plan at `dl.buildmed.org` (`DEPLOY.md`). It verifies a signed licence pass locally or checks a tester key against Workers KV, then streams one object from the private R2 bucket `buildmed-hub-builds`. The launcher independently checks signed release records and chunk hashes (ADR 0002).
 
 It runs on Cloudflare, never on players' machines, so it doesn't ship with the launcher. It is a standalone Cargo workspace with its own `Cargo.lock`, kept out of any root workspace.
 
 | Part | What it is |
 |---|---|
 | `src/access.rs` | Tester key format, and the KV entry name for a key (`tk:` + hex SHA-256) |
+| `src/pass.rs`, `src/index.rs` | Licence pass verification, allowed paths and membership format shared with the publisher |
 | `src/http.rs` | Object key and `Range` parsing |
 | `src/handler.rs` | The request flow over a `Backend` trait, tested natively with a fake |
-| `src/runtime.rs` | wasm32 only: the fetch entry point and the two bindings, declared with only `get`/`head` (R2) and `get` (KV) |
+| `src/runtime.rs` | wasm32 only: the fetch entry point and three bindings, R2 (`get` and `head`), KV (`get`) and the JSON public key map |
 | `scripts/tester-keys.py` | Create, revoke and list tester keys |
 | `tests/` | Miniflare integration tests, the CPU measurement and its two reference Workers |
 
 ## What a client sees
 
-Requests are `GET` or `HEAD` on `/<object key>` with `Authorization: Bearer bmhub_tk_<43 base64url characters>`. Object keys are `/`-separated segments of `A-Z a-z 0-9 . _ -`.
+Requests are `GET` or `HEAD` on `/<object key>` with `Authorization: Bearer <pass>` or `Authorization: Bearer bmhub_tk_<43 base64url characters>`. Object keys are `/`-separated segments of `A-Z a-z 0-9 . _ -`. Never put credentials in URLs or logs.
 
 | Status | `error` | When |
 |---|---|---|
 | 200 | | The whole object, streamed. `Content-Length`, `ETag`, `Accept-Ranges: bytes`. |
 | 206 | | One byte range (`Range: bytes=a-b`, `a-` or `-n`), with `Content-Range`. A multi-range or malformed `Range` is ignored and the whole object is sent, and so is any `Range` sent with `If-Range` (checking the validator would cost a second R2 call; a 200 can't mix two versions of an object). |
 | 400 | `bad_object_key` | The path isn't a valid object key. |
-| 401 | `key_missing` | No `Authorization: Bearer` header, or the key isn't in the tester key format. |
+| 401 | `key_missing` | Missing or unrecognised bearer format. |
+| 401 | `pass_invalid` | Malformed, untrusted, future or expired licence pass. |
+| 403 | `pass_scope` | The path is outside the pass scope or lacks valid membership. |
 | 401 | `key_unknown` | The key was never issued. |
 | 403 | `key_revoked` | The key was revoked. |
 | 403 | `key_entry_unreadable` | The key's KV entry holds something unexpected (fails closed). |
@@ -35,13 +38,25 @@ Errors are JSON: `{"error": "<code>", "message": "<text for people>"}`, with `Ca
 
 **Every response the Worker writes carries `buildmed-hub-worker: 1`.** A response without it came from Cloudflare's edge, not from this code. The one that matters is **error 1027**: once the account passes the Free plan's 100,000 Worker requests in a UTC day, Cloudflare answers every request with HTTP 429, the body `error code: 1027` and no `Retry-After` until 00:00 UTC. The Worker never sends 429 itself. The engine should treat a 429 without the marker as "daily quota used up": pause downloads until just after 00:00 UTC and say so, rather than retrying. That behaviour belongs to the engine and is tested there (see the PR for the issue).
 
+## Licence passes
+
+The v1 compact JWS is at most 1024 ASCII bytes. The Worker verifies Ed25519 over the original encoded header and payload, enforces the portal's exact JSON layout and checks `iat <= now < exp` with a lifetime of 1–300 seconds. Each request checks the clock, including HEAD and ranges. Revocation stops renewal. A pass can start requests until expiry and a response already streaming can finish. The Worker never contacts the issuer. The `LICENCE_PASS_KEYS` JSON binding maps each allowed `kid` to its raw 32-byte public key in unpadded base64url. An absent or empty map disables passes. See [DEPLOY.md](DEPLOY.md) for rollout and rotation.
+
+A valid pass grants access to `roots/<positive version>.json` and `.sig`, plus `release.json`, `release.sig`, `key-auth.json` and `key-auth.sig` under exactly `releases/<product>/stable/windows-x86_64/`. History, arbitrary bucket paths and the index itself are excluded. Tester keys retain their existing bucket access until #90.
+
+For `chunks/<digest>` and `descriptors/<digest>`, the Worker also requires membership in the signed product and track. Only the trusted publisher writes `membership/v1/<product>/<channel>/<os>-<arch>/<kind>/<first two hex digits>` in private R2. Each shard starts with its complete key and LF, then rows sorted by the 32 raw digest bytes, each followed by an eight-byte big-endian Unix expiry. A missing shard, wrong header, incomplete row, absent digest or expired membership denies access. R2 write access is therefore privileged for download authorisation.
+
+Shards are limited to 256 KiB. Each isolate caches at most 256 shards and 4 MiB of data for 30 seconds. A binary search checks the full digest and membership expiry on every hit. Misses read R2 again so newly published objects work immediately. A manually removed membership can remain cached for up to 30 seconds. Pass expiry is independent of this cache.
+
+This adds at most one Class B read on a cold content request to ADR 0003's single object read. At 100,000 requests a day the upper bound is 6.2 million Worker reads over 31 days. Include other account reads in the publisher's 9 million budget. Tester-key requests retain one KV lookup and at most one R2 read.
+
 ## Build and test locally
 
 Developer tools, none of them shipped: Rust with the `wasm32-unknown-unknown` target, `worker-build` (`cargo install --locked worker-build@0.9.0`), Node 22 or newer, and the npm dev dependencies (`wrangler`, `miniflare`).
 
 ```sh
 cd worker
-cargo test --locked                       # native unit tests of access, http and handler
+cargo test --locked                       # native tests including Node-generated pass vectors
 npm ci
 npm run build                             # worker-build --release -> build/
 npm test                                  # Miniflare: local KV and R2, fake keys and data
@@ -49,7 +64,7 @@ python3 -I scripts/test_tester_keys.py    # tester-keys.py against a fake wrangl
 npm run cpu                               # CPU per authenticated 4 MiB request (Linux)
 ```
 
-`bash scripts/check.sh` at the repo root runs the same checks. Nothing here talks to Cloudflare: Miniflare keeps KV and R2 in memory or in `worker/.wrangler/` (ignored by git). Tests assemble fake keys at run time, so no file holds a whole one.
+`bash scripts/check.sh` at the repo root runs the same checks except for CPU measurement. Miniflare keeps KV and R2 local. Node generates throwaway signing keys in memory. To run the portal's own generated JSON as well, set `HUB_PASS_VECTORS` to its temporary absolute path for `cargo test --locked --test vectors` and remove the temporary file afterwards.
 
 To try it by hand:
 
@@ -64,15 +79,16 @@ Miniflare's R2 differs from R2's documented behaviour in one known case: a bound
 
 ## CPU time
 
-The Free plan allows 10 ms of CPU per request. `npm run cpu` measures the whole workerd process's CPU per authenticated 4 MiB download in three Workers: a bare R2 stream with no key check (the floor), a JavaScript version of this Worker's flow, and this Worker. Measured on 2026-12-18 on the Linux PC (8 cores, workerd 1.20261216.1), median of 5 rounds of 300 requests:
+The Free plan allows 10 ms of CPU per request. `npm run cpu` measures the whole workerd process per 4 MiB download for a bare stream, a JavaScript tester-key implementation, the Rust tester-key path and the Rust licence-pass path with warm membership. The first three cases were measured on 2026-12-18 on the Linux PC (8 cores, workerd 1.20261216.1), median of 5 rounds of 300 requests.
 
 | Worker | workerd CPU per request | Minus the bare stream |
 |---|---|---|
 | Bare stream (`tests/reference/stream-only.mjs`) | 3.90 ms | |
 | JavaScript equivalent (`tests/reference/js-equivalent.mjs`) | 4.47 ms | 0.57 ms |
-| **This Worker (Rust, wasm)** | **4.57 ms** | **0.67 ms** |
+| Rust, wasm with tester key | 4.57 ms | 0.67 ms |
+| Rust, wasm with licence pass and warm membership | Unmeasured on Linux | — |
 
-The full figure includes Miniflare's R2 and KV simulators and pushing 4 MiB through a local socket, which Cloudflare doesn't bill as the Worker's CPU, so it is an upper bound. The Worker's own work (parse, hash the key, one KV read, build the response) is about 0.7 ms. Two choices keep it there:
+The full figure includes Miniflare's R2 and KV simulators and pushing 4 MiB through a local socket, which Cloudflare doesn't bill as the Worker's CPU, so it is an upper bound. The tester-key path (parse, hash the key, one KV read, build the response) is about 0.7 ms. Two choices keep it there:
 - The R2 body goes straight into the `Response` as the runtime's own stream, so the bytes never enter wasm or JavaScript.
 - The entry point takes the raw `web_sys::Request`, because `worker::Request` converts the whole `request.cf` object on every request, which cost about 1 ms in profiling.
 
