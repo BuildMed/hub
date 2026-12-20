@@ -428,8 +428,8 @@ impl Drop for RunningGuard {
 
 /// State held while a launched product is running: its entry in
 /// [`RunningBuilds`] and, on Windows, the type-erased pinned folder handles
-/// for the build root and every descriptor subfolder so no folder in the
-/// build can be renamed or swapped while the product runs. Dropped together
+/// for the build root and every descriptor subfolder so those folders
+/// can't be renamed or swapped while the product runs. Dropped together
 /// once the product's exit is confirmed.
 struct ActiveRun {
     _running: RunningGuard,
@@ -717,8 +717,8 @@ impl<P: Spawn> Launcher<P> {
             .map_err(|e| LaunchError::Spawn(e.to_string()))?;
         // Release file pins once the process has started so the product isn't
         // blocked from opening its own files; keep folder pins in `Launched`
-        // until it exits so no folder in the build can be renamed or swapped
-        // while the loader or runtime resolves paths inside it (Windows).
+        // until exit to protect the build root and descriptor subfolders
+        // while the loader or runtime resolves paths inside them (Windows).
         let mut folder_pins = pins.into_folders();
         drop(pinned);
         drop(working_dir);

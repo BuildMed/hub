@@ -15,12 +15,11 @@
 //! its files is read, and every checked file is pinned (nobody can write,
 //! replace or rename it). The handles come back as [`Pins`]: file pins are
 //! released once the process has started, while folder pins stay in
-//! [`Launched`](super::Launched) until the product exits, so every path the
-//! product resolves keeps naming what was checked. Unix has no sharing modes,
-//! so a pin there would hold nothing: each file is closed once checked, and
-//! each file's folders are opened for it and closed after, so a build of
-//! thousands of files and hundreds of folders stays within the process's
-//! descriptor limit.
+//! [`Launched`](super::Launched) until the product exits. This prevents
+//! renaming the pinned folders. Individual files can still be replaced
+//! once their pins are released. Unix has no sharing modes, so each file
+//! and its folders are closed after the check to stay within the process's
+//! descriptor limit even on large builds.
 //!
 //! **Which error:** when several of these files fail, the one reported is the
 //! first in the descriptor's order (the entry executable is checked before
