@@ -1240,6 +1240,89 @@ async fn activating_with_a_lost_index_rebuilds_it_with_every_known_library() {
     assert_eq!(index.products().len(), 1);
 }
 
+#[tokio::test]
+async fn a_library_the_player_adds_is_indexed_by_its_canonical_path() {
+    let world = World::new("install-index-add");
+    let machine = world.machine();
+    activate_v1(&world, &machine).await;
+    let added = world.root.join("Added");
+    std::fs::create_dir_all(&added).unwrap();
+
+    let canonical = machine.add_library(&added).unwrap();
+    assert_eq!(canonical, added.to_str().unwrap());
+    // Adding it again changes nothing, and the product stays listed.
+    machine.add_library(&added).unwrap();
+    let index = machine.index().unwrap().index;
+    assert_eq!(
+        index.libraries(),
+        [world.library.to_str().unwrap(), added.to_str().unwrap()]
+    );
+    assert_eq!(index.products().len(), 1);
+    // A missing folder isn't added.
+    let missing = machine
+        .add_library(&world.root.join("Missing"))
+        .unwrap_err();
+    assert!(matches!(missing, InstallError::Io { .. }), "{missing:?}");
+    assert_eq!(machine.index().unwrap().index.libraries().len(), 2);
+}
+
+#[tokio::test]
+async fn a_library_behind_a_link_is_not_added() {
+    let world = World::new("install-index-add-link");
+    let machine = world.machine();
+    let outside = world.root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let linked = world.root.join("linked");
+    dir_link(&outside, &linked);
+    let err = machine.add_library(&linked).unwrap_err();
+    assert!(matches!(err, InstallError::Unsafe { .. }), "{err:?}");
+    assert!(machine.index().unwrap().index.libraries().len() == 1);
+}
+
+#[tokio::test]
+async fn a_build_size_counts_its_files_and_skips_links() {
+    let world = World::new("install-build-size");
+    let machine = world.machine();
+    activate_v1(&world, &machine).await;
+    fn walk(dir: &Path) -> u64 {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                let meta = std::fs::symlink_metadata(e.path()).unwrap();
+                if meta.is_dir() {
+                    walk(&e.path())
+                } else {
+                    meta.len()
+                }
+            })
+            .sum()
+    }
+    let expected = walk(&world.build_dir("v1"));
+    assert!(expected > 0);
+    let size = machine
+        .build_size(&world.library, &product(), &build("v1"))
+        .unwrap();
+    assert_eq!(size, expected);
+
+    // A link planted in the build isn't followed.
+    let outside = world.root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("big.bin"), vec![0u8; 4096]).unwrap();
+    dir_link(&outside, &world.build_dir("v1").join("planted"));
+    let size = machine
+        .build_size(&world.library, &product(), &build("v1"))
+        .unwrap();
+    assert_eq!(size, expected);
+
+    // A build that isn't there is an error, not zero.
+    assert!(
+        machine
+            .build_size(&world.library, &product(), &build("v9"))
+            .is_err()
+    );
+}
+
 // ---- Windows behaviour ----
 
 #[cfg(windows)]

@@ -442,3 +442,17 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Tester keys | **`tester-keys.py --api create`** writes the key to a new file and prints the KV entry (hash, value, metadata) for the API's bulk write; it calls nothing. Revoking writes `revoked` with the same metadata; entries are never deleted, so the hub can say "revoked" rather than "unknown". |
 | Tamper tests | **Run before the clean install, by overwriting one object in R2 directly and restoring it from the publish folder** (`docs/tracer-bullet.md`, part E): a record with one changed byte and its old signature, then a chunk with one flipped bit. `hub-publish upload` run again afterwards is the check that R2 is whole, since it reads back and compares every object. |
 | Record expiry | **`--expires-in-days 30` for the tracer bullet's record** rather than the default 7, so a re-run within the month needs no new publish. |
+
+## 2026-12-19 (Settings, #36; made by the Settings lane, for the chief of staff to confirm)
+
+| Topic | Decision |
+|---|---|
+| Library list | **Settings lists every Library the Hub index knows**, plus the default and the player's own (`settings.json`), each once: so a Library another Windows user added shows too. The index is user-writable, so each path is opened from the volume root through the engine's `Fs` seam (links refused) before its free space is read, its size counted or File Explorer is shown it. Unreachable ones show as "Unavailable". |
+| Used space | **The active builds of the products the index places in that Library**, counted through the `Fs` seam (`Machine::build_size`): links and reparse points are skipped, never followed, and the walk stops at 200,000 entries. Staging and old builds aren't counted. |
+| Add a Library | **A typed full path**, checked as text like "Install to"'s folder (`check_library`: no `..`, not the hub's own folders, not inside or around another Library), created through the `Fs` seam, then registered in the Hub index by its canonical path (`Machine::add_library`) and in `settings.json`. No folder-picker plugin, so no new crate. |
+| Default Library | **Per player**, in `settings.json`. "Install to" and a resumed install use it; it falls back to `%ProgramFiles%\BuildMed\Library` if the chosen one is no longer listed. The machine default (ADR 0004) is unchanged. |
+| Open folder | **The shell's `explore` verb** (`ShellExecuteW`), which opens folders only, on the canonical path of a listed Library. |
+| Auto-update default | **A per-player default for new installs** (on unless turned off); a product's own choice in "Install to" wins. |
+| Download speed limit | **Paced in the hub, not the engine**: a `Source` wrapper books each fetched object's share of time at the limit on one shared clock and returns when its slot comes. The limit is read at every object, so a change applies to a running download at once. Idle time isn't saved up. Accepted range 64 KB/s to 10 GB/s, shown in MB/s. |
+| Start with Windows | **Off by default; a `Run` value under the player's own HKCU** (`BuildMed Hub`, the running exe quoted). Per user and needs no admin. Needs the `Win32_System_Registry` feature of `windows-sys`, which already ships; no new crate. |
+| Stubs | **Check for updates** waits for #24; **sign-in** for #87 (the tester key field stays in Account); **third-party notices** for #26. Each is shown as disabled or as a dashed "arrives in a later version" box. |

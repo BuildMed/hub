@@ -41,9 +41,6 @@ pub struct Hub {
     ticker: StoredValue<Option<IntervalHandle>>,
 }
 
-/// The Account section's index in Settings, where the tester key lives.
-const ACCOUNT_SECTION: usize = 3;
-
 impl Hub {
     pub fn new(settings_open: RwSignal<bool>, settings_section: RwSignal<usize>) -> Self {
         let hub = Self {
@@ -123,7 +120,9 @@ impl Hub {
     }
 
     pub fn open_account(&self) {
-        self.settings_section.set(ACCOUNT_SECTION);
+        // The Account section, where the tester key lives.
+        self.settings_section
+            .set(crate::settings::section_index("account").unwrap_or(0));
         self.settings_open.set(true);
     }
 

@@ -20,6 +20,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -39,6 +40,12 @@ use tokio::sync::mpsc;
 
 use crate::config::{Config, Setup, SourceConfig};
 use crate::trust_store::DevTrustStore;
+
+mod folders;
+mod throttle;
+
+pub use folders::{DownloadPrefs, LibraryInfo};
+use throttle::Throttled;
 
 /// The products the hub can install now. MedSim is "Coming soon" and lives
 /// only in the UI's catalog.
@@ -167,7 +174,7 @@ pub enum ErrorKind {
 }
 
 impl UiError {
-    fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+    pub(crate) fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
             message: message.into(),
@@ -176,7 +183,7 @@ impl UiError {
         }
     }
 
-    fn with(mut self, detail: impl ToString) -> Self {
+    pub(crate) fn with(mut self, detail: impl ToString) -> Self {
         self.detail = Some(detail.to_string());
         self
     }
@@ -358,8 +365,14 @@ impl Source for AnySource {
 struct Settings {
     /// Per product; a product not listed updates automatically.
     auto_update: BTreeMap<String, bool>,
-    /// Libraries the player installed into, besides the default one.
+    /// Libraries the player installed into or added, besides the default one.
     libraries: Vec<PathBuf>,
+    /// The Library new installs go to, if not `%ProgramFiles%\BuildMed\Library`.
+    default_library: Option<PathBuf>,
+    /// Whether a new install updates automatically; on if unset.
+    default_auto_update: Option<bool>,
+    /// The download speed limit in bytes per second, if any.
+    download_limit: Option<u64>,
 }
 
 // ---- The service ----
@@ -419,6 +432,9 @@ pub struct Library<P: Spawn = OsSpawner> {
     keys: Result<TesterKeys<Box<dyn KeyStore>>, StoreError>,
     settings_path: Option<PathBuf>,
     settings: Mutex<Settings>,
+    /// The download speed limit (bytes per second, `0` for none), shared
+    /// with running downloads.
+    limit: Arc<AtomicU64>,
     launcher: Launcher<P>,
     options: Options,
     now: fn() -> u64,
@@ -472,16 +488,18 @@ impl<P: Spawn + 'static> Library<P> {
         launcher: Launcher<P>,
         emit: Emit,
     ) -> Self {
-        let settings = settings_path
+        let settings: Settings = settings_path
             .as_deref()
             .and_then(|p| std::fs::read(p).ok())
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
+        let limit = Arc::new(AtomicU64::new(settings.download_limit.unwrap_or(0)));
         Self {
             setup: config.setup,
             keys,
             settings_path,
             settings: Mutex::new(settings),
+            limit,
             launcher,
             options: Options::default(),
             now: unix_now,
@@ -525,10 +543,12 @@ impl<P: Spawn + 'static> Library<P> {
     }
 
     fn auto_update(&self, product: &str) -> bool {
-        self.settings()
+        let settings = self.settings();
+        settings
             .auto_update
             .get(product)
             .copied()
+            .or(settings.default_auto_update)
             .unwrap_or(true)
     }
 
@@ -775,7 +795,7 @@ impl<P: Spawn + 'static> Library<P> {
         let setup = self.setup()?.clone();
         let id = self.product(product)?;
         let library = match library {
-            None => setup.library.clone(),
+            None => self.default_library(&setup),
             Some(raw) => check_library(&raw, &setup, &self.libraries(&setup))?,
         };
         let free_bytes = probe_library(&library)?;
@@ -872,7 +892,7 @@ impl<P: Spawn + 'static> Library<P> {
         let partial = entry.partial.take();
         let library = library
             .or_else(|| partial.as_ref().map(|p| p.library.clone()))
-            .unwrap_or_else(|| setup.library.clone());
+            .unwrap_or_else(|| self.default_library(setup));
         // A stopped download in another Library is left for Cancel.
         let (digests, leftover) = match partial {
             Some(p) if same_path(&p.library, &library) => (p.digests, None),
@@ -1033,7 +1053,7 @@ impl<P: Spawn + 'static> Library<P> {
             cancel,
             ..self.options.clone()
         };
-        let source = Arc::new(self.source(&setup)?);
+        let source = self.source(&setup)?;
         let track = Self::track(&id)?;
         // Checked again here, against the trust state of this moment.
         let accepted = self.release(&setup, &source, &track, &options).await?;
@@ -1069,6 +1089,7 @@ impl<P: Spawn + 'static> Library<P> {
                     self.on_event(product, generation, event);
                 }
             };
+            let source = Arc::new(Throttled::new(source, self.limit.clone()));
             let stage = download::stage(source, &accepted, &staging, &options, Some(tx));
             let (staged, ()) = tokio::join!(stage, forward);
             staged?

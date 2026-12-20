@@ -278,6 +278,122 @@ pub async fn play(product: &str) -> Result<(), HubError> {
         .map(|_| ())
 }
 
+// ---- Settings (#36) ----
+
+/// One Library, as Settings lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LibraryInfo {
+    pub path: String,
+    pub is_default: bool,
+    pub is_machine: bool,
+    pub available: bool,
+    pub free_bytes: Option<u64>,
+    pub used_bytes: u64,
+    pub products: Vec<String>,
+}
+
+impl LibraryInfo {
+    fn read(value: &JsValue) -> Option<Self> {
+        let products = field(value, "products")
+            .dyn_into::<js_sys::Array>()
+            .map(|list| list.iter().filter_map(|v| v.as_string()).collect())
+            .unwrap_or_default();
+        Some(Self {
+            path: text(value, "path")?,
+            is_default: flag(value, "is_default").unwrap_or(false),
+            is_machine: flag(value, "is_machine").unwrap_or(false),
+            available: flag(value, "available").unwrap_or(false),
+            free_bytes: number(value, "free_bytes"),
+            used_bytes: number(value, "used_bytes").unwrap_or(0),
+            products,
+        })
+    }
+
+    fn read_list(value: JsValue) -> Result<Vec<Self>, HubError> {
+        let list: js_sys::Array = value.dyn_into().map_err(|_| unexpected())?;
+        Ok(list.iter().filter_map(|v| Self::read(&v)).collect())
+    }
+}
+
+/// Settings' Downloads choices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DownloadPrefs {
+    pub auto_update: bool,
+    /// Bytes per second, or `None` for no limit.
+    pub limit: Option<u64>,
+}
+
+impl DownloadPrefs {
+    fn read(value: &JsValue) -> Option<Self> {
+        Some(Self {
+            auto_update: flag(value, "auto_update")?,
+            limit: number(value, "limit"),
+        })
+    }
+}
+
+/// What Settings shows besides the Libraries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prefs {
+    pub version: String,
+    pub downloads: DownloadPrefs,
+    pub starts_with_windows: bool,
+}
+
+pub async fn libraries() -> Result<Vec<LibraryInfo>, HubError> {
+    LibraryInfo::read_list(call("library_folders", &[]).await?)
+}
+
+pub async fn add_library(folder: &str) -> Result<Vec<LibraryInfo>, HubError> {
+    LibraryInfo::read_list(call("library_add", &[("folder", folder.into())]).await?)
+}
+
+pub async fn set_default_library(folder: &str) -> Result<Vec<LibraryInfo>, HubError> {
+    LibraryInfo::read_list(call("library_set_default", &[("folder", folder.into())]).await?)
+}
+
+pub async fn open_library(folder: &str) -> Result<(), HubError> {
+    call("library_open", &[("folder", folder.into())])
+        .await
+        .map(|_| ())
+}
+
+pub async fn prefs() -> Result<Prefs, HubError> {
+    let value = call("settings_get", &[]).await?;
+    let read = || {
+        Some(Prefs {
+            version: text(&value, "version")?,
+            downloads: DownloadPrefs::read(&field(&value, "downloads"))?,
+            starts_with_windows: flag(&value, "starts_with_windows")?,
+        })
+    };
+    read().ok_or_else(unexpected)
+}
+
+pub async fn set_downloads(prefs: DownloadPrefs) -> Result<DownloadPrefs, HubError> {
+    let value = call(
+        "downloads_set",
+        &[
+            ("autoUpdate", prefs.auto_update.into()),
+            (
+                "limit",
+                prefs
+                    .limit
+                    .map_or(JsValue::NULL, |n| JsValue::from_f64(n as f64)),
+            ),
+        ],
+    )
+    .await?;
+    DownloadPrefs::read(&value).ok_or_else(unexpected)
+}
+
+pub async fn set_startup(on: bool) -> Result<bool, HubError> {
+    call("startup_set", &[("on", on.into())])
+        .await?
+        .as_bool()
+        .ok_or_else(unexpected)
+}
+
 /// Calls `on_view` with every `hub://product` event, for the page's lifetime.
 pub async fn listen(on_view: impl Fn(ProductView) + 'static) {
     let handler = Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {

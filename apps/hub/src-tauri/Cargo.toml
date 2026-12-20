@@ -22,6 +22,8 @@ tokio = { version = "1.54.2", features = ["rt", "sync", "time", "macros"] }
 # Tests publish a build with throwaway keys; hub-publish is a developer tool and never ships.
 [dev-dependencies]
 hub-publish = { path = "../../../tools/hub-publish" }
+# Paused time for the download speed limit's tests.
+tokio = { version = "1.54.2", features = ["test-util"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [
@@ -29,6 +31,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_Security",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
     "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

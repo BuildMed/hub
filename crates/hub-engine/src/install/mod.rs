@@ -76,6 +76,8 @@ const INDEX_LOCK: &str = "index.lock";
 const PENDING: char = '~';
 /// Free space kept back beyond what a copy needs.
 pub const SPACE_RESERVE: u64 = 64 * 1024 * 1024;
+/// The most folder entries [`Machine::build_size`] counts.
+pub const MAX_SIZE_ENTRIES: usize = 200_000;
 /// How often, and how long apart, the finished build folder's rename is
 /// tried again (an antivirus scan may hold a file in it for a moment).
 const RENAME_RETRIES: u32 = 10;
@@ -1208,6 +1210,71 @@ impl<F: Fs> Machine<F> {
         let _lock = self.lock_index()?;
         let old = self.read_index()?;
         self.rebuild_locked(old.as_ref())
+    }
+
+    /// Adds a Library the player chose (Settings, #36) to the Hub index, by
+    /// the canonical path of the folder it opens from the volume root, and
+    /// returns that path. A link on the way is refused, never followed. The
+    /// folder must exist.
+    pub fn add_library(&self, library: &Path) -> Result<String, InstallError> {
+        let dir = self.fs.open_path(library).map_err(at(library))?;
+        let canonical = self
+            .fs
+            .path_of(&dir)
+            .map_err(at(library))
+            .and_then(|p| text_path(&p))?;
+        self.update_index(|index| index.add_library(&canonical))?;
+        Ok(canonical)
+    }
+
+    /// The bytes in `product`'s build `build` in `library`, counted through
+    /// the `Fs` seam: a link or reparse point in the tree is skipped, never
+    /// followed. At most [`MAX_SIZE_ENTRIES`] entries are counted, so a
+    /// planted tree can't keep the walk going; past that it is a lower bound.
+    pub fn build_size(
+        &self,
+        library: &Path,
+        product: &ProductId,
+        build: &BuildId,
+    ) -> Result<u64, InstallError> {
+        let lib = self.fs.open_path(library).map_err(at(library))?;
+        let product_dir = self
+            .fs
+            .open_dir(&lib, product.as_str())
+            .map_err(at(library))?;
+        let builds = self
+            .fs
+            .open_dir(&product_dir, BUILDS)
+            .map_err(at(library))?;
+        let root = self
+            .fs
+            .open_dir(&builds, build.as_str())
+            .map_err(at(library))?;
+        let mut total = 0u64;
+        let mut seen = 0usize;
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            for entry in self.fs.list(&dir).map_err(at(library))? {
+                seen += 1;
+                if seen > MAX_SIZE_ENTRIES {
+                    return Ok(total);
+                }
+                match entry.kind {
+                    EntryKind::File => {
+                        if let Ok((_, meta)) = self.fs.open_read(&dir, &entry.name) {
+                            total = total.saturating_add(meta.len);
+                        }
+                    }
+                    EntryKind::Dir => {
+                        if let Ok(child) = self.fs.open_dir(&dir, &entry.name) {
+                            stack.push(child);
+                        }
+                    }
+                    EntryKind::Other => {}
+                }
+            }
+        }
+        Ok(total)
     }
 
     fn update_index(&self, change: impl FnOnce(&mut HubIndex)) -> Result<(), InstallError> {

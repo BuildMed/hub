@@ -5,7 +5,7 @@
 //! chosen with `?data=demo|worst&state=<state>` and a small switcher at the
 //! bottom of the window. The switcher never renders inside the app.
 
-use crate::bridge::{HubError, Offer, Status, Step};
+use crate::bridge::{DownloadPrefs, HubError, LibraryInfo, Offer, Prefs, Status, Step};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Data {
@@ -49,6 +49,12 @@ fn query() -> web_sys::UrlSearchParams {
     web_sys::UrlSearchParams::new_with_str(&search).expect("a query string")
 }
 
+/// The Settings section to open at load (`?settings=library`), for
+/// screenshots of each section.
+pub fn settings_section() -> Option<String> {
+    query().get("settings")
+}
+
 pub fn initial() -> (Data, String) {
     let q = query();
     let data = match q.get("data").as_deref() {
@@ -67,7 +73,10 @@ pub fn remember(data: Data, state: &str) {
     let Some(window) = web_sys::window() else {
         return;
     };
-    let url = format!("?data={}&state={state}", data.key());
+    let mut url = format!("?data={}&state={state}", data.key());
+    if let Some(section) = settings_section() {
+        url.push_str(&format!("&settings={section}"));
+    }
     if let Ok(history) = window.history() {
         let _ = history.replace_state_with_url(&wasm_bindgen::JsValue::NULL, "", Some(&url));
     }
@@ -204,4 +213,95 @@ pub fn status(data: Data, state: &str) -> (Status, bool) {
         _ => Status::NotInstalled,
     };
     (status, state.starts_with("dialog"))
+}
+
+// ---- Settings (#36) ----
+
+fn library(path: &str, used: u64, free: Option<u64>, products: &[&str]) -> LibraryInfo {
+    LibraryInfo {
+        path: path.to_owned(),
+        is_default: false,
+        is_machine: false,
+        available: true,
+        free_bytes: free,
+        used_bytes: used,
+        products: products.iter().map(|p| (*p).to_owned()).collect(),
+    }
+}
+
+/// Settings' Library list.
+pub fn libraries(data: Data) -> Vec<LibraryInfo> {
+    match data {
+        Data::Demo => vec![
+            LibraryInfo {
+                is_default: true,
+                is_machine: true,
+                ..library(
+                    r"C:\Program Files\BuildMed\Library",
+                    6_815_744,
+                    Some(412_316_860_416),
+                    &["hub-test-app"],
+                )
+            },
+            library(r"D:\BuildMed Library", 0, Some(1_717_986_918_400), &[]),
+        ],
+        Data::Worst => vec![
+            LibraryInfo {
+                is_machine: true,
+                ..library(
+                    r"C:\Program Files\BuildMed\Library",
+                    1_319_413_953_331,
+                    Some(0),
+                    &["medsim", "hub-test-app"],
+                )
+            },
+            LibraryInfo {
+                is_default: true,
+                ..library(
+                    r"D:\Users\Aleksandra Wiśniewska-Kowalczyk\Documents\BuildMed Library on the external SSD (Samsung T7 Shield 4TB)",
+                    18_446_744_073_709,
+                    Some(18_446_744_073_709_551),
+                    &[
+                        "medsim",
+                        "laparoscopic-cholecystectomy-trainer-advanced-suturing-module",
+                        "hub-test-app",
+                    ],
+                )
+            },
+            library(
+                r"E:\BuildMedLibraryWithAnExtremelyLongFolderNameThatHasNoSpacesAnywhereSoItCannotWrapAtAWordBoundaryAndMustBreakSomewhereElse",
+                1,
+                Some(1023),
+                &["x"],
+            ),
+            library(r"F:\医学シミュレーション\🩺 ライブラリ", 0, None, &[]),
+            library(r"Z:\", 0, Some(512), &[]),
+            LibraryInfo {
+                available: false,
+                ..library(r"G:\Removable drive\BuildMed Library", 0, None, &["medsim"])
+            },
+        ],
+    }
+}
+
+/// The Settings choices and version.
+pub fn prefs(data: Data) -> Prefs {
+    match data {
+        Data::Demo => Prefs {
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            downloads: DownloadPrefs {
+                auto_update: true,
+                limit: None,
+            },
+            starts_with_windows: false,
+        },
+        Data::Worst => Prefs {
+            version: "12.104.3-rc.17+build.2026.12.19-0001".to_owned(),
+            downloads: DownloadPrefs {
+                auto_update: false,
+                limit: Some(64 * 1024),
+            },
+            starts_with_windows: true,
+        },
+    }
 }
