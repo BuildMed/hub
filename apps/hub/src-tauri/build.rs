@@ -1,8 +1,8 @@
 fn main() {
     // App commands are declared here (ADR 0001), so no window can reach
     // them unless a capability allows it: the tester key commands (#14,
-    // `src/tester_key.rs`), the product commands (#18, `src/commands.rs`)
-    // and the Settings commands (#36, the same file).
+    // `src/tester_key.rs`), the product commands (#18, `src/commands.rs`),
+    // the Settings commands (#36, the same file) and sign-in (#87).
     //
     // The Windows manifest asks for `asInvoker` (ADR 0004, "The hub runs
     // unelevated"); `src/manifest.rs` tests what ends up in the exe.
@@ -10,6 +10,10 @@ fn main() {
     let windows = tauri_build::WindowsAttributes::new()
         .app_manifest(include_str!("windows-app-manifest.xml"));
     let commands = tauri_build::AppManifest::new().commands(&[
+        "sign_in_status",
+        "sign_in",
+        "sign_in_cancel",
+        "sign_out",
         "tester_key_status",
         "tester_key_set",
         "tester_key_remove",

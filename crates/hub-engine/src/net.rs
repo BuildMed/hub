@@ -1,0 +1,50 @@
+//! HTTP transport shared by the Worker and account API.
+use std::sync::Arc;
+use std::time::Duration;
+
+use reqwest::{Client, Url, redirect};
+use rustls_platform_verifier::BuilderVerifierExt;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// The longest wait for any bytes of a reply before the attempt is retried.
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(crate) fn is_loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain("localhost")) => true,
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        _ => false,
+    }
+}
+
+/// Both the download Worker and account API carry credentials.
+pub(crate) fn http_client(origin: &Url) -> Result<Client, String> {
+    let loopback = origin.scheme() == "http" && is_loopback(origin);
+    // rustls deprecates ring's provider only for lacking post-quantum key
+    // exchange. aws-lc-rs has it, at the cost of a large C build; moving
+    // to it is a follow-up. Downloads also require signatures (ADR 0003).
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_platform_verifier()
+        .map_err(|e| e.to_string())?
+        .with_no_client_auth();
+    let mut builder = Client::builder()
+        .tls_backend_preconfigured(tls)
+        .redirect(redirect::Policy::none())
+        .referer(false)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .https_only(!loopback);
+    if loopback {
+        // A proxy from the environment would see a plain-HTTP key.
+        builder = builder.no_proxy();
+        if origin.host_str() == Some("localhost") {
+            builder = builder.resolve("localhost", (std::net::Ipv4Addr::LOCALHOST, 0).into());
+        }
+    }
+    builder.build().map_err(|e| e.to_string())
+}

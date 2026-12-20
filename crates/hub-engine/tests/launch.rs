@@ -731,6 +731,12 @@ impl Fs for Planting {
     fn open_dir_pinned(&self, parent: &Self::Dir, name: &str) -> Result<Self::Dir, FsError> {
         OsFs.open_dir_pinned(parent, name)
     }
+    fn open_dir_for_removal(&self, parent: &Self::Dir, name: &str) -> Result<Self::Dir, FsError> {
+        OsFs.open_dir_for_removal(parent, name)
+    }
+    fn remove_leaf(&self, parent: &Self::Dir, name: &str) -> Result<(), FsError> {
+        OsFs.remove_leaf(parent, name)
+    }
     fn create_dir_pinned(&self, parent: &Self::Dir, name: &str) -> Result<Self::Dir, FsError> {
         OsFs.create_dir_pinned(parent, name)
     }
@@ -833,6 +839,12 @@ impl Fs for Planting {
     }
     fn path_of(&self, dir: &Self::Dir) -> Result<PathBuf, FsError> {
         OsFs.path_of(dir)
+    }
+    fn file_in_use(&self, dir: &Self::Dir, name: &str) -> Result<bool, FsError> {
+        OsFs.file_in_use(dir, name)
+    }
+    fn dir_in_use(&self, dir: &Self::Dir) -> Result<bool, FsError> {
+        OsFs.dir_in_use(dir)
     }
 }
 

@@ -15,12 +15,10 @@
 //!   (`rustls-platform-verifier`), never bundled roots (`docs/decisions.md`).
 
 use std::fmt;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, HeaderValue, RANGE, USER_AGENT};
-use reqwest::{Client, StatusCode, Url, redirect};
-use rustls_platform_verifier::BuilderVerifierExt;
+use reqwest::{Client, StatusCode, Url};
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -31,10 +29,6 @@ use super::source::{ObjectKey, Source, SourceError, quota_resume_at};
 pub const MARKER_HEADER: &str = "buildmed-hub-worker";
 /// The most of an error body read, to find its JSON `error` code.
 const MAX_ERROR_BODY: usize = 4096;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// The longest wait for any bytes of a reply before the attempt is retried.
-const READ_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// Why a Worker source couldn't be set up.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum WorkerConfigError {
@@ -67,32 +61,7 @@ impl WorkerSource {
     /// `https://buildmed-hub-worker.<subdomain>.workers.dev`.
     pub fn new(origin: &str, key: TesterKey) -> Result<Self, WorkerConfigError> {
         let origin = parse_origin(origin)?;
-        let loopback = origin.scheme() == "http";
-        // rustls deprecates ring's provider only for lacking post-quantum key
-        // exchange. aws-lc-rs has it, at the cost of a large C build; moving
-        // to it is a follow-up. Integrity never rests on TLS (ADR 0003).
-        #[allow(deprecated)]
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let tls = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| WorkerConfigError::Tls(e.to_string()))?
-            .with_platform_verifier()
-            .map_err(|e| WorkerConfigError::Tls(e.to_string()))?
-            .with_no_client_auth();
-        let mut builder = Client::builder()
-            .tls_backend_preconfigured(tls)
-            .redirect(redirect::Policy::none())
-            .referer(false)
-            .connect_timeout(CONNECT_TIMEOUT)
-            .read_timeout(READ_TIMEOUT)
-            .https_only(!loopback);
-        if loopback {
-            // A proxy from the environment would see a plain-HTTP key.
-            builder = builder.no_proxy();
-        }
-        let client = builder
-            .build()
-            .map_err(|e| WorkerConfigError::Tls(e.to_string()))?;
+        let client = crate::net::http_client(&origin).map_err(WorkerConfigError::Tls)?;
         let mut authorization = HeaderValue::from_str(&format!("Bearer {}", key.expose()))
             .expect("a parsed tester key is a valid header value");
         authorization.set_sensitive(true);
