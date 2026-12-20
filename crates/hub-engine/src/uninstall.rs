@@ -20,9 +20,9 @@
 //!   and `Fs::remove_empty_dir`). Any unmanaged file, subfolder or reparse
 //!   point is left untouched and reported in [`Uninstalled::left_behind`].
 //! - **Running builds:** refuses to uninstall while any build of the product
-//!   is in `running` ([`UninstallError::BuildInUse`]). Currently driven by
-//!   in-memory [`RunningBuilds`]; once #69 lands, cross-user / post-restart
-//!   in-use detection plugs in here as well.
+//!   is in `running` or probed in use on disk via [`build_in_use`] (#69,
+//!   covering builds started by another Windows user or before a hub restart),
+//!   returning [`UninstallError::BuildInUse`] before deleting anything.
 //! - **Hub index & machine state:** [`uninstall_product`] removes the product
 //!   from `state\index\index.json`. [`uninstall_all_products`] clears plain
 //!   files inside `state\index\` and `state\locks\` (leaving both folders
@@ -38,7 +38,8 @@ use crate::digest::Blake3Digest;
 use crate::id::{BuildId, ProductId};
 use crate::install::fs::{EntryKind, Fs, FsError};
 use crate::install::{
-    InstallError, MAX_RECEIPT_LEN, Machine, ProductLock, RECEIPT_FILE, Receipt, read_limited,
+    InstallError, MAX_RECEIPT_LEN, Machine, ProductLock, RECEIPT_FILE, Receipt, build_in_use,
+    read_limited,
 };
 use crate::launch::{EVIDENCE_FILES, LaunchError, ROOTS, RunningBuilds, read_evidence};
 use crate::trust::{Trust, TrustError, TrustStore};
@@ -174,8 +175,24 @@ pub fn uninstall_product<F: Fs, T: TrustStore>(
                 reason: "the active build folder is a link or not a directory".into(),
             });
         }
+        Err(FsError::InUse) => {
+            return Err(UninstallError::BuildInUse {
+                build: active_build,
+            });
+        }
         Err(e) => return Err(install_at(&active_path)(e)),
     };
+    // Probe the active build for any open/mapped files or working directories
+    // across users and hub restarts (#69) before deleting anything.
+    match build_in_use(fs, &active_dir) {
+        Ok(true) | Err(FsError::InUse) => {
+            return Err(UninstallError::BuildInUse {
+                build: active_build,
+            });
+        }
+        Ok(false) => {}
+        Err(e) => return Err(install_at(&active_path)(e)),
+    }
     let active_descriptor = verify_build_dir(
         fs,
         trust,
@@ -186,15 +203,41 @@ pub fn uninstall_product<F: Fs, T: TrustStore>(
         Some(receipt.descriptor()),
     )?;
 
-    // 3. Verified! Delete only managed files and empty dirs, never following
-    //    reparse points or deleting unmanaged entries.
+    // Also probe every other managed build folder (old builds, `~old-*` from
+    // `reactivate`, and `~trash-*` from #69 collection) BEFORE deleting a
+    // single file, so a product with any build in use is refused whole.
+    let mut build_entries = fs.list_strict(&builds).map_err(install_at(&builds_path))?;
+    build_entries.sort_by(|a, b| a.name.cmp(&b.name));
+    for entry in &build_entries {
+        if entry.name.eq_ignore_ascii_case(active_build.as_str()) || entry.kind != EntryKind::Dir {
+            continue;
+        }
+        let Some(other_id) = parse_managed_build_id(&entry.name) else {
+            continue;
+        };
+        let entry_path = builds_path.join(&entry.name);
+        match fs.open_dir(&builds, &entry.name) {
+            Ok(other_dir) => match build_in_use(fs, &other_dir) {
+                Ok(true) | Err(FsError::InUse) => {
+                    return Err(UninstallError::BuildInUse { build: other_id });
+                }
+                Ok(false) | Err(FsError::NotFound) => {}
+                Err(e) => return Err(install_at(&entry_path)(e)),
+            },
+            Err(FsError::NotFound) => {}
+            Err(FsError::InUse) => return Err(UninstallError::BuildInUse { build: other_id }),
+            Err(e) => return Err(install_at(&entry_path)(e)),
+        }
+    }
+
+    // 3. Verified and idle! Delete only managed files and empty dirs, never
+    //    following reparse points or deleting unmanaged entries.
     let mut removed_files = 0usize;
     let mut left_behind = Vec::new();
 
-    // 3a. Other build folders in `builds\` (e.g. old builds): remove only
-    //     those whose own `.hub\` evidence verifies for this product.
-    let mut build_entries = fs.list_strict(&builds).map_err(install_at(&builds_path))?;
-    build_entries.sort_by(|a, b| a.name.cmp(&b.name));
+    // 3a. Other build folders in `builds\` (e.g. old builds, `~old-*` and
+    //     `~trash-*` leftovers): remove only those whose own `.hub\` evidence
+    //     verifies for this product.
     for entry in build_entries {
         if entry.name.eq_ignore_ascii_case(active_build.as_str()) {
             continue;
@@ -207,10 +250,7 @@ pub fn uninstall_product<F: Fs, T: TrustStore>(
             });
             continue;
         }
-        let Some(other_id) = BuildId::parse(&entry.name)
-            .ok()
-            .or_else(|| parse_aside_build_id(&entry.name))
-        else {
+        let Some(other_id) = parse_managed_build_id(&entry.name) else {
             left_behind.push(LeftBehind {
                 path: entry_path,
                 reason: "unmanaged folder in builds".into(),
@@ -1090,6 +1130,26 @@ fn remove_empty_or_record<F: Fs>(
             reason: e.to_string(),
         });
     }
+}
+
+/// Parses any managed build folder name inside `builds\`:
+/// - a plain `<buildId>`,
+/// - `~trash-<buildId>` (left when #69 build collection detached an old build),
+/// - `~old-<buildId>-<pid>-<counter>` (left when [`Machine::reactivate`] moved
+///   a same-ID build aside).
+///
+/// The folder's `.hub\` signed evidence is still verified cryptographically
+/// against [`Trust::verify_managed_evidence`] before anything inside is removed.
+fn parse_managed_build_id(name: &str) -> Option<BuildId> {
+    if let Ok(id) = BuildId::parse(name) {
+        return Some(id);
+    }
+    if let Some(rest) = name.strip_prefix("~trash-") {
+        return BuildId::parse(rest)
+            .ok()
+            .or_else(|| parse_aside_build_id(rest));
+    }
+    parse_aside_build_id(name)
 }
 
 /// Parses a `~old-<buildId>-<pid>-<counter>` folder name left when

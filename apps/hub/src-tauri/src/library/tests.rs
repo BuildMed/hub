@@ -241,6 +241,8 @@ fn wait_for(lib: &Library<Recorder>, done: impl Fn(&ProductState) -> bool) -> Pr
 enum Mode {
     /// Serve the publish folder, as the Worker serves R2.
     Serve,
+    /// Hand matching connections to the test to leave the response pending.
+    Hold(&'static str, mpsc::UnboundedSender<std::net::TcpStream>),
     /// Answer every request with this Worker error.
     Refuse(u16, &'static str),
     /// Serve the evidence and descriptor, but answer chunks with Cloudflare's
@@ -267,7 +269,8 @@ fn stub(root: &Path, mode: Mode) -> Stub {
             let Ok(mut stream) = stream else { continue };
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut line = String::new();
-            if reader.read_line(&mut line).is_err() {
+            // Cancellation can close a connection before any request is sent.
+            if matches!(reader.read_line(&mut line), Ok(0) | Err(_)) {
                 continue;
             }
             let path = line.split(' ').nth(1).unwrap_or("/").to_owned();
@@ -283,6 +286,10 @@ fn stub(root: &Path, mode: Mode) -> Stub {
             let mode = m.lock().unwrap().clone();
             let key = path.trim_start_matches('/');
             let (status, marked, body): (u16, bool, Vec<u8>) = match mode {
+                Mode::Hold(prefix, pending) if key.starts_with(prefix) => {
+                    let _ = pending.send(stream);
+                    continue;
+                }
                 Mode::Refuse(status, code) => (
                     status,
                     true,
@@ -476,6 +483,97 @@ fn bad_folders_are_refused_before_anything_starts() {
         assert_eq!(err.kind, ErrorKind::Folder, "{raw:?}");
     }
     assert_eq!(state(&lib), ProductState::NotInstalled);
+}
+
+#[test]
+fn shutdown_interrupts_stalled_requests_and_leaves_staging_reusable() {
+    for prefix in ["roots/", "chunks/"] {
+        let world = World::new("shutdown-stalled");
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let stub = stub(&world.publish, Mode::Hold(prefix, tx));
+        let world = world.with_source(SourceConfig::Worker(stub.origin.clone()));
+        let (lib, _, _) = library(&world, keyed());
+        let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+        rt().block_on(async {
+            let install = tokio::spawn(lib.clone().run_install(PRODUCT.into(), target, run));
+            let _pending = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_secs(3), lib.shutdown())
+                    .await
+                    .unwrap()
+            );
+            install.await.unwrap();
+            assert!(matches!(state(&lib), ProductState::Paused { .. }));
+            if prefix == "chunks/" {
+                assert_eq!(std::fs::read_dir(world.staging()).unwrap().count(), 1);
+            }
+        });
+
+        *stub.mode.lock().unwrap() = Mode::Serve;
+        let (reopened, _, _) = library(&world, keyed());
+        let (target, run) = reopened.start_install(PRODUCT, None, None).unwrap();
+        rt().block_on(reopened.clone().run_install(PRODUCT.into(), target, run));
+        assert!(matches!(state(&reopened), ProductState::Installed { .. }));
+    }
+}
+
+#[test]
+fn shutdown_exits_once_when_idle() {
+    let world = World::new("shutdown-idle");
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    rt().block_on(async {
+        assert!(lib.shutdown().await);
+        assert!(!lib.shutdown().await);
+    });
+}
+
+#[test]
+fn shutdown_waits_for_jobs_and_preserves_their_stop_policy() {
+    for phase in ["downloading", "activating", "cancelling"] {
+        let world = World::new(phase);
+        let (lib, _, _) = library(&world, MemoryStore::new());
+        let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+        rt().block_on(async {
+            match phase {
+                "activating" => {
+                    let mut entries = lib.entries();
+                    let entry = entries.get_mut(PRODUCT).unwrap();
+                    entry.job.as_mut().unwrap().activating = true;
+                }
+                "cancelling" => lib.cancel(PRODUCT).await.unwrap(),
+                _ => {}
+            }
+            let mut close = std::pin::pin!(lib.shutdown());
+            // Poll close first, before allowing the claimed job to finish.
+            tokio::select! {
+                biased;
+                _ = &mut close => panic!("exited while {phase}"),
+                () = std::future::ready(()) => {}
+            }
+            assert!(
+                !lib.shutdown().await,
+                "a second close must not bypass the wait"
+            );
+            lib.clone().run_install(PRODUCT.into(), target, run).await;
+            assert!(
+                tokio::time::timeout(Duration::from_secs(2), close)
+                    .await
+                    .unwrap()
+            );
+            match phase {
+                "activating" => assert!(matches!(state(&lib), ProductState::Installed { .. })),
+                "cancelling" => assert_eq!(state(&lib), ProductState::NotInstalled),
+                _ => assert!(matches!(state(&lib), ProductState::Paused { .. })),
+            }
+            assert_eq!(
+                lib.start_install(PRODUCT, None, None).unwrap_err().kind,
+                ErrorKind::Busy
+            );
+        });
+    }
 }
 
 #[test]

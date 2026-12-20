@@ -329,15 +329,17 @@ async fn running_build_refuses_uninstall() {
 }
 
 #[tokio::test]
-async fn uninstall_cleans_verified_reactivate_aside_folder() {
-    let world = World::new("uninstall-aside");
+async fn uninstall_cleans_verified_reactivate_aside_and_trash_folders() {
+    let world = World::new("uninstall-aside-trash");
     world
         .install_in(&world.library, "hub-test-app", "v1", 1)
         .await;
 
     let builds_dir = world.library.join("hub-test-app").join("builds");
     let verified_aside = builds_dir.join("~old-v1-1234-0");
+    let verified_trash = builds_dir.join("~trash-v1");
     copy_dir_all(&builds_dir.join("v1"), &verified_aside);
+    copy_dir_all(&builds_dir.join("v1"), &verified_trash);
 
     let product = ProductId::parse("hub-test-app").unwrap();
     let machine = world.machine();
@@ -353,6 +355,7 @@ async fn uninstall_cleans_verified_reactivate_aside_folder() {
         uninstalled.left_behind
     );
     assert!(!verified_aside.exists());
+    assert!(!verified_trash.exists());
     assert!(!world.library.join("hub-test-app").exists());
 }
 
@@ -530,6 +533,83 @@ async fn windows_library_junction_is_refused() {
             .exists()
     );
     std::fs::remove_dir(&link_lib).unwrap();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_open_file_in_active_or_trash_build_blocks_uninstall_and_headless() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let world = World::new("uninstall-win-in-use");
+    world
+        .install_in(&world.library, "hub-test-app", "v1", 1)
+        .await;
+
+    let builds_dir = world.library.join("hub-test-app").join("builds");
+    let trash_dir = builds_dir.join("~trash-v1");
+    copy_dir_all(&builds_dir.join("v1"), &trash_dir);
+
+    let product = ProductId::parse("hub-test-app").unwrap();
+    let machine = world.machine();
+    let running = RunningBuilds::default();
+
+    // 1. Holding a file open in the active build blocks both `uninstall_product`
+    //    and `uninstall_all_products` (with empty `RunningBuilds`, #69).
+    let held_active = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0x1 | 0x2 | 0x4)
+        .open(builds_dir.join("v1").join("data").join("greeting.txt"))
+        .unwrap();
+    {
+        let lock = machine.lock(&product).unwrap();
+        let err =
+            uninstall::uninstall_product(&machine, &world.trust(), &lock, &world.library, &[])
+                .unwrap_err();
+        assert!(matches!(err, UninstallError::BuildInUse { .. }), "{err:?}");
+    }
+    let report = uninstall::uninstall_all_products(&machine, &world.trust(), &running).unwrap();
+    assert!(report.removed.is_empty());
+    assert!(!report.state_cleared);
+    assert_eq!(report.left_behind.len(), 1);
+    assert!(
+        world
+            .library
+            .join("hub-test-app")
+            .join("receipt.json")
+            .exists()
+    );
+    drop(held_active);
+
+    // 2. Holding a file open in a sibling `~trash-v1` build also blocks
+    //    uninstalling the product whole before anything is deleted.
+    let held_trash = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0x1 | 0x2 | 0x4)
+        .open(trash_dir.join("data").join("greeting.txt"))
+        .unwrap();
+    {
+        let lock = machine.lock(&product).unwrap();
+        let err =
+            uninstall::uninstall_product(&machine, &world.trust(), &lock, &world.library, &[])
+                .unwrap_err();
+        assert!(matches!(err, UninstallError::BuildInUse { .. }), "{err:?}");
+    }
+    assert!(
+        world
+            .library
+            .join("hub-test-app")
+            .join("receipt.json")
+            .exists()
+    );
+    drop(held_trash);
+
+    // 3. Once no file is open, `uninstall_all_products` removes both builds
+    //    and clears machine state.
+    let report = uninstall::uninstall_all_products(&machine, &world.trust(), &running).unwrap();
+    assert_eq!(report.removed.len(), 1);
+    assert!(report.left_behind.is_empty(), "{:?}", report.left_behind);
+    assert!(report.state_cleared);
+    assert!(!world.library.join("hub-test-app").exists());
 }
 
 fn copy_dir_all(src: &Path, dst: &Path) {

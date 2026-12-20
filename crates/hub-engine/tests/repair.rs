@@ -602,3 +602,72 @@ async fn windows_junction_in_build_is_removed_without_touching_target() {
     // Victim target and its sentinel file are completely untouched!
     assert_eq!(std::fs::read(&sentinel).unwrap(), b"do not touch");
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn windows_open_file_blocks_repair_and_reactivate_even_with_empty_running() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let world = World::install("repair-win-in-use", sample_files(), 65_536).await;
+    let greeting = world.build_dir().join("data").join("greeting.txt");
+    // Hold a file open with FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+    // (simulating another user or a process that survived a hub restart, #69).
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0x1 | 0x2 | 0x4)
+        .open(&greeting)
+        .unwrap();
+
+    let machine = world.machine();
+    let lock = machine.lock(&world.product).unwrap();
+
+    // 1. `verify_active_build` refuses with `RepairError::BuildInUse` even
+    //    when `running` is empty.
+    let err = repair::verify_active_build(&machine, &world.trust(), &lock, &world.library, &[])
+        .unwrap_err();
+    assert!(matches!(err, RepairError::BuildInUse { .. }), "{err:?}");
+
+    // 2. `Machine::reactivate` also refuses with `InstallError::BuildInUse`.
+    let (os, arch) = this_platform().unwrap();
+    let release = TestKey::new("release-1");
+    let mut record = record_value(&release, 1, 1);
+    record["build_id"] = json!("v1");
+    record["os"] = json!(match os {
+        hub_engine::record::Os::Windows => "windows",
+        hub_engine::record::Os::Macos => "macos",
+        hub_engine::record::Os::Linux => "linux",
+    });
+    record["arch"] = json!(match arch {
+        hub_engine::record::Arch::X86_64 => "x86_64",
+        hub_engine::record::Arch::Aarch64 => "aarch64",
+    });
+    record["descriptor"] = descriptor_ref(&world.published);
+    let evidence =
+        world
+            .pub_keys
+            .evidence_with(&release, key_auth_json(1, 1, &release), record, 1, 1);
+    let accepted = world.trust().accept(&evidence, NOW).unwrap();
+    let staging = machine.prepare_staging(&lock, &world.library).unwrap();
+    let staged = download::stage(
+        Arc::new(FolderSource::new(&world.objects)),
+        &accepted,
+        &staging,
+        &Options::default(),
+        None,
+    )
+    .await
+    .unwrap();
+    let err = machine
+        .reactivate(&lock, &world.library, &staged, &accepted, &[])
+        .unwrap_err();
+    assert!(matches!(err, InstallError::BuildInUse { .. }), "{err:?}");
+
+    // Once the external handle closes, both repair and reactivate succeed.
+    drop(held);
+    assert!(
+        repair::verify_active_build(&machine, &world.trust(), &lock, &world.library, &[]).is_ok()
+    );
+    machine
+        .reactivate(&lock, &world.library, &staged, &accepted, &[])
+        .unwrap();
+}

@@ -28,6 +28,9 @@ pub enum FsError {
     NotFound,
     #[error("already exists")]
     Exists,
+    /// A sharing or lock violation, or an entry pending deletion.
+    #[error("file or folder in use")]
+    InUse,
     /// A reparse point or link, or an entry of the wrong kind (a file where a
     /// folder was expected, say), or a name that isn't one plain component.
     #[error("a link, reparse point or unexpected kind of entry")]
@@ -42,6 +45,10 @@ pub enum FsError {
 
 impl From<io::Error> for FsError {
     fn from(e: io::Error) -> Self {
+        #[cfg(windows)]
+        if windows::is_in_use(&e) {
+            return Self::InUse;
+        }
         match e.kind() {
             io::ErrorKind::NotFound => Self::NotFound,
             io::ErrorKind::AlreadyExists => Self::Exists,
@@ -113,6 +120,11 @@ pub trait Fs: Send + Sync {
     /// delete it (on Windows, a handle that doesn't share delete), so a path
     /// through it keeps naming the same folder. On Unix it is [`Fs::open_dir`].
     fn open_dir_pinned(&self, parent: &Self::Dir, name: &str) -> Result<Self::Dir, FsError>;
+    /// Pins an existing directory with permission to rename and delete it
+    /// through this same handle. On Unix the operations check its identity.
+    fn open_dir_for_removal(&self, parent: &Self::Dir, name: &str) -> Result<Self::Dir, FsError>;
+    /// Unlinks only a file or link, never recursing if a directory was substituted.
+    fn remove_leaf(&self, parent: &Self::Dir, name: &str) -> Result<(), FsError>;
     /// Creates the folder `name` in `parent` like [`Fs::create_dir`], and pins
     /// it like [`Fs::open_dir_pinned`], so nobody else can rename, delete or
     /// replace it while the handle is open. [`Fs::rename_open_dir`] renames
@@ -219,6 +231,18 @@ pub trait Fs: Send + Sync {
     fn volume_id(&self, dir: &Self::Dir) -> Result<String, FsError>;
     /// The folder's canonical absolute path, as the OS resolves its handle.
     fn path_of(&self, dir: &Self::Dir) -> Result<PathBuf, FsError>;
+    /// Whether the plain file `name` in `dir` is currently open or mapped by
+    /// any process (across users and hub restarts). On Windows this opens
+    /// `name` without following reparse points and queries
+    /// `FileProcessIdsUsingFileInformation`; on Unix (development only) it
+    /// checks the entry without following symlinks and returns `Ok(false)`.
+    fn file_in_use(&self, dir: &Self::Dir, name: &str) -> Result<bool, FsError>;
+    /// Whether the open folder `dir` has any other open handle referencing it
+    /// (for example, another process's working directory). On Windows this
+    /// queries `FileProcessIdsUsingFileInformation` on `dir` itself (which
+    /// excludes `dir`'s own handle); on Unix (development only) it returns
+    /// `Ok(false)`.
+    fn dir_in_use(&self, dir: &Self::Dir) -> Result<bool, FsError>;
 }
 
 /// The real filesystem.

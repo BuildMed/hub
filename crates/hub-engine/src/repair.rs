@@ -41,7 +41,7 @@ use crate::download::{
 };
 use crate::id::{BuildId, ProductId};
 use crate::install::fs::{EntryKind, Fs, FsError};
-use crate::install::{InstallError, Machine, ProductLock, fits};
+use crate::install::{InstallError, Machine, ProductLock, build_in_use, fits};
 use crate::launch::{LaunchError, read_evidence, this_platform};
 use crate::record::{Arch, Os};
 use crate::trust::{Trust, TrustError, TrustStore};
@@ -189,8 +189,16 @@ pub fn verify_active_build<F: Fs, T: TrustStore>(
                 "the active build folder is missing or unsafe".into(),
             ));
         }
+        Err(FsError::InUse) => return Err(RepairError::BuildInUse { build }),
         Err(e) => return Err(install_at(&build_path)(e)),
     };
+    // Cross-user / post-restart in-use probe (#69): `build_dir` is our only
+    // open handle to the build folder here.
+    match build_in_use(fs, &build_dir) {
+        Ok(true) | Err(FsError::InUse) => return Err(RepairError::BuildInUse { build }),
+        Ok(false) => {}
+        Err(e) => return Err(install_at(&build_path)(e)),
+    }
 
     let (evidence, descriptor_bytes) =
         read_evidence(fs, trust, &build_dir, &build_path).map_err(map_evidence_error)?;
@@ -446,7 +454,23 @@ fn scan_build<F: Fs>(
         .map_err(install_at(&builds_path))?;
     let build_dir = fs
         .open_dir(&builds, verified.build.as_str())
-        .map_err(install_at(&build_path))?;
+        .map_err(|e| match e {
+            FsError::InUse => RepairError::BuildInUse {
+                build: verified.build.clone(),
+            },
+            other => install_at(&build_path)(other),
+        })?;
+    // Probe again right before modifying `builds\<buildId>\` so a process
+    // started while chunks were downloading isn't disturbed (#69).
+    match build_in_use(fs, &build_dir) {
+        Ok(true) | Err(FsError::InUse) => {
+            return Err(RepairError::BuildInUse {
+                build: verified.build.clone(),
+            });
+        }
+        Ok(false) => {}
+        Err(e) => return Err(install_at(&build_path)(e)),
+    }
 
     let tree = build_expected_tree(&verified.descriptor);
     let total_bytes = verified.descriptor.total_length();
@@ -677,7 +701,23 @@ fn apply_repair<F: Fs>(
         .map_err(install_at(&builds_path))?;
     let build_dir = fs
         .open_dir(&builds, verified.build.as_str())
-        .map_err(install_at(&build_path))?;
+        .map_err(|e| match e {
+            FsError::InUse => RepairError::BuildInUse {
+                build: verified.build.clone(),
+            },
+            other => install_at(&build_path)(other),
+        })?;
+    // Probe again right before modifying `builds\<buildId>\` so a process
+    // started while chunks were downloading isn't disturbed (#69).
+    match build_in_use(fs, &build_dir) {
+        Ok(true) | Err(FsError::InUse) => {
+            return Err(RepairError::BuildInUse {
+                build: verified.build.clone(),
+            });
+        }
+        Ok(false) => {}
+        Err(e) => return Err(install_at(&build_path)(e)),
+    }
 
     // Remove wrong-kind entries occupying expected subfolders (never following
     // links) before creating missing subfolders.

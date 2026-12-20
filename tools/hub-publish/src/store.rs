@@ -228,12 +228,14 @@ fn check_endpoint(url: &Url) -> Result<(), String> {
 
 fn read_credentials_file(path: &Path) -> Result<Vec<(String, String)>, String> {
     let shown = path.display();
-    if crate::key::in_git_tree(path).map_err(|e| format!("{shown}: {e}"))? {
+    let full = std::fs::canonicalize(path).map_err(|e| format!("{shown}: {e}"))?;
+    let folder = full.parent().unwrap_or(&full);
+    if crate::key::in_git_tree(folder).map_err(|e| format!("{shown}: {e}"))? {
         return Err(format!(
             "{shown} is inside a Git working tree; keep R2 credentials outside every clone"
         ));
     }
-    let meta = std::fs::metadata(path).map_err(|e| format!("{shown}: {e}"))?;
+    let meta = std::fs::metadata(&full).map_err(|e| format!("{shown}: {e}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -246,7 +248,7 @@ fn read_credentials_file(path: &Path) -> Result<Vec<(String, String)>, String> {
     if !meta.is_file() || meta.len() > 16 * 1024 {
         return Err(format!("{shown} isn't a credentials file"));
     }
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{shown}: {e}"))?;
+    let text = std::fs::read_to_string(&full).map_err(|e| format!("{shown}: {e}"))?;
     let mut out = Vec::new();
     for (n, line) in text.lines().enumerate() {
         let line = line.trim();

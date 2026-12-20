@@ -84,7 +84,8 @@ pub struct EvidenceError {
 /// no next root JSON (at most [`MAX_ROOTS`]), then the key authorisation and
 /// the record. A root whose JSON exists but whose signature doesn't is an
 /// error, not the end of the history. Unavailable fetches are retried as
-/// [`Options`] says; cancelling [`Options::cancel`] stops at the next object.
+/// [`Options`] says. Cancellation interrupts a pending request and returns
+/// the complete roots fetched so far.
 pub async fn fetch_evidence<S: Source>(
     source: &S,
     track: &Track,
@@ -193,10 +194,12 @@ async fn fetch_object<S: Source>(
     let mut buf = Vec::new();
     let mut failures = 0;
     loop {
-        if options.cancel.is_cancelled() {
-            return Err(DownloadError::Cancelled);
-        }
-        let error = match source.fetch(key, &mut buf, limit).await {
+        let result = tokio::select! {
+            biased;
+            () = options.cancel.cancelled() => return Err(DownloadError::Cancelled),
+            result = source.fetch(key, &mut buf, limit) => result,
+        };
+        let error = match result {
             Ok(()) => return Ok(buf),
             Err(SourceError::DailyQuota { resume_at }) => {
                 return Err(DownloadError::DailyQuota { resume_at });

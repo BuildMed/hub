@@ -101,6 +101,140 @@ git -C "$repo" add last-line.ps1
 if git -C "$repo" commit -q -m utf16-last >/dev/null 2>&1; then bad "commit should be refused: token on a UTF-16 file's unterminated last line"; else
     ok "commit refused: token on a UTF-16 file's unterminated last line"; git -C "$repo" reset -q --hard HEAD; git -C "$repo" clean -qfd; fi
 
+printf 'token %s\n' "$gh_token" | iconv -f UTF-8 -t UTF-16LE > "$repo/nobom-le.ps1"
+git -C "$repo" add nobom-le.ps1
+if git -C "$repo" commit -q -m nobom-le >/dev/null 2>&1; then bad "commit should be refused: token in a BOM-less UTF-16LE file"; else
+    ok "commit refused: token in a BOM-less UTF-16LE file"; git -C "$repo" reset -q --hard HEAD; git -C "$repo" clean -qfd; fi
+
+printf 'token %s\n' "$gh_token" | iconv -f UTF-8 -t UTF-16BE > "$repo/nobom-be.ps1"
+git -C "$repo" add nobom-be.ps1
+if git -C "$repo" commit -q -m nobom-be >/dev/null 2>&1; then bad "commit should be refused: token in a BOM-less UTF-16BE file"; else
+    ok "commit refused: token in a BOM-less UTF-16BE file"; git -C "$repo" reset -q --hard HEAD; git -C "$repo" clean -qfd; fi
+
+{ printf 'password = "%s42ab"\n' "$(printf 'm%.0s' {1..10})" | iconv -f UTF-8 -t UTF-16LE; printf 'x'; } > "$repo/nobom-odd.dat"
+git -C "$repo" add nobom-odd.dat
+if git -C "$repo" commit -q -m nobom-odd >/dev/null 2>&1; then bad "commit should be refused: password in odd-length BOM-less UTF-16LE"; else
+    ok "commit refused: password in odd-length BOM-less UTF-16LE"; git -C "$repo" reset -q --hard HEAD; git -C "$repo" clean -qfd; fi
+
+printf 'plain utf16 text\n' | iconv -f UTF-8 -t UTF-16LE > "$repo/nobom-ok.txt"
+git -C "$repo" add nobom-ok.txt
+if git -C "$repo" commit -q -m nobom-ok >/dev/null 2>&1; then ok "commit passes: benign BOM-less UTF-16LE text"; else
+    bad "commit should pass: benign BOM-less UTF-16LE text"; git -C "$repo" reset -q --hard HEAD; git -C "$repo" clean -qfd; fi
+
+# Image signature checks (disguised extensions and screenshot names).
+mkdir -p "$repo/docs"
+printf '\x89PNG\r\n\x1a\n\0\0\0\rIHDR' > "$repo/docs/diagram.bin"
+git -C "$repo" add docs/diagram.bin
+if git -C "$repo" commit -q -m png-magic >/dev/null 2>&1; then bad "commit should be refused: disguised PNG outside art folders"; else
+    ok "commit refused: disguised PNG outside art folders"; git -C "$repo" reset -q --hard HEAD; git -C "$repo" clean -qfd; fi
+
+mkdir -p "$repo/docs"
+printf '\xff\xd8\xff\xe0\0\x10JFIF' > "$repo/docs/photo.dat"
+git -C "$repo" add docs/photo.dat
+if git -C "$repo" commit -q -m jpg-magic >/dev/null 2>&1; then bad "commit should be refused: disguised JPEG outside art folders"; else
+    ok "commit refused: disguised JPEG outside art folders"; git -C "$repo" reset -q --hard HEAD; git -C "$repo" clean -qfd; fi
+
+mkdir -p "$repo/docs"
+printf 'GIF89a\x01\0\x01\0' > "$repo/docs/anim.dat"
+git -C "$repo" add docs/anim.dat
+if git -C "$repo" commit -q -m gif-magic >/dev/null 2>&1; then bad "commit should be refused: disguised GIF outside art folders"; else
+    ok "commit refused: disguised GIF outside art folders"; git -C "$repo" reset -q --hard HEAD; git -C "$repo" clean -qfd; fi
+
+mkdir -p "$repo/docs"
+printf 'RIFF\x10\0\0\0WEBP' > "$repo/docs/pic.dat"
+git -C "$repo" add docs/pic.dat
+if git -C "$repo" commit -q -m webp-magic >/dev/null 2>&1; then bad "commit should be refused: disguised WebP outside art folders"; else
+    ok "commit refused: disguised WebP outside art folders"; git -C "$repo" reset -q --hard HEAD; git -C "$repo" clean -qfd; fi
+
+mkdir -p "$repo/docs"
+printf 'BM\x1a\0\0\0\0\0\0\0\x1a\0\0\0\x0c\0\0\0\x01\0\x01\0\x01\0\x18\0' > "$repo/docs/banner.dat"
+git -C "$repo" add docs/banner.dat
+if git -C "$repo" commit -q -m bmp-magic >/dev/null 2>&1; then bad "commit should be refused: disguised BMP outside art folders"; else
+    ok "commit refused: disguised BMP outside art folders"; git -C "$repo" reset -q --hard HEAD; git -C "$repo" clean -qfd; fi
+
+mkdir -p "$repo/apps/hub/assets"
+printf '\x89PNG\r\n\x1a\n\0\0\0\rIHDR' > "$repo/apps/hub/assets/Screenshot 2026-12-20.bin"
+git -C "$repo" add "apps/hub/assets/Screenshot 2026-12-20.bin"
+if git -C "$repo" commit -q -m png-shot-bin >/dev/null 2>&1; then bad "commit should be refused: disguised PNG screenshot in art folder"; else
+    ok "commit refused: disguised PNG screenshot in art folder"; git -C "$repo" reset -q --hard HEAD; git -C "$repo" clean -qfd; fi
+
+mkdir -p "$repo/apps/hub/assets"
+printf '\x89PNG\r\n\x1a\n\0\0\0\rIHDR' > "$repo/apps/hub/assets/Screenshot 2026-12-20.svg"
+git -C "$repo" add "apps/hub/assets/Screenshot 2026-12-20.svg"
+if git -C "$repo" commit -q -m png-shot-svg >/dev/null 2>&1; then bad "commit should be refused: PNG disguised as SVG screenshot"; else
+    ok "commit refused: PNG disguised as SVG screenshot"; git -C "$repo" reset -q --hard HEAD; git -C "$repo" clean -qfd; fi
+
+mkdir -p "$repo/apps/hub/assets" "$repo/docs"
+printf '\x89PNG\r\n\x1a\n\0\0\0\rIHDR' > "$repo/apps/hub/assets/ok-art.png"
+cp "$repo/apps/hub/assets/ok-art.png" "$repo/docs/copied-art.bin"
+git -C "$repo" add apps/hub/assets/ok-art.png docs/copied-art.bin
+if git -C "$repo" commit -q -m shared-png-blob >/dev/null 2>&1; then bad "commit should be refused: image blob copied outside art folder"; else
+    ok "commit refused: image blob copied outside art folder"; git -C "$repo" reset -q --hard HEAD; git -C "$repo" clean -qfd; fi
+
+expect_commit pass "text starting with BM is not a BMP" notes-bm.txt $'BM notes for BuildMed\n'
+
+# Pre-commit formatting checks an index snapshot, not the working tree.
+if command -v cargo >/dev/null 2>&1 && cargo fmt --version >/dev/null 2>&1; then
+    fmt_repo=$work/fmt-repo
+    git init -q -b main "$fmt_repo"
+    git -C "$fmt_repo" config user.email test@example.invalid
+    git -C "$fmt_repo" config user.name test
+    git -C "$fmt_repo" config commit.gpgsign false
+    git -C "$fmt_repo" config core.autocrlf false
+    mkdir -p "$fmt_repo/scripts" "$fmt_repo/src" "$fmt_repo/worker/src"
+    cp -R "$src/.githooks" "$fmt_repo/.githooks"
+    cp "$src/scripts/guard.sh" "$fmt_repo/scripts/guard.sh"
+    git -C "$fmt_repo" config core.hooksPath .githooks
+    printf '[package]\nname = "fmt-test"\nversion = "0.1.0"\nedition = "2024"\n' > "$fmt_repo/Cargo.toml"
+    printf 'pub fn a() -> u8 {\n    1\n}\n' > "$fmt_repo/src/lib.rs"
+    printf '[package]\nname = "fmt-worker"\nversion = "0.1.0"\nedition = "2024"\n\n[workspace]\n' > "$fmt_repo/worker/Cargo.toml"
+    printf 'pub fn w() -> u8 {\n    1\n}\n' > "$fmt_repo/worker/src/lib.rs"
+    git -C "$fmt_repo" add -A
+    git -C "$fmt_repo" commit -q -m init || { echo "could not init fmt scratch repo" >&2; exit 2; }
+
+    # Staged is formatted; working tree has unstaged unformatted edits -> must pass.
+    printf 'pub fn a() -> u8 {\n    2\n}\n' > "$fmt_repo/src/lib.rs"
+    git -C "$fmt_repo" add src/lib.rs
+    printf 'pub fn a()->u8{   99   }\n' > "$fmt_repo/src/lib.rs"
+    if git -C "$fmt_repo" commit -q -m "formatted staged, dirty worktree" >/dev/null 2>&1; then
+        ok "pre-commit fmt passes when staged index is formatted despite unformatted worktree"
+    else
+        bad "pre-commit fmt should pass when staged index is formatted"
+    fi
+    git -C "$fmt_repo" checkout -- src/lib.rs
+
+    # Staged is unformatted; working tree is formatted -> must refuse.
+    printf 'pub fn a()->u8{   3   }\n' > "$fmt_repo/src/lib.rs"
+    git -C "$fmt_repo" add src/lib.rs
+    printf 'pub fn a() -> u8 {\n    3\n}\n' > "$fmt_repo/src/lib.rs"
+    if git -C "$fmt_repo" commit -q -m "unformatted staged, clean worktree" >/dev/null 2>&1; then
+        bad "pre-commit fmt should refuse unformatted staged index even when worktree is formatted"
+    else
+        ok "pre-commit fmt refuses unformatted staged index even when worktree is formatted"
+    fi
+    git -C "$fmt_repo" reset -q --hard HEAD
+
+    # Same for worker/: staged formatted with dirty worktree passes; staged unformatted with clean worktree fails.
+    printf 'pub fn w() -> u8 {\n    2\n}\n' > "$fmt_repo/worker/src/lib.rs"
+    git -C "$fmt_repo" add worker/src/lib.rs
+    printf 'pub fn w()->u8{   99   }\n' > "$fmt_repo/worker/src/lib.rs"
+    if git -C "$fmt_repo" commit -q -m "worker formatted staged, dirty worktree" >/dev/null 2>&1; then
+        ok "pre-commit fmt passes worker/ when staged index is formatted despite unformatted worktree"
+    else
+        bad "pre-commit fmt should pass worker/ when staged index is formatted"
+    fi
+    git -C "$fmt_repo" checkout -- worker/src/lib.rs
+
+    printf 'pub fn w()->u8{   3   }\n' > "$fmt_repo/worker/src/lib.rs"
+    git -C "$fmt_repo" add worker/src/lib.rs
+    printf 'pub fn w() -> u8 {\n    3\n}\n' > "$fmt_repo/worker/src/lib.rs"
+    if git -C "$fmt_repo" commit -q -m "worker unformatted staged, clean worktree" >/dev/null 2>&1; then
+        bad "pre-commit fmt should refuse unformatted worker/ staged index"
+    else
+        ok "pre-commit fmt refuses unformatted worker/ staged index"
+    fi
+fi
+
 printf 'apps/hub/assets/\ndocs/\n' > "$repo/.githooks/image-paths"
 mkdir -p "$repo/docs"
 printf '\x89PNG\n' > "$repo/docs/diagram.png"
