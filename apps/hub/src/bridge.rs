@@ -451,7 +451,10 @@ pub async fn sign_out() -> Result<(), Code> {
 
 /// Calls `on_status` with every `hub://sign-in` event, for the page's
 /// lifetime: sign-in, cancellation, sign-out and a session that ended.
-pub async fn listen_sign_in(on_status: impl Fn(Remote) + 'static) {
+/// Returns whether the listener was registered; if not, the caller reads
+/// the status itself.
+#[must_use]
+pub async fn listen_sign_in(on_status: impl Fn(Remote) + 'static) -> bool {
     let handler = Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
         if let Some(status) = field(&event, "payload")
             .as_string()
@@ -460,7 +463,9 @@ pub async fn listen_sign_in(on_status: impl Fn(Remote) + 'static) {
             on_status(status);
         }
     });
-    if tauri_listen("hub://sign-in", &handler).await.is_ok() {
+    let registered = tauri_listen("hub://sign-in", &handler).await.is_ok();
+    if registered {
         handler.forget();
     }
+    registered
 }

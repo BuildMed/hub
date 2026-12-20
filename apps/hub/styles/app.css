@@ -173,8 +173,9 @@ h3 {
   cursor: not-allowed;
 }
 
-/* Destructive: the armed Cancel, and Remove key on hover. */
-.status__button--cancel.is-armed {
+/* Destructive: the armed Cancel and Sign out, and Remove key on hover. */
+.status__button--cancel.is-armed,
+.account__sign-out.is-armed {
   border-color: transparent;
   background: var(--danger);
   color: #fff;
@@ -192,7 +193,8 @@ h3 {
     background: var(--accent-hover);
   }
 
-  .status__button--cancel.is-armed:hover {
+  .status__button--cancel.is-armed:hover,
+  .account__sign-out.is-armed:hover {
     background: var(--danger-hover);
   }
 
@@ -856,7 +858,8 @@ p.gate__message {
   font-size: 12px;
 }
 
-/* Settings, Account: Sign out asks twice. Armed, it turns destructive. */
+/* Settings, Account: Sign out asks twice; armed, it uses the destructive
+   style above. */
 .account__actions {
   display: flex;
   flex-wrap: wrap;
@@ -868,18 +871,6 @@ p.gate__message {
 .account__actions .settings__note {
   flex: 1 1 16em;
   font-weight: 400;
-}
-
-.account__sign-out.is-armed {
-  border-color: transparent;
-  background: var(--danger);
-  color: #fff;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .account__sign-out.is-armed:hover {
-    background: var(--danger-hover);
-  }
 }
 
 /* ---- News ---- */

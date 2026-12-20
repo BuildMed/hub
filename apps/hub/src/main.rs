@@ -20,7 +20,7 @@ use leptos::ev;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
-use account::{Account, AccountButton, SignInScreen};
+use account::{Account, AccountButton, SignInAnnouncer, SignInScreen};
 use install::{ActionArea, DemoSwitcher, Hub, InstallDialog};
 use products::{PRODUCTS, Product, Status};
 use settings::{SettingsGear, SettingsView};
@@ -52,11 +52,30 @@ fn App() -> impl IntoView {
         _ => Gate::SignIn,
     });
     // The Library's Settings and dialog close behind the sign-in screen.
-    Effect::new(move |_| {
-        if gate.get() == Gate::SignIn {
+    // When the gate changes (signed in, signed out, a session that ended),
+    // the focused control has gone with the old screen: focus moves to
+    // Sign in, or to the selected product's tile.
+    Effect::new(move |before: Option<Gate>| {
+        let now = gate.get();
+        if now == Gate::SignIn {
             hub.dialog.set(false);
             settings_open.set(false);
         }
+        if before.is_some_and(|b| b != Gate::Checking && b != now) {
+            request_animation_frame(move || {
+                let lost = document()
+                    .active_element()
+                    .is_none_or(|e| e.tag_name().eq_ignore_ascii_case("body"));
+                if lost {
+                    match now {
+                        Gate::SignIn => focus_by_id(account::SIGN_IN_ID),
+                        Gate::Open => focus_tile(selected.get_untracked()),
+                        Gate::Checking => {}
+                    }
+                }
+            });
+        }
+        now
     });
     // The demo can open Settings at a section (`?settings=library`).
     if hub.demo.get_untracked().is_some()
@@ -77,6 +96,8 @@ fn App() -> impl IntoView {
             // The title bar stays usable (minimise, close, drag) while the
             // dialog is open.
             <TitleBar hub=hub account=account />
+            // Above the gate, so it outlives the screens it speaks for.
+            <SignInAnnouncer account=account />
             {move || match gate.get() {
                 // The status is read from this PC: a moment at most.
                 Gate::Checking => view! { <div class="body body--gate"></div> }.into_any(),

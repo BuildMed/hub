@@ -18,7 +18,7 @@ use crate::demo;
 use crate::focus_by_id;
 use crate::install::Hub;
 
-const SIGN_IN_ID: &str = "gate-sign-in";
+pub const SIGN_IN_ID: &str = "gate-sign-in";
 const REOPEN_ID: &str = "gate-reopen";
 const SIGN_OUT_ID: &str = "account-sign-out";
 const SIGN_OUT_HINT_ID: &str = "account-sign-out-hint";
@@ -149,6 +149,9 @@ pub struct Model {
     /// attempt; answers to older calls are ignored.
     attempt: Option<u32>,
     attempts: u32,
+    /// "Open the page again" is cancelling the old attempt; its new one
+    /// starts only after that, and a second press waits for it.
+    restarting: Option<u32>,
     /// Sign out was pressed and hasn't answered yet.
     pub signing_out: bool,
     /// Why the last Sign out failed, shown beside it.
@@ -168,6 +171,7 @@ impl Model {
             message: None,
             attempt: None,
             attempts: 0,
+            restarting: None,
             signing_out: false,
             sign_out_error: None,
         }
@@ -199,6 +203,7 @@ impl Model {
             return false;
         }
         self.attempt = None;
+        self.restarting = None;
         self.phase = Phase::SignedOut;
         self.message = None;
         true
@@ -206,13 +211,29 @@ impl Model {
 
     /// "Open the page again": the engine never hands out the sign-in
     /// address, so this cancels the attempt and starts a fresh one, which
-    /// opens a new tab. Returns the new attempt's number.
+    /// opens a new tab. Returns the new attempt's number; the caller
+    /// cancels the old one, then asks [`Model::restart_ready`] before it
+    /// calls `sign_in`. One restart at a time: a second press while the
+    /// first is cancelling does nothing.
     pub fn restart(&mut self) -> Option<u32> {
-        if self.phase != Phase::SigningIn {
+        if self.phase != Phase::SigningIn || self.restarting.is_some() {
             return None;
         }
         self.cancel();
-        self.start()
+        let attempt = self.start()?;
+        self.restarting = Some(attempt);
+        Some(attempt)
+    }
+
+    /// The old attempt is cancelled. Returns whether this restart is still
+    /// wanted (no Cancel, no sign-in, no sign-out since), so `sign_in`
+    /// should be called for it.
+    pub fn restart_ready(&mut self, attempt: u32) -> bool {
+        if self.restarting != Some(attempt) {
+            return false;
+        }
+        self.restarting = None;
+        self.attempt == Some(attempt)
     }
 
     /// Sign out was confirmed. Returns whether to call `sign_out`.
@@ -222,6 +243,10 @@ impl Model {
         }
         self.signing_out = true;
         self.sign_out_error = None;
+        // Whatever attempt signed this session in is over: its late
+        // answer must not reopen the Library after the sign-out.
+        self.attempt = None;
+        self.restarting = None;
         true
     }
 
@@ -251,6 +276,7 @@ impl Model {
                     return Then::Nothing;
                 }
                 self.attempt = None;
+                self.restarting = None;
                 match result {
                     Ok(()) => {
                         self.phase = Phase::SignedIn;
@@ -293,9 +319,18 @@ impl Model {
     fn status(&mut self, remote: Remote) {
         match remote {
             Remote::SignedIn => {
+                // The engine says so before `sign_in` returns (it still
+                // has the browser tab to finish), so this, not the call's
+                // answer, ends the attempt: a sign-out in between must not
+                // be undone by that answer.
+                self.attempt = None;
+                self.restarting = None;
+                if self.phase != Phase::SignedIn {
+                    // A new session: an old Sign out error isn't about it.
+                    self.sign_out_error = None;
+                }
                 self.phase = Phase::SignedIn;
                 self.message = None;
-                self.sign_out_error = None;
             }
             Remote::SigningIn => {
                 if self.phase != Phase::SigningIn {
@@ -375,12 +410,19 @@ fn sign_out_failure(code: Code) -> &'static str {
     }
 }
 
-/// What a screen reader hears when the phase changes.
-fn announcement(model: &Model) -> &'static str {
-    match (model.phase, model.message) {
+/// What a screen reader hears when sign-in moves from `before` to `now`.
+/// Nothing at startup: a remembered account opening isn't news. A failed
+/// attempt's message is its own alert.
+pub fn announcement(before: Phase, now: (Phase, Option<Message>)) -> &'static str {
+    if before == Phase::Checking || before == now.0 {
+        return "";
+    }
+    match now {
         (Phase::SigningIn, _) => "Waiting for your browser.",
+        (Phase::SignedIn, _) => "Signed in.",
         (Phase::SignedOut, Some(Message::Ended)) => "Your sign-in has ended.",
         (Phase::SignedOut, Some(Message::SignedOutHere)) => "Signed out.",
+        (Phase::SignedOut, None) => "Sign-in cancelled.",
         _ => "",
     }
 }
@@ -418,8 +460,19 @@ impl Account {
             });
         } else {
             spawn_local(async move {
-                bridge::listen_sign_in(move |remote| account.apply(Event::Status(remote))).await;
+                let listening =
+                    bridge::listen_sign_in(move |remote| account.apply(Event::Status(remote)))
+                        .await;
                 account.read_status();
+                if !listening {
+                    // Without the event, read the status (a local read,
+                    // never the network) every few seconds, so an ended
+                    // session or a finished sign-in still shows.
+                    let _ = set_interval_with_handle(
+                        move || account.read_status(),
+                        std::time::Duration::from_secs(3),
+                    );
+                }
             });
         }
         account
@@ -527,17 +580,36 @@ impl Account {
             return;
         };
         if self.is_demo() {
-            self.run(attempt);
+            if self.restart_ready(attempt) {
+                self.run(attempt);
+            }
             return;
         }
         let account = *self;
         spawn_local(async move {
             // The old attempt must let go before the new one starts, or
             // the engine answers `busy`.
-            let _ = bridge::sign_in_cancel().await;
+            if let Err(code) = bridge::sign_in_cancel().await {
+                account.apply(Event::SignInDone {
+                    attempt,
+                    result: Err(code),
+                });
+                return;
+            }
+            // Cancel, a sign-in in the old tab or a sign-out may have come
+            // in meanwhile; then this restart is no longer wanted.
+            if !account.restart_ready(attempt) {
+                return;
+            }
             let result = bridge::sign_in().await;
             account.apply(Event::SignInDone { attempt, result });
         });
+    }
+
+    fn restart_ready(&self, attempt: u32) -> bool {
+        let mut ready = false;
+        self.model.update(|m| ready = m.restart_ready(attempt));
+        ready
     }
 
     /// The first press arms Sign out; a second, later press signs out.
@@ -658,6 +730,7 @@ pub fn SignInScreen(account: Account) -> impl IntoView {
                                     class="status__button"
                                     type="button"
                                     aria-describedby="gate-reopen-hint"
+                                    on:keydown=confirm::ignore_key_repeat
                                     on:click=move |_| account.reopen()
                                 >
                                     "Open the page again"
@@ -665,6 +738,7 @@ pub fn SignInScreen(account: Account) -> impl IntoView {
                                 <button
                                     class="status__button"
                                     type="button"
+                                    on:keydown=confirm::ignore_key_repeat
                                     on:click=move |_| account.cancel()
                                 >
                                     "Cancel"
@@ -684,6 +758,7 @@ pub fn SignInScreen(account: Account) -> impl IntoView {
                                     type="button"
                                     // Checking: a moment, before the status.
                                     disabled=move || phase.get() != Phase::SignedOut
+                                    on:keydown=confirm::ignore_key_repeat
                                     on:click=move |_| account.sign_in()
                                 >
                                     <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
@@ -703,11 +778,33 @@ pub fn SignInScreen(account: Account) -> impl IntoView {
                             .into_any()
                     }
                 }}
-                <span class="visually-hidden" aria-live="polite">
-                    {move || announcement(&account.get())}
-                </span>
             </div>
         </section>
+    }
+}
+
+// ---- Announcements and focus across the gate ----
+
+/// One live region for sign-in, mounted above the gate, so what happens as
+/// the sign-in screen comes and goes is still heard. It starts empty.
+#[component]
+pub fn SignInAnnouncer(account: Account) -> impl IntoView {
+    let state = Memo::new(move |_| {
+        let m = account.get();
+        (m.phase, m.message)
+    });
+    let said = RwSignal::new("");
+    Effect::new(move |before: Option<Phase>| {
+        let now = state.get();
+        if let Some(before) = before {
+            said.set(announcement(before, now));
+        }
+        now.0
+    });
+    view! {
+        <span class="visually-hidden" aria-live="polite">
+            {move || said.get()}
+        </span>
     }
 }
 
@@ -800,16 +897,18 @@ pub fn AccountSettings(account: Account) -> impl IntoView {
                             </button>
                             <p id=SIGN_OUT_HINT_ID class="settings__note" role="status">
                                 {move || {
-                                    if let Some(code) = account.get().sign_out_error {
-                                        view! {
-                                            <span class="is-error">{sign_out_failure(code)}</span>
-                                        }
-                                            .into_any()
-                                    } else if armed() {
+                                    // Armed, the hint about the next press comes
+                                    // first; the last failure shows otherwise.
+                                    if armed() {
                                         view! {
                                             <span>
                                                 "Press again to sign out. To open BuildMed Hub again you'll sign in with your browser, which needs the internet."
                                             </span>
+                                        }
+                                            .into_any()
+                                    } else if let Some(code) = account.get().sign_out_error {
+                                        view! {
+                                            <span class="is-error">{sign_out_failure(code)}</span>
                                         }
                                             .into_any()
                                     } else {
@@ -1062,6 +1161,128 @@ mod tests {
         // Signing in again clears it.
         m.start().unwrap();
         assert_eq!(m.message, None);
+    }
+
+    #[test]
+    fn a_late_answer_to_the_attempt_never_undoes_a_sign_out() {
+        // The engine reports "signed in" before `sign_in` returns: it still
+        // finishes the browser tab. The player signs out in between.
+        let mut m = signed_out();
+        let attempt = m.start().unwrap();
+        m.apply(Event::Status(Remote::SigningIn));
+        m.apply(Event::Status(Remote::SignedIn));
+        assert!(m.is_open());
+        assert!(m.sign_out());
+        m.apply(Event::Status(Remote::SignedOut));
+        m.apply(Event::SignOutDone(Ok(())));
+        assert_eq!(m.phase, Phase::SignedOut);
+        // The original command completes last.
+        let then = m.apply(Event::SignInDone {
+            attempt,
+            result: Ok(()),
+        });
+        assert_eq!(then, Then::Nothing);
+        assert_eq!(m.phase, Phase::SignedOut, "the Library stays closed");
+        assert_eq!(m.message, Some(Message::SignedOutHere));
+    }
+
+    #[test]
+    fn a_sign_out_error_survives_the_status_read_back() {
+        let mut m = signed_in();
+        m.sign_out();
+        assert_eq!(
+            m.apply(Event::SignOutDone(Err(Code::Store))),
+            Then::ReadStatus
+        );
+        // The read-back: still signed in, the same session.
+        m.apply(Event::Status(Remote::SignedIn));
+        assert_eq!(m.sign_out_error, Some(Code::Store));
+        assert!(m.is_open());
+        // A retry clears it.
+        assert!(m.sign_out());
+        assert_eq!(m.sign_out_error, None);
+        // So does a real session change: ended, then a new sign-in.
+        m.apply(Event::SignOutDone(Err(Code::Store)));
+        m.apply(Event::Status(Remote::SignedOut));
+        let attempt = m.start().unwrap();
+        m.apply(Event::Status(Remote::SignedIn));
+        m.apply(Event::SignInDone {
+            attempt,
+            result: Ok(()),
+        });
+        assert_eq!(m.sign_out_error, None);
+    }
+
+    #[test]
+    fn cancel_during_a_restart_wins() {
+        let mut m = signed_out();
+        m.start().unwrap();
+        let again = m.restart().unwrap();
+        // Cancel is pressed while the old attempt is still being cancelled.
+        assert!(m.cancel());
+        assert!(!m.restart_ready(again), "no new attempt after Cancel");
+        assert_eq!(m.phase, Phase::SignedOut);
+        m.apply(Event::SignInDone {
+            attempt: again,
+            result: Err(Code::Cancelled),
+        });
+        assert_eq!(m.phase, Phase::SignedOut);
+        assert_eq!(m.message, None);
+    }
+
+    #[test]
+    fn rapid_reopens_make_one_new_attempt() {
+        let mut m = signed_out();
+        m.start().unwrap();
+        let again = m.restart().unwrap();
+        assert_eq!(m.restart(), None, "the second press waits");
+        assert!(m.restart_ready(again));
+        assert!(!m.restart_ready(again), "and only once");
+        // Once it's under way, a later press may restart again.
+        let third = m.restart().unwrap();
+        assert_ne!(third, again);
+        m.apply(Event::SignInDone {
+            attempt: again,
+            result: Err(Code::Cancelled),
+        });
+        assert_eq!(m.phase, Phase::SigningIn, "the old answer is ignored");
+        assert!(m.restart_ready(third));
+    }
+
+    #[test]
+    fn a_failed_cancel_during_a_restart_is_reported_and_re_read() {
+        let mut m = signed_out();
+        m.start().unwrap();
+        let again = m.restart().unwrap();
+        let then = m.apply(Event::SignInDone {
+            attempt: again,
+            result: Err(Code::Store),
+        });
+        assert_eq!(then, Then::ReadStatus);
+        assert_eq!(m.message, Some(Message::Failed(Code::Store)));
+        assert!(!m.restart_ready(again));
+    }
+
+    #[test]
+    fn announcements_follow_changes_but_not_startup() {
+        let signed_in = (Phase::SignedIn, None);
+        assert_eq!(announcement(Phase::Checking, signed_in), "");
+        assert_eq!(announcement(Phase::SigningIn, signed_in), "Signed in.");
+        assert_eq!(
+            announcement(Phase::SignedIn, (Phase::SignedOut, Some(Message::Ended))),
+            "Your sign-in has ended."
+        );
+        assert_eq!(
+            announcement(
+                Phase::SignedIn,
+                (Phase::SignedOut, Some(Message::SignedOutHere))
+            ),
+            "Signed out."
+        );
+        assert_eq!(
+            announcement(Phase::SigningIn, (Phase::SignedOut, None)),
+            "Sign-in cancelled."
+        );
     }
 
     #[test]
