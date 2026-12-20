@@ -40,11 +40,13 @@ Use the release binary with the network disconnected. [The runbooks](../../docs/
 
 | Command | Inputs and output |
 |---|---|
-| `generate-key --kind release\|root\|tauri --out PAIR` | One encrypted pair in `PAIR/private-keys` and `PAIR/public-keys`, tested from disk. Use the ceremony password. |
+| `generate-key --kind release\|root\|tauri --out PAIR [--private PRIVATE]` | One encrypted pair in `PAIR/private-keys` and `PAIR/public-keys`, tested from disk. Enter the ceremony password once. With `--private`, the tool first checks that password by opening the existing root key. |
 | `verify-restore --kind release\|root\|tauri --private PRIVATE --public PUBLIC` | Check one backup against the matching public file. Omit `--kind` to check all three keys and the complete signed history. |
 | `next-root --public PUBLIC --private PRIVATE --version N --out ROOT` | Supply one or more changes below. Writes the full root chain, current root and Tauri public files and `embedded.json`. |
 | `authorise --public ROOT --private PRIVATE --epoch N --product ID --channel ID --out EVIDENCE` | Repeat each scope flag as needed. Writes a complete public snapshot including `key-auth.json`, `key-auth.sig` and the epoch's release public key. Pass it to `hub-publish upload --evidence`. |
 
-`next-root` requires the exact next version. `--valid-days N` extends expiry to N days from now. `--new-release PAIR` adds the next epoch. `--retire N` or `--revoke N` advances an existing epoch. `--new-root PAIR` rotates the root key. Both pair options take the top-level output of `generate-key`. The current private folder only needs the root key. Sign with the replacement root from then on. `authorise` defaults to the current root's expiry or accepts a shorter `--valid-days N`. The range is 1–3650 days.
+`next-root` requires the exact next version. `--valid-days N` extends expiry to N days from now. `--new-release PAIR` adds the next epoch, skipping any numbers in the embedded revocation list. `--retire N` or `--revoke N` advances an existing epoch. `--new-root PAIR` rotates the root key. Both pair options take the top-level output of `generate-key`. The current private folder only needs the root key. Sign with the replacement root from then on. `authorise` defaults to the current root's expiry or accepts a shorter `--valid-days N`. The range is 1–3650 days.
+
+The signing commands validate history, dates, epoch choices, scope and key locations before asking for the password. They repeat these checks at signing. After expiry, only `next-root` with an explicit `--valid-days` can advance trust. Reissue authorisations against that new root. Key reuse checks cover all product keys and the current Tauri public key. Past Tauri keys are outside the signed history.
 
 Start with the latest trusted public folder. The tool verifies root 1, walks every subsequent version with the engine, checks the embedded history and retains revocations and position floors. A complete but stale folder can still fork the history. Never repeat a version. Keep the signed public output and resume at the next command.

@@ -244,6 +244,24 @@ fn make_pair(password: &str) -> Result<(String, String), Error> {
     Ok((sk, pk))
 }
 
+/// Check the key location before asking for a password, without reading it.
+pub fn check_key_file(private: &Path, kind: Kind) -> Result<(), Error> {
+    let file = private.join(kind.files().0);
+    let full = std::fs::canonicalize(&file).map_err(|e| Error::Io(file.clone(), e))?;
+    if !full.is_file() {
+        return Err(Error::Check(format!("{} isn't a file", file.display())));
+    }
+    if in_git_tree(full.parent().unwrap_or(&full)).map_err(|e| Error::Io(file.clone(), e))? {
+        return Err(Error::InRepo(file));
+    }
+    Ok(())
+}
+
+/// Confirm the shared password by opening the existing encrypted root key.
+pub fn check_ceremony_password(private: &Path, password: &str) -> Result<(), Error> {
+    load_product_key(&private.join(ROOT_KEY), password).map(drop)
+}
+
 /// Make one replacement pair and test it from disk.
 pub fn generate_key(out: &Path, kind: Kind, password: &str) -> Result<(KeyInfo, Lockdown), Error> {
     check_password(password)?;

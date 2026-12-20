@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use hub_engine::trust::documents::{EpochStatus, KeyAuthorisation, MAX_TRUST_DOC_LEN, Root};
 use hub_engine::trust::sig::{MAX_SIGNATURE_FILE_LEN, PublicKey, Purpose, verify};
-use hub_engine::trust::state::MAX_STATE_LEN;
+use hub_engine::trust::state::{MAX_ROOTS, MAX_STATE_LEN};
 use hub_engine::trust::{Embedded, Signed, Trust, TrustStore};
 use hub_publish::key::SigningKey;
 use serde_json::{Value, json};
@@ -154,6 +154,8 @@ impl History {
             }
             Ok(())
         };
+        // Product history records no previous Tauri keys. Only the current
+        // updater public key can be checked for reuse across roles.
         remember(&PublicKey::parse(&tauri.info.public).map_err(check)?)?;
         for epoch in current.epochs() {
             remember(&epoch.key)?;
@@ -178,12 +180,15 @@ impl History {
         })
     }
 
-    fn signer(&self, private: &Path, password: &str, now: u64) -> Result<SigningKey, Error> {
-        if now < self.current.issued_at() || now >= self.current.expires_at() {
-            return Err(check(
-                "the current root has expired or isn't valid yet; check the clock",
-            ));
+    fn for_signing(public: &Path, now: u64) -> Result<Self, Error> {
+        let history = Self::read(public)?;
+        if now < history.current.issued_at() {
+            return Err(check("the current root isn't valid yet; check the clock"));
         }
+        Ok(history)
+    }
+
+    fn signer(&self, private: &Path, password: &str) -> Result<SigningKey, Error> {
         let key = crate::load_product_key(&private.join(crate::ROOT_KEY), password)?;
         if self.current.key().as_str() != key.public_key() {
             return Err(check("the signing key isn't the current root"));
@@ -254,6 +259,12 @@ fn expires(now: u64, days: u64) -> Result<u64, Error> {
         .ok_or_else(|| check("the validity is too long"))
 }
 
+fn replacement_public(dir: &Path, kind: Kind) -> Result<PublicKey, Error> {
+    crate::check_key_file(&dir.join(PRIVATE_DIR), kind)?;
+    let key = read_pub_file(&dir.join(PUBLIC_DIR).join(kind.files().1))?;
+    PublicKey::parse(&key).map_err(check)
+}
+
 fn replacement(dir: &Path, kind: Kind, password: &str) -> Result<SigningKey, Error> {
     checked_product(
         &dir.join(PRIVATE_DIR),
@@ -261,6 +272,114 @@ fn replacement(dir: &Path, kind: Kind, password: &str) -> Result<SigningKey, Err
         kind,
         password,
     )
+}
+
+impl RootChange {
+    /// Validate without opening a secret key. Return the previous expiry if
+    /// this is recovery. Signing repeats the checks after the prompt.
+    pub fn preflight(&self, public: &Path, private: &Path, now: u64) -> Result<Option<u64>, Error> {
+        let (history, _, _) = self.prepare(public, private, now)?;
+        let expiry = history.current.expires_at();
+        Ok((now >= expiry).then_some(expiry))
+    }
+
+    fn prepare(
+        &self,
+        public: &Path,
+        private: &Path,
+        now: u64,
+    ) -> Result<(History, Vec<u8>, Root), Error> {
+        let mut history = History::for_signing(public, now)?;
+        if history.roots.len() >= MAX_ROOTS {
+            return Err(check("the root history is full"));
+        }
+        let current = &history.current;
+        if self.version != current.version() + 1 {
+            return Err(check(format!(
+                "the next root must be version {}",
+                current.version() + 1
+            )));
+        }
+        let expiry = match self.valid_days {
+            Some(days) => {
+                let end = expires(now, days)?;
+                if end <= current.expires_at() {
+                    return Err(check("renewal must extend the root's expiry"));
+                }
+                end
+            }
+            None if now >= current.expires_at() => {
+                return Err(check(
+                    "the current root has expired; renew with --valid-days",
+                ));
+            }
+            None => current.expires_at(),
+        };
+        for (number, status) in [
+            (self.retire, EpochStatus::Retired),
+            (self.revoke, EpochStatus::Revoked),
+        ] {
+            if let Some(n) = number
+                && current.epoch(n).is_none_or(|e| e.status >= status)
+            {
+                return Err(check(format!(
+                    "epoch {n} is missing or its status wouldn't advance"
+                )));
+            }
+        }
+        if self.retire.is_some() && self.retire == self.revoke {
+            return Err(check("choose either retirement or revocation for an epoch"));
+        }
+        if self.valid_days.is_none()
+            && self.new_root.is_none()
+            && self.new_release.is_none()
+            && self.retire.is_none()
+            && self.revoke.is_none()
+        {
+            return Err(check("specify a change or renew with --valid-days"));
+        }
+        crate::check_key_file(private, Kind::Root)?;
+        let mut epochs = Vec::new();
+        for e in current.epochs() {
+            let status = if self.revoke == Some(e.epoch) || e.status == EpochStatus::Revoked {
+                history.revoked.insert(e.epoch);
+                "revoked"
+            } else if self.retire == Some(e.epoch) || e.status == EpochStatus::Retired {
+                "retired"
+            } else {
+                "authorised"
+            };
+            epochs.push(json!({"epoch": e.epoch, "key": e.key.as_str(), "status": status}));
+        }
+        if let Some(dir) = &self.new_release {
+            let mut epoch = current.epochs().last().map_or(0, |e| e.epoch);
+            loop {
+                epoch = epoch
+                    .checked_add(1)
+                    .ok_or_else(|| check("no higher epoch number"))?;
+                if !history.revoked.contains(&epoch) {
+                    break;
+                }
+            }
+            let release = replacement_public(dir, Kind::Release)?;
+            epochs.push(json!({"epoch": epoch, "key": release.as_str(), "status": "authorised"}));
+        }
+        let new = self
+            .new_root
+            .as_deref()
+            .map(|dir| replacement_public(dir, Kind::Root))
+            .transpose()?;
+        if new.as_ref() == Some(current.key()) {
+            return Err(check("rotation requires a fresh root key"));
+        }
+        let own = new.as_ref().unwrap_or(current.key());
+        let bytes = pretty(&json!({
+            "schema": 1, "version": self.version, "issued_at": now, "expires_at": expiry,
+            "key": own.as_str(), "epochs": epochs,
+        }));
+        let parsed = Root::parse(&bytes).map_err(check)?;
+        Ok((history, bytes, parsed))
+    }
 }
 
 /// Append exactly one dual-signed version and rebuild the embedded values.
@@ -272,64 +391,17 @@ pub fn next_root(
     now: u64,
     change: &RootChange,
 ) -> Result<Root, Error> {
-    let mut history = History::read(public)?;
-    let current = &history.current;
-    if change.version != current.version() + 1 {
-        return Err(check(format!(
-            "the next root must be version {}",
-            current.version() + 1
-        )));
-    }
-    let expiry = match change.valid_days {
-        Some(days) => {
-            let end = expires(now, days)?;
-            if end <= current.expires_at() {
-                return Err(check("renewal must extend the root's expiry"));
-            }
-            end
-        }
-        None => current.expires_at(),
-    };
-    let mut epochs = Vec::new();
-    for (number, status) in [
-        (change.retire, EpochStatus::Retired),
-        (change.revoke, EpochStatus::Revoked),
-    ] {
-        if let Some(n) = number
-            && current.epoch(n).is_none_or(|e| e.status >= status)
-        {
-            return Err(check(format!(
-                "epoch {n} is missing or its status wouldn't advance"
-            )));
-        }
-    }
-    if change.retire.is_some() && change.retire == change.revoke {
-        return Err(check("choose either retirement or revocation for an epoch"));
-    }
-    for e in current.epochs() {
-        let status = if change.revoke == Some(e.epoch) || e.status == EpochStatus::Revoked {
-            history.revoked.insert(e.epoch);
-            "revoked"
-        } else if change.retire == Some(e.epoch) || e.status == EpochStatus::Retired {
-            "retired"
-        } else {
-            "authorised"
-        };
-        epochs.push(json!({"epoch": e.epoch, "key": e.key.as_str(), "status": status}));
-    }
-    let old = history.signer(private, password, now)?;
+    let (mut history, bytes, parsed) = change.prepare(public, private, now)?;
+    let old = history.signer(private, password)?;
     if let Some(dir) = &change.new_release {
-        let epoch = current
+        let release = replacement(dir, Kind::Release, password)?;
+        if parsed
             .epochs()
             .last()
-            .map_or(0, |e| e.epoch)
-            .checked_add(1)
-            .ok_or_else(|| check("no higher epoch number"))?;
-        if history.revoked.contains(&epoch) {
-            return Err(check("the next epoch is already revoked"));
+            .is_none_or(|e| e.key.as_str() != release.public_key())
+        {
+            return Err(check("the replacement release key changed during signing"));
         }
-        let release = replacement(dir, Kind::Release, password)?;
-        epochs.push(json!({"epoch": epoch, "key": release.public_key(), "status": "authorised"}));
     }
     let new = change
         .new_root
@@ -337,16 +409,8 @@ pub fn next_root(
         .map(|dir| replacement(dir, Kind::Root, password))
         .transpose()?;
     let own = new.as_ref().unwrap_or(&old);
-    if new.is_some() && own.public_key() == old.public_key() {
-        return Err(check("rotation requires a fresh root key"));
-    }
-    let bytes = pretty(&json!({
-        "schema": 1, "version": change.version, "issued_at": now, "expires_at": expiry,
-        "key": own.public_key(), "epochs": epochs,
-    }));
-    let parsed = Root::parse(&bytes).map_err(check)?;
-    if parsed.epochs() == current.epochs() && new.is_none() && change.valid_days.is_none() {
-        return Err(check("specify a change or renew with --valid-days"));
+    if parsed.key().as_str() != own.public_key() {
+        return Err(check("the replacement root key changed during signing"));
     }
     let purpose = Purpose::Root.trusted_comment();
     let signature = old.sign(&bytes, purpose) + &own.sign(&bytes, purpose);
@@ -366,6 +430,45 @@ pub fn next_root(
     Ok(next.current)
 }
 
+impl Authorisation {
+    /// Parse the exact scope and dates before asking for the root password.
+    pub fn preflight(&self, public: &Path, private: &Path, now: u64) -> Result<(), Error> {
+        self.prepare(public, private, now).map(|_| ())
+    }
+
+    fn prepare(
+        &self,
+        public: &Path,
+        private: &Path,
+        now: u64,
+    ) -> Result<(History, Vec<u8>, KeyAuthorisation), Error> {
+        let history = History::for_signing(public, now)?;
+        if now >= history.current.expires_at() {
+            return Err(check(
+                "the current root has expired; renew it with next-root --valid-days first",
+            ));
+        }
+        let key = history.live_key(self.epoch)?;
+        let root = &history.current;
+        let expiry = match self.valid_days {
+            Some(days) => expires(now, days)?,
+            None => root.expires_at(),
+        };
+        if expiry > root.expires_at() {
+            return Err(check("the authorisation would outlive the root"));
+        }
+        let scope = |ids: &[String]| ids.iter().cloned().collect::<BTreeSet<_>>();
+        let bytes = pretty(&json!({
+            "schema": 1, "root_version": root.version(), "epoch": self.epoch,
+            "key": key.as_str(), "products": scope(&self.products), "channels": scope(&self.channels),
+            "issued_at": now, "expires_at": expiry,
+        }));
+        let auth = KeyAuthorisation::parse(&bytes).map_err(check)?;
+        crate::check_key_file(private, Kind::Root)?;
+        Ok((history, bytes, auth))
+    }
+}
+
 /// Sign an explicit scope for one live epoch, bound to the current root.
 pub fn authorise(
     public: &Path,
@@ -375,24 +478,9 @@ pub fn authorise(
     now: u64,
     request: &Authorisation,
 ) -> Result<KeyAuthorisation, Error> {
-    let history = History::read(public)?;
-    let key = history.live_key(request.epoch)?;
-    let root = &history.current;
-    let expiry = match request.valid_days {
-        Some(days) => expires(now, days)?,
-        None => root.expires_at(),
-    };
-    if expiry > root.expires_at() {
-        return Err(check("the authorisation would outlive the root"));
-    }
-    let scope = |ids: &[String]| ids.iter().cloned().collect::<BTreeSet<_>>();
-    let bytes = pretty(&json!({
-        "schema": 1, "root_version": root.version(), "epoch": request.epoch,
-        "key": key.as_str(), "products": scope(&request.products), "channels": scope(&request.channels),
-        "issued_at": now, "expires_at": expiry,
-    }));
-    let auth = KeyAuthorisation::parse(&bytes).map_err(check)?;
-    let signer = history.signer(private, password, now)?;
+    let (history, bytes, auth) = request.prepare(public, private, now)?;
+    let key = auth.key();
+    let signer = history.signer(private, password)?;
     let sig = signer.sign(&bytes, Purpose::KeyAuth.trusted_comment());
     history.check_auth(&bytes, sig.as_bytes(), key.as_str())?;
     history.write(out, Some((key, &bytes, &sig)))?;

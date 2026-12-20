@@ -6,15 +6,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use hub_keys::{
     Authorisation, Error, Generated, Kind, Lockdown, MIN_PASSWORD_LEN, Options, PRIVATE_DIR,
-    Restored, RootChange, authorise, check_out, check_password, generate, generate_key, next_root,
-    utc_date, verify_key, verify_restore,
+    Restored, RootChange, authorise, check_ceremony_password, check_key_file, check_out,
+    check_password, generate, generate_key, next_root, utc_date, verify_key, verify_restore,
 };
 use zeroize::Zeroizing;
 
 const USAGE: &str = "\
 Usage:
   hub-keys generate --out <new folder> [--product <id>]... [--channel <id>]... [--valid-days <n>]
-  hub-keys generate-key --kind root|release|tauri --out <new folder>
+  hub-keys generate-key --kind root|release|tauri --out <new folder> [--private <folder>]
   hub-keys verify-restore --private <folder> --public <folder> [--kind root|release|tauri]
   hub-keys next-root --private <folder> --public <folder> --version <next> --out <new folder>
                      [--valid-days <n>] [--new-root <pair folder>] [--new-release <pair folder>]
@@ -28,9 +28,10 @@ generate        Makes the three BuildMed Hub signing keys (the Tauri updater key
                 stick and the password manager) and <new folder>/public-keys (for the repo).
                 Defaults: --product hub-test-app --product medsim --channel stable
                 --valid-days 730.
-generate-key    Makes and tests one encrypted replacement pair. Use the ceremony password.
+generate-key    Makes and tests one encrypted replacement pair. With --private, checks the
+                ceremony password against the existing product-root.key first.
 next-root       Checks the history, signs the next version and writes new embedded values.
-                Keeps the expiry unless --valid-days extends it. Pair folders come from generate-key.
+                Use --valid-days to extend expiry (required after expiry). Pair folders come from generate-key.
 authorise       Writes public evidence for hub-publish. Repeat --product and --channel for
                 the full scope. Defaults to the current root's expiry.
 verify-restore  The restore test: opens every key in the private folder with the password,
@@ -46,6 +47,7 @@ enum Command {
         options: Options,
     },
     GenerateKey {
+        private: Option<PathBuf>,
         out: PathBuf,
         kind: Kind,
     },
@@ -157,6 +159,7 @@ fn parse(mut raw: impl Iterator<Item = String>, now: u64) -> Result<Command, Str
             Command::Generate { out, options }
         }
         "generate-key" => Command::GenerateKey {
+            private: one(v, "private")?.map(Into::into),
             out: path(v, "out")?,
             kind: kind(v)?.ok_or("`--kind` is required")?,
         },
@@ -246,24 +249,12 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match &command {
-        Command::Generate { out, .. }
-        | Command::GenerateKey { out, .. }
-        | Command::NextRoot { out, .. }
-        | Command::Authorise { out, .. } => {
-            if let Err(e) = check_out(out) {
-                return fail(&e);
-            }
-            println!("New folder: {}", out.display());
-        }
-        Command::Restore { .. } => {}
+    if let Err(e) = preflight(&command, now()) {
+        return fail(&e);
     }
     let prompt = match &command {
         Command::Generate { .. } => new_password(),
-        Command::GenerateKey { .. } => {
-            println!("Use the existing ceremony password for the replacement key.");
-            new_password()
-        }
+        Command::GenerateKey { .. } => ask("Ceremony password: "),
         _ => ask("Key password: "),
     };
     let password = match prompt {
@@ -276,12 +267,54 @@ fn main() -> ExitCode {
     }
 }
 
+fn preflight(command: &Command, now: u64) -> Result<(), Error> {
+    let out = match command {
+        Command::Generate { out, .. }
+        | Command::GenerateKey { out, .. }
+        | Command::NextRoot { out, .. }
+        | Command::Authorise { out, .. } => out,
+        Command::Restore { .. } => return Ok(()),
+    };
+    check_out(out)?;
+    match command {
+        Command::NextRoot {
+            public,
+            private,
+            change,
+            ..
+        } => {
+            if let Some(expiry) = change.preflight(public, private, now)? {
+                eprintln!(
+                    "WARNING: the current root expired on {} (UTC). Check the clock before signing its replacement.",
+                    utc_date(expiry)
+                );
+            }
+        }
+        Command::Authorise {
+            public,
+            private,
+            request,
+            ..
+        } => request.preflight(public, private, now)?,
+        Command::GenerateKey {
+            private: Some(private),
+            ..
+        } => check_key_file(private, Kind::Root)?,
+        _ => {}
+    }
+    println!("New folder: {}", out.display());
+    Ok(())
+}
+
 fn run(command: Command, password: &str) -> Result<(), Error> {
     match command {
         Command::Generate { out, options } => {
             report_generated(&generate(&out, password, &options)?);
         }
-        Command::GenerateKey { out, kind } => {
+        Command::GenerateKey { out, kind, private } => {
+            if let Some(private) = private {
+                check_ceremony_password(&private, password)?;
+            }
             let (key, lockdown) = generate_key(&out, kind, password)?;
             println!(
                 "PASSED. New {kind:?} key {}. Back up {PRIVATE_DIR} on the USB stick and in the password manager.",

@@ -321,6 +321,10 @@ fn roots(public: &Path) -> Vec<Signed> {
 }
 
 fn release_evidence(public: &Path, private: &Path, epoch: u64) -> Evidence {
+    release_evidence_at(public, private, epoch, NOW)
+}
+
+fn release_evidence_at(public: &Path, private: &Path, epoch: u64, now: u64) -> Evidence {
     let tmp = TempDir::new("e2e");
     let release_key = SigningKey::from_file(&private.join(RELEASE_KEY), &password()).unwrap();
     let build = tmp.join("build");
@@ -345,8 +349,8 @@ fn release_evidence(public: &Path, private: &Path, epoch: u64) -> Evidence {
         version: "1.0.0".into(),
         epoch,
         sequence: 1,
-        issued_at: NOW,
-        expires_at: NOW + 7 * 86_400,
+        issued_at: now,
+        expires_at: now + 7 * 86_400,
         min_hub_version: "0.1.0".into(),
     };
     let launch = Launch {
@@ -601,8 +605,8 @@ fn refuses_unsafe_changes_without_writing() {
         assert!(next_root(&public, &private, &out, &pw, now, &bad).is_err());
         assert!(!out.exists());
     }
+    assert!(next_root(&public, &private, &out, &pw, NOW - 1, &change(2)).is_err());
     for t in [NOW - 1, NOW + DEFAULT_VALID_DAYS * 86_400] {
-        assert!(next_root(&public, &private, &out, &pw, t, &change(2)).is_err());
         assert!(authorise(&public, &private, &out, &pw, t, &scope(1)).is_err());
     }
     for bad in [
@@ -717,4 +721,116 @@ fn even_a_correctly_signed_history_cannot_drop_an_epoch() {
     .unwrap_err();
     assert!(err.to_string().contains("drops an epoch"), "{err}");
     assert!(!out.exists());
+}
+
+#[test]
+fn late_renewal_requires_explicit_days_and_skips_revoked_numbers() {
+    let (tmp, private, public) = copy_of("late");
+    let pw = password();
+    let path = public.join(EMBEDDED_JSON);
+    let mut state: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    state["revoked_epochs"] = serde_json::json!([2, 3]);
+    fs::write(path, state.to_string()).unwrap();
+
+    let expired = NOW + DEFAULT_VALID_DAYS * 86_400;
+    let now = expired + 86_400;
+    let pair = tmp.join("new");
+    generate_key(&pair, Kind::Release, &pw).unwrap();
+    let mut change = RootChange {
+        version: 2,
+        new_release: Some(pair.clone()),
+        retire: Some(1),
+        ..Default::default()
+    };
+    let renewed = tmp.join("renewed");
+    let err = next_root(&public, &private, &renewed, &pw, now, &change).unwrap_err();
+    assert!(err.to_string().contains("--valid-days"), "{err}");
+    assert!(!renewed.exists());
+    assert!(scope(1).preflight(&public, &private, now).is_err());
+
+    change.valid_days = Some(730);
+    assert_eq!(
+        change.preflight(&public, &private, now).unwrap(),
+        Some(expired)
+    );
+    let root = next_root(&public, &private, &renewed, &pw, now, &change).unwrap();
+    assert_eq!(root.epochs().last().unwrap().epoch, 4);
+    let final_dir = tmp.join("final");
+    authorise(&renewed, &private, &final_dir, &pw, now, &scope(4)).unwrap();
+    let evidence = release_evidence_at(&final_dir, &pair.join(PRIVATE_DIR), 4, now);
+    let store = NoState(Default::default());
+    Trust::new(embedded(&public), &store)
+        .accept(&evidence, now)
+        .unwrap();
+}
+
+#[test]
+fn signing_cli_rejects_invalid_inputs_before_any_prompt() {
+    let tmp = TempDir::new("bad-inputs");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let g = generate(&tmp.join("initial"), &password(), &Options::new(now)).unwrap();
+    let out = tmp.join("out");
+    let missing = tmp.join("missing");
+    for (args, public, why) in [
+        (
+            "next-root --version 2 --valid-days 730",
+            &missing,
+            EMBEDDED_JSON,
+        ),
+        (
+            "next-root --version 3 --valid-days 730",
+            &g.public_dir,
+            "must be version 2",
+        ),
+        ("next-root --version 2 --retire 9", &g.public_dir, "epoch 9"),
+        (
+            "next-root --version 2 --new-release absent",
+            &g.public_dir,
+            RELEASE_KEY,
+        ),
+        (
+            "next-root --version 2 --new-root absent",
+            &g.public_dir,
+            ROOT_KEY,
+        ),
+        (
+            "authorise --epoch 1 --product INVALID --channel stable",
+            &g.public_dir,
+            "products",
+        ),
+        (
+            "authorise --epoch 2 --product medsim --channel stable",
+            &g.public_dir,
+            "epoch 2",
+        ),
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_hub-keys"))
+            .current_dir(&tmp.0)
+            .args(args.split_whitespace())
+            .arg("--out")
+            .arg(&out)
+            .arg("--public")
+            .arg(public)
+            .arg("--private")
+            .arg(&g.private_dir)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(err.contains(why), "{err}");
+        assert!(!err.contains("password"), "{err}");
+        assert!(output.stdout.is_empty());
+        assert!(!out.exists());
+    }
+}
+
+#[test]
+fn replacement_password_must_open_the_existing_root_when_supplied() {
+    let (_, g) = shared();
+    let wrong = ["another", "ceremony", "password"].join("-");
+    assert!(check_ceremony_password(&g.private_dir, &wrong).is_err());
+    check_ceremony_password(&g.private_dir, &password()).unwrap();
 }
