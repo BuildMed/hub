@@ -5,6 +5,7 @@
 //! chosen with `?data=demo|worst&state=<state>` and a small switcher at the
 //! bottom of the window. The switcher never renders inside the app.
 
+use crate::account::{Code, Message, Model, Phase};
 use crate::bridge::{
     DownloadPrefs, HubError, Kept, LibraryInfo, Offer, Prefs, Status, Step, UninstallReport,
 };
@@ -26,7 +27,7 @@ impl Data {
 }
 
 /// The states the switcher offers, by URL key and label.
-pub const STATES: [(&str, &str); 28] = [
+pub const STATES: [(&str, &str); 40] = [
     ("empty", "Empty library"),
     ("not-installed", "Not installed"),
     ("dialog", "Install to"),
@@ -56,6 +57,19 @@ pub const STATES: [(&str, &str); 28] = [
     ("needs-reinstall", "Needs reinstall"),
     ("uninstalling", "Uninstalling"),
     ("uninstalled", "Uninstalled"),
+    // Sign-in (#120): the product states above are all signed in.
+    ("signed-out", "Sign-in: signed out"),
+    ("signing-in", "Sign-in: waiting for browser"),
+    ("sign-in-ports", "Sign-in: ports busy"),
+    ("sign-in-browser", "Sign-in: no browser"),
+    ("sign-in-timeout", "Sign-in: timed out"),
+    ("sign-in-rejected", "Sign-in: rejected"),
+    ("sign-in-offline", "Sign-in: offline"),
+    ("sign-in-store", "Sign-in: store failed"),
+    ("session-ended", "Sign-in: session ended"),
+    ("signed-out-here", "Sign-in: after Sign out"),
+    ("sign-out-failed", "Account: Sign out failed"),
+    ("no-accounts", "Account: not set up"),
 ];
 
 fn query() -> web_sys::UrlSearchParams {
@@ -263,7 +277,7 @@ pub fn status(data: Data, state: &str) -> (Status, bool) {
             "verification",
             "A download failed its security check, so nothing was installed. Try again; if it keeps happening, tell BuildMed.",
         ),
-        "installed" => Status::Installed {
+        "installed" | "sign-out-failed" | "no-accounts" => Status::Installed {
             folder: folder(data),
         },
         "running" => Status::Running {
@@ -367,6 +381,40 @@ pub fn uninstall_report(data: Data) -> UninstallReport {
                 ],
             }
         }
+    }
+}
+
+// ---- Sign-in (#120) ----
+
+/// The account for a switcher state: signed in unless the state is about
+/// signing in. Sign-in has no player data to stretch (the engine sends only
+/// a status and a fixed code), so the worst case is the window: its
+/// smallest size and 200% zoom.
+pub fn account(state: &str) -> Model {
+    let with = |phase, message| {
+        let mut model = Model::new(phase);
+        model.message = message;
+        model
+    };
+    let failed = |code| with(Phase::SignedOut, Some(Message::Failed(code)));
+    match state {
+        "signed-out" => Model::new(Phase::SignedOut),
+        "signing-in" => Model::new(Phase::SigningIn),
+        "sign-in-ports" => failed(Code::PortsBusy),
+        "sign-in-browser" => failed(Code::Browser),
+        "sign-in-timeout" => failed(Code::TimedOut),
+        "sign-in-rejected" => failed(Code::Rejected),
+        "sign-in-offline" => failed(Code::Unavailable),
+        "sign-in-store" => failed(Code::Store),
+        "session-ended" => with(Phase::SignedOut, Some(Message::Ended)),
+        "signed-out-here" => with(Phase::SignedOut, Some(Message::SignedOutHere)),
+        "sign-out-failed" => {
+            let mut model = Model::new(Phase::SignedIn);
+            model.sign_out_error = Some(Code::Store);
+            model
+        }
+        "no-accounts" => Model::new(Phase::NotConfigured),
+        _ => Model::new(Phase::SignedIn),
     }
 }
 

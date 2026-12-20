@@ -179,8 +179,9 @@ h3 {
   cursor: not-allowed;
 }
 
-/* Destructive: the armed Cancel, and Remove key on hover. */
-.status__button--cancel.is-armed {
+/* Destructive: the armed Cancel and Sign out, and Remove key on hover. */
+.status__button--cancel.is-armed,
+.account__sign-out.is-armed {
   border-color: transparent;
   background: var(--danger);
   color: #fff;
@@ -199,7 +200,8 @@ h3 {
     background: var(--accent-hover);
   }
 
-  .status__button--cancel.is-armed:hover {
+  .status__button--cancel.is-armed:hover,
+  .account__sign-out.is-armed:hover {
     background: var(--danger-hover);
   }
 
@@ -989,6 +991,134 @@ h3 {
     opacity: 0;
     transform: translateY(4px);
   }
+}
+
+/* ---- Sign-in screen (#120) ----
+   Signed out, it fills the window under the title bar: one calm column,
+   one primary action. No rail, so no product shows before sign-in. */
+
+.body--gate {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-y: auto;
+}
+
+/* Anchored from the top, not centred, so the logo and title stay put
+   when a message appears under them. */
+.gate {
+  display: grid;
+  justify-items: center;
+  align-content: start;
+  min-height: 100%;
+  padding: clamp(32px, 22vh, 200px) var(--gutter) 72px;
+}
+
+.gate__card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  width: 100%;
+  max-width: 440px;
+}
+
+.gate__logo {
+  display: block;
+  margin-bottom: 20px;
+}
+
+/* A short window (200% zoom at the smallest size): the action comes first. */
+@media (max-height: 420px) {
+  .gate {
+    padding-top: 24px;
+  }
+
+  .gate__logo {
+    display: none;
+  }
+}
+
+.gate__title {
+  margin: 0 0 8px;
+  font-size: 24px;
+  letter-spacing: -0.015em;
+  line-height: 1.25;
+  text-wrap: balance;
+}
+
+.gate__text {
+  margin: 0 0 24px;
+  color: var(--text-2);
+  font-size: 13.5px;
+  text-wrap: pretty;
+}
+
+.gate__message {
+  align-self: stretch;
+  margin: -4px 0 20px;
+}
+
+p.gate__message {
+  font-size: 13px;
+}
+
+.gate__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.gate__primary {
+  min-width: 0;
+}
+
+/* Waiting on the browser: a small, slow pulse says the launcher is still
+   listening, without claiming to be busy. */
+.gate__waiting {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 16px;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.gate__pulse {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: pulse 1800ms var(--ease-in-out) infinite alternate;
+}
+
+@keyframes pulse {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0.3;
+  }
+}
+
+.gate__foot {
+  margin: 12px 0 0;
+  color: var(--text-3);
+  font-size: 12px;
+}
+
+/* Settings, Account: Sign out asks twice; armed, it uses the destructive
+   style above. */
+.account__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  margin-top: 12px;
+}
+
+.account__actions .settings__note {
+  flex: 1 1 16em;
+  font-weight: 400;
 }
 
 /* ---- News ---- */
@@ -1841,6 +1971,10 @@ h3 {
   /* The bar jumps to each new value instead of sliding. */
   .action__fill {
     transition: none;
+  }
+
+  .gate__pulse {
+    animation: none;
   }
 
   /* No endless sweep: a still, half-filled bar says "working". */

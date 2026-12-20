@@ -5,6 +5,8 @@
 
 use wasm_bindgen::prelude::*;
 
+use crate::account::{Code, Remote};
+
 #[wasm_bindgen]
 extern "C" {
     #[wasm_bindgen(catch, js_namespace = ["window", "__TAURI__", "core"], js_name = invoke)]
@@ -481,4 +483,65 @@ pub async fn listen(on_view: impl Fn(ProductView) + 'static) {
         // The listener lives as long as the page.
         handler.forget();
     }
+}
+
+// ---- Sign-in (#87, #120) ----
+//
+// The four commands take no arguments, and only `sign_in_status` returns
+// data. A rejected command carries one code, a plain string such as
+// `portsBusy`; never a URL, a token or an upstream message.
+
+fn sign_in_code(error: &JsValue) -> Code {
+    error
+        .as_string()
+        .map_or(Code::Other, |code| Code::parse(&code))
+}
+
+async fn sign_in_call(command: &str) -> Result<JsValue, Code> {
+    tauri_invoke(command, args(&[]))
+        .await
+        .map_err(|e| sign_in_code(&e))
+}
+
+pub async fn sign_in_status() -> Result<Remote, Code> {
+    let value = sign_in_call("sign_in_status").await?;
+    value
+        .as_string()
+        .and_then(|s| Remote::parse(&s))
+        .ok_or(Code::Other)
+}
+
+/// Opens the system browser and resolves once the handoff ends.
+pub async fn sign_in() -> Result<(), Code> {
+    sign_in_call("sign_in").await.map(|_| ())
+}
+
+pub async fn sign_in_cancel() -> Result<(), Code> {
+    sign_in_call("sign_in_cancel").await.map(|_| ())
+}
+
+/// Forgets this PC's session. "Sign out everywhere" is on the account site.
+pub async fn sign_out() -> Result<(), Code> {
+    sign_in_call("sign_out").await.map(|_| ())
+}
+
+/// Calls `on_status` with every `hub://sign-in` event, for the page's
+/// lifetime: sign-in, cancellation, sign-out and a session that ended.
+/// Returns whether the listener was registered; if not, the caller reads
+/// the status itself.
+#[must_use]
+pub async fn listen_sign_in(on_status: impl Fn(Remote) + 'static) -> bool {
+    let handler = Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
+        if let Some(status) = field(&event, "payload")
+            .as_string()
+            .and_then(|s| Remote::parse(&s))
+        {
+            on_status(status);
+        }
+    });
+    let registered = tauri_listen("hub://sign-in", &handler).await.is_ok();
+    if registered {
+        handler.forget();
+    }
+    registered
 }
