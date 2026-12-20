@@ -207,7 +207,10 @@ pub fn uninstall_product<F: Fs, T: TrustStore>(
             });
             continue;
         }
-        let Ok(other_id) = BuildId::parse(&entry.name) else {
+        let Some(other_id) = BuildId::parse(&entry.name)
+            .ok()
+            .or_else(|| parse_aside_build_id(&entry.name))
+        else {
             left_behind.push(LeftBehind {
                 path: entry_path,
                 reason: "unmanaged folder in builds".into(),
@@ -235,6 +238,7 @@ pub fn uninstall_product<F: Fs, T: TrustStore>(
                     continue;
                 }
             };
+        let before_left = left_behind.len();
         let (removed, managed_failed) =
             remove_build_contents(fs, &other_dir, &entry_path, &other_desc, &mut left_behind);
         removed_files += removed;
@@ -242,12 +246,20 @@ pub fn uninstall_product<F: Fs, T: TrustStore>(
             removed_files += remove_hub_evidence(fs, &other_dir, &entry_path, &mut left_behind);
         }
         drop(other_dir);
-        let _ = fs.remove_empty_dir(&builds, &entry.name);
+        remove_empty_or_record(
+            fs,
+            &builds,
+            &entry.name,
+            &entry_path,
+            before_left,
+            &mut left_behind,
+        );
     }
 
     // 3b. Active build: remove descriptor-listed files first, keeping `.hub\`
     //     and `receipt.json` intact if any managed file failed to delete (e.g.
     //     locked by another process) so a retry can still verify and finish.
+    let before_active_left = left_behind.len();
     let (active_removed, active_managed_failed) = remove_build_contents(
         fs,
         &active_dir,
@@ -268,16 +280,31 @@ pub fn uninstall_product<F: Fs, T: TrustStore>(
     }
     removed_files += remove_hub_evidence(fs, &active_dir, &active_path, &mut left_behind);
     drop(active_dir);
-    let _ = fs.remove_empty_dir(&builds, active_build.as_str());
+    remove_empty_or_record(
+        fs,
+        &builds,
+        active_build.as_str(),
+        &active_path,
+        before_active_left,
+        &mut left_behind,
+    );
 
     // 3c. Staging folder (if present): remove verified staging contents only.
     match fs.open_dir(&product_dir, STAGING) {
         Ok(staging_dir) => {
             let staging_path = product_path.join(STAGING);
+            let before_staging_left = left_behind.len();
             removed_files +=
                 remove_verified_staging(fs, &staging_dir, &staging_path, &mut left_behind);
             drop(staging_dir);
-            let _ = fs.remove_empty_dir(&product_dir, STAGING);
+            remove_empty_or_record(
+                fs,
+                &product_dir,
+                STAGING,
+                &staging_path,
+                before_staging_left,
+                &mut left_behind,
+            );
         }
         Err(FsError::NotFound) => {}
         Err(e) => left_behind.push(LeftBehind {
@@ -294,37 +321,60 @@ pub fn uninstall_product<F: Fs, T: TrustStore>(
         Err(e) => return Err(install_at(&product_path.join(RECEIPT_FILE))(e)),
     }
     let temp_prefix = format!("{RECEIPT_FILE}~");
-    if let Ok(mut entries) = fs.list_strict(&product_dir) {
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
-        for entry in entries {
-            if entry.name == BUILDS || entry.name == STAGING {
-                continue;
-            }
-            let entry_path = product_path.join(&entry.name);
-            if entry.kind == EntryKind::File && entry.name.starts_with(&temp_prefix) {
-                match fs.remove_file(&product_dir, &entry.name) {
-                    Ok(()) => removed_files += 1,
-                    Err(e) => left_behind.push(LeftBehind {
-                        path: entry_path,
-                        reason: e.to_string(),
-                    }),
+    match fs.list_strict(&product_dir) {
+        Ok(mut entries) => {
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            for entry in entries {
+                if entry.name == BUILDS || entry.name == STAGING {
+                    continue;
                 }
-            } else {
-                left_behind.push(LeftBehind {
-                    path: entry_path,
-                    reason: "unmanaged entry in product folder".into(),
-                });
+                let entry_path = product_path.join(&entry.name);
+                if entry.kind == EntryKind::File && entry.name.starts_with(&temp_prefix) {
+                    match fs.remove_file(&product_dir, &entry.name) {
+                        Ok(()) => removed_files += 1,
+                        Err(e) => left_behind.push(LeftBehind {
+                            path: entry_path,
+                            reason: e.to_string(),
+                        }),
+                    }
+                } else {
+                    left_behind.push(LeftBehind {
+                        path: entry_path,
+                        reason: "unmanaged entry in product folder".into(),
+                    });
+                }
             }
         }
+        Err(e) => left_behind.push(LeftBehind {
+            path: product_path.clone(),
+            reason: format!("couldn't list product folder: {e}"),
+        }),
     }
 
     drop(builds);
-    let _ = fs.remove_empty_dir(&product_dir, BUILDS);
+    let builds_had_left = left_behind.iter().any(|l| l.path.starts_with(&builds_path));
+    if let Err(e) = fs.remove_empty_dir(&product_dir, BUILDS)
+        && !matches!(e, FsError::NotFound)
+        && !builds_had_left
+    {
+        left_behind.push(LeftBehind {
+            path: builds_path,
+            reason: e.to_string(),
+        });
+    }
     drop(product_dir);
 
     let folder_removed = match fs.remove_empty_dir(&lib, product.as_str()) {
         Ok(()) | Err(FsError::NotFound) => true,
-        Err(_) => false,
+        Err(e) => {
+            if left_behind.is_empty() {
+                left_behind.push(LeftBehind {
+                    path: product_path,
+                    reason: e.to_string(),
+                });
+            }
+            false
+        }
     };
 
     // 4. Update the Hub index.
@@ -370,11 +420,9 @@ pub fn uninstall_all_products<F: Fs, T: TrustStore>(
             }
         }
         Ok(None) => {}
-        Err(InstallError::State { .. }) => {
+        Err(e @ InstallError::State { .. }) => {
             // If `state\` itself is missing, there's nothing to lock or clear.
-            return Err(UninstallError::Install(
-                machine.read_index_only().unwrap_err(),
-            ));
+            return Err(UninstallError::Install(e));
         }
         Err(e) => {
             report.left_behind.push(LeftBehind {
@@ -722,6 +770,7 @@ fn remove_descriptor_tree<F: Fs>(
             } else {
                 format!("{rel}/{}", entry.name)
             };
+            let before_child_left = left_behind.len();
             let (child_removed, child_failed) = remove_descriptor_tree(
                 fs,
                 &child_dir,
@@ -734,7 +783,14 @@ fn remove_descriptor_tree<F: Fs>(
             removed += child_removed;
             managed_failed |= child_failed;
             drop(child_dir);
-            let _ = fs.remove_empty_dir(dir, &entry.name);
+            remove_empty_or_record(
+                fs,
+                dir,
+                &entry.name,
+                &entry_path,
+                before_child_left,
+                left_behind,
+            );
         } else {
             left_behind.push(LeftBehind {
                 path: entry_path,
@@ -766,13 +822,63 @@ fn remove_hub_evidence<F: Fs>(
         }
     };
     let mut removed = 0usize;
-    if let Ok(roots_dir) = fs.open_dir(&hub_dir, ROOTS) {
-        let roots_path = hub_path.join(ROOTS);
-        if let Ok(entries) = fs.list_strict(&roots_dir) {
+    let before_hub_left = left_behind.len();
+    let roots_path = hub_path.join(ROOTS);
+    match fs.open_dir(&hub_dir, ROOTS) {
+        Ok(roots_dir) => {
+            let before_roots_left = left_behind.len();
+            match fs.list_strict(&roots_dir) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let path = roots_path.join(&entry.name);
+                        if entry.kind == EntryKind::File && is_root_evidence_name(&entry.name) {
+                            match fs.remove_file(&roots_dir, &entry.name) {
+                                Ok(()) | Err(FsError::NotFound) => removed += 1,
+                                Err(e) => left_behind.push(LeftBehind {
+                                    path,
+                                    reason: e.to_string(),
+                                }),
+                            }
+                        } else {
+                            left_behind.push(LeftBehind {
+                                path,
+                                reason: "unmanaged entry in .hub/roots".into(),
+                            });
+                        }
+                    }
+                }
+                Err(e) => left_behind.push(LeftBehind {
+                    path: roots_path.clone(),
+                    reason: e.to_string(),
+                }),
+            }
+            drop(roots_dir);
+            remove_empty_or_record(
+                fs,
+                &hub_dir,
+                ROOTS,
+                &roots_path,
+                before_roots_left,
+                left_behind,
+            );
+        }
+        Err(FsError::NotFound) => {}
+        Err(e) => left_behind.push(LeftBehind {
+            path: roots_path,
+            reason: e.to_string(),
+        }),
+    }
+
+    let allowed: HashSet<&str> = EVIDENCE_FILES.iter().map(|(n, _)| *n).collect();
+    match fs.list_strict(&hub_dir) {
+        Ok(entries) => {
             for entry in entries {
-                let path = roots_path.join(&entry.name);
-                if entry.kind == EntryKind::File && is_root_evidence_name(&entry.name) {
-                    match fs.remove_file(&roots_dir, &entry.name) {
+                if entry.name == ROOTS {
+                    continue;
+                }
+                let path = hub_path.join(&entry.name);
+                if entry.kind == EntryKind::File && allowed.contains(entry.name.as_str()) {
+                    match fs.remove_file(&hub_dir, &entry.name) {
                         Ok(()) | Err(FsError::NotFound) => removed += 1,
                         Err(e) => left_behind.push(LeftBehind {
                             path,
@@ -782,40 +888,25 @@ fn remove_hub_evidence<F: Fs>(
                 } else {
                     left_behind.push(LeftBehind {
                         path,
-                        reason: "unmanaged entry in .hub/roots".into(),
+                        reason: "unmanaged entry in .hub".into(),
                     });
                 }
             }
         }
-        drop(roots_dir);
-        let _ = fs.remove_empty_dir(&hub_dir, ROOTS);
-    }
-
-    let allowed: HashSet<&str> = EVIDENCE_FILES.iter().map(|(n, _)| *n).collect();
-    if let Ok(entries) = fs.list_strict(&hub_dir) {
-        for entry in entries {
-            if entry.name == ROOTS {
-                continue;
-            }
-            let path = hub_path.join(&entry.name);
-            if entry.kind == EntryKind::File && allowed.contains(entry.name.as_str()) {
-                match fs.remove_file(&hub_dir, &entry.name) {
-                    Ok(()) | Err(FsError::NotFound) => removed += 1,
-                    Err(e) => left_behind.push(LeftBehind {
-                        path,
-                        reason: e.to_string(),
-                    }),
-                }
-            } else {
-                left_behind.push(LeftBehind {
-                    path,
-                    reason: "unmanaged entry in .hub".into(),
-                });
-            }
-        }
+        Err(e) => left_behind.push(LeftBehind {
+            path: hub_path.clone(),
+            reason: e.to_string(),
+        }),
     }
     drop(hub_dir);
-    let _ = fs.remove_empty_dir(build_dir, HUB_FOLDER);
+    remove_empty_or_record(
+        fs,
+        build_dir,
+        HUB_FOLDER,
+        &hub_path,
+        before_hub_left,
+        left_behind,
+    );
     removed
 }
 
@@ -951,26 +1042,68 @@ fn remove_plain_files_in<F: Fs>(
     left_behind: &mut Vec<LeftBehind>,
 ) -> usize {
     let mut removed = 0usize;
-    if let Ok(entries) = fs.list_strict(dir) {
-        for entry in entries {
-            let path = dir_path.join(&entry.name);
-            if entry.kind == EntryKind::File {
-                match fs.remove_file(dir, &entry.name) {
-                    Ok(()) | Err(FsError::NotFound) => removed += 1,
-                    Err(e) => left_behind.push(LeftBehind {
+    match fs.list_strict(dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let path = dir_path.join(&entry.name);
+                if entry.kind == EntryKind::File {
+                    match fs.remove_file(dir, &entry.name) {
+                        Ok(()) | Err(FsError::NotFound) => removed += 1,
+                        Err(e) => left_behind.push(LeftBehind {
+                            path,
+                            reason: e.to_string(),
+                        }),
+                    }
+                } else {
+                    left_behind.push(LeftBehind {
                         path,
-                        reason: e.to_string(),
-                    }),
+                        reason: "not a plain staging file".into(),
+                    });
                 }
-            } else {
-                left_behind.push(LeftBehind {
-                    path,
-                    reason: "not a plain staging file".into(),
-                });
             }
         }
+        Err(e) => left_behind.push(LeftBehind {
+            path: dir_path.to_owned(),
+            reason: e.to_string(),
+        }),
     }
     removed
+}
+
+/// Removes `name` in `parent` if empty; if removal fails (other than
+/// `NotFound`) and no child failure was already recorded since `before_left`,
+/// records the failure in `left_behind` so errors are never dropped silently.
+fn remove_empty_or_record<F: Fs>(
+    fs: &F,
+    parent: &F::Dir,
+    name: &str,
+    path: &Path,
+    before_left: usize,
+    left_behind: &mut Vec<LeftBehind>,
+) {
+    if let Err(e) = fs.remove_empty_dir(parent, name)
+        && !matches!(e, FsError::NotFound)
+        && left_behind.len() == before_left
+    {
+        left_behind.push(LeftBehind {
+            path: path.to_owned(),
+            reason: e.to_string(),
+        });
+    }
+}
+
+/// Parses a `~old-<buildId>-<pid>-<counter>` folder name left when
+/// [`Machine::reactivate`] moved an old active build aside, so uninstall can
+/// still cryptographically verify its `.hub\` evidence and clean it up.
+fn parse_aside_build_id(name: &str) -> Option<BuildId> {
+    let rest = name.strip_prefix("~old-")?;
+    let (rest, counter) = rest.rsplit_once('-')?;
+    let (build_str, pid) = rest.rsplit_once('-')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(pid) || !digits(counter) {
+        return None;
+    }
+    BuildId::parse(build_str).ok()
 }
 
 fn install_at(path: &Path) -> impl Fn(FsError) -> UninstallError + '_ {

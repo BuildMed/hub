@@ -298,6 +298,13 @@ pub async fn stage<S: Source + 'static>(
     })
 }
 
+/// An already-authenticated build descriptor, passed to [`stage_subset`].
+pub(crate) struct VerifiedDescriptor {
+    pub(crate) descriptor: Arc<BuildDescriptor>,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) digest: crate::digest::Blake3Digest,
+}
+
 /// Output of [`stage_subset`]: the repaired files assembled in staging.
 pub(crate) struct StagedSubset {
     pub(crate) downloaded_bytes: u64,
@@ -311,9 +318,7 @@ pub(crate) struct StagedSubset {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn stage_subset<S: Source + 'static>(
     source: Arc<S>,
-    descriptor: Arc<BuildDescriptor>,
-    descriptor_bytes: Vec<u8>,
-    descriptor_digest: crate::digest::Blake3Digest,
+    verified: VerifiedDescriptor,
     staging_root: &Path,
     subset: Vec<usize>,
     existing: HashMap<usize, File>,
@@ -321,6 +326,11 @@ pub(crate) async fn stage_subset<S: Source + 'static>(
     options: &Options,
     events: Option<mpsc::Sender<Event>>,
 ) -> Result<StagedSubset, DownloadError> {
+    let VerifiedDescriptor {
+        descriptor,
+        bytes: descriptor_bytes,
+        digest: descriptor_digest,
+    } = verified;
     let mut report = Reporter::new(events, options.progress_interval);
     report.state.total_bytes = descriptor.total_length();
     report.state.done_bytes = already_done_bytes;

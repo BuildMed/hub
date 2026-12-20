@@ -640,6 +640,19 @@ impl<F: Fs> Machine<F> {
         } else {
             None
         };
+        let restore_aside = |err: InstallError| -> InstallError {
+            if let Some(backup) = &aside
+                && let Err(restore_err) = self.fs.rename(&builds, backup, &builds, build.as_str())
+            {
+                return InstallError::Io {
+                    path: builds_path.join(build.as_str()),
+                    message: format!(
+                        "{err}; restoring previous build from {backup:?} also failed: {restore_err}"
+                    ),
+                };
+            }
+            err
+        };
         // Every handle inside the new build is closed by now: Windows won't
         // rename a folder with files open in it. A scanner briefly holding a
         // file inside is waited out rather than losing the whole fill.
@@ -660,20 +673,14 @@ impl<F: Fs> Machine<F> {
         if let Err(e) = renamed {
             self.discard_pending(&product_dir, new_receipt);
             undo(pending_dir, &pending);
-            if let Some(backup) = &aside {
-                let _ = self.fs.rename(&builds, backup, &builds, build.as_str());
-            }
-            return Err(at(&builds_path.join(build.as_str()))(e));
+            return Err(restore_aside(at(&builds_path.join(build.as_str()))(e)));
         }
         // On Unix the folder's new name must be on disk before the receipt
         // names it (Windows does nothing here: NTFS journals in order).
         if let Err(e) = self.fs.sync_dir(&builds) {
             self.discard_pending(&product_dir, new_receipt);
             undo(pending_dir, build.as_str());
-            if let Some(backup) = &aside {
-                let _ = self.fs.rename(&builds, backup, &builds, build.as_str());
-            }
-            return Err(at(&builds_path)(e));
+            return Err(restore_aside(at(&builds_path)(e)));
         }
 
         // The commit: the new receipt, renamed over the old one by its handle.
@@ -682,10 +689,7 @@ impl<F: Fs> Machine<F> {
                 Ok(d) => d,
                 Err(e) => {
                     undo(pending_dir, build.as_str());
-                    if let Some(backup) = &aside {
-                        let _ = self.fs.rename(&builds, backup, &builds, build.as_str());
-                    }
-                    return Err(e);
+                    return Err(restore_aside(e));
                 }
             };
         drop(pending_dir);
@@ -914,7 +918,7 @@ impl<F: Fs> Machine<F> {
 
     /// Copies `source` to a new file, hashing as it goes; removes the copy
     /// and returns `false` if the bytes aren't the descriptor's.
-    pub(crate) fn copy_verified(
+    fn copy_verified(
         &self,
         source: File,
         dir: &F::Dir,
@@ -1707,7 +1711,7 @@ pub(crate) fn fits(meta: &FileMeta, entry: &FileEntry) -> bool {
 
 /// The BLAKE3 digest of exactly `length` bytes, or `None` if the file is
 /// shorter or longer.
-pub(crate) fn hash_exact(file: File, length: u64) -> std::io::Result<Option<Blake3Digest>> {
+fn hash_exact(file: File, length: u64) -> std::io::Result<Option<Blake3Digest>> {
     let mut hasher = blake3::Hasher::new();
     let read = std::io::copy(&mut file.take(length.saturating_add(1)), &mut hasher)?;
     Ok((read == length).then(|| Blake3Digest::from(*hasher.finalize().as_bytes())))

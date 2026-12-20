@@ -173,6 +173,30 @@ impl AuthorisedLaunch {
     }
 }
 
+/// An installed build whose signed evidence proves it was signed under the
+/// BuildMed trust chain, returned **only** by
+/// [`Trust::verify_managed_evidence`] for uninstall (#22).
+///
+/// Unlike [`AuthorisedLaunch`], this may represent a build whose signing
+/// epoch was later revoked (so a player can still uninstall it). It is a
+/// distinct type so revoked evidence can never reach launch or repair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedManaged {
+    record: ReleaseRecord,
+    descriptor: BuildDescriptor,
+}
+
+impl VerifiedManaged {
+    pub fn record(&self) -> &ReleaseRecord {
+        &self.record
+    }
+
+    /// The build descriptor, authenticated through the record.
+    pub fn descriptor(&self) -> &BuildDescriptor {
+        &self.descriptor
+    }
+}
+
 /// The engine's trust decisions, over the embedded values and a store.
 pub struct Trust<S> {
     embedded: Embedded,
@@ -218,20 +242,26 @@ impl<S: TrustStore> Trust<S> {
         evidence: &Evidence,
         descriptor: &[u8],
     ) -> Result<AuthorisedLaunch, TrustError> {
-        self.verify_build_evidence(evidence, descriptor, Mode::Launch)
+        let (record, descriptor) =
+            self.verify_build_evidence(evidence, descriptor, Mode::Launch)?;
+        Ok(AuthorisedLaunch { record, descriptor })
     }
 
     /// Checks that an installed build's evidence and descriptor were genuinely
     /// signed under the trust chain, so uninstall (#22) can verify a managed
-    /// product folder before deleting its files. Unlike
-    /// [`Trust::authorise_launch`], a revoked epoch still passes here so a
-    /// player can remove a build whose signing key was later revoked.
+    /// product folder before deleting its files.
+    ///
+    /// Revoked epochs are accepted **only here** (for deleting descriptor-
+    /// listed files by handle), never for launching or repairing: the distinct
+    /// [`VerifiedManaged`] return type cannot be passed to launch or repair.
     pub fn verify_managed_evidence(
         &self,
         evidence: &Evidence,
         descriptor: &[u8],
-    ) -> Result<AuthorisedLaunch, TrustError> {
-        self.verify_build_evidence(evidence, descriptor, Mode::Managed)
+    ) -> Result<VerifiedManaged, TrustError> {
+        let (record, descriptor) =
+            self.verify_build_evidence(evidence, descriptor, Mode::Managed)?;
+        Ok(VerifiedManaged { record, descriptor })
     }
 
     fn verify_build_evidence(
@@ -239,7 +269,7 @@ impl<S: TrustStore> Trust<S> {
         evidence: &Evidence,
         descriptor: &[u8],
         mode: Mode,
-    ) -> Result<AuthorisedLaunch, TrustError> {
+    ) -> Result<(ReleaseRecord, BuildDescriptor), TrustError> {
         let (record, _) = self.judge(evidence, mode)?;
         let expected = record.descriptor();
         let digest = Blake3Digest::from(*blake3::hash(descriptor).as_bytes());
@@ -252,7 +282,7 @@ impl<S: TrustStore> Trust<S> {
                 what: "build descriptor",
                 error,
             })?;
-        Ok(AuthorisedLaunch { record, descriptor })
+        Ok((record, descriptor))
     }
 
     /// Learns a build's root chain: every root that verifies forward is kept

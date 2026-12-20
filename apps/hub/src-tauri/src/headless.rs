@@ -23,6 +23,9 @@
 //!   - `2` ([`EXIT_BAD_ARGS`]): invalid arguments passed with a headless flag.
 //!   - `3` ([`EXIT_ELEVATED`]): refused because the process is elevated or the
 //!     elevation check failed.
+//!   - `4` ([`EXIT_UNSUPPORTED`]): recognised headless command
+//!     (`--delete-app-data`, `--reset-permissions`) is not implemented yet;
+//!     refused cleanly before Tauri starts so the GUI never launches.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -46,13 +49,21 @@ pub const EXIT_BAD_ARGS: i32 = 2;
 /// Refused because the process is elevated (`Full` or `Default` with
 /// `TokenIsElevated == 1`) or the elevation check failed (ADR 0004).
 pub const EXIT_ELEVATED: i32 = 3;
+/// Recognised headless command (`--delete-app-data`, `--reset-permissions`)
+/// that is not implemented in this build yet (ADR 0004: handled before Tauri
+/// starts, never launches the GUI).
+pub const EXIT_UNSUPPORTED: i32 = 4;
 
 const REMOVE_PRODUCTS_FLAG: &str = "--remove-products";
+const DELETE_APP_DATA_FLAG: &str = "--delete-app-data";
+const RESET_PERMISSIONS_FLAG: &str = "--reset-permissions";
 
 /// Parsed headless invocation, or `None` for a normal GUI launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     RemoveProducts,
+    /// A headless command named by ADR 0004 that isn't implemented yet.
+    Unimplemented(&'static str),
     Invalid(String),
 }
 
@@ -60,6 +71,12 @@ pub enum Command {
 /// `None` when the hub should start its normal UI.
 pub fn parse_args(args: impl IntoIterator<Item = String>) -> Option<Command> {
     let rest: Vec<String> = args.into_iter().skip(1).collect();
+    if rest.iter().any(|arg| arg == DELETE_APP_DATA_FLAG) {
+        return Some(Command::Unimplemented(DELETE_APP_DATA_FLAG));
+    }
+    if rest.iter().any(|arg| arg == RESET_PERMISSIONS_FLAG) {
+        return Some(Command::Unimplemented(RESET_PERMISSIONS_FLAG));
+    }
     if !rest.iter().any(|arg| arg == REMOVE_PRODUCTS_FLAG) {
         return None;
     }
@@ -81,6 +98,10 @@ pub fn maybe_run() -> Option<i32> {
         Command::Invalid(msg) => {
             eprintln!("buildmed-hub: {msg}");
             EXIT_BAD_ARGS
+        }
+        Command::Unimplemented(flag) => {
+            eprintln!("buildmed-hub: {flag} is not implemented in this build yet");
+            EXIT_UNSUPPORTED
         }
         Command::RemoveProducts => run_remove_products_os(),
     })
@@ -229,12 +250,28 @@ mod tests {
     }
 
     #[test]
-    fn parse_args_recognises_remove_products_only() {
+    fn parse_args_recognises_headless_commands_before_gui() {
         assert_eq!(parse_args(argv(&[])), None);
         assert_eq!(parse_args(argv(&["--dev-config", "dev.json"])), None);
         assert_eq!(
             parse_args(argv(&["--remove-products"])),
             Some(Command::RemoveProducts)
+        );
+        assert_eq!(
+            parse_args(argv(&["--delete-app-data"])),
+            Some(Command::Unimplemented("--delete-app-data"))
+        );
+        assert_eq!(
+            parse_args(argv(&["--remove-products", "--delete-app-data"])),
+            Some(Command::Unimplemented("--delete-app-data"))
+        );
+        assert_eq!(
+            parse_args(argv(&["--delete-app-data", "--remove-products"])),
+            Some(Command::Unimplemented("--delete-app-data"))
+        );
+        assert_eq!(
+            parse_args(argv(&["--reset-permissions", "hub-test-app"])),
+            Some(Command::Unimplemented("--reset-permissions"))
         );
         assert!(matches!(
             parse_args(argv(&["--remove-products", "--extra"])),

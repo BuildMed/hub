@@ -10,7 +10,9 @@ use common::temp::TempDir;
 use common::{NOW, Publisher, TestKey, key_auth_json, record_value};
 use hub_engine::download::{self, FolderSource, Options};
 use hub_engine::id::{BuildId, ProductId};
-use hub_engine::install::{InstallError, Machine};
+#[cfg(windows)]
+use hub_engine::install::InstallError;
+use hub_engine::install::Machine;
 use hub_engine::launch::{RunningBuilds, this_platform};
 use hub_engine::trust::{Embedded, Trust};
 use hub_engine::uninstall::{self, UninstallError};
@@ -324,6 +326,34 @@ async fn running_build_refuses_uninstall() {
             .exists()
     );
     assert!(machine.index().unwrap().index.product(&product).is_some());
+}
+
+#[tokio::test]
+async fn uninstall_cleans_verified_reactivate_aside_folder() {
+    let world = World::new("uninstall-aside");
+    world
+        .install_in(&world.library, "hub-test-app", "v1", 1)
+        .await;
+
+    let builds_dir = world.library.join("hub-test-app").join("builds");
+    let verified_aside = builds_dir.join("~old-v1-1234-0");
+    copy_dir_all(&builds_dir.join("v1"), &verified_aside);
+
+    let product = ProductId::parse("hub-test-app").unwrap();
+    let machine = world.machine();
+    let lock = machine.lock(&product).unwrap();
+    let uninstalled =
+        uninstall::uninstall_product(&machine, &world.trust(), &lock, &world.library, &[]).unwrap();
+    drop(lock);
+
+    assert!(uninstalled.folder_removed);
+    assert!(
+        uninstalled.left_behind.is_empty(),
+        "{:?}",
+        uninstalled.left_behind
+    );
+    assert!(!verified_aside.exists());
+    assert!(!world.library.join("hub-test-app").exists());
 }
 
 #[tokio::test]

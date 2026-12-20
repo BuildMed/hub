@@ -362,6 +362,9 @@ fn repair_error(error: &RepairError) -> Failure {
             )
             .with(error),
         ),
+        RepairError::StagedCorrupt { .. } => {
+            Failure::Ui(UiError::new(K::Verification, VERIFICATION).with(error))
+        }
         RepairError::Io { message, .. } if is_disk_full(message) => {
             Failure::Ui(UiError::new(K::DiskFull, DISK_FULL).with(error))
         }

@@ -25,7 +25,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,7 +36,9 @@ use tokio::sync::mpsc;
 
 use crate::descriptor::{BuildDescriptor, FileEntry, HUB_FOLDER};
 use crate::digest::Blake3Digest;
-use crate::download::{self, DownloadError, Event, Options, Phase, Progress, Source};
+use crate::download::{
+    self, DownloadError, Event, Options, Phase, Progress, Source, VerifiedDescriptor,
+};
 use crate::id::{BuildId, ProductId};
 use crate::install::fs::{EntryKind, Fs, FsError};
 use crate::install::{InstallError, Machine, ProductLock, fits};
@@ -69,6 +71,8 @@ pub enum RepairError {
     Trust(#[from] TrustError),
     #[error(transparent)]
     Download(#[from] DownloadError),
+    #[error("{path}: {reason}")]
+    StagedCorrupt { path: String, reason: &'static str },
     #[error("{path:?}: {message}")]
     Io { path: PathBuf, message: String },
 }
@@ -308,9 +312,11 @@ pub async fn repair_verified<F: Fs, S: Source + 'static>(
         let staging_root = machine.prepare_staging(lock, library)?;
         let staged = download::stage_subset(
             source,
-            Arc::new(verified.descriptor.clone()),
-            verified.descriptor_bytes.clone(),
-            verified.descriptor_digest,
+            VerifiedDescriptor {
+                descriptor: Arc::new(verified.descriptor.clone()),
+                bytes: verified.descriptor_bytes.clone(),
+                digest: verified.descriptor_digest,
+            },
             &staging_root,
             scan.damaged.clone(),
             scan.existing_damaged,
@@ -746,10 +752,15 @@ fn apply_repair<F: Fs>(
     Ok((repaired_files, removed_extras))
 }
 
-/// Places a guaranteed fresh copy of `entry` at a temporary name in
-/// `target_dir`, verifies it, and atomically swaps it over `name`. Never opens
-/// the existing `name` for writing, so any other hard link to the old file
-/// keeps its old contents untouched.
+/// Writes a guaranteed fresh copy of `entry` into a pinned temporary file
+/// (`Fs::create_new`), verifies its length and BLAKE3 while the handle stays
+/// open and unshareable for write/delete, flushes it, and atomically commits
+/// it over `name` by handle (`Fs::commit_file`).
+///
+/// Neither the existing `name` nor the temporary file is ever opened for
+/// writing by another party or re-resolved by name between verification and
+/// replacement (ADR 0004, "Safe path handling"), and any other hard link to
+/// the old file keeps its old contents untouched.
 fn swap_repaired_file<F: Fs>(
     machine: &Machine<F>,
     stage_dir: &F::Dir,
@@ -773,100 +784,82 @@ fn swap_repaired_file<F: Fs>(
     let final_path = target_dir_path.join(name);
     let stage_file_path = stage_dir_path.join(name);
 
-    // Check staging's copy first. Only hard-link or move from staging when
-    // `links == 1`, proving the staged file isn't shared with any other file
-    // on the volume; otherwise copy into a guaranteed fresh inode.
     let (staged_file, staged_meta) = fs
         .open_read(stage_dir, name)
         .map_err(install_at(&stage_file_path))?;
     if !fits(&staged_meta, entry) {
-        return Err(RepairError::Install(InstallError::Missing {
+        return Err(RepairError::StagedCorrupt {
             path: entry.path().to_string(),
-        }));
+            reason: "staged file doesn't match descriptor length or mode",
+        });
     }
 
-    let mut placed = false;
-    if staged_meta.links == 1 {
-        drop(staged_file);
-        if fs.hard_link(stage_dir, name, target_dir, &temp).is_ok() {
-            if verify_placed(fs, target_dir, &temp, entry).map_err(install_at(&temp_path))? {
-                placed = true;
-            } else {
-                let _ = fs.remove(target_dir, &temp);
-            }
-        }
-        if !placed && fs.rename(stage_dir, name, target_dir, &temp).is_ok() {
-            if verify_placed(fs, target_dir, &temp, entry).map_err(install_at(&temp_path))? {
-                placed = true;
-            } else {
-                let _ = fs.remove(target_dir, &temp);
-            }
-        }
-    } else {
-        drop(staged_file);
-    }
+    machine.check_space(target_dir, target_dir_path, entry.length())?;
+    let mut out = fs
+        .create_new(target_dir, &temp, entry.executable())
+        .map_err(install_at(&temp_path))?;
 
-    if !placed {
-        let (file, meta) = fs
-            .open_read(stage_dir, name)
-            .map_err(install_at(&stage_file_path))?;
-        if meta.len != entry.length() {
-            return Err(RepairError::Install(InstallError::Missing {
-                path: entry.path().to_string(),
-            }));
+    let mut hasher = blake3::Hasher::new();
+    let mut reader = staged_file.take(entry.length().saturating_add(1));
+    let mut buf = vec![0u8; READ_BUFFER];
+    let mut copied = 0u64;
+    let write_res = (|| -> std::io::Result<()> {
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            out.write_all(&buf[..n])?;
+            copied += n as u64;
         }
-        machine.check_space(target_dir, target_dir_path, entry.length())?;
-        if !machine
-            .copy_verified(file, target_dir, &temp, entry)
-            .map_err(install_at(&temp_path))?
-        {
-            return Err(RepairError::Install(InstallError::Missing {
-                path: entry.path().to_string(),
-            }));
-        }
+        out.sync_all()
+    })();
+    if let Err(e) = write_res {
+        let _ = fs.remove_open_file(out, target_dir, &temp);
+        return Err(RepairError::Io {
+            path: temp_path,
+            message: e.to_string(),
+        });
+    }
+    if copied != entry.length()
+        || Blake3Digest::from(*hasher.finalize().as_bytes()) != entry.blake3()
+    {
+        let _ = fs.remove_open_file(out, target_dir, &temp);
+        return Err(RepairError::StagedCorrupt {
+            path: entry.path().to_string(),
+            reason: "staged file failed BLAKE3 verification while copying",
+        });
     }
 
     // If a non-file (directory, symlink, junction) occupies `name`, remove it
-    // without following it before renaming the fresh file into place.
+    // without following it before committing the open handle into place.
     if matches!(fs.open_read(target_dir, name), Err(FsError::Unsafe))
         && let Err(e) = fs.remove(target_dir, name)
         && !matches!(e, FsError::NotFound)
     {
-        let _ = fs.remove(target_dir, &temp);
+        let _ = fs.remove_open_file(out, target_dir, &temp);
         return Err(install_at(&final_path)(e));
     }
 
-    // Atomic replacement of `name` with `temp`. If the old file is read-only
-    // on Windows and refuses replace-in-rename, unlink only that directory
-    // entry (leaving any other hard link intact) and retry the rename.
-    match fs.rename(target_dir, &temp, target_dir, name) {
-        Ok(()) => Ok(()),
+    // Commit by handle: on Windows the open handle is renamed directly over
+    // `name`; on Unix the open file's identity is checked before renaming.
+    // If a read-only target on Windows refuses replace-in-rename, unlink only
+    // that directory entry (leaving any other hard link intact) and retry.
+    match fs.commit_file(&out, target_dir, &temp, target_dir, name) {
+        Ok(_) => Ok(()),
         Err(first_err) => {
             if fs.remove(target_dir, name).is_ok()
-                && fs.rename(target_dir, &temp, target_dir, name).is_ok()
+                && fs
+                    .commit_file(&out, target_dir, &temp, target_dir, name)
+                    .is_ok()
             {
                 return Ok(());
             }
-            let _ = fs.remove(target_dir, &temp);
+            let _ = fs.remove_open_file(out, target_dir, &temp);
             Err(install_at(&final_path)(first_err))
         }
     }
-}
-
-fn verify_placed<F: Fs>(
-    fs: &F,
-    dir: &F::Dir,
-    name: &str,
-    entry: &FileEntry,
-) -> Result<bool, FsError> {
-    let (file, meta) = fs.open_read(dir, name)?;
-    if !fits(&meta, entry) {
-        return Ok(false);
-    }
-    Ok(
-        crate::install::hash_exact(file, entry.length()).map_err(FsError::Io)?
-            == Some(entry.blake3()),
-    )
 }
 
 enum DirRef<'a, D> {
