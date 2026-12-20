@@ -213,6 +213,32 @@ pub trait Fs: Send + Sync {
     fn volume_id(&self, dir: &Self::Dir) -> Result<String, FsError>;
     /// The folder's canonical absolute path, as the OS resolves its handle.
     fn path_of(&self, dir: &Self::Dir) -> Result<PathBuf, FsError>;
+    /// Whether the plain file `name` in `dir` is currently open or mapped by
+    /// any process (across users and hub restarts). On Windows this opens
+    /// `name` without following reparse points and queries
+    /// `FileProcessIdsUsingFileInformation`; on Unix (development only) it
+    /// checks the entry without following symlinks and returns `Ok(false)`.
+    fn file_in_use(&self, dir: &Self::Dir, name: &str) -> Result<bool, FsError>;
+    /// Whether the open folder `dir` has any other open handle referencing it
+    /// (for example, another process's working directory). On Windows this
+    /// queries `FileProcessIdsUsingFileInformation` on `dir` itself (which
+    /// excludes `dir`'s own handle); on Unix (development only) it returns
+    /// `Ok(false)`.
+    fn dir_in_use(&self, dir: &Self::Dir) -> Result<bool, FsError>;
+}
+
+/// Whether `err` is an OS sharing or lock violation, meaning another handle
+/// holds the file or folder open.
+pub(crate) fn is_sharing_violation(err: &FsError) -> bool {
+    #[cfg(windows)]
+    {
+        windows::is_sharing_violation(err)
+    }
+    #[cfg(unix)]
+    {
+        let _ = err;
+        false
+    }
 }
 
 /// The real filesystem.

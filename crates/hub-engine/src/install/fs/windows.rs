@@ -26,15 +26,18 @@ use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_CREATE, FILE_DIRECTORY_FILE, FILE_LINK_INFORMATION, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
     FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, FileFsFullSizeInformation,
-    FileLinkInformation, FileRenameInformation, FileRenameInformationEx, NtCreateFile,
-    NtQueryVolumeInformationFile, NtSetInformationFile,
+    FileLinkInformation, FileProcessIdsUsingFileInformation, FileRenameInformation,
+    FileRenameInformationEx, NtCreateFile, NtQueryInformationFile, NtQueryVolumeInformationFile,
+    NtSetInformationFile,
 };
 use windows_sys::Wdk::System::SystemServices::FILE_FS_FULL_SIZE_INFORMATION;
 use windows_sys::Win32::Foundation::{
-    ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, NTSTATUS, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError,
-    STATUS_FILE_IS_A_DIRECTORY, STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER,
-    STATUS_NOT_A_DIRECTORY, STATUS_NOT_SUPPORTED, STATUS_REPARSE_POINT_ENCOUNTERED,
+    ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED,
+    ERROR_SHARING_VIOLATION, GetLastError, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS,
+    OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, STATUS_BUFFER_OVERFLOW,
+    STATUS_DELETE_PENDING, STATUS_FILE_IS_A_DIRECTORY, STATUS_INFO_LENGTH_MISMATCH,
+    STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NOT_A_DIRECTORY,
+    STATUS_NOT_SUPPORTED, STATUS_REPARSE_POINT_ENCOUNTERED, STATUS_SHARING_VIOLATION,
     STATUS_STOPPED_ON_SYMLINK, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -58,6 +61,23 @@ use super::{DirEntry, Durability, EntryKind, FileMeta, Fs, FsError, OsFs, plain_
 /// `FILE_RENAME_FLAG_*` (ntifs.h), here to avoid another windows-sys feature.
 const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x1;
 const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x2;
+
+/// `FILE_PROCESS_IDS_USING_FILE_INFORMATION` (ntifs.h), here because
+/// `windows-sys` defines the info class constant without the struct.
+#[repr(C)]
+struct FileProcessIdsUsingFileInformationBuf {
+    number_of_process_ids_in_list: u32,
+    process_id_list: [usize; 1],
+}
+
+pub(super) fn is_sharing_violation(err: &FsError) -> bool {
+    matches!(
+        err,
+        FsError::Io(io)
+            if io.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+                || io.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32)
+    )
+}
 
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 const DIR_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
@@ -98,15 +118,16 @@ fn last_error() -> FsError {
     io::Error::last_os_error().into()
 }
 
-/// Opens `name` relative to `parent` without following any reparse point.
-fn nt_open(
+/// Opens `name` relative to `parent` without following any reparse point,
+/// returning the raw `NTSTATUS` on failure.
+fn nt_open_raw(
     parent: HANDLE,
     name: &[u16],
     access: u32,
     share: u32,
     disposition: u32,
     options: u32,
-) -> Result<OwnedHandle, FsError> {
+) -> Result<OwnedHandle, NTSTATUS> {
     let bytes = (name.len() * 2) as u16;
     let unicode = UNICODE_STRING {
         Length: bytes,
@@ -140,10 +161,51 @@ fn nt_open(
         )
     };
     if status < 0 {
-        return Err(status_error(status));
+        return Err(status);
     }
     // SAFETY: NtCreateFile succeeded, so `handle` is a new handle we own.
     Ok(unsafe { OwnedHandle::from_raw_handle(handle as _) })
+}
+
+/// Opens `name` relative to `parent` without following any reparse point.
+fn nt_open(
+    parent: HANDLE,
+    name: &[u16],
+    access: u32,
+    share: u32,
+    disposition: u32,
+    options: u32,
+) -> Result<OwnedHandle, FsError> {
+    nt_open_raw(parent, name, access, share, disposition, options).map_err(status_error)
+}
+
+/// Whether any open handle or mapped image/data section other than `handle`
+/// itself currently references the file or folder `handle` points to, across
+/// all processes, Windows users and sessions (#69).
+fn handle_in_use(handle: HANDLE) -> Result<bool, FsError> {
+    let mut out = FileProcessIdsUsingFileInformationBuf {
+        number_of_process_ids_in_list: 0,
+        process_id_list: [0],
+    };
+    let mut iosb = IO_STATUS_BLOCK::default();
+    // SAFETY: `handle` is open and `out` is a properly aligned
+    // `FILE_PROCESS_IDS_USING_FILE_INFORMATION` with room for one PID.
+    let status = unsafe {
+        NtQueryInformationFile(
+            handle,
+            &mut iosb,
+            (&raw mut out).cast(),
+            size_of::<FileProcessIdsUsingFileInformationBuf>() as u32,
+            FileProcessIdsUsingFileInformation,
+        )
+    };
+    match status {
+        s if s >= 0 => Ok(out.number_of_process_ids_in_list > 0),
+        // The buffer holds one PID, so a length mismatch or overflow means
+        // more than one process currently uses the file or folder.
+        STATUS_INFO_LENGTH_MISMATCH | STATUS_BUFFER_OVERFLOW => Ok(true),
+        s => Err(status_error(s)),
+    }
 }
 
 fn info(handle: HANDLE) -> Result<BY_HANDLE_FILE_INFORMATION, FsError> {
@@ -869,6 +931,27 @@ impl Fs for OsFs {
             }
             buf.resize(n + 1, 0);
         }
+    }
+
+    fn file_in_use(&self, dir: &Dir, name: &str) -> Result<bool, FsError> {
+        let handle = match nt_open_raw(
+            dir.raw(),
+            &wide(name)?,
+            FILE_READ_ATTRIBUTES,
+            SHARE_ALL,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE,
+        ) {
+            Ok(h) => h,
+            Err(STATUS_SHARING_VIOLATION | STATUS_DELETE_PENDING) => return Ok(true),
+            Err(status) => return Err(status_error(status)),
+        };
+        let (handle, _) = checked(handle, false)?;
+        handle_in_use(handle.as_raw_handle() as HANDLE)
+    }
+
+    fn dir_in_use(&self, dir: &Dir) -> Result<bool, FsError> {
+        handle_in_use(dir.raw())
     }
 }
 

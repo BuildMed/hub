@@ -426,4 +426,19 @@ impl Fs for OsFs {
         // Reached from `/` with no link followed and no `..`, so it is canonical.
         Ok(dir.path.clone())
     }
+
+    fn file_in_use(&self, dir: &Dir, name: &str) -> Result<bool, FsError> {
+        let st = lstat_at(dir.fd.as_raw_fd(), &cname(name)?)?;
+        if kind_of(st.st_mode) != EntryKind::File {
+            return Err(FsError::Unsafe);
+        }
+        // Unix has no unprivileged cross-user open-file query, and unlinking
+        // an open file keeps its inode alive for existing readers. Running
+        // builds are tracked through `RunningBuilds`.
+        Ok(false)
+    }
+
+    fn dir_in_use(&self, _dir: &Dir) -> Result<bool, FsError> {
+        Ok(false)
+    }
 }

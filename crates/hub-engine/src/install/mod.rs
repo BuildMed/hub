@@ -21,11 +21,13 @@
 //!   active and untouched.
 //! - **No build file is written in place:** a file is only ever created new,
 //!   linked, moved or removed. Hard-linked files share their bytes.
-//! - **Old builds** stay until the new one is committed and the product isn't
-//!   running from them. Whether it is running is an input ([`Machine::activate`]
+//! - **Old builds** stay until the new one is committed and nothing is using
+//!   them. Whether this hub is running one is an input ([`Machine::activate`]
 //!   and [`Machine::collect_old_builds`] take the running builds; launching,
-//!   #13, knows them: [`crate::launch::RunningBuilds`]). Windows itself also refuses to delete a file in use,
-//!   and such a build is kept and tried again later.
+//!   #13, knows them: [`crate::launch::RunningBuilds`]). Before removing any
+//!   build folder, the engine also probes it on disk ([`build_in_use`], #69)
+//!   so a build started by another Windows user or before a hub restart is
+//!   kept whole rather than partly deleted.
 //! - **Links are never followed:** every operation goes through [`fs::Fs`],
 //!   from a handle to the folder above. A link or reparse point where the
 //!   engine writes is refused ([`InstallError::Unsafe`]); one in a build or
@@ -78,6 +80,9 @@ const PENDING: char = '~';
 pub const SPACE_RESERVE: u64 = 64 * 1024 * 1024;
 /// The most folder entries [`Machine::build_size`] counts.
 pub const MAX_SIZE_ENTRIES: usize = 200_000;
+/// The most folder entries [`build_in_use`] inspects in one build before
+/// failing closed.
+pub const MAX_PROBE_ENTRIES: usize = MAX_SIZE_ENTRIES;
 /// How often, and how long apart, the finished build folder's rename is
 /// tried again (an antivirus scan may hold a file in it for a moment).
 const RENAME_RETRIES: u32 = 10;
@@ -167,11 +172,13 @@ impl ProductLock {
 /// Why an old build was kept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeptBecause {
-    /// The product is running from it.
+    /// The product is running from it (in this hub's
+    /// [`RunningBuilds`](crate::launch::RunningBuilds), or detected in use on
+    /// disk across users and hub restarts by [`build_in_use`]). Kept whole.
     Running,
-    /// Removing it failed part-way, for example because Windows holds a file
-    /// open: what was removed before that stays removed, and the rest is
-    /// tried again by the next collection. It is never the active build.
+    /// Probing or removing it failed (for example, an inaccessible subfolder
+    /// or a file opened after the probe). It is never the active build, and
+    /// is tried again by the next collection.
     Failed(String),
     /// The receipt switch away from it may not be on disk yet
     /// ([`Durability::Uncertain`]): a power cut could make it active again.
@@ -504,18 +511,40 @@ impl<F: Fs> Machine<F> {
             });
         }
         // Left by an earlier try that didn't commit: never active, so not
-        // running. Or kept because an earlier switch away from it wasn't known
-        // to be on disk (`KeptBecause::DurabilityUncertain`): then the receipt
-        // is flushed first, and the build stays if it can't be (#77).
+        // running. Or kept because it was in use (#69), or because an earlier
+        // switch away from it wasn't known to be on disk
+        // (`KeptBecause::DurabilityUncertain`): probe it before touching
+        // anything, then flush the receipt so it stays if the flush fails (#77).
         let pending = format!("{PENDING}{build}");
-        let target_exists = self.fs.open_dir(&builds, build.as_str()).is_ok();
-        if target_exists && previous.is_some() {
-            self.fs
-                .sync_file(&product_dir, RECEIPT_FILE)
-                .map_err(|e| InstallError::Io {
-                    path: product_path.join(RECEIPT_FILE),
-                    message: format!("the receipt can't be flushed, so build {build} is kept: {e}"),
-                })?;
+        let target_path = builds_path.join(build.as_str());
+        let target_dir = match self.fs.open_dir(&builds, build.as_str()) {
+            Ok(dir) => Some(dir),
+            Err(FsError::NotFound | FsError::Unsafe) => None,
+            Err(e) if fs::is_sharing_violation(&e) => {
+                return Err(InstallError::BuildInUse {
+                    build: build.clone(),
+                });
+            }
+            Err(e) => return Err(at(&target_path)(e)),
+        };
+        if let Some(dir) = target_dir {
+            let in_use = build_in_use(&self.fs, &dir).map_err(at(&target_path))?;
+            drop(dir);
+            if in_use {
+                return Err(InstallError::BuildInUse {
+                    build: build.clone(),
+                });
+            }
+            if previous.is_some() {
+                self.fs
+                    .sync_file(&product_dir, RECEIPT_FILE)
+                    .map_err(|e| InstallError::Io {
+                        path: product_path.join(RECEIPT_FILE),
+                        message: format!(
+                            "the receipt can't be flushed, so build {build} is kept: {e}"
+                        ),
+                    })?;
+            }
         }
         for name in [pending.as_str(), build.as_str()] {
             match self.fs.remove(&builds, name) {
@@ -1101,10 +1130,47 @@ impl<F: Fs> Machine<F> {
             if same(&entry.name, active) {
                 continue;
             }
-            let is_build = entry.kind == EntryKind::Dir;
-            if is_build && running.iter().any(|b| same(&entry.name, b)) {
-                collected.kept.push((entry.name, KeptBecause::Running));
-                continue;
+            if entry.kind == EntryKind::Dir {
+                if running.iter().any(|b| same(&entry.name, b)) {
+                    collected.kept.push((entry.name, KeptBecause::Running));
+                    continue;
+                }
+                match self.fs.open_dir(builds, &entry.name) {
+                    Ok(dir) => {
+                        let probed = build_in_use(&self.fs, &dir);
+                        drop(dir);
+                        match probed {
+                            Ok(true) => {
+                                collected.kept.push((entry.name, KeptBecause::Running));
+                                continue;
+                            }
+                            Ok(false) => {}
+                            Err(e) => {
+                                collected
+                                    .kept
+                                    .push((entry.name, KeptBecause::Failed(e.to_string())));
+                                continue;
+                            }
+                        }
+                    }
+                    Err(FsError::NotFound) => {
+                        collected.removed.push(entry.name);
+                        continue;
+                    }
+                    Err(e) if fs::is_sharing_violation(&e) => {
+                        collected.kept.push((entry.name, KeptBecause::Running));
+                        continue;
+                    }
+                    // Replaced with a link or file since `list`: `remove`
+                    // deletes a link itself without following it.
+                    Err(FsError::Unsafe) => {}
+                    Err(e) => {
+                        collected
+                            .kept
+                            .push((entry.name, KeptBecause::Failed(e.to_string())));
+                        continue;
+                    }
+                }
             }
             match self.fs.remove(builds, &entry.name) {
                 Ok(()) | Err(FsError::NotFound) => collected.removed.push(entry.name),
@@ -1275,6 +1341,52 @@ impl<F: Fs> Machine<F> {
             }
         }
         Ok(total)
+    }
+
+    /// Whether `product`'s build `build` in `library` is currently in use:
+    /// either listed in `running` (this hub's
+    /// [`RunningBuilds`](crate::launch::RunningBuilds)) or, on Windows, having
+    /// any file or subfolder open or mapped by any process across users and
+    /// hub restarts (#69).
+    ///
+    /// Returns `Ok(false)` if the product, its `builds\` folder or the build
+    /// folder does not exist. On Unix (development platforms) the OS probe
+    /// walks the tree without following symlinks and returns `Ok(false)`, so
+    /// in-use detection rests on `running`.
+    pub fn build_in_use(
+        &self,
+        library: &Path,
+        product: &ProductId,
+        build: &BuildId,
+        running: &[BuildId],
+    ) -> Result<bool, InstallError> {
+        if running
+            .iter()
+            .any(|b| b.as_str().eq_ignore_ascii_case(build.as_str()))
+        {
+            return Ok(true);
+        }
+        let lib = self.fs.open_path(library).map_err(at(library))?;
+        let product_path = library.join(product.as_str());
+        let product_dir = match self.fs.open_dir(&lib, product.as_str()) {
+            Ok(dir) => dir,
+            Err(FsError::NotFound) => return Ok(false),
+            Err(e) => return Err(at(&product_path)(e)),
+        };
+        let builds_path = product_path.join(BUILDS);
+        let builds = match self.fs.open_dir(&product_dir, BUILDS) {
+            Ok(dir) => dir,
+            Err(FsError::NotFound) => return Ok(false),
+            Err(e) => return Err(at(&builds_path)(e)),
+        };
+        let build_path = builds_path.join(build.as_str());
+        let build_dir = match self.fs.open_dir(&builds, build.as_str()) {
+            Ok(dir) => dir,
+            Err(FsError::NotFound) => return Ok(false),
+            Err(e) if fs::is_sharing_violation(&e) => return Ok(true),
+            Err(e) => return Err(at(&build_path)(e)),
+        };
+        build_in_use(&self.fs, &build_dir).map_err(at(&build_path))
     }
 
     fn update_index(&self, change: impl FnOnce(&mut HubIndex)) -> Result<(), InstallError> {
@@ -1615,6 +1727,77 @@ fn check_evidence(staged: &StagedBuild, accepted: &AcceptedRelease) -> Result<()
     } else {
         Err(InstallError::EvidenceMismatch)
     }
+}
+
+/// Probes an open build folder `build_dir` for any file or subfolder currently
+/// open or mapped by any process, across users and hub restarts (#69).
+///
+/// `build_dir` must be the only open handle this process holds to that folder:
+/// on Windows, `FileProcessIdsUsingFileInformation` excludes the handle passed
+/// to it, so any other handle (including a mapped executable or DLL, a
+/// memory-mapped data file, a file opened with `FILE_SHARE_DELETE`, or a
+/// folder held as another process's working directory) reports the build as in
+/// use. Links and reparse points inside the tree are skipped without being
+/// followed.
+///
+/// On Unix (development platforms) there is no unprivileged cross-user
+/// open-file query and unlinking an open file does not disturb its readers, so
+/// this walks the tree without following symlinks and returns `Ok(false)`.
+pub fn build_in_use<F: Fs>(fs: &F, build_dir: &F::Dir) -> Result<bool, FsError> {
+    if fs.dir_in_use(build_dir)? {
+        return Ok(true);
+    }
+    let mut seen = 0usize;
+    let entries = match fs.list_strict(build_dir) {
+        Ok(entries) => entries,
+        Err(e) if fs::is_sharing_violation(&e) => return Ok(true),
+        Err(e) => return Err(e),
+    };
+    let mut stack = vec![entries.into_iter()];
+    let mut open_dirs: Vec<F::Dir> = Vec::new();
+    while let Some(next) = stack.last_mut().map(Iterator::next) {
+        let Some(entry) = next else {
+            stack.pop();
+            open_dirs.pop();
+            continue;
+        };
+        seen += 1;
+        if seen > MAX_PROBE_ENTRIES {
+            return Err(FsError::Io(std::io::Error::other(
+                "too many entries in the build folder to check whether it is in use",
+            )));
+        }
+        let dir = open_dirs.last().unwrap_or(build_dir);
+        match entry.kind {
+            EntryKind::File => match fs.file_in_use(dir, &entry.name) {
+                Ok(true) => return Ok(true),
+                Ok(false) | Err(FsError::NotFound) => {}
+                Err(e) if fs::is_sharing_violation(&e) => return Ok(true),
+                Err(e) => return Err(e),
+            },
+            EntryKind::Dir => {
+                let child = match fs.open_dir(dir, &entry.name) {
+                    Ok(child) => child,
+                    Err(FsError::NotFound) => continue,
+                    Err(e) if fs::is_sharing_violation(&e) => return Ok(true),
+                    Err(e) => return Err(e),
+                };
+                if fs.dir_in_use(&child)? {
+                    return Ok(true);
+                }
+                let child_entries = match fs.list_strict(&child) {
+                    Ok(entries) => entries,
+                    Err(e) if fs::is_sharing_violation(&e) => return Ok(true),
+                    Err(e) => return Err(e),
+                };
+                open_dirs.push(child);
+                stack.push(child_entries.into_iter());
+            }
+            // A link or reparse point is never followed.
+            EntryKind::Other => {}
+        }
+    }
+    Ok(false)
 }
 
 /// A path as stored in a receipt or the index: valid Unicode only.

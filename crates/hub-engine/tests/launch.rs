@@ -834,6 +834,12 @@ impl Fs for Planting {
     fn path_of(&self, dir: &Self::Dir) -> Result<PathBuf, FsError> {
         OsFs.path_of(dir)
     }
+    fn file_in_use(&self, dir: &Self::Dir, name: &str) -> Result<bool, FsError> {
+        OsFs.file_in_use(dir, name)
+    }
+    fn dir_in_use(&self, dir: &Self::Dir) -> Result<bool, FsError> {
+        OsFs.dir_in_use(dir)
+    }
 }
 
 #[tokio::test]

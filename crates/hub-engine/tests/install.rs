@@ -458,6 +458,11 @@ struct Faults {
     /// Files hard-linked and files moved, by target name.
     linked: Vec<String>,
     moved: Vec<String>,
+    /// File name `file_in_use` reports as in use, or fails probing.
+    in_use_file: Option<String>,
+    fail_probe_file: Option<String>,
+    /// Folder name `dir_in_use` reports as in use.
+    in_use_dir: Option<String>,
 }
 
 impl Faults {
@@ -649,6 +654,32 @@ impl Fs for Faulty {
     }
     fn path_of(&self, dir: &Self::Dir) -> Result<PathBuf, FsError> {
         OsFs.path_of(dir)
+    }
+    fn file_in_use(&self, dir: &Self::Dir, name: &str) -> Result<bool, FsError> {
+        let f = self.0.lock().unwrap();
+        if f.fail_probe_file.as_deref() == Some(name) {
+            return Err(FsError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "access denied while probing",
+            )));
+        }
+        if f.in_use_file.as_deref() == Some(name) {
+            return Ok(true);
+        }
+        drop(f);
+        OsFs.file_in_use(dir, name)
+    }
+    fn dir_in_use(&self, dir: &Self::Dir) -> Result<bool, FsError> {
+        let folder = OsFs
+            .path_of(dir)
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+        if let Some(target) = self.0.lock().unwrap().in_use_dir.as_deref()
+            && folder.as_deref() == Some(target)
+        {
+            return Ok(true);
+        }
+        OsFs.dir_in_use(dir)
     }
 }
 
@@ -1343,23 +1374,313 @@ mod windows {
             .unwrap();
         let (staged, accepted) = world.stage(&v2(), "v2").await;
         let lock = machine.lock(&product()).unwrap();
-        // #13 didn't report it running, but Windows still won't delete it.
+        // #13 didn't report it running, but the pre-removal probe sees the open
+        // handle and keeps the whole build intact (#69).
         let done = machine
             .activate(&lock, &world.library, &staged, &accepted, &[])
             .unwrap();
         assert_eq!(world.receipt().build(), &build("v2"));
-        assert!(
-            matches!(done.collected.kept.as_slice(), [(b, KeptBecause::Failed(_))] if b == "v1"),
-            "{:?}",
-            done.collected
+        assert_eq!(
+            done.collected.kept,
+            [("v1".to_owned(), KeptBecause::Running)]
         );
-        assert!(world.build_dir("v1").join("data/greeting.txt").exists());
+        assert_build(&world, "v1", &v1());
         drop(held);
         let collected = machine
             .collect_old_builds(&lock, &world.library, &[])
             .unwrap();
         assert_eq!(collected.removed, ["v1"]);
         assert_build(&world, "v2", &v2());
+    }
+
+    struct KillOnDrop(std::process::Child);
+
+    impl KillOnDrop {
+        fn stop(mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn cmd_exe() -> PathBuf {
+        std::env::var_os("ComSpec")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"))
+    }
+
+    /// Waits for one byte on the child's stdout so the process is guaranteed
+    /// running before assertions start.
+    fn wait_ready(child: &mut std::process::Child) {
+        use std::io::Read;
+        let mut one = [0u8; 1];
+        let stdout = child.stdout.as_mut().expect("stdout piped");
+        stdout.read_exact(&mut one).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_file_held_open_by_another_process_keeps_the_old_build_whole() {
+        use std::process::{Command, Stdio};
+
+        let world = World::new("install-win-other-proc");
+        let machine = world.machine();
+        activate_v1(&world, &machine).await;
+        assert!(
+            !machine
+                .build_in_use(&world.library, &product(), &build("v1"), &[])
+                .unwrap()
+        );
+
+        // Open with default sharing (FILE_SHARE_READ | WRITE | DELETE) — the
+        // exact case where deletion would otherwise remove sibling files or
+        // unlink the open data file — and pass ownership to another process
+        // (via its stderr handle so stdin stays piped to keep it alive).
+        let opened = std::fs::File::open(world.build_dir("v1").join("data/greeting.txt")).unwrap();
+        let mut child = Command::new(cmd_exe())
+            .args(["/Q", "/C", "echo READY& set /p x="])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(opened))
+            .spawn()
+            .unwrap();
+        wait_ready(&mut child);
+        let holder = KillOnDrop(child);
+
+        // Also check the multi-process overflow path (STATUS_INFO_LENGTH_MISMATCH
+        // when more than one PID holds the same file).
+        {
+            let opened2 =
+                std::fs::File::open(world.build_dir("v1").join("data/greeting.txt")).unwrap();
+            let mut child2 = Command::new(cmd_exe())
+                .args(["/Q", "/C", "echo READY& set /p x="])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::from(opened2))
+                .spawn()
+                .unwrap();
+            wait_ready(&mut child2);
+            let _holder2 = KillOnDrop(child2);
+            assert!(
+                machine
+                    .build_in_use(&world.library, &product(), &build("v1"), &[])
+                    .unwrap()
+            );
+        }
+
+        assert!(
+            machine
+                .build_in_use(&world.library, &product(), &build("v1"), &[])
+                .unwrap()
+        );
+
+        // Update v1 -> v2 with an empty `running` list (as after a hub restart
+        // or from another Windows user's hub): v1 must stay completely whole.
+        let (staged_v2, accepted_v2) = world.stage(&v2(), "v2").await;
+        let lock = machine.lock(&product()).unwrap();
+        let done = machine
+            .activate(&lock, &world.library, &staged_v2, &accepted_v2, &[])
+            .unwrap();
+        assert_eq!(world.receipt().build(), &build("v2"));
+        assert_eq!(
+            done.collected.kept,
+            [("v1".to_owned(), KeptBecause::Running)]
+        );
+        assert_build(&world, "v1", &v1());
+
+        // A later `collect_old_builds` still keeps v1 whole.
+        let collected = machine
+            .collect_old_builds(&lock, &world.library, &[])
+            .unwrap();
+        assert_eq!(collected.kept, [("v1".to_owned(), KeptBecause::Running)]);
+        assert_build(&world, "v1", &v1());
+        drop(lock);
+
+        // Re-activating v1 while another process holds it fails with BuildInUse
+        // and leaves v1 whole.
+        let (staged_v1, accepted_v1) = world.stage(&v1(), "v1").await;
+        let lock = machine.lock(&product()).unwrap();
+        let err = machine
+            .activate(&lock, &world.library, &staged_v1, &accepted_v1, &[])
+            .unwrap_err();
+        assert!(
+            matches!(err, InstallError::BuildInUse { ref build } if build.as_str() == "v1"),
+            "{err:?}"
+        );
+        assert_build(&world, "v1", &v1());
+
+        // Once the other process exits, v1 is no longer in use and is removed.
+        holder.stop();
+        assert!(
+            !machine
+                .build_in_use(&world.library, &product(), &build("v1"), &[])
+                .unwrap()
+        );
+        let collected = machine
+            .collect_old_builds(&lock, &world.library, &[])
+            .unwrap();
+        assert_eq!(collected.removed, ["v1"]);
+        assert!(!world.build_dir("v1").exists());
+        assert_build(&world, "v2", &v2());
+    }
+
+    #[tokio::test]
+    async fn a_running_executable_in_an_old_build_keeps_it_whole_across_restarts() {
+        use std::process::{Command, Stdio};
+
+        let exe_bytes = std::fs::read(cmd_exe()).unwrap();
+        let pub_v1 = publish(
+            vec![
+                file("app.exe", exe_bytes.clone()),
+                file("data/unchanged.txt", text("same ", 4_000)),
+                file("data/only-v1.txt", text("v1 only ", 2_000)),
+            ],
+            16 * 1024,
+        );
+        let pub_v2 = publish(
+            vec![
+                file("app.exe", exe_bytes),
+                file("data/unchanged.txt", text("same ", 4_000)),
+                file("data/only-v2.txt", text("v2 only ", 2_000)),
+            ],
+            16 * 1024,
+        );
+
+        let world = World::new("install-win-running-exe");
+        let machine = world.machine();
+        let (staged_v1, accepted_v1) = world.stage(&pub_v1, "v1").await;
+        let lock = machine.lock(&product()).unwrap();
+        machine
+            .activate(&lock, &world.library, &staged_v1, &accepted_v1, &[])
+            .unwrap();
+        drop(lock);
+
+        // Even a read-only idle file must not read as in use.
+        let exe_path = world.build_dir("v1").join("app.exe");
+        let mut perms = std::fs::metadata(&exe_path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&exe_path, perms).unwrap();
+        assert!(
+            !machine
+                .build_in_use(&world.library, &product(), &build("v1"), &[])
+                .unwrap()
+        );
+
+        // Run v1's executable directly (not in `RunningBuilds`, and read-only).
+        let mut child = Command::new(&exe_path)
+            .args(["/Q", "/C", "echo READY& set /p x="])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_ready(&mut child);
+        let running_exe = KillOnDrop(child);
+
+        assert!(
+            machine
+                .build_in_use(&world.library, &product(), &build("v1"), &[])
+                .unwrap()
+        );
+        let (staged_v2, accepted_v2) = world.stage(&pub_v2, "v2").await;
+        let lock = machine.lock(&product()).unwrap();
+        let done = machine
+            .activate(&lock, &world.library, &staged_v2, &accepted_v2, &[])
+            .unwrap();
+        assert_eq!(
+            done.collected.kept,
+            [("v1".to_owned(), KeptBecause::Running)]
+        );
+        assert_build(&world, "v1", &pub_v1);
+
+        running_exe.stop();
+        assert!(
+            !machine
+                .build_in_use(&world.library, &product(), &build("v1"), &[])
+                .unwrap()
+        );
+        let collected = machine
+            .collect_old_builds(&lock, &world.library, &[])
+            .unwrap();
+        assert_eq!(collected.removed, ["v1"]);
+        assert!(!world.build_dir("v1").exists());
+        assert_build(&world, "v2", &pub_v2);
+    }
+
+    #[tokio::test]
+    async fn a_folder_held_as_working_directory_keeps_the_old_build_whole() {
+        use std::process::{Command, Stdio};
+
+        let world = World::new("install-win-cwd");
+        let machine = world.machine();
+        activate_v1(&world, &machine).await;
+
+        // No file in v1 is open; another process only uses `v1\data` as its CWD.
+        let mut child = Command::new(cmd_exe())
+            .args(["/Q", "/C", "echo READY& set /p x="])
+            .current_dir(world.build_dir("v1").join("data"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_ready(&mut child);
+        let holder = KillOnDrop(child);
+
+        assert!(
+            machine
+                .build_in_use(&world.library, &product(), &build("v1"), &[])
+                .unwrap()
+        );
+        let (staged, accepted) = world.stage(&v2(), "v2").await;
+        let lock = machine.lock(&product()).unwrap();
+        let done = machine
+            .activate(&lock, &world.library, &staged, &accepted, &[])
+            .unwrap();
+        assert_eq!(
+            done.collected.kept,
+            [("v1".to_owned(), KeptBecause::Running)]
+        );
+        assert_build(&world, "v1", &v1());
+
+        holder.stop();
+        let collected = machine
+            .collect_old_builds(&lock, &world.library, &[])
+            .unwrap();
+        assert_eq!(collected.removed, ["v1"]);
+        assert!(!world.build_dir("v1").exists());
+    }
+
+    #[tokio::test]
+    async fn build_in_use_does_not_follow_junctions_inside_a_build() {
+        let world = World::new("install-win-inuse-junction");
+        let machine = world.machine();
+        activate_v1(&world, &machine).await;
+
+        let outside = world.root.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_file = outside.join("held.txt");
+        std::fs::write(&outside_file, b"busy").unwrap();
+        let _held = std::fs::File::open(&outside_file).unwrap();
+        dir_link(&outside, &world.build_dir("v1").join("linked"));
+
+        assert!(
+            !machine
+                .build_in_use(&world.library, &product(), &build("v1"), &[])
+                .unwrap()
+        );
+
+        // A junction at the build folder itself is refused as unsafe.
+        dir_link(&outside, &world.build_dir("v-link"));
+        let err = machine
+            .build_in_use(&world.library, &product(), &build("v-link"), &[])
+            .unwrap_err();
+        assert!(matches!(err, InstallError::Unsafe { .. }), "{err:?}");
     }
 
     #[tokio::test]
@@ -1556,4 +1877,187 @@ async fn a_cancelled_download_is_discarded_through_the_seam() {
     let empty = world.root.join("Empty");
     std::fs::create_dir_all(&empty).unwrap();
     machine.discard_staging(&lock, &empty, digest).unwrap();
+}
+
+// ---- Detecting builds in use (#69) ----
+
+#[tokio::test]
+async fn build_in_use_checks_running_list_missing_builds_and_probed_files() {
+    let world = World::new("install-inuse-probe");
+    let plain = world.machine();
+    // Missing product or missing build: not in use.
+    assert!(
+        !plain
+            .build_in_use(&world.library, &product(), &build("v1"), &[])
+            .unwrap()
+    );
+    activate_v1(&world, &plain).await;
+    assert!(
+        !plain
+            .build_in_use(&world.library, &product(), &build("v1"), &[])
+            .unwrap()
+    );
+    assert!(
+        !plain
+            .build_in_use(&world.library, &product(), &build("v9"), &[])
+            .unwrap()
+    );
+    assert!(
+        plain
+            .build_in_use(&world.library, &product(), &build("v1"), &[build("v1")])
+            .unwrap()
+    );
+    // The handle-level helper reports the same for an idle build folder.
+    let v1_dir = OsFs.open_path(&world.build_dir("v1")).unwrap();
+    assert!(!hub_engine::install::build_in_use(&OsFs, &v1_dir).unwrap());
+    drop(v1_dir);
+
+    // Simulate a file in v1 being open (runs on every OS).
+    let faulty = Faulty::new(Faults {
+        in_use_file: Some("greeting.txt".into()),
+        ..Default::default()
+    });
+    let machine = world.machine_with(faulty);
+    assert!(
+        machine
+            .build_in_use(&world.library, &product(), &build("v1"), &[])
+            .unwrap()
+    );
+
+    // Activating v2 with `running = &[]` keeps v1 completely whole.
+    let (staged_v2, accepted_v2) = world.stage(&v2(), "v2").await;
+    let lock = machine.lock(&product()).unwrap();
+    let done = machine
+        .activate(&lock, &world.library, &staged_v2, &accepted_v2, &[])
+        .unwrap();
+    assert_eq!(
+        done.collected.kept,
+        [("v1".to_owned(), KeptBecause::Running)]
+    );
+    assert_build(&world, "v1", &v1());
+
+    // `collect_old_builds` also keeps v1 whole.
+    let collected = machine
+        .collect_old_builds(&lock, &world.library, &[])
+        .unwrap();
+    assert_eq!(collected.kept, [("v1".to_owned(), KeptBecause::Running)]);
+    assert_build(&world, "v1", &v1());
+    drop(lock);
+
+    // Re-activating v1 while probed in use returns BuildInUse and leaves v1 whole.
+    let (staged_v1, accepted_v1) = world.stage(&v1(), "v1").await;
+    let lock = machine.lock(&product()).unwrap();
+    let err = machine
+        .activate(&lock, &world.library, &staged_v1, &accepted_v1, &[])
+        .unwrap_err();
+    assert!(
+        matches!(err, InstallError::BuildInUse { ref build } if build.as_str() == "v1"),
+        "{err:?}"
+    );
+    assert_build(&world, "v1", &v1());
+
+    // Releasing the simulated handle allows collection to remove v1.
+    machine.fs().0.lock().unwrap().in_use_file = None;
+    assert!(
+        !machine
+            .build_in_use(&world.library, &product(), &build("v1"), &[])
+            .unwrap()
+    );
+    let collected = machine
+        .collect_old_builds(&lock, &world.library, &[])
+        .unwrap();
+    assert_eq!(collected.removed, ["v1"]);
+    assert!(!world.build_dir("v1").exists());
+    assert_build(&world, "v2", &v2());
+}
+
+#[tokio::test]
+async fn a_probed_subfolder_or_probe_error_keeps_the_old_build_whole() {
+    let world = World::new("install-inuse-dir-err");
+    let plain = world.machine();
+    activate_v1(&world, &plain).await;
+    let (staged_v2, accepted_v2) = world.stage(&v2(), "v2").await;
+
+    // A subfolder reported in use keeps v1 whole with `KeptBecause::Running`.
+    let faulty = Faulty::new(Faults {
+        in_use_dir: Some("data".into()),
+        ..Default::default()
+    });
+    let machine = world.machine_with(faulty);
+    let lock = machine.lock(&product()).unwrap();
+    let done = machine
+        .activate(&lock, &world.library, &staged_v2, &accepted_v2, &[])
+        .unwrap();
+    assert_eq!(
+        done.collected.kept,
+        [("v1".to_owned(), KeptBecause::Running)]
+    );
+    assert_build(&world, "v1", &v1());
+
+    // A probe error fails closed: `collect_old_builds` keeps v1 whole with
+    // `KeptBecause::Failed` (zero files deleted), and re-activating v1 fails
+    // before removing anything.
+    {
+        let mut f = machine.fs().0.lock().unwrap();
+        f.in_use_dir = None;
+        f.fail_probe_file = Some("greeting.txt".into());
+    }
+    let collected = machine
+        .collect_old_builds(&lock, &world.library, &[])
+        .unwrap();
+    assert!(
+        matches!(collected.kept.as_slice(), [(b, KeptBecause::Failed(_))] if b == "v1"),
+        "{collected:?}"
+    );
+    assert_build(&world, "v1", &v1());
+    drop(lock);
+
+    let (staged_v1, accepted_v1) = world.stage(&v1(), "v1").await;
+    let lock = machine.lock(&product()).unwrap();
+    let err = machine
+        .activate(&lock, &world.library, &staged_v1, &accepted_v1, &[])
+        .unwrap_err();
+    assert!(matches!(err, InstallError::Io { .. }), "{err:?}");
+    assert_build(&world, "v1", &v1());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_build_in_use_relies_on_running_list_and_never_follows_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let world = World::new("install-unix-inuse");
+    let machine = world.machine();
+    activate_v1(&world, &machine).await;
+
+    // On Unix, an open file does not block unlinking or report as in use via
+    // the OS probe; callers pass `RunningBuilds`.
+    let _held = std::fs::File::open(world.build_dir("v1").join("data/greeting.txt")).unwrap();
+    assert!(
+        !machine
+            .build_in_use(&world.library, &product(), &build("v1"), &[])
+            .unwrap()
+    );
+    assert!(
+        machine
+            .build_in_use(&world.library, &product(), &build("v1"), &[build("v1")])
+            .unwrap()
+    );
+
+    // A symlink inside a build is skipped, never followed.
+    let outside = world.root.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    symlink(&outside, world.build_dir("v1").join("linked")).unwrap();
+    assert!(
+        !machine
+            .build_in_use(&world.library, &product(), &build("v1"), &[])
+            .unwrap()
+    );
+
+    // A symlink at the build folder itself is refused as unsafe.
+    symlink(&outside, world.build_dir("v-link")).unwrap();
+    let err = machine
+        .build_in_use(&world.library, &product(), &build("v-link"), &[])
+        .unwrap_err();
+    assert!(matches!(err, InstallError::Unsafe { .. }), "{err:?}");
 }
