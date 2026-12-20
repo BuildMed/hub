@@ -1,20 +1,22 @@
-//! Install, progress and Play for the Hub Test App (#18).
+//! Install, progress and Play for the Hub Test App (#18), with Repair and
+//! Uninstall from its Manage menu (#117, `manage`).
 //!
 //! The big button follows the product's state: Install opens the "Install
-//! to" dialog, a download shows as a filling bar with Pause and Cancel, a
-//! paused one offers Resume, an installed one says Play. Errors say what
-//! happened and what to do next. Everything shown comes from the hub
+//! to" dialog, a download or a repair shows as a filling bar with Pause and
+//! Cancel, a paused one offers Resume, an installed one says Play. Errors say
+//! what happened and what to do next. Everything shown comes from the hub
 //! (`bridge`); in a plain browser it comes from `demo` instead.
 
 use leptos::ev;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
-use crate::bridge::{self, HubError, Offer, Status, Step};
+use crate::bridge::{self, HubError, Kept, KeptKind, Offer, Status, Step, UninstallReport};
 use crate::confirm::{self, TwoPress};
 use crate::demo::{self, Data};
 use crate::focus_by_id;
 use crate::format;
+use crate::manage::{self, ManageMenu};
 
 pub const PRODUCT: &str = "hub-test-app";
 const DIALOG_INSTALL_ID: &str = "install-dialog-install";
@@ -22,6 +24,34 @@ const DIALOG_FOLDER_ID: &str = "install-dialog-folder";
 const ACTION_ID: &str = "hero-action";
 const DIALOG_ID: &str = "install-dialog";
 const CANCEL_HINT_ID: &str = "cancel-hint";
+/// How long the demo's uninstall takes, so its progress state shows.
+const DEMO_UNINSTALL: std::time::Duration = std::time::Duration::from_millis(1200);
+
+/// What the player last asked for, for an error's title and its Try again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Install,
+    Play,
+    Repair,
+    Uninstall,
+}
+
+/// An uninstall that finished, said beside the button while the product
+/// stays uninstalled. (A finished repair comes from the hub itself, as
+/// `Installed { repaired }`, so a cancelled one never reads as repaired.)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Done {
+    pub report: UninstallReport,
+    /// The product's folder, which kept paths are shown inside.
+    pub folder: Option<String>,
+}
+
+impl Done {
+    /// Whether this outcome still describes the product in `status`.
+    fn fits(status: &Status) -> bool {
+        matches!(status, Status::NotInstalled | Status::Uninstalling)
+    }
+}
 
 /// The Hub Test App's state and the actions on it, shared by the hero, the
 /// dialog and the demo switcher.
@@ -36,6 +66,14 @@ pub struct Hub {
     /// Cancel asks once more before it discards a download (#108). It
     /// disarms on Escape, after a while, or when the phase changes.
     pub confirm_cancel: TwoPress,
+    /// The Manage menu (Repair, Uninstall) is open.
+    pub menu_open: RwSignal<bool>,
+    /// Uninstall asks once more before it removes anything, as Cancel does.
+    pub confirm_uninstall: TwoPress,
+    /// What the player last asked for, if anything since the hub started.
+    pub action: RwSignal<Option<Action>>,
+    /// The last uninstall's outcome, while it still applies.
+    pub done: RwSignal<Option<Done>>,
     /// Set in a plain browser: the fixture data and state shown.
     pub demo: RwSignal<Option<(Data, String)>>,
     pub settings_open: RwSignal<bool>,
@@ -52,6 +90,10 @@ impl Hub {
             dialog: RwSignal::new(false),
             notice: RwSignal::new(None),
             confirm_cancel: TwoPress::new(),
+            menu_open: RwSignal::new(false),
+            confirm_uninstall: TwoPress::new(),
+            action: RwSignal::new(None),
+            done: RwSignal::new(None),
             demo: RwSignal::new(None),
             settings_open,
             settings_section,
@@ -83,11 +125,18 @@ impl Hub {
     /// to Paused, say) disarms Cancel; a progress event, which only moves
     /// the byte counts, doesn't.
     fn set_status(&self, next: Status) {
-        let moved_on = self
-            .status
-            .with_untracked(|now| phase_of(now.clone()) != phase_of(Some(next.clone())));
+        let moved_on = self.status.with_untracked(|now| {
+            phase_of(now.clone(), None) != phase_of(Some(next.clone()), None)
+        });
         if moved_on {
             self.confirm_cancel.disarm();
+            self.confirm_uninstall.disarm();
+            if !offers_menu(&phase_of(Some(next.clone()), None)) {
+                self.menu_open.set(false);
+            }
+            if !Done::fits(&next) {
+                self.done.set(None);
+            }
         }
         self.status.set(Some(next));
     }
@@ -98,13 +147,17 @@ impl Hub {
             handle.clear();
         }
         self.ticker.set_value(None);
-        if state == "downloading" {
+        if matches!(state, "downloading" | "repairing") {
             // A progress event every 250 ms, as the engine sends them.
             let hub = *self;
             let handle = set_interval_with_handle(
                 move || {
                     hub.status.update(|s| {
-                        if let Some(Status::Installing { done, total, .. }) = s {
+                        if let Some(
+                            Status::Installing { done, total, .. }
+                            | Status::Repairing { done, total, .. },
+                        ) = s
+                        {
                             *done = (*done + *total / 200).min(*total - 1);
                         }
                     })
@@ -113,10 +166,18 @@ impl Hub {
             );
             self.ticker.set_value(handle.ok());
         }
+        let scene = demo::scene(data, state);
         self.set_status(status);
         self.dialog.set(dialog);
         self.notice.set(None);
         self.confirm_cancel.disarm();
+        self.confirm_uninstall.disarm();
+        self.action.set(scene.action);
+        self.done.set(scene.done);
+        self.menu_open.set(scene.menu);
+        if scene.armed {
+            self.confirm_uninstall.press();
+        }
         self.demo.set(Some((data, state.to_owned())));
         demo::remember(data, state);
     }
@@ -125,8 +186,26 @@ impl Hub {
         self.demo.get_untracked().map(|(data, _)| data)
     }
 
+    /// Shows a refused action's reason beside the button, unless the hub
+    /// already shows the same error as the product's state.
     fn report(&self, result: Result<(), HubError>) {
-        self.notice.set(result.err().map(|e| e.message));
+        let shown = |e: &HubError| {
+            self.status.with_untracked(
+                |s| matches!(s, Some(Status::Failed { error, .. }) if error.message == e.message),
+            )
+        };
+        self.notice
+            .set(result.err().filter(|e| !shown(e)).map(|e| e.message));
+    }
+
+    /// Whether the product's current run is a repair.
+    fn repairing_untracked(&self) -> bool {
+        self.status.with_untracked(|s| {
+            matches!(
+                s,
+                Some(Status::Repairing { .. } | Status::Paused { repair: true, .. })
+            )
+        })
     }
 
     pub fn open_account(&self) {
@@ -140,6 +219,7 @@ impl Hub {
         let hub = *self;
         hub.dialog.set(false);
         hub.notice.set(None);
+        hub.action.set(Some(Action::Install));
         if let Some(data) = hub.demo_data() {
             let (status, _) = demo::status(data, "downloading");
             hub.set_status(status);
@@ -152,7 +232,12 @@ impl Hub {
         let hub = *self;
         hub.confirm_cancel.disarm();
         if let Some(data) = hub.demo_data() {
-            hub.set_status(demo::status(data, "paused").0);
+            let state = if hub.repairing_untracked() {
+                "repair-paused"
+            } else {
+                "paused"
+            };
+            hub.set_status(demo::status(data, state).0);
             return;
         }
         spawn_local(async move { hub.report(bridge::pause(PRODUCT).await) });
@@ -165,7 +250,13 @@ impl Hub {
             return;
         }
         if let Some(data) = hub.demo_data() {
-            hub.set_status(demo::status(data, "not-installed").0);
+            // A stopped repair leaves the product installed as it was.
+            let state = if hub.repairing_untracked() {
+                "installed"
+            } else {
+                "not-installed"
+            };
+            hub.set_status(demo::status(data, state).0);
             return;
         }
         spawn_local(async move { hub.report(bridge::cancel(PRODUCT).await) });
@@ -174,11 +265,68 @@ impl Hub {
     pub fn play(&self) {
         let hub = *self;
         hub.notice.set(None);
+        hub.action.set(Some(Action::Play));
         if let Some(data) = hub.demo_data() {
             hub.set_status(demo::status(data, "running").0);
             return;
         }
         spawn_local(async move { hub.report(bridge::play(PRODUCT).await) });
+    }
+
+    /// Checks every installed file and restores damaged ones (#21).
+    pub fn repair(&self) {
+        let hub = *self;
+        hub.menu_open.set(false);
+        hub.confirm_uninstall.disarm();
+        hub.notice.set(None);
+        hub.action.set(Some(Action::Repair));
+        if let Some(data) = hub.demo_data() {
+            hub.set_status(demo::status(data, "repairing").0);
+            return;
+        }
+        spawn_local(async move { hub.report(bridge::repair(PRODUCT).await) });
+    }
+
+    /// Uninstalls the product (#22). Call it only once the player has
+    /// confirmed (`confirm_uninstall`).
+    pub fn uninstall(&self) {
+        let hub = *self;
+        hub.menu_open.set(false);
+        hub.confirm_uninstall.disarm();
+        hub.notice.set(None);
+        hub.action.set(Some(Action::Uninstall));
+        // The folder goes with the state, so remember it for the outcome.
+        let folder = hub.status.with_untracked(|s| match s {
+            Some(
+                Status::Installed { folder, .. }
+                | Status::Running { folder }
+                | Status::Failed {
+                    folder: Some(folder),
+                    ..
+                },
+            ) => Some(folder.clone()),
+            _ => None,
+        });
+        if let Some(data) = hub.demo_data() {
+            hub.set_status(Status::Uninstalling);
+            set_timeout(
+                move || {
+                    hub.set_status(Status::NotInstalled);
+                    hub.done.set(Some(Done {
+                        report: demo::uninstall_report(data),
+                        folder,
+                    }));
+                },
+                DEMO_UNINSTALL,
+            );
+            return;
+        }
+        spawn_local(async move {
+            match bridge::uninstall(PRODUCT).await {
+                Ok(report) => hub.done.set(Some(Done { report, folder })),
+                Err(e) => hub.report(Err(e)),
+            }
+        });
     }
 }
 
@@ -190,6 +338,25 @@ fn progress_line(step: Step, done: u64, total: u64) -> String {
         Step::Downloading => "Downloading",
         Step::Finishing => "Checking downloaded files",
         Step::Installing => "Installing",
+    };
+    if total == 0 {
+        format!("{what}…")
+    } else {
+        format!(
+            "{what} · {} of {}",
+            format::bytes(done.min(total)),
+            format::bytes(total)
+        )
+    }
+}
+
+/// A repair's line: the same figures as an install's, in a repair's words.
+fn repair_line(step: Step, done: u64, total: u64) -> String {
+    let what = match step {
+        Step::Checking => "Checking installed files",
+        Step::Downloading => "Downloading damaged files",
+        Step::Finishing => "Checking repaired files",
+        Step::Installing => "Putting repaired files in place",
     };
     if total == 0 {
         format!("{what}…")
@@ -234,15 +401,27 @@ enum Phase {
     Loading,
     Unavailable(String),
     NotInstalled,
-    Preparing,
+    /// `repair`: getting ready to repair, not to install.
+    Preparing {
+        repair: bool,
+    },
     /// `activating`: the files are being put in place; nothing can stop it.
     Installing {
         activating: bool,
     },
+    Repairing {
+        activating: bool,
+    },
+    Uninstalling,
     Paused {
         quota: Option<u64>,
+        repair: bool,
     },
-    Installed(String),
+    /// `repaired`: a repair just finished.
+    Installed {
+        folder: String,
+        repaired: bool,
+    },
     Running,
     Failed {
         error: HubError,
@@ -251,17 +430,29 @@ enum Phase {
     },
 }
 
-fn phase_of(status: Option<Status>) -> Phase {
+/// `action`: what the player last asked for, which tells a repair's
+/// Preparing from an install's.
+fn phase_of(status: Option<Status>, action: Option<Action>) -> Phase {
+    let repair = action == Some(Action::Repair);
     match status {
         None => Phase::Loading,
         Some(Status::Unavailable(message)) => Phase::Unavailable(message),
         Some(Status::NotInstalled) => Phase::NotInstalled,
-        Some(Status::Preparing) => Phase::Preparing,
+        Some(Status::Preparing) => Phase::Preparing { repair },
         Some(Status::Installing { step, .. }) => Phase::Installing {
             activating: step == Step::Installing,
         },
-        Some(Status::Paused { resume_at, .. }) => Phase::Paused { quota: resume_at },
-        Some(Status::Installed { folder }) => Phase::Installed(folder),
+        Some(Status::Repairing { step, .. }) => Phase::Repairing {
+            activating: step == Step::Installing,
+        },
+        Some(Status::Uninstalling) => Phase::Uninstalling,
+        Some(Status::Paused {
+            resume_at, repair, ..
+        }) => Phase::Paused {
+            quota: resume_at,
+            repair,
+        },
+        Some(Status::Installed { folder, repaired }) => Phase::Installed { folder, repaired },
         Some(Status::Running { .. }) => Phase::Running,
         Some(Status::Failed {
             error,
@@ -280,23 +471,51 @@ fn announcement(phase: &Phase) -> String {
     match phase {
         Phase::Loading | Phase::NotInstalled => String::new(),
         Phase::Unavailable(message) => message.clone(),
-        Phase::Preparing => "Preparing the download.".into(),
+        Phase::Preparing { repair: false } => "Preparing the download.".into(),
+        Phase::Preparing { repair: true } => "Preparing the repair.".into(),
         Phase::Installing { activating: false } => "Downloading.".into(),
         Phase::Installing { activating: true } => "Installing.".into(),
-        Phase::Paused { quota: None } => "Download paused.".into(),
-        Phase::Paused { quota: Some(_) } => {
-            "Today's download limit is used up. The download resumes by itself.".into()
+        Phase::Repairing { activating: false } => "Repairing.".into(),
+        Phase::Repairing { activating: true } => "Putting the repaired files in place.".into(),
+        Phase::Uninstalling => "Uninstalling.".into(),
+        Phase::Paused {
+            quota: None,
+            repair: false,
+        } => "Download paused.".into(),
+        Phase::Paused {
+            quota: None,
+            repair: true,
+        } => "Repair paused.".into(),
+        Phase::Paused { quota: Some(_), .. } => {
+            "Today's download limit is used up. It resumes by itself.".into()
         }
-        Phase::Installed(_) => "Installed. Ready to play.".into(),
+        Phase::Installed { repaired: true, .. } => "Repaired. Ready to play.".into(),
+        Phase::Installed { .. } => "Installed. Ready to play.".into(),
         Phase::Running => "Hub Test App is running.".into(),
         Phase::Failed { error, .. } => error.message.clone(),
     }
 }
 
+/// Whether the product is installed, so its Manage menu (Repair,
+/// Uninstall) sits beside the button.
+fn offers_menu(phase: &Phase) -> bool {
+    matches!(
+        phase,
+        Phase::Installed { .. }
+            | Phase::Running
+            | Phase::Failed {
+                folder: Some(_),
+                ..
+            }
+    )
+}
+
 /// The big button and what goes beside it, for the Hub Test App.
 #[component]
-pub fn ActionArea(hub: Hub) -> impl IntoView {
-    let phase = Memo::new(move |_| phase_of(hub.status.get()));
+pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
+    let phase = Memo::new(move |_| phase_of(hub.status.get(), hub.action.get()));
+    let has_menu = Memo::new(move |_| offers_menu(&phase.get()));
+    let running = Signal::derive(move || phase.get() == Phase::Running);
     // A notice is about one moment: it goes when the phase moves on.
     Effect::new(move |previous: Option<Phase>| {
         let now = phase.get();
@@ -329,9 +548,11 @@ pub fn ActionArea(hub: Hub) -> impl IntoView {
     });
     on_cleanup(move || handle.remove());
     let percent = move || match hub.status.get() {
-        Some(Status::Installing { done, total, .. }) | Some(Status::Paused { done, total, .. }) => {
-            format::percent(done, total)
-        }
+        Some(
+            Status::Installing { done, total, .. }
+            | Status::Repairing { done, total, .. }
+            | Status::Paused { done, total, .. },
+        ) => format::percent(done, total),
         _ => 0,
     };
 
@@ -366,12 +587,12 @@ pub fn ActionArea(hub: Hub) -> impl IntoView {
             </button>
         }
         .into_any(),
-        Phase::Preparing => view! {
+        Phase::Preparing { repair } => view! {
             <div
                 id=ACTION_ID
                 class="action action--progress is-indeterminate"
                 role="progressbar"
-                aria-label="Preparing the download"
+                aria-label=if repair { "Preparing the repair" } else { "Preparing the download" }
                 tabindex="-1"
             >
                 <span class="action__fill" aria-hidden="true"></span>
@@ -379,12 +600,29 @@ pub fn ActionArea(hub: Hub) -> impl IntoView {
             </div>
         }
         .into_any(),
-        Phase::Installing { .. } => view! {
+        Phase::Uninstalling => view! {
+            <div
+                id=ACTION_ID
+                class="action action--progress is-indeterminate"
+                role="progressbar"
+                aria-label="Uninstalling"
+                tabindex="-1"
+            >
+                <span class="action__fill" aria-hidden="true"></span>
+                <span class="action__label">"Uninstalling…"</span>
+            </div>
+        }
+        .into_any(),
+        phase @ (Phase::Installing { .. } | Phase::Repairing { .. }) => view! {
             <div
                 id=ACTION_ID
                 class="action action--progress"
                 role="progressbar"
-                aria-label="Install progress"
+                aria-label=if matches!(phase, Phase::Repairing { .. }) {
+                    "Repair progress"
+                } else {
+                    "Install progress"
+                }
                 aria-valuemin="0"
                 aria-valuemax="100"
                 aria-valuenow=move || percent().to_string()
@@ -396,20 +634,20 @@ pub fn ActionArea(hub: Hub) -> impl IntoView {
             </div>
         }
         .into_any(),
-        Phase::Paused { .. } => view! {
+        Phase::Paused { repair, .. } => view! {
             <button
                 id=ACTION_ID
                 class="action action--progress action--resume"
                 type="button"
                 style=move || fill(percent())
-                on:click=move |_| hub.install(None, None)
+                on:click=move |_| if repair { hub.repair() } else { hub.install(None, None) }
             >
                 <span class="action__fill" aria-hidden="true"></span>
                 <span class="action__label">{icon(RESUME_ICON)} "Resume"</span>
             </button>
         }
         .into_any(),
-        Phase::Installed(_) | Phase::Failed { folder: Some(_), .. } => view! {
+        Phase::Installed { .. } | Phase::Failed { folder: Some(_), .. } => view! {
             <button id=ACTION_ID class="action action--play" type="button" on:click=move |_| hub.play()>
                 {icon(PLAY_ICON)}
                 "Play"
@@ -426,7 +664,12 @@ pub fn ActionArea(hub: Hub) -> impl IntoView {
     };
 
     view! {
-        {button}
+        <div class="action-row">
+            {button}
+            <Show when=move || has_menu.get()>
+                <ManageMenu hub=hub running=running name=name />
+            </Show>
+        </div>
         <div class="hero__status">
             <StatusDetail hub=hub phase=phase />
             {move || hub.notice.get().map(|n| view! { <p class="status__notice" role="status">{n}</p> })}
@@ -436,7 +679,20 @@ pub fn ActionArea(hub: Hub) -> impl IntoView {
 }
 
 /// Pause (when it can) and Cancel, which asks once more before it discards.
-fn controls(hub: Hub, pausable: bool) -> impl IntoView {
+/// `repair`: the run is a repair, which leaves the installed files as they
+/// were when it stops.
+fn controls(hub: Hub, pausable: bool, repair: bool) -> impl IntoView {
+    let (armed_label, hint) = if repair {
+        (
+            "Stop repair",
+            "Press again to stop repairing and delete what it downloaded. Esc keeps it.",
+        )
+    } else {
+        (
+            "Discard download",
+            "Press again to stop and delete what was downloaded. Esc keeps it.",
+        )
+    };
     view! {
         <div class="status__controls">
             {pausable
@@ -455,12 +711,12 @@ fn controls(hub: Hub, pausable: bool) -> impl IntoView {
                 on:keydown=confirm::ignore_key_repeat
                 on:click=move |_| hub.cancel()
             >
-                {move || if hub.confirm_cancel.armed() { "Discard download" } else { "Cancel" }}
+                {move || if hub.confirm_cancel.armed() { armed_label } else { "Cancel" }}
             </button>
         </div>
         <Show when=move || hub.confirm_cancel.armed()>
             <p id=CANCEL_HINT_ID class="status__hint" role="status">
-                "Press again to stop and delete what was downloaded. Esc keeps it."
+                {hint}
             </p>
         </Show>
     }
@@ -472,54 +728,90 @@ fn controls(hub: Hub, pausable: bool) -> impl IntoView {
 fn StatusDetail(hub: Hub, phase: Memo<Phase>) -> impl IntoView {
     let line = move || match hub.status.get() {
         Some(Status::Installing { step, done, total }) => progress_line(step, done, total),
-        Some(Status::Paused {
-            total: 0,
-            resume_at: None,
-            ..
-        }) => "Paused".to_owned(),
+        Some(Status::Repairing { step, done, total }) => repair_line(step, done, total),
         Some(Status::Paused {
             done,
             total,
             resume_at: None,
-        }) => format!(
-            "Paused · {} of {}",
-            format::bytes(done.min(total)),
-            format::bytes(total)
-        ),
+            repair,
+        }) => {
+            let what = if repair { "Repair paused" } else { "Paused" };
+            if total == 0 {
+                what.to_owned()
+            } else {
+                format!(
+                    "{what} · {} of {}",
+                    format::bytes(done.min(total)),
+                    format::bytes(total)
+                )
+            }
+        }
         _ => String::new(),
     };
     move || match phase.get() {
+        Phase::NotInstalled if hub.done.with(Option::is_some) => match hub.done.get() {
+            Some(Done { report, folder }) => {
+                view! { <Uninstalled report=report folder=folder /> }.into_any()
+            }
+            None => ().into_any(),
+        },
         Phase::Loading | Phase::NotInstalled => {
             view! { <p class="hero__meta">"Windows · For testers"</p> }.into_any()
         }
         Phase::Unavailable(message) => view! { <p class="hero__meta">{message}</p> }.into_any(),
-        Phase::Preparing => view! {
-            <p class="status__line">"Getting the release ready…"</p>
-            {controls(hub, true)}
+        Phase::Preparing { repair } => view! {
+            <p class="status__line">
+                {if repair { "Getting the repair ready…" } else { "Getting the release ready…" }}
+            </p>
+            {controls(hub, true, repair)}
         }
         .into_any(),
         // Activation is short and can't be stopped halfway, so it has no controls.
         Phase::Installing { activating } => view! {
             <p class="status__line">{line}</p>
-            {(!activating).then(|| controls(hub, true))}
+            {(!activating).then(|| controls(hub, true, false))}
         }
         .into_any(),
-        Phase::Paused { quota: None } => view! {
+        Phase::Repairing { activating } => view! {
             <p class="status__line">{line}</p>
-            {controls(hub, false)}
+            {(!activating).then(|| controls(hub, true, true))}
         }
         .into_any(),
-        Phase::Paused { quota: Some(at) } => view! {
+        Phase::Uninstalling => view! {
+            <p class="status__line">"Removing the installed files…"</p>
+        }
+        .into_any(),
+        Phase::Paused {
+            quota: None,
+            repair,
+        } => view! {
+            <p class="status__line">{line}</p>
+            {controls(hub, false, repair)}
+        }
+        .into_any(),
+        Phase::Paused {
+            quota: Some(at),
+            repair,
+        } => view! {
             <p class="status__line is-warning">
                 {format!(
-                    "Today's download limit is used up. The download resumes {} by itself.",
+                    "Today's download limit is used up. The {} resumes {} by itself.",
+                    if repair { "repair" } else { "download" },
                     format::resume_time(at),
                 )}
             </p>
-            {controls(hub, false)}
+            {controls(hub, false, repair)}
         }
         .into_any(),
-        Phase::Installed(folder) => view! {
+        Phase::Installed { folder, repaired } => view! {
+            {repaired
+                .then(|| {
+                    view! {
+                        <p class="status__done-line" role="status">
+                            "Repaired. Every file matches its signed release."
+                        </p>
+                    }
+                })}
             <p class="hero__meta">"Installed in"</p>
             <p class="status__folder" title=folder.clone()>{folder.clone()}</p>
         }
@@ -536,8 +828,10 @@ fn StatusDetail(hub: Hub, phase: Memo<Phase>) -> impl IntoView {
     }
 }
 
-fn error_title(kind: &str, installed: bool) -> &'static str {
+fn error_title(kind: &str, installed: bool, action: Option<Action>) -> &'static str {
     match kind {
+        "in_use" => "Still in use",
+        "needs_reinstall" => "Needs reinstalling",
         "no_key" => "Tester key needed",
         "key_revoked" => "Tester key revoked",
         "offline" => "Can't reach the download service",
@@ -548,8 +842,39 @@ fn error_title(kind: &str, installed: bool) -> &'static str {
         "busy" => "Busy",
         "folder" => "Can't use this folder",
         "setup" => "Setup needs repairing",
-        _ if installed => "Couldn't start",
-        _ => "Couldn't install",
+        _ => match action {
+            Some(Action::Repair) => "Couldn't repair",
+            Some(Action::Uninstall) => "Couldn't uninstall",
+            _ if installed => "Couldn't start",
+            _ => "Couldn't install",
+        },
+    }
+}
+
+/// What a failed repair or uninstall can do next from its error box.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Next {
+    /// Nothing here: the error says what to do.
+    Nothing,
+    /// The installed files failed a check: offer Repair.
+    Repair,
+    /// Run the same action again (after closing the product, say).
+    Retry(Action),
+    /// The build can't be repaired: open the menu at Uninstall.
+    Uninstall,
+}
+
+/// The next step an installed product's error offers.
+fn next_step(kind: &str, action: Option<Action>) -> Next {
+    match (kind, action) {
+        ("needs_reinstall", _) => Next::Uninstall,
+        // A key problem is fixed in Settings, not by trying again.
+        ("no_key" | "key_revoked", _) => Next::Nothing,
+        ("verification", Some(Action::Repair)) => Next::Retry(Action::Repair),
+        ("verification", Some(Action::Play) | None) => Next::Repair,
+        (_, Some(Action::Repair)) => Next::Retry(Action::Repair),
+        ("in_use" | "busy" | "other", Some(Action::Uninstall)) => Next::Retry(Action::Uninstall),
+        _ => Next::Nothing,
     }
 }
 
@@ -578,9 +903,54 @@ fn details(detail: Option<String>) -> impl IntoView {
 #[component]
 fn ErrorBox(hub: Hub, error: HubError, installed: bool, partial: bool) -> impl IntoView {
     let needs_key = matches!(error.kind.as_str(), "no_key" | "key_revoked");
+    let action = hub.action.get_untracked();
+    let next = if installed {
+        next_step(&error.kind, action)
+    } else {
+        Next::Nothing
+    };
+    let next_button = match next {
+        Next::Nothing => None,
+        Next::Repair => Some(
+            view! {
+                <button class="status__button status__button--primary" type="button" on:click=move |_| hub.repair()>
+                    "Repair"
+                </button>
+            }
+            .into_any(),
+        ),
+        Next::Retry(again) => Some(
+            view! {
+                <button
+                    class="status__button"
+                    type="button"
+                    on:click=move |_| match again {
+                        Action::Uninstall => hub.uninstall(),
+                        _ => hub.repair(),
+                    }
+                >
+                    "Try again"
+                </button>
+            }
+            .into_any(),
+        ),
+        Next::Uninstall => Some(
+            view! {
+                <button
+                    class="status__button"
+                    type="button"
+                    aria-haspopup="menu"
+                    on:click=move |_| manage::open_at(hub, manage::UNINSTALL_ID)
+                >
+                    "Uninstall…"
+                </button>
+            }
+            .into_any(),
+        ),
+    };
     view! {
         <div class="status__error" role="alert">
-            <p class="status__error-title">{error_title(&error.kind, installed)}</p>
+            <p class="status__error-title">{error_title(&error.kind, installed, action)}</p>
             <p class="status__error-text">{error_text(&error)}</p>
             <div class="status__controls">
                 {needs_key
@@ -599,9 +969,109 @@ fn ErrorBox(hub: Hub, error: HubError, installed: bool, partial: bool) -> impl I
                             </button>
                         }
                     })}
+                {next_button}
             </div>
-            {partial.then(|| controls(hub, false))}
+            {partial.then(|| controls(hub, false, action == Some(Action::Repair)))}
             {details(error.detail.clone())}
+        </div>
+    }
+}
+
+/// The most kept entries listed before the rest are counted.
+const KEPT_SHOWN: usize = 50;
+
+/// A kept path as the player reads it: inside the product's folder, the
+/// part after it; anywhere else, the whole path. Windows paths compare
+/// without regard to case (`c:\` is `C:\`), and `\\?\` is ignored.
+fn kept_path(path: &str, folder: Option<&str>) -> String {
+    let plain = |p: &str| p.strip_prefix(r"\\?\").unwrap_or(p).to_owned();
+    let path = plain(path);
+    folder
+        .map(plain)
+        .and_then(|f| {
+            let head = path.get(..f.len())?;
+            head.eq_ignore_ascii_case(&f).then(|| &path[f.len()..])
+        })
+        .and_then(|rest| rest.strip_prefix(['\\', '/']))
+        .filter(|rest| !rest.is_empty())
+        .map_or_else(|| path.clone(), str::to_owned)
+}
+
+/// Why an entry was kept, in the player's words. The engine's own reason
+/// stays in the entry's tooltip.
+fn kept_reason(kind: KeptKind) -> &'static str {
+    match kind {
+        KeptKind::Unmanaged => "Not installed by BuildMed Hub",
+        KeptKind::InUse => "In use, so it couldn't be removed",
+        KeptKind::Other => "Couldn't be removed",
+    }
+}
+
+/// What an uninstall did: done, or done but with files it kept (player data,
+/// files it didn't install, or ones it couldn't remove).
+#[component]
+fn Uninstalled(report: UninstallReport, folder: Option<String>) -> impl IntoView {
+    let kept = report.kept.len();
+    let text = match (kept, report.folder_removed) {
+        (0, true) => "The installed files and the product's folder were removed.".to_owned(),
+        (0, false) => "The installed files were removed.".to_owned(),
+        (1, _) => "The installed files were removed. One item BuildMed Hub didn't install, or couldn't remove, was kept.".to_owned(),
+        (n, _) => format!(
+            "The installed files were removed. {} items BuildMed Hub didn't install, or couldn't remove, were kept.",
+            format::count(n as u64)
+        ),
+    };
+    let inside = folder.clone().filter(|f| {
+        report
+            .kept
+            .iter()
+            .any(|k| kept_path(&k.path, Some(f)) != k.path)
+    });
+    let more = kept.saturating_sub(KEPT_SHOWN);
+    let warnings = (!report.warnings.is_empty()).then(|| report.warnings.join("\n"));
+    view! {
+        <div class="status__done" role="status">
+            <p class="status__done-title">"Uninstalled"</p>
+            <p class="status__done-text">{text}</p>
+            {inside
+                .map(|f| {
+                    view! {
+                        <p class="status__kept-folder" title=f.clone()>
+                            "In " <span>{f.clone()}</span>
+                        </p>
+                    }
+                })}
+            {(kept > 0)
+                .then(|| {
+                    view! {
+                        <ul class="status__kept">
+                            {report
+                                .kept
+                                .iter()
+                                .take(KEPT_SHOWN)
+                                .map(|Kept { path, kind, reason }| {
+                                    view! {
+                                        <li title=format!("{path}\n{reason}")>
+                                            <span class="status__kept-path">
+                                                {kept_path(path, folder.as_deref())}
+                                            </span>
+                                            <span class="status__kept-reason">{kept_reason(*kind)}</span>
+                                        </li>
+                                    }
+                                })
+                                .collect_view()}
+                            {(more > 0)
+                                .then(|| {
+                                    view! {
+                                        <li class="status__kept-reason">
+                                            {format!("and {} more", format::count(more as u64))}
+                                        </li>
+                                    }
+                                })}
+                        </ul>
+                    }
+                })}
+            {details(warnings)}
         </div>
     }
 }
@@ -761,7 +1231,7 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
                             let needs_key = matches!(error.kind.as_str(), "no_key" | "key_revoked");
                             view! {
                                 <div class="status__error dialog__error" role="alert">
-                                    <p class="status__error-title">{error_title(&error.kind, false)}</p>
+                                    <p class="status__error-title">{error_title(&error.kind, false, None)}</p>
                                     <p class="status__error-text">{error_text(&error)}</p>
                                     {needs_key.then(|| view! {
                                         <div class="status__controls">
@@ -965,5 +1435,78 @@ pub fn DemoSwitcher(hub: Hub) -> impl IntoView {
                 </div>
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kept_paths_read_from_inside_the_product_folder() {
+        let folder = Some(r"D:\Library\hub-test-app");
+        assert_eq!(
+            kept_path(r"D:\Library\hub-test-app\Saved\a.sav", folder),
+            r"Saved\a.sav"
+        );
+        // Outside the folder, or the folder itself, the whole path shows.
+        assert_eq!(kept_path(r"E:\other\x", folder), r"E:\other\x");
+        assert_eq!(
+            kept_path(r"D:\Library\hub-test-app", folder),
+            r"D:\Library\hub-test-app"
+        );
+        assert_eq!(
+            kept_path(r"D:\Library\hub-test-app-old\x", folder),
+            r"D:\Library\hub-test-app-old\x"
+        );
+        assert_eq!(kept_path(r"D:\x", None), r"D:\x");
+        // Case and the `\\?\` prefix don't matter on Windows.
+        assert_eq!(
+            kept_path(r"\\?\d:\library\HUB-TEST-APP\Saved", folder),
+            r"Saved"
+        );
+    }
+
+    #[test]
+    fn kept_reasons_are_in_the_players_words() {
+        assert_eq!(
+            kept_reason(KeptKind::Unmanaged),
+            "Not installed by BuildMed Hub"
+        );
+        assert_eq!(
+            kept_reason(KeptKind::InUse),
+            "In use, so it couldn't be removed"
+        );
+        assert_eq!(kept_reason(KeptKind::Other), "Couldn't be removed");
+    }
+
+    #[test]
+    fn an_installed_products_error_offers_the_right_next_step() {
+        // Play refused damaged files: Repair restores them (#117).
+        assert_eq!(next_step("verification", Some(Action::Play)), Next::Repair);
+        assert_eq!(next_step("verification", None), Next::Repair);
+        assert_eq!(
+            next_step("verification", Some(Action::Repair)),
+            Next::Retry(Action::Repair)
+        );
+        assert_eq!(
+            next_step("offline", Some(Action::Repair)),
+            Next::Retry(Action::Repair)
+        );
+        assert_eq!(
+            next_step("in_use", Some(Action::Uninstall)),
+            Next::Retry(Action::Uninstall)
+        );
+        assert_eq!(
+            next_step("needs_reinstall", Some(Action::Repair)),
+            Next::Uninstall
+        );
+        assert_eq!(next_step("no_key", Some(Action::Repair)), Next::Nothing);
+        // An uninstall refused as unverified isn't a Repair offer.
+        assert_eq!(
+            next_step("verification", Some(Action::Uninstall)),
+            Next::Nothing
+        );
+        assert_eq!(next_step("in_use", Some(Action::Play)), Next::Nothing);
     }
 }

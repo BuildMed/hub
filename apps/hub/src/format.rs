@@ -58,6 +58,11 @@ pub fn resume_time(unix: u64) -> String {
     }
 }
 
+/// A count of things, with separators past 999: 1,284.
+pub fn count(n: u64) -> String {
+    grouped(n)
+}
+
 /// A whole number with comma separators: 16,384.
 fn grouped(n: u64) -> String {
     let digits = n.to_string();
@@ -85,5 +90,12 @@ mod tests {
         assert_eq!(bytes(1_319_413_953_331), "1.20 TB");
         assert_eq!(bytes(18_446_744_073_709_551), "16.4 PB");
         assert_eq!(bytes(u64::MAX), "16,384 PB");
+    }
+
+    #[test]
+    fn counts_get_separators() {
+        assert_eq!(count(0), "0");
+        assert_eq!(count(999), "999");
+        assert_eq!(count(1_284), "1,284");
     }
 }

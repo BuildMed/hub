@@ -105,14 +105,26 @@ pub enum Status {
         done: u64,
         total: u64,
     },
+    /// Checking an installed product's files and restoring damaged ones (#21).
+    Repairing {
+        step: Step,
+        done: u64,
+        total: u64,
+    },
+    /// Removing the installed files (#22).
+    Uninstalling,
     Paused {
         done: u64,
         total: u64,
         /// Set when the daily download quota paused it (Unix seconds).
         resume_at: Option<u64>,
+        /// The stopped run is a repair, so Resume repairs (#117).
+        repair: bool,
     },
     Installed {
         folder: String,
+        /// A repair just finished (the hub says so; a cancelled one doesn't).
+        repaired: bool,
     },
     Running {
         folder: String,
@@ -135,27 +147,36 @@ pub struct ProductView {
 impl ProductView {
     fn read(value: &JsValue) -> Option<Self> {
         let n = |name| number(value, name).unwrap_or(0);
+        let step = || match text(value, "step").as_deref() {
+            Some("checking") => Step::Checking,
+            Some("finishing") => Step::Finishing,
+            Some("installing") => Step::Installing,
+            _ => Step::Downloading,
+        };
         let status = match text(value, "state")?.as_str() {
             "unavailable" => Status::Unavailable(text(value, "message").unwrap_or_default()),
             "not_installed" => Status::NotInstalled,
             "preparing" => Status::Preparing,
             "installing" => Status::Installing {
-                step: match text(value, "step").as_deref() {
-                    Some("checking") => Step::Checking,
-                    Some("finishing") => Step::Finishing,
-                    Some("installing") => Step::Installing,
-                    _ => Step::Downloading,
-                },
+                step: step(),
                 done: n("done_bytes"),
                 total: n("total_bytes"),
             },
+            "repairing" => Status::Repairing {
+                step: step(),
+                done: n("done_bytes"),
+                total: n("total_bytes"),
+            },
+            "uninstalling" => Status::Uninstalling,
             "paused" => Status::Paused {
                 done: n("done_bytes"),
                 total: n("total_bytes"),
                 resume_at: number(value, "resume_at"),
+                repair: flag(value, "repair").unwrap_or(false),
             },
             "installed" => Status::Installed {
                 folder: text(value, "folder").unwrap_or_default(),
+                repaired: flag(value, "repaired").unwrap_or(false),
             },
             "running" => Status::Running {
                 folder: text(value, "folder").unwrap_or_default(),
@@ -278,6 +299,81 @@ pub async fn play(product: &str) -> Result<(), HubError> {
     call("product_play", &[("product", product.into())])
         .await
         .map(|_| ())
+}
+
+/// Starts a repair (#21). Progress and the outcome arrive on `hub://product`.
+pub async fn repair(product: &str) -> Result<(), HubError> {
+    call("product_repair", &[("product", product.into())])
+        .await
+        .map(|_| ())
+}
+
+/// One entry uninstall kept: a file or folder the hub didn't install, or
+/// one it couldn't remove.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Kept {
+    pub path: String,
+    pub kind: KeptKind,
+    /// The engine's own reason.
+    pub reason: String,
+}
+
+/// Why uninstall kept an entry, as the hub classifies it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeptKind {
+    /// The hub didn't install it (player data, say).
+    Unmanaged,
+    /// Something had it open.
+    InUse,
+    Other,
+}
+
+/// What an uninstall did (#22).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UninstallReport {
+    /// The product's folder itself is gone.
+    pub folder_removed: bool,
+    pub kept: Vec<Kept>,
+    pub warnings: Vec<String>,
+}
+
+impl UninstallReport {
+    fn read(value: &JsValue) -> Option<Self> {
+        let list = |name| {
+            field(value, name)
+                .dyn_into::<js_sys::Array>()
+                .map(|a| a.iter().collect::<Vec<_>>())
+                .unwrap_or_default()
+        };
+        Some(Self {
+            folder_removed: flag(value, "folder_removed")?,
+            kept: list("left_behind")
+                .iter()
+                .filter_map(|v| {
+                    Some(Kept {
+                        path: text(v, "path")?,
+                        kind: match text(v, "kind").as_deref() {
+                            Some("unmanaged") => KeptKind::Unmanaged,
+                            Some("in_use") => KeptKind::InUse,
+                            _ => KeptKind::Other,
+                        },
+                        reason: text(v, "reason").unwrap_or_default(),
+                    })
+                })
+                .collect(),
+            warnings: list("warnings")
+                .iter()
+                .filter_map(JsValue::as_string)
+                .collect(),
+        })
+    }
+}
+
+/// Uninstalls the product (#22). The state moves to `uninstalling`, then
+/// `not_installed`, on `hub://product`; the answer says what was kept.
+pub async fn uninstall(product: &str) -> Result<UninstallReport, HubError> {
+    let value = call("product_uninstall", &[("product", product.into())]).await?;
+    UninstallReport::read(&value).ok_or_else(unexpected)
 }
 
 // ---- Settings (#36) ----

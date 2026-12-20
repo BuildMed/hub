@@ -95,14 +95,22 @@ pub enum ProductState {
     /// Removing an installed product's managed files and updating the index (#22).
     Uninstalling,
     /// Stopped by the player (`resume_at` is `None`) or by the daily quota
-    /// until `resume_at` (Unix seconds).
+    /// until `resume_at` (Unix seconds). `repair` is set when the stopped run
+    /// is a repair, so Resume calls `product_repair` rather than
+    /// `install_start` (#117).
     Paused {
         done_bytes: u64,
         total_bytes: u64,
         resume_at: Option<u64>,
+        repair: bool,
     },
+    /// `repaired`: the run that just ended was a repair that finished, so
+    /// the webview can say so. A cancelled or refused repair leaves it unset
+    /// (#117).
     Installed {
         folder: String,
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
+        repaired: bool,
     },
     Running {
         folder: String,
@@ -160,7 +168,40 @@ pub struct UninstallOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LeftBehindView {
     pub path: String,
+    /// Why it was kept, for the webview to word (#117).
+    pub kind: KeptKind,
+    /// The engine's own reason.
     pub reason: String,
+}
+
+/// Why uninstall kept an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeptKind {
+    /// BuildMed Hub didn't install it (player data, say), so it stays.
+    Unmanaged,
+    /// Something had it open, so it couldn't be removed.
+    InUse,
+    /// It couldn't be removed for another reason.
+    Other,
+}
+
+impl KeptKind {
+    /// Reads the engine's reason. The engine reports a reason as text: its
+    /// own fixed sentences for entries it doesn't manage, and an `FsError`'s
+    /// message for one it couldn't remove.
+    pub fn of(reason: &str) -> Self {
+        if reason.contains("unmanaged")
+            || reason.contains("not a managed")
+            || reason.contains("isn't a BuildMed product ID")
+        {
+            Self::Unmanaged
+        } else if reason.contains(&FsError::InUse.to_string()) {
+            Self::InUse
+        } else {
+            Self::Other
+        }
+    }
 }
 
 /// An error the webview shows: a kind it can branch on, a sentence for the
@@ -191,6 +232,12 @@ pub enum ErrorKind {
     NotFound,
     /// Another operation on this product is running.
     Busy,
+    /// The product (or something it started) is still running or holds its
+    /// files open: close it, then try again (#117).
+    InUse,
+    /// The installed build can't be checked against its signed record, so
+    /// it can't be repaired in place: uninstall it and install it again (#117).
+    NeedsReinstall,
     /// The chosen folder can't be used.
     Folder,
     /// The machine folders setup makes are missing or unsafe.
@@ -230,6 +277,8 @@ const NOT_FOUND: &str = "This product isn't available for download yet.";
 const BUSY: &str = "BuildMed Hub is already working on this product. Wait for it to finish.";
 const SETUP: &str =
     "BuildMed Hub's folders are missing or damaged. Run BuildMed Hub's setup again to repair them.";
+/// The product is running, or something still holds its files open.
+const IN_USE: &str = "The product is still running, or something it started still has its files open. Close it, then try again.";
 const OTHER: &str = "Something went wrong. Try again; if it keeps happening, tell BuildMed.";
 
 /// Whether an I/O message is Windows' or Unix's "disk full".
@@ -295,9 +344,7 @@ pub fn install_error(error: &InstallError) -> UiError {
     use ErrorKind as K;
     let e = match error {
         InstallError::Busy => UiError::new(K::Busy, BUSY),
-        InstallError::BuildInUse { .. } => {
-            UiError::new(K::Busy, "Close the product before continuing.")
-        }
+        InstallError::BuildInUse { .. } => UiError::new(K::InUse, IN_USE),
         InstallError::NoSpace { .. } => UiError::new(K::DiskFull, DISK_FULL),
         InstallError::Io { message, .. } if is_disk_full(message) => {
             UiError::new(K::DiskFull, DISK_FULL)
@@ -319,6 +366,15 @@ pub fn install_error(error: &InstallError) -> UiError {
 
 pub fn launch_error(error: &LaunchError) -> UiError {
     use ErrorKind as K;
+    // The engine says which refusals the build's files are to blame for;
+    // only those are fixed by Repair (#117).
+    if error.needs_repair() {
+        return UiError::new(
+            K::Verification,
+            "The installed files failed their security check, so the product wasn't started. Repair it to restore them.",
+        )
+        .with(error);
+    }
     let e = match error {
         LaunchError::Busy => UiError::new(K::Busy, BUSY),
         LaunchError::InUse { .. } => UiError::new(
@@ -335,16 +391,13 @@ pub fn launch_error(error: &LaunchError) -> UiError {
             K::Other,
             "BuildMed Hub is running as administrator, so it won't start products. Restart it normally.",
         ),
-        LaunchError::Unsafe { .. }
-        | LaunchError::Evidence { .. }
-        | LaunchError::Trust(_)
-        | LaunchError::WrongBuild(_)
-        | LaunchError::Moved
-        | LaunchError::ExtraFile { .. }
-        | LaunchError::MissingFile { .. }
-        | LaunchError::Tampered { .. } => UiError::new(
-            K::Verification,
-            "The installed files failed their security check, so the product wasn't started. Install it again.",
+        // The hub's own trust state failed, not the build: Repair can't fix
+        // it. `trust_error` words a hub-store failure; the rest are said
+        // for a launch, not as a failed download, and never offer Repair.
+        LaunchError::Trust(e @ TrustError::Store { .. }) => return trust_error(e),
+        LaunchError::Trust(_) => UiError::new(
+            K::Other,
+            "BuildMed Hub couldn't check this product against its own security records, so it wasn't started. Restart BuildMed Hub and try again; if it keeps happening, tell BuildMed.",
         ),
         _ => UiError::new(K::Other, OTHER),
     };
@@ -357,9 +410,7 @@ fn repair_error(error: &RepairError) -> Failure {
         RepairError::Download(e) => Failure::Download(e.clone()),
         RepairError::Install(e) => Failure::Ui(install_error(e)),
         RepairError::Trust(e) => Failure::Ui(trust_error(e)),
-        RepairError::BuildInUse { .. } => {
-            Failure::Ui(UiError::new(K::Busy, "Close the product before repairing it.").with(error))
-        }
+        RepairError::BuildInUse { .. } => Failure::Ui(UiError::new(K::InUse, IN_USE).with(error)),
         RepairError::NotInstalled => {
             Failure::Ui(UiError::new(K::Other, "This product isn't installed.").with(error))
         }
@@ -368,8 +419,8 @@ fn repair_error(error: &RepairError) -> Failure {
         ),
         RepairError::NeedsReinstall(_) => Failure::Ui(
             UiError::new(
-                K::Verification,
-                "The installed build couldn't be verified and must be reinstalled.",
+                K::NeedsReinstall,
+                "The installed files can't be checked against their signed record, so they can't be repaired. Uninstall the product, then install it again.",
             )
             .with(error),
         ),
@@ -391,9 +442,7 @@ pub fn uninstall_error(error: &UninstallError) -> UiError {
         UninstallError::NotInstalled => {
             UiError::new(K::Other, "This product isn't installed.").with(error)
         }
-        UninstallError::BuildInUse { .. } => {
-            UiError::new(K::Busy, "Close the product before uninstalling it.").with(error)
-        }
+        UninstallError::BuildInUse { .. } => UiError::new(K::InUse, IN_USE).with(error),
         UninstallError::Unverified { .. } => UiError::new(
             K::Verification,
             "This product folder couldn't be verified as a BuildMed install, so nothing was removed.",
@@ -859,7 +908,13 @@ impl<P: Spawn + 'static> Library<P> {
             {
                 Ok(Some(library)) => {
                     let folder = display(&library.join(product));
-                    (ProductState::Installed { folder }, Some(library))
+                    (
+                        ProductState::Installed {
+                            folder,
+                            repaired: false,
+                        },
+                        Some(library),
+                    )
                 }
                 Ok(None) => (ProductState::NotInstalled, None),
                 Err(error) => (
@@ -878,6 +933,21 @@ impl<P: Spawn + 'static> Library<P> {
         if Self::busy(entry, force) {
             return;
         }
+        // Reading the disk again doesn't undo "repaired": it lasts until
+        // the product's state really changes (#117).
+        let state = match (state, &entry.state) {
+            (
+                ProductState::Installed { folder, .. },
+                Some(ProductState::Installed {
+                    folder: was,
+                    repaired: true,
+                }),
+            ) if folder == *was => ProductState::Installed {
+                folder,
+                repaired: true,
+            },
+            (state, _) => state,
+        };
         entry.installed = installed;
         if entry.state.as_ref() != Some(&state) {
             entry.state = Some(state);
@@ -1003,9 +1073,11 @@ impl<P: Spawn + 'static> Library<P> {
             || entry.launching
             || entry.discarding
             || entry.uninstalling
-            || matches!(entry.state, Some(ProductState::Running { .. }))
         {
             return Err(UiError::new(ErrorKind::Busy, BUSY));
+        }
+        if matches!(entry.state, Some(ProductState::Running { .. })) {
+            return Err(UiError::new(ErrorKind::InUse, IN_USE));
         }
         if let Some(generation) = expect
             && (entry.generation != generation
@@ -1090,13 +1162,22 @@ impl<P: Spawn + 'static> Library<P> {
         let (state, keep) = match result {
             Ok(folder) => {
                 installed = Some(library.clone());
-                (ProductState::Installed { folder }, None)
+                (
+                    ProductState::Installed {
+                        folder,
+                        repaired: kind == JobKind::Repair,
+                    },
+                    None,
+                )
             }
             Err(_) if stop == Stop::Cancel => {
                 match self.discard(&product, &library, &digests).await {
                     Ok(()) => (
                         match previous_folder {
-                            Some(folder) => ProductState::Installed { folder },
+                            Some(folder) => ProductState::Installed {
+                                folder,
+                                repaired: false,
+                            },
                             None => ProductState::NotInstalled,
                         },
                         None,
@@ -1116,6 +1197,7 @@ impl<P: Spawn + 'static> Library<P> {
                     done_bytes,
                     total_bytes,
                     resume_at: None,
+                    repair: kind == JobKind::Repair,
                 },
                 Some(stopped),
             ),
@@ -1126,6 +1208,7 @@ impl<P: Spawn + 'static> Library<P> {
                         done_bytes,
                         total_bytes,
                         resume_at: Some(resume_at),
+                        repair: kind == JobKind::Repair,
                     },
                     Some(stopped),
                 )
@@ -1339,11 +1422,13 @@ impl<P: Spawn + 'static> Library<P> {
         };
         job.request_stop(stop)?;
         if job.stop == Stop::Pause {
+            let repair = job.kind == JobKind::Repair;
             let (done_bytes, total_bytes) = entry.progress.unwrap_or((0, 0));
             entry.state = Some(ProductState::Paused {
                 done_bytes,
                 total_bytes,
                 resume_at: None,
+                repair,
             });
             self.emit(product, &entries);
         }
@@ -1734,9 +1819,11 @@ impl<P: Spawn + 'static> Library<P> {
                 || entry.launching
                 || entry.discarding
                 || entry.uninstalling
-                || matches!(entry.state, Some(ProductState::Running { .. }))
             {
                 return Err(UiError::new(ErrorKind::Busy, BUSY));
+            }
+            if matches!(entry.state, Some(ProductState::Running { .. })) {
+                return Err(UiError::new(ErrorKind::InUse, IN_USE));
             }
             entry.uninstalling = true;
             entry.state = Some(ProductState::Uninstalling);
@@ -1802,7 +1889,10 @@ impl<P: Spawn + 'static> Library<P> {
                             .left_behind
                             .into_iter()
                             .map(|item| LeftBehindView {
-                                path: display(&item.path),
+                                // `\\?\C:\…` as `C:\…`, as the webview shows
+                                // the product's folder.
+                                path: display(&plain_text(&item.path.to_string_lossy())),
+                                kind: KeptKind::of(&item.reason),
                                 reason: item.reason,
                             })
                             .collect(),
@@ -1848,6 +1938,9 @@ impl<P: Spawn + 'static> Library<P> {
             entry.launching = true;
             entry.installed.clone()
         };
+        // The Library it's in, once found: a refused launch keeps pointing
+        // there, so Play and the Manage menu stay.
+        let mut found = known.clone();
         let launched = (|| {
             let library = match known {
                 Some(library) => library,
@@ -1855,6 +1948,7 @@ impl<P: Spawn + 'static> Library<P> {
                     UiError::new(ErrorKind::Other, "This product isn't installed.")
                 })?,
             };
+            found = Some(library.clone());
             let machine = self.machine(&setup);
             let launched = {
                 let _trust = self.trust_guard();
@@ -1868,7 +1962,23 @@ impl<P: Spawn + 'static> Library<P> {
             let mut entries = self.entries();
             let entry = entries.entry(product.to_owned()).or_default();
             entry.launching = false;
-            let (library, machine, launched) = launched?;
+            let (library, machine, launched) = match launched {
+                Ok(launched) => launched,
+                // A refused launch of an installed product is its state
+                // until something else happens, so the webview shows the
+                // error with its next step (Repair, say) beside Play (#117).
+                Err(error) => {
+                    if let Some(library) = found {
+                        entry.state = Some(ProductState::Failed {
+                            error: error.clone(),
+                            folder: Some(display(&library.join(product))),
+                            partial: false,
+                        });
+                        self.emit(product, &entries);
+                    }
+                    return Err(error);
+                }
+            };
             entry.state = Some(ProductState::Running {
                 folder: display(&library.join(product)),
             });

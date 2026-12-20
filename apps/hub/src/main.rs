@@ -11,6 +11,7 @@ mod confirm;
 mod demo;
 mod format;
 mod install;
+mod manage;
 mod products;
 mod settings;
 mod tester_key;
@@ -353,7 +354,10 @@ fn Hero(selected: RwSignal<usize>, hub: Hub) -> impl IntoView {
                                     <p class="hero__meta">{product.meta}</p>
                                 }
                                 .into_any(),
-                                Status::Installable => view! { <ActionArea hub=hub /> }.into_any(),
+                                Status::Installable => {
+                                    let name = Signal::derive(move || hero_name(hub, &product));
+                                    view! { <ActionArea hub=hub name=name /> }.into_any()
+                                }
                             }}
                         </div>
                     </div>
