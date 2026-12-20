@@ -13,17 +13,17 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 use url::{Url, form_urlencoded};
 
-use super::Error;
+use super::SignInError;
 
 const PORTS: &[u16] = &[47621, 47622, 47623];
 const WINDOW: Duration = Duration::from_secs(30 * 60);
 const IO_LIMIT: Duration = Duration::from_secs(3);
 
-fn random() -> Result<String, Error> {
+fn random() -> Result<String, SignInError> {
     let mut bytes = [0; 32];
     SystemRandom::new()
         .fill(&mut bytes)
-        .map_err(|_| Error::Unavailable)?;
+        .map_err(|_| SignInError::Unavailable)?;
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
@@ -32,22 +32,27 @@ pub(super) fn challenge(verifier: &str) -> String {
 }
 
 pub(super) struct Callback {
-    pub code: Result<String, Error>,
+    pub code: Result<String, SignInError>,
     pub verifier: String,
     pub redirect: String,
     pub stream: TcpStream,
 }
 
 pub(super) async fn authorize(
+    site: &Url,
     client_id: &str,
-    open: impl FnOnce(&str) -> Result<(), Error>,
-) -> Result<Callback, Error> {
+    open: impl FnOnce(&str) -> Result<(), SignInError>,
+) -> Result<Callback, SignInError> {
     let listener = bind(PORTS).await?;
-    let port = listener.local_addr().map_err(|_| Error::PortsBusy)?.port();
+    let port = listener
+        .local_addr()
+        .map_err(|_| SignInError::PortsBusy)?
+        .port();
     let redirect = format!("http://127.0.0.1:{port}/callback");
     let verifier = random()?;
     let state = random()?;
-    let mut url = Url::parse("https://account.buildmed.org/hub/sign-in").unwrap();
+    let mut url = site.clone();
+    url.set_path("/hub/sign-in");
     url.query_pairs_mut()
         .append_pair("client_id", client_id)
         .append_pair("redirect_uri", &redirect)
@@ -59,7 +64,7 @@ pub(super) async fn authorize(
     open(url.as_str())?;
     let (stream, code) = timeout(WINDOW, receive(listener, &state, port))
         .await
-        .map_err(|_| Error::TimedOut)??;
+        .map_err(|_| SignInError::TimedOut)??;
     Ok(Callback {
         code,
         verifier,
@@ -68,13 +73,13 @@ pub(super) async fn authorize(
     })
 }
 
-async fn bind(ports: &[u16]) -> Result<TcpListener, Error> {
+async fn bind(ports: &[u16]) -> Result<TcpListener, SignInError> {
     for &port in ports {
         if let Ok(listener) = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
             return Ok(listener);
         }
     }
-    Err(Error::PortsBusy)
+    Err(SignInError::PortsBusy)
 }
 
 // Drop the listener as soon as one state-matched browser response arrives.
@@ -82,10 +87,13 @@ async fn receive(
     listener: TcpListener,
     state: &str,
     port: u16,
-) -> Result<(TcpStream, Result<String, Error>), Error> {
+) -> Result<(TcpStream, Result<String, SignInError>), SignInError> {
     let host = format!("127.0.0.1:{port}");
     loop {
-        let (mut stream, _) = listener.accept().await.map_err(|_| Error::Unavailable)?;
+        let (mut stream, _) = listener
+            .accept()
+            .await
+            .map_err(|_| SignInError::Unavailable)?;
         if let Ok(Some(answer)) = timeout(IO_LIMIT, request(&mut stream, state, &host)).await {
             return Ok((stream, answer));
         }
@@ -99,9 +107,21 @@ async fn receive(
     }
 }
 
-async fn request(stream: &mut TcpStream, state: &str, host: &str) -> Option<Result<String, Error>> {
+async fn request(
+    stream: &mut TcpStream,
+    state: &str,
+    host: &str,
+) -> Option<Result<String, SignInError>> {
     let mut buf = [0; 16384];
-    let mut used = 0;
+    // Browsers can preconnect and leave a socket idle. Give a request
+    // that has actually started the full header deadline.
+    let mut used = timeout(Duration::from_millis(250), stream.read(&mut buf[..1]))
+        .await
+        .ok()?
+        .ok()?;
+    if used == 0 {
+        return None;
+    }
     loop {
         let n = stream.read(&mut buf[used..]).await.ok()?;
         if n == 0 {
@@ -118,7 +138,7 @@ async fn request(stream: &mut TcpStream, state: &str, host: &str) -> Option<Resu
     parse(&buf[..used], state, host)
 }
 
-fn parse(bytes: &[u8], state: &str, host: &str) -> Option<Result<String, Error>> {
+fn parse(bytes: &[u8], state: &str, host: &str) -> Option<Result<String, SignInError>> {
     let mut headers = [httparse::EMPTY_HEADER; 64];
     let mut req = httparse::Request::new(&mut headers);
     if req.parse(bytes).ok()?.is_partial() || req.method != Some("GET") {
@@ -144,9 +164,9 @@ fn parse(bytes: &[u8], state: &str, host: &str) -> Option<Result<String, Error>>
             }
             "error" if result.is_none() && !value.is_empty() => {
                 result = Some(Err(if value == "access_denied" {
-                    Error::Cancelled
+                    SignInError::Cancelled
                 } else {
-                    Error::Rejected
+                    SignInError::Rejected
                 }));
             }
             "state" | "code" | "error" => return None,
@@ -156,14 +176,14 @@ fn parse(bytes: &[u8], state: &str, host: &str) -> Option<Result<String, Error>>
     if matched { result } else { None }
 }
 
-pub(super) async fn finish(mut stream: TcpStream, result: &Result<(), Error>) {
+pub(super) async fn finish(site: &Url, mut stream: TcpStream, result: &Result<(), SignInError>) {
     let outcome = match result {
         Ok(()) => "signed-in",
-        Err(Error::Cancelled) => "cancelled",
+        Err(SignInError::Cancelled) => "cancelled",
         Err(_) => "error",
     };
     let response = format!(
-        "HTTP/1.1 302 Found\r\nLocation: https://account.buildmed.org/hub/done?result={outcome}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        "HTTP/1.1 302 Found\r\nLocation: {site}hub/done?result={outcome}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
     );
     let _ = timeout(IO_LIMIT, stream.write_all(response.as_bytes())).await;
 }
@@ -207,7 +227,7 @@ mod tests {
         }
         assert_eq!(
             parse_line("GET /callback?error=access_denied&state=expected"),
-            Some(Err(Error::Cancelled))
+            Some(Err(SignInError::Cancelled))
         );
         assert_eq!(
             parse_line("GET /callback?code=x%2By&state=expected"),
@@ -227,7 +247,7 @@ mod tests {
     async fn falls_back_only_to_registered_ports() {
         let busy = bind(&[0]).await.unwrap();
         let port = busy.local_addr().unwrap().port();
-        assert!(matches!(bind(&[port]).await, Err(Error::PortsBusy)));
+        assert!(matches!(bind(&[port]).await, Err(SignInError::PortsBusy)));
         let next = bind(&[port, 0]).await.unwrap().local_addr().unwrap();
         assert_eq!(next.ip(), Ipv4Addr::LOCALHOST);
         assert_ne!(next.port(), port);

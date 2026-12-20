@@ -59,8 +59,6 @@ pub use source::{
     quota_resume_at,
 };
 #[cfg(not(target_family = "wasm"))]
-pub(crate) use worker::http_client;
-#[cfg(not(target_family = "wasm"))]
 pub use worker::{MARKER_HEADER, WorkerConfigError, WorkerSource};
 
 /// How a download behaves. The defaults suit the Worker.

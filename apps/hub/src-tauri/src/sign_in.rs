@@ -2,20 +2,21 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use hub_engine::sign_in::{Account, Error, Status, Supabase};
+use hub_engine::sign_in::{Account, SignInError, Status, Supabase};
 use tauri::{Emitter, Manager, State};
 
 use crate::{config, shell};
 
-pub type Login = Result<Arc<Account<Supabase>>, Error>;
+pub type Login = Result<Arc<Account<Supabase>>, SignInError>;
 
 pub fn setup(app: &tauri::App) {
     let handle = app.handle().clone();
     let login: Login = config::account_provider().and_then(|provider| {
         let store = provider.os_store()?;
-        Ok(Arc::new(Account::new(provider, store, move |status| {
+        Account::new(config::ACCOUNT_SITE, provider, store, move |status| {
             let _ = handle.emit("hub://sign-in", status);
-        })))
+        })
+        .map(Arc::new)
     });
     if let Ok(account) = &login {
         // Restore in the background. Transient failures keep the local
@@ -33,25 +34,25 @@ pub fn setup(app: &tauri::App) {
 }
 
 #[tauri::command(async)]
-pub fn sign_in_status(login: State<'_, Login>) -> Result<Status, Error> {
+pub fn sign_in_status(login: State<'_, Login>) -> Result<Status, SignInError> {
     login.inner().as_ref().map_err(|e| *e)?.status()
 }
 
 #[tauri::command]
-pub async fn sign_in(login: State<'_, Login>) -> Result<(), Error> {
+pub async fn sign_in(login: State<'_, Login>) -> Result<(), SignInError> {
     let account = login.inner().as_ref().map_err(|e| *e)?;
     account
-        .sign_in(|url| shell::open_browser(url).map_err(|_| Error::Browser))
+        .sign_in(|url| shell::open_browser(url).map_err(|_| SignInError::Browser))
         .await
 }
 
 #[tauri::command(async)]
-pub fn sign_in_cancel(login: State<'_, Login>) -> Result<(), Error> {
+pub fn sign_in_cancel(login: State<'_, Login>) -> Result<(), SignInError> {
     login.inner().as_ref().map_err(|e| *e)?.cancel();
     Ok(())
 }
 
-#[tauri::command(async)]
-pub fn sign_out(login: State<'_, Login>) -> Result<(), Error> {
-    login.inner().as_ref().map_err(|e| *e)?.sign_out()
+#[tauri::command]
+pub async fn sign_out(login: State<'_, Login>) -> Result<(), SignInError> {
+    login.inner().as_ref().map_err(|e| *e)?.sign_out().await
 }

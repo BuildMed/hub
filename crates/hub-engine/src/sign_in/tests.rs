@@ -8,18 +8,20 @@ use url::Url;
 
 use super::*;
 
+const SITE: &str = "http://localhost:5173";
+
 #[derive(Default, Clone)]
 struct Memory(Arc<Mutex<Option<String>>>);
 
 impl SessionStore for Memory {
-    fn load(&self) -> Result<Option<String>, Error> {
+    fn load(&self) -> Result<Option<String>, SignInError> {
         Ok(self.0.lock().unwrap().clone())
     }
-    fn save(&self, refresh: &str) -> Result<(), Error> {
+    fn save(&self, refresh: &str) -> Result<(), SignInError> {
         *self.0.lock().unwrap() = Some(refresh.into());
         Ok(())
     }
-    fn delete(&self) -> Result<(), Error> {
+    fn delete(&self) -> Result<(), SignInError> {
         *self.0.lock().unwrap() = None;
         Ok(())
     }
@@ -29,7 +31,7 @@ impl SessionStore for Memory {
 struct Fake {
     expected: Mutex<Option<(String, String)>>,
     refreshes: AtomicUsize,
-    failure: Mutex<Option<Error>>,
+    failure: Mutex<Option<SignInError>>,
 }
 
 fn pair(n: usize) -> Tokens {
@@ -45,7 +47,12 @@ impl SignIn for Fake {
     fn client_id(&self) -> &str {
         "hub"
     }
-    async fn exchange(&self, code: &str, verifier: &str, redirect: &str) -> Result<Tokens, Error> {
+    async fn exchange(
+        &self,
+        code: &str,
+        verifier: &str,
+        redirect: &str,
+    ) -> Result<Tokens, SignInError> {
         assert_eq!(code, "accepted");
         assert_eq!(verifier.len(), 43);
         assert_eq!(
@@ -54,7 +61,7 @@ impl SignIn for Fake {
         );
         Ok(pair(0))
     }
-    async fn refresh(&self, token: &str) -> Result<Tokens, Error> {
+    async fn refresh(&self, token: &str) -> Result<Tokens, SignInError> {
         tokio::task::yield_now().await;
         if let Some(err) = *self.failure.lock().unwrap() {
             return Err(err);
@@ -82,27 +89,31 @@ async fn browser_handoff_cancel_retry_and_local_sign_out() {
     let memory = Memory::default();
     let events = Arc::new(Mutex::new(Vec::new()));
     let record = events.clone();
-    let account = Account::new(Fake::default(), Box::new(memory.clone()), move |s| {
-        record.lock().unwrap().push(s)
+    let account = Arc::new_cyclic(|weak: &std::sync::Weak<Account<Fake>>| {
+        let weak = weak.clone();
+        Account::new(SITE, Fake::default(), Box::new(memory.clone()), move |s| {
+            let account = weak.upgrade().unwrap();
+            assert!(account.state.try_lock().is_ok());
+            assert_eq!(account.status(), Ok(s));
+            record.lock().unwrap().push(s)
+        })
+        .unwrap()
     });
     assert_eq!(account.status(), Ok(Status::SignedOut));
     assert_eq!(
-        account.sign_in(|_| Err(Error::Browser)).await,
-        Err(Error::Browser)
+        account.sign_in(|_| Err(SignInError::Browser)).await,
+        Err(SignInError::Browser)
     );
     let cancel = account.sign_in(|_| {
         assert_eq!(account.status(), Ok(Status::SigningIn));
         account.cancel();
         Ok(())
     });
-    assert_eq!(cancel.await, Err(Error::Cancelled));
+    assert_eq!(cancel.await, Err(SignInError::Cancelled));
     let (send, recv) = oneshot::channel();
     let sign_in = account.sign_in(|url| {
         let url = Url::parse(url).unwrap();
-        assert_eq!(
-            url.origin().ascii_serialization(),
-            "https://account.buildmed.org"
-        );
+        assert_eq!(url.origin().ascii_serialization(), SITE);
         assert_eq!(url.path(), "/hub/sign-in");
         let fields: HashMap<_, _> = url.query_pairs().collect();
         assert_eq!(fields.len(), 7);
@@ -125,10 +136,15 @@ async fn browser_handoff_cancel_retry_and_local_sign_out() {
     });
     let browser = async {
         let (port, state) = recv.await.unwrap();
-        assert_eq!(account.sign_in(|_| panic!()).await, Err(Error::Busy));
+        assert_eq!(account.sign_in(|_| panic!()).await, Err(SignInError::Busy));
         assert!(callback(port, "wrong").await.starts_with("HTTP/1.1 400"));
-        let response = callback(port, &state).await;
-        assert!(response.starts_with("HTTP/1.1 302 Found\r\nLocation: https://account.buildmed.org/hub/done?result=signed-in\r\n"));
+        let _idle = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(2), callback(port, &state))
+            .await
+            .unwrap();
+        assert!(response.starts_with(&format!(
+            "HTTP/1.1 302 Found\r\nLocation: {SITE}/hub/done?result=signed-in\r\n"
+        )));
         assert!(!response.contains(&state));
         assert!(TcpStream::connect(("127.0.0.1", port)).await.is_err());
     };
@@ -143,11 +159,11 @@ async fn browser_handoff_cancel_retry_and_local_sign_out() {
         account.access_token().await.unwrap().expose(),
         pair(0).access_token
     );
-    account.sign_out().unwrap();
+    account.sign_out().await.unwrap();
     assert!(memory.load().unwrap().is_none());
     assert!(matches!(
         account.access_token().await,
-        Err(Error::SignedOut)
+        Err(SignInError::SignedOut)
     ));
     assert_eq!(
         *events.lock().unwrap(),
@@ -164,7 +180,10 @@ async fn browser_handoff_cancel_retry_and_local_sign_out() {
 
     // Leaving the browser open must eventually release the listener.
     tokio::time::pause();
-    assert_eq!(account.sign_in(|_| Ok(())).await, Err(Error::TimedOut));
+    assert_eq!(
+        account.sign_in(|_| Ok(())).await,
+        Err(SignInError::TimedOut)
+    );
     assert_eq!(account.status(), Ok(Status::SignedOut));
 }
 
@@ -172,11 +191,11 @@ async fn browser_handoff_cancel_retry_and_local_sign_out() {
 async fn restored_session_survives_offline_rotates_once_then_obeys_revocation() {
     let memory = Memory::default();
     memory.save(&pair(0).refresh_token).unwrap();
-    let account = Account::new(Fake::default(), Box::new(memory.clone()), |_| {});
-    *account.provider.failure.lock().unwrap() = Some(Error::Unavailable);
+    let account = Account::new(SITE, Fake::default(), Box::new(memory.clone()), |_| {}).unwrap();
+    *account.provider.failure.lock().unwrap() = Some(SignInError::Unavailable);
     assert!(matches!(
         account.access_token().await,
-        Err(Error::Unavailable)
+        Err(SignInError::Unavailable)
     ));
     assert_eq!(account.status(), Ok(Status::SignedIn));
     *account.provider.failure.lock().unwrap() = None;
@@ -195,11 +214,11 @@ async fn restored_session_survives_offline_rotates_once_then_obeys_revocation() 
         account.access_token().await.unwrap().expose(),
         pair(2).access_token
     );
-    let restored = Account::new(Fake::default(), Box::new(memory.clone()), |_| {});
-    *restored.provider.failure.lock().unwrap() = Some(Error::Rejected);
+    let restored = Account::new(SITE, Fake::default(), Box::new(memory.clone()), |_| {}).unwrap();
+    *restored.provider.failure.lock().unwrap() = Some(SignInError::Rejected);
     assert!(matches!(
         restored.access_token().await,
-        Err(Error::SignedOut)
+        Err(SignInError::SignedOut)
     ));
     assert_eq!(restored.status(), Ok(Status::SignedOut));
     assert!(memory.load().unwrap().is_none());
@@ -209,10 +228,51 @@ async fn restored_session_survives_offline_rotates_once_then_obeys_revocation() 
 async fn late_refresh_cannot_restore_a_forgotten_session() {
     let memory = Memory::default();
     memory.save(&pair(0).refresh_token).unwrap();
-    let account = Account::new(Fake::default(), Box::new(memory), |_| {});
+    let account = Account::new(SITE, Fake::default(), Box::new(memory), |_| {}).unwrap();
     let (refresh, _) =
-        tokio::join!(biased; account.access_token(), async { account.sign_out().unwrap() });
-    assert!(matches!(refresh, Err(Error::SignedOut)));
+        tokio::join!(biased; account.access_token(), async { account.sign_out().await.unwrap() });
+    assert!(matches!(refresh, Err(SignInError::SignedOut)));
     assert_eq!(account.provider.refreshes.load(Ordering::SeqCst), 1);
+    assert_eq!(account.status(), Ok(Status::SignedOut));
+}
+
+#[tokio::test]
+async fn vault_calls_never_hold_the_account_state_mutex() {
+    struct Probe {
+        owner: std::sync::Weak<Account<Fake>>,
+        memory: Memory,
+    }
+
+    impl Probe {
+        fn vault(&self) -> &Memory {
+            assert!(self.owner.upgrade().unwrap().state.try_lock().is_ok());
+            &self.memory
+        }
+    }
+
+    impl SessionStore for Probe {
+        fn load(&self) -> Result<Option<String>, SignInError> {
+            self.vault().load()
+        }
+        fn save(&self, refresh: &str) -> Result<(), SignInError> {
+            self.vault().save(refresh)
+        }
+        fn delete(&self) -> Result<(), SignInError> {
+            self.vault().delete()
+        }
+    }
+
+    let memory = Memory::default();
+    memory.save(&pair(0).refresh_token).unwrap();
+    let account = Arc::new_cyclic(|owner| {
+        let store = Probe {
+            owner: owner.clone(),
+            memory,
+        };
+        Account::new(SITE, Fake::default(), Box::new(store), |_| {}).unwrap()
+    });
+    assert_eq!(account.status(), Ok(Status::SignedIn));
+    account.access_token().await.unwrap();
+    account.sign_out().await.unwrap();
     assert_eq!(account.status(), Ok(Status::SignedOut));
 }

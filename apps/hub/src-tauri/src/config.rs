@@ -24,13 +24,19 @@
 use std::path::{Path, PathBuf};
 
 use hub_engine::install::fs::{Fs, FsError, OsFs};
+use hub_engine::sign_in::{SignInError, Supabase};
 use hub_engine::trust::Embedded;
 use serde::Deserialize;
 
 /// Build-time public client settings only. An unconfigured build keeps the
 /// existing tester flow and installed products available.
-pub fn account_provider() -> Result<hub_engine::sign_in::Supabase, hub_engine::sign_in::Error> {
-    hub_engine::sign_in::Supabase::new(
+pub const ACCOUNT_SITE: &str = match option_env!("BUILDMED_HUB_ACCOUNT_URL") {
+    Some(origin) => origin,
+    None => "https://account.buildmed.org",
+};
+
+pub fn account_provider() -> Result<Supabase, SignInError> {
+    Supabase::new(
         option_env!("BUILDMED_HUB_SUPABASE_URL").unwrap_or_default(),
         option_env!("BUILDMED_HUB_SUPABASE_PUBLISHABLE_KEY").unwrap_or_default(),
         option_env!("BUILDMED_HUB_OAUTH_CLIENT_ID").unwrap_or_default(),
