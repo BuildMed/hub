@@ -11,10 +11,9 @@
 //! | 1 | `Default` (UAC off, or the built-in Administrator) | allowed: the hub carries on after its one-time warning |
 //! | query failed | | refused |
 //!
-//! The hub already quits on the refused rows before the engine runs; this is
-//! the engine's second line, so no caller can launch elevated by mistake.
-//! The hub links the engine since #14; its startup check can move onto this
-//! copy (follow-up).
+//! The hub already quits on the refused rows before the engine runs, using
+//! this same check (`apps/hub/src-tauri/src/elevation.rs`); the engine checks
+//! again before launching so no caller can launch elevated by mistake.
 
 use std::io;
 

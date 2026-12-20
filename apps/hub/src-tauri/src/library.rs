@@ -321,6 +321,14 @@ pub fn launch_error(error: &LaunchError) -> UiError {
     use ErrorKind as K;
     let e = match error {
         LaunchError::Busy => UiError::new(K::Busy, BUSY),
+        LaunchError::InUse { .. } => UiError::new(
+            K::Busy,
+            "Another program is using this product's files (for example antivirus or backup software). Try again in a moment.",
+        ),
+        LaunchError::LibraryMissing { .. } => UiError::new(
+            K::Folder,
+            "This product's Library folder isn't available. Check that the drive is connected.",
+        ),
         LaunchError::Install(e) => return install_error(e),
         LaunchError::NotInstalled => UiError::new(K::Other, "This product isn't installed."),
         LaunchError::Elevated | LaunchError::ElevationUnknown(_) => UiError::new(

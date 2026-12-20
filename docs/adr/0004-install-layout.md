@@ -62,9 +62,9 @@ The engine reads `TokenElevation.TokenIsElevated` and `TokenElevationType` toget
 
 The elevated uninstaller and updater run files from the install folder, so nobody but an administrator may be able to change it or anything on the path to it.
 
-**For now (PR #39, on `main`):** setup accepts only a folder of its own **directly inside** `%ProgramFiles%` or `%ProgramFiles(x86)%` on a local fixed drive: missing, empty, or an existing BuildMed Hub install. Program Files itself is admin-only, so its parents need no ACL check. #34 lifts this limit by adding the parent checks below; until then, nothing outside Program Files is accepted. PR #39's reparse-point check is by name; #34 moves it to handle-based traversal ("Safe path handling").
+**Current scope (PR #125, 2026-12-20).** Setup accepts a dedicated folder directly inside `%ProgramFiles%` or `%ProgramFiles(x86)%` on a local fixed drive. The folder may be missing, empty or an existing BuildMed Hub install. Setup walks from the volume root by handle and refuses reparse points. It relies on Windows to protect the drive root and Program Files. The broader custom-parent checks below remain separate work.
 
-**The install folder's own DACL** is settled now, whatever the parent (see "The install folder itself" below). An existing empty folder inside Program Files may carry another vendor's grants, such as `Users:(OI)(CI)F`. PR #39's code doesn't apply this rule yet; #45 tracks it, and it must ship before the first public release.
+Before copying files, setup compares the install folder's volume serial number and file ID with those of `%ProgramFiles%\BuildMed` if it exists. It checks again when it opens or creates that parent, before creating `Library\`. Matching identities are refused even if the names differ. An NTFS short name can otherwise make the install folder and the Library parent the same directory.
 
 **After #34: a static DACL check over all untrusted principals.** Setup doesn't simulate one standard-user token: it reads the owner and the DACL of each folder and judges every ACE, so an explicit grant to any other account or group counts.
 - **Trusted principals:** SYSTEM (`S-1-5-18`), Administrators (`S-1-5-32-544`) and TrustedInstaller (`S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464`). **Every other SID is untrusted**, including Users, Authenticated Users, Everyone, INTERACTIVE, CREATOR OWNER, OWNER RIGHTS, app-package SIDs, named users and domain groups.
@@ -84,7 +84,17 @@ Setup refuses the folder unless all of these hold:
 - **existing (empty, or an existing install):** setup first **refuses** it unless it is owned by Administrators or SYSTEM (deliberately stricter than the parents, which may also be owned by TrustedInstaller) and every ACE that applies to the folder itself (not inherit-only) gives untrusted principals at most read and execute (`FILE_GENERIC_READ | FILE_GENERIC_EXECUTE`). Rewriting the DACL can't make a folder safe that untrusted users could already write to or re-permission: a handle opened earlier keeps the rights it was granted, and a file planted after an emptiness check survives the rewrite. Only a folder that passes is given the final descriptor, through its handle with `NtSetSecurityObject`. That replaces its inherit-only ACEs, such as the `CREATOR OWNER` one every Program Files folder inherits;
 - **then, by handle,** setup lists the folder again. An "empty" folder that now has children is refused. In an existing install, every file and subfolder, recursively, must be owned by Administrators or SYSTEM, must not be a reparse point, and must have a hard-link count of 1. No ACE for an untrusted principal on it may grant more than read and execute; on subfolders this includes inherit-only ACEs, because new files inherit them. Otherwise setup refuses and names the item.
 
-**The final security descriptor:** folders setup creates (the install folder and any missing parents) are created from the top down with it (see "Machine-wide folders", "Creating folders"): owner Administrators, inheritance cut, Administrators and SYSTEM Full, and **Users read and execute** `(OI)(CI)RX`, so every user can reach and run the hub. The checks above then run again on the created folders.
+**The final security descriptor (PR #125, 2026-12-20).** Setup enforces the same protected install-folder DACL on every install, reinstall and update, before copying files. Its shorthand is `D:P(SY FA)(BA FA)(BU 0x1200a9)`. The full SDDL includes the owner and inheritance flags.
+
+```text
+O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)
+```
+
+SYSTEM and Administrators have full control. Users can read and execute. New files and subfolders inherit those grants. Setup creates a missing folder with this descriptor. For an existing folder that passes the safety checks, it rewrites a differing descriptor through the handle and verifies the result. A matching descriptor needs no write. This also applies to any parents setup creates once custom locations are supported.
+
+A protected DACL cuts off inheritance from Program Files. This drops inherited entries for ALL APPLICATION PACKAGES and TrustedInstaller from the install folder, along with any vendor-specific grants. The hub is a desktop application that runs as the signed-in user and is serviced by elevated setup. Neither a grant to every app package nor an extra Windows servicing grant is required by that design. A fixed set of permissions keeps new files from acquiring unrelated permissions on upgrade. Existing children retain their own permissions and are checked separately.
+
+**Manual upgrade check (pending).** On a Windows test machine, upgrade an earlier install that inherited the Program Files ACL. Check the owner and protected DACL above, then launch the updated hub as a standard user. Confirm that WebView2 renders the library and responds to input. Repeat from another standard account. The silent fixture checks the descriptor change only.
 
 ### The hub runs unelevated
 
@@ -116,6 +126,8 @@ The installer then:
 - **relaunches the old hub** for the current user, since it has already exited;
 - leaves the old install intact.
 
+**If machine-folder setup aborts during an update (PR #125, 2026-12-20),** setup tries to relaunch the old hub unelevated with the forwarded arguments. Its install tree has already passed verification and setup has yet to replace any executable. If install-folder verification itself fails, setup stops without launching anything from that folder. A fresh install also skips relaunch on failure.
+
 Tests cover:
 - **a standard user's session, declining the UAC prompt:** the hub stays usable and shows "declined or blocked";
 - **a custom install folder:** updating a hub that isn't in the default folder;
@@ -142,6 +154,10 @@ Otherwise **setup stops** and names the folder. A typical cause is a standard us
 **Creating folders:** setup creates each missing folder with `CreateDirectoryW` and a `SECURITY_ATTRIBUTES` that already holds its final security descriptor (owner and protected DACL from the table below, built from SDDL with `ConvertStringSecurityDescriptorToSecurityDescriptorW` through NSIS's `System::Call`). So a new folder never exists with inherited permissions, and nothing can be planted in it before it is protected.
 
 **Existing folders:** only folders that passed the check above get here. Setup compares each one's owner and DACL with the table. A folder that already matches is left alone. One that doesn't is rewritten **through its own handle** with `NtSetSecurityObject` (through NSIS's `System::Call`, so no extra dependency ships), which changes that folder only. Setup never uses `icacls`, `SetNamedSecurityInfo` or `SetSecurityInfo` on these folders: they propagate inheritable ACEs to existing children by name, so a hard link a user planted in the Library would have the Library's ACEs written onto the file it points to (the CVE-2019-0841 pattern). Existing children keep the ACEs they had; "Reset permissions" fixes a product folder.
+
+**Listing and recursion limits (PR #125, 2026-12-20).** When opening a directory for listing returns `STATUS_SHARING_VIOLATION`, setup and uninstall retry up to five times with a 250 ms pause before each retry. This gives short-lived holders such as indexers time to release the folder and bounds the wait during a silent update. Other errors return immediately. Setup refuses a protected tree it cannot list.
+
+Setup checks the existing install tree and `trust\` recursively, including each descendant's owner, link count, reparse status and DACL. Inherit-only grants on subfolders count because new files inherit them. Uninstall removes `trust\` recursively by handle without following links. Both walks count the starting folder as depth zero and allow 32 levels of subfolders to bound stack use. Setup refuses deeper trees. Uninstall leaves over-limit folders in place and reports incomplete removal.
 
 **After setting permissions, setup checks again:**
 - it reads the resulting ACLs back;
@@ -257,7 +273,8 @@ Anything else under `.hub\` blocks the launch. Every Windows user can launch off
    So code, `.pak`, `.sig`, `.utoc`, `.ini`, `.uplugin`, `.uproject` and manifests are always hashed. Unreal's pak chunk hashes are CRC32, which isn't cryptographic, and a missing `.sig` only logs a warning by default.
 
    `iostore-runtime-verified` means the product ships signed IoStore containers (signatures in the `.utoc`, per-block SHA-1) and fails closed on any signature error. `size-only` files are fully hashed on repair, after every update and in a weekly background verify.
-4. **On any mismatch,** the engine refuses to launch and offers Repair.
+4. **List the tree again after hashing.** The engine checks the build tree, including the names and entry types in `.hub\` and `.hub\roots\`, against the descriptor and the evidence set it just verified. It doesn't read the evidence bytes again. This catches files added or removed during hashing.
+5. **On any mismatch,** the engine refuses to launch and offers Repair. A missing Library or disconnected drive (`LibraryMissing`) calls for checking the drive. A sharing conflict when opening a build file or folder (`InUse`) calls for trying again. Neither calls for Repair.
 
 **MedSim's launch contract** (a request for the issue on medsim-unreal):
 - signed IoStore containers;
@@ -267,11 +284,13 @@ Anything else under `.hub\` blocks the launch. Every Windows user can launch off
 Until MedSim shows that it fails closed, its descriptor doesn't declare `iostore-runtime-verified`.
 
 **DLL search:**
-- The engine starts the product with its working directory inside the build: the folder the descriptor names (ADR 0002), or the build root when it names none, opened and pinned by handle until `CreateProcessW` has returned (the loader's later lookups by path are the residual risk below). It gets a cleaned `PATH` (no Library folders in it). (Amended 2026-12-19 by the engine launch lane, #13: any folder inside the build is covered by the same signed descriptor.)
+- The engine starts the product in the working directory the descriptor names inside the build (ADR 0002), or in the build root when it names none. It gets a cleaned `PATH` with no Library folders in it.
+- On Windows the engine releases the checked file handles once the process has started (`CreateProcessW`, job assignment and `ResumeThread`). It keeps the build root and every subfolder implied by the descriptor pinned against rename or deletion until it confirms that the entire job, including child processes, has exited. If the caller drops `Launched` early, a background thread waits for that confirmation. (Amended 2026-12-20, #71 and #81.)
 - It doesn't load any DLL from the Library itself.
 
 **Residual risk, documented:**
-- The files stay writable while the product runs, so a process running as another user could swap a file between the check and its use.
+- Folder pins don't prevent a new file from appearing after the second listing or a checked file from being replaced after its pin is released. Another user could change what the loader finds later.
+- If the background waiter can't start or can't confirm exit, the hub deliberately leaks the Windows folder pins along with the build's running count until the hub exits. This can delay cleanup but prevents removal of a build that may still be in use.
 - Fully closing that would need admin-owned, read-only builds, which means a privileged service. That's deferred until code signing (see "Trust").
 - The product still checks `iostore-runtime-verified` containers itself when it loads them.
 - This mainly matters on PCs shared by several Windows users.

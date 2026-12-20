@@ -173,32 +173,35 @@
  
    !if "${INSTALLMODE}" == "both"
      !insertmacro MULTIUSER_INIT
-@@ -402,13 +464,24 @@
+@@ -402,13 +464,25 @@
  Var InstalledDirCount
  
  Section Install
-+  ; BuildMed: stop before copying anything if the folder can't be created
-+  ClearErrors
-   SetOutPath $INSTDIR
-+  ${If} ${Errors}
-+    Abort "Setup couldn't create $INSTDIR."
-+  ${EndIf}
- 
+-  SetOutPath $INSTDIR
+-
    !ifmacrodef NSIS_HOOK_PREINSTALL
      !insertmacro NSIS_HOOK_PREINSTALL
    !endif
  
    !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 +
-+  ; BuildMed: the install folder again, by handle this time, then the
-+  ; machine-wide folders with their ACLs, in every mode (install, reinstall,
-+  ; update). Either one failing stops setup before it copies a file.
++  ; BuildMed: create or check the install folder by handle (owner, DACL,
++  ; reparse points, short-name collision with BuildMed\, contents), then build
++  ; the machine-wide folders with their ACLs, in every mode (install,
++  ; reinstall, update). Either one failing stops setup before it copies a file.
 +  Call BuildMedCheckInstallDirByHandle
 +  Call BuildMedMachineFolders
++
++  ; BuildMed: select the already-verified install folder, stopping if that fails
++  ClearErrors
++  SetOutPath $INSTDIR
++  ${If} ${Errors}
++    Abort "Setup couldn't create $INSTDIR."
++  ${EndIf}
  
    ; Copy main executable
    File "${MAINBINARYSRCPATH}"
-@@ -444,10 +517,17 @@
+@@ -444,10 +518,17 @@
    {{/each}}
  
    ; Create uninstaller
@@ -216,7 +219,7 @@
  
    !if "${INSTALLMODE}" == "both"
      ; Save install mode to be selected by default for the next installation such as updating
-@@ -487,14 +567,19 @@
+@@ -487,14 +568,19 @@
    !endif
  
    ; Create start menu shortcut
@@ -237,7 +240,7 @@
      Call CreateOrUpdateDesktopShortcut
    ${EndIf}
  
-@@ -521,7 +606,15 @@
+@@ -521,7 +607,15 @@
      ${GetOptions} $InstallerArgs "/R" $LaunchArgs
      ${IfNot} ${Errors}
        ${GetOptions} $InstallerArgs "/ARGS" $LaunchArgs
@@ -254,7 +257,7 @@
      ${EndIf}
    ${EndIf}
  FunctionEnd
-@@ -552,6 +645,8 @@
+@@ -552,6 +646,8 @@
    ${IfNot} ${Errors}
      StrCpy $DeleteAppDataCheckboxState 1
    ${EndIf}
@@ -263,7 +266,7 @@
  FunctionEnd
  
  {{#if deep_link_protocols}}
-@@ -608,6 +703,9 @@
+@@ -608,6 +704,9 @@
  
    ; Remove shortcuts if not updating
    ${If} $UpdateMode <> 1
@@ -273,7 +276,7 @@
      !insertmacro DeleteAppUserModelId
  
      ; Remove start menu shortcut
-@@ -648,8 +746,12 @@
+@@ -648,8 +747,12 @@
    ; This ensures the program does not launch automatically after uninstallation if it exists.
    ; If it doesn't exist, it does nothing.
    ; We do this when not updating (to preserve the registry value on updates)
