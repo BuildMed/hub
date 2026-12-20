@@ -275,6 +275,17 @@ impl Fs for OsFs {
         self.open_dir(parent, name)
     }
 
+    fn open_dir_for_removal(&self, parent: &Dir, name: &str) -> Result<Dir, FsError> {
+        self.open_dir(parent, name)
+    }
+
+    fn remove_leaf(&self, parent: &Dir, name: &str) -> Result<(), FsError> {
+        let name = cname(name)?;
+        // SAFETY: a valid descriptor and name. No AT_REMOVEDIR.
+        check(unsafe { libc::unlinkat(parent.fd.as_raw_fd(), name.as_ptr(), 0) })?;
+        Ok(())
+    }
+
     fn create_dir_pinned(&self, parent: &Dir, name: &str) -> Result<Dir, FsError> {
         self.create_dir(parent, name)
     }
@@ -425,5 +436,20 @@ impl Fs for OsFs {
     fn path_of(&self, dir: &Dir) -> Result<PathBuf, FsError> {
         // Reached from `/` with no link followed and no `..`, so it is canonical.
         Ok(dir.path.clone())
+    }
+
+    fn file_in_use(&self, dir: &Dir, name: &str) -> Result<bool, FsError> {
+        let st = lstat_at(dir.fd.as_raw_fd(), &cname(name)?)?;
+        if kind_of(st.st_mode) != EntryKind::File {
+            return Err(FsError::Unsafe);
+        }
+        // Unix has no unprivileged cross-user open-file query, and unlinking
+        // an open file keeps its inode alive for existing readers. Running
+        // builds are tracked through `RunningBuilds`.
+        Ok(false)
+    }
+
+    fn dir_in_use(&self, _dir: &Dir) -> Result<bool, FsError> {
+        Ok(false)
     }
 }

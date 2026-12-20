@@ -26,15 +26,18 @@ use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
     FILE_CREATE, FILE_DIRECTORY_FILE, FILE_LINK_INFORMATION, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
     FILE_OPEN_IF, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, FileFsFullSizeInformation,
-    FileLinkInformation, FileRenameInformation, FileRenameInformationEx, NtCreateFile,
-    NtQueryVolumeInformationFile, NtSetInformationFile,
+    FileLinkInformation, FileProcessIdsUsingFileInformation, FileRenameInformation,
+    FileRenameInformationEx, NtCreateFile, NtQueryInformationFile, NtQueryVolumeInformationFile,
+    NtSetInformationFile,
 };
 use windows_sys::Wdk::System::SystemServices::FILE_FS_FULL_SIZE_INFORMATION;
 use windows_sys::Win32::Foundation::{
-    ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, NTSTATUS, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError,
-    STATUS_FILE_IS_A_DIRECTORY, STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER,
-    STATUS_NOT_A_DIRECTORY, STATUS_NOT_SUPPORTED, STATUS_REPARSE_POINT_ENCOUNTERED,
+    ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED,
+    ERROR_SHARING_VIOLATION, GetLastError, HANDLE, INVALID_HANDLE_VALUE, NTSTATUS,
+    OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, STATUS_BUFFER_OVERFLOW,
+    STATUS_DELETE_PENDING, STATUS_FILE_IS_A_DIRECTORY, STATUS_INFO_LENGTH_MISMATCH,
+    STATUS_INVALID_INFO_CLASS, STATUS_INVALID_PARAMETER, STATUS_NOT_A_DIRECTORY,
+    STATUS_NOT_SUPPORTED, STATUS_REPARSE_POINT_ENCOUNTERED, STATUS_SHARING_VIOLATION,
     STATUS_STOPPED_ON_SYMLINK, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -58,6 +61,21 @@ use super::{DirEntry, Durability, EntryKind, FileMeta, Fs, FsError, OsFs, plain_
 /// `FILE_RENAME_FLAG_*` (ntifs.h), here to avoid another windows-sys feature.
 const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x1;
 const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x2;
+
+/// `FILE_PROCESS_IDS_USING_FILE_INFORMATION` (ntifs.h), here because
+/// `windows-sys` defines the info class constant without the struct.
+#[repr(C)]
+struct FileProcessIdsUsingFileInformationBuf {
+    number_of_process_ids_in_list: u32,
+    process_id_list: [usize; 1],
+}
+
+pub(super) fn is_in_use(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error().map(|code| code as u32),
+        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+    )
+}
 
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 const DIR_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
@@ -122,6 +140,7 @@ fn wide(name: &str) -> Result<Vec<u16>, FsError> {
 
 fn status_error(status: NTSTATUS) -> FsError {
     match status {
+        STATUS_SHARING_VIOLATION | STATUS_DELETE_PENDING => FsError::InUse,
         STATUS_REPARSE_POINT_ENCOUNTERED
         | STATUS_STOPPED_ON_SYMLINK
         | STATUS_NOT_A_DIRECTORY
@@ -181,6 +200,42 @@ fn nt_open(
     }
     // SAFETY: NtCreateFile succeeded, so `handle` is a new handle we own.
     Ok(unsafe { OwnedHandle::from_raw_handle(handle as _) })
+}
+
+/// Whether any open handle or mapped image/data section other than `handle`
+/// itself currently references the file or folder `handle` points to, across
+/// all processes, Windows users and sessions (#69).
+///
+/// The [WDK] reserves class 47 for system use and does not specify which
+/// opens it excludes.
+/// For the observed NTFS behaviour see the Windows test
+/// `query_excludes_only_its_own_open` in tests/install.rs.
+///
+/// [WDK]: https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/ne-wdm-_file_information_class
+fn handle_in_use(handle: HANDLE) -> Result<bool, FsError> {
+    let mut out = FileProcessIdsUsingFileInformationBuf {
+        number_of_process_ids_in_list: 0,
+        process_id_list: [0],
+    };
+    let mut iosb = IO_STATUS_BLOCK::default();
+    // SAFETY: `handle` is open and `out` is a properly aligned
+    // `FILE_PROCESS_IDS_USING_FILE_INFORMATION` with room for one PID.
+    let status = unsafe {
+        NtQueryInformationFile(
+            handle,
+            &mut iosb,
+            (&raw mut out).cast(),
+            size_of::<FileProcessIdsUsingFileInformationBuf>() as u32,
+            FileProcessIdsUsingFileInformation,
+        )
+    };
+    match status {
+        s if s >= 0 => Ok(out.number_of_process_ids_in_list > 0),
+        // The buffer holds one PID, so a length mismatch or overflow means
+        // more than one process currently uses the file or folder.
+        STATUS_INFO_LENGTH_MISMATCH | STATUS_BUFFER_OVERFLOW => Ok(true),
+        s => Err(status_error(s)),
+    }
 }
 
 fn info(handle: HANDLE) -> Result<BY_HANDLE_FILE_INFORMATION, FsError> {
@@ -538,6 +593,22 @@ fn check_drive(letter: u8) -> Result<(), FsError> {
     }
 }
 
+/// Deny other renames while pinned. Request DELETE when the caller will
+/// rename or delete the directory through this handle.
+fn pin_dir(parent: &Dir, name: &str, access: u32, disposition: u32) -> Result<Dir, FsError> {
+    let handle = nt_open(
+        parent.raw(),
+        &wide(name)?,
+        access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        disposition,
+        FILE_DIRECTORY_FILE,
+    )?;
+    Ok(Dir {
+        handle: checked(handle, true)?.0,
+    })
+}
+
 impl Fs for OsFs {
     type Dir = Dir;
 
@@ -624,35 +695,32 @@ impl Fs for OsFs {
     }
 
     fn open_dir_pinned(&self, parent: &Dir, name: &str) -> Result<Dir, FsError> {
-        // No FILE_SHARE_DELETE: nobody can rename or delete the folder (or
-        // replace it with a junction) while this handle is open.
+        pin_dir(parent, name, DIR_ACCESS, FILE_OPEN)
+    }
+
+    fn open_dir_for_removal(&self, parent: &Dir, name: &str) -> Result<Dir, FsError> {
+        pin_dir(parent, name, DIR_ACCESS | DELETE, FILE_OPEN)
+    }
+
+    fn remove_leaf(&self, parent: &Dir, name: &str) -> Result<(), FsError> {
         let handle = nt_open(
             parent.raw(),
             &wide(name)?,
-            DIR_ACCESS,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            DELETE | FILE_READ_ATTRIBUTES,
+            SHARE_ALL,
             FILE_OPEN,
-            FILE_DIRECTORY_FILE,
+            0,
         )?;
-        Ok(Dir {
-            handle: checked(handle, true)?.0,
-        })
+        let raw = handle.as_raw_handle() as HANDLE;
+        let i = info(raw)?;
+        if i.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 && !is_reparse(&i) {
+            return Err(FsError::Unsafe);
+        }
+        dispose(raw)
     }
 
     fn create_dir_pinned(&self, parent: &Dir, name: &str) -> Result<Dir, FsError> {
-        // DELETE so `rename_open_dir` can rename it by this handle; no
-        // FILE_SHARE_DELETE, so nobody else can.
-        let handle = nt_open(
-            parent.raw(),
-            &wide(name)?,
-            DIR_ACCESS | DELETE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            FILE_CREATE,
-            FILE_DIRECTORY_FILE,
-        )?;
-        Ok(Dir {
-            handle: checked(handle, true)?.0,
-        })
+        pin_dir(parent, name, DIR_ACCESS | DELETE, FILE_CREATE)
     }
 
     fn rename_open_dir(
@@ -907,11 +975,41 @@ impl Fs for OsFs {
             buf.resize(n + 1, 0);
         }
     }
+
+    fn file_in_use(&self, dir: &Dir, name: &str) -> Result<bool, FsError> {
+        let handle = nt_open(
+            dir.raw(),
+            &wide(name)?,
+            FILE_READ_ATTRIBUTES,
+            SHARE_ALL,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE,
+        )?;
+        let (handle, _) = checked(handle, false)?;
+        handle_in_use(handle.as_raw_handle() as HANDLE)
+    }
+
+    fn dir_in_use(&self, dir: &Dir) -> Result<bool, FsError> {
+        handle_in_use(dir.raw())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sharing_errors_are_in_use_but_permission_errors_are_not() {
+        for status in [STATUS_SHARING_VIOLATION, STATUS_DELETE_PENDING] {
+            assert!(matches!(status_error(status), FsError::InUse));
+        }
+        for code in [ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION] {
+            let err = io::Error::from_raw_os_error(code as i32);
+            assert!(matches!(FsError::from(err), FsError::InUse));
+        }
+        let denied = io::Error::from(io::ErrorKind::PermissionDenied);
+        assert!(matches!(FsError::from(denied), FsError::Io(_)));
+    }
 
     #[test]
     fn only_ntfs_passes() {

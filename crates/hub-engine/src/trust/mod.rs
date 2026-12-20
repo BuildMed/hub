@@ -36,7 +36,7 @@ pub use documents::{EpochStatus, KeyAuthorisation, MAX_TRUST_DOC_LEN, Root};
 use sig::{Purpose, SigError};
 use state::{Anchor, Checkpoint, Floors, StoredRoot};
 
-pub use state::{Embedded, Track};
+pub use state::{Embedded, MAX_ROOTS, MAX_STATE_LEN, Track};
 
 /// Where trust state is kept between runs. This is the file-access seam: the
 /// Windows implementation resolves the paths in ADR 0004 and applies its safe
