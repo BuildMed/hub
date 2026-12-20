@@ -9,9 +9,9 @@ use common::publish::{Published, TestFile, descriptor_ref, file, noise, publish,
 use common::temp::TempDir;
 use common::{NOW, Publisher, TestKey, key_auth_json, record_value};
 use hub_engine::download::{
-    self, Event, FolderSource, ObjectKey, Options, Phase, Source, SourceError,
+    self, Event, FolderSource, ObjectKey, Options, Phase, Source, SourceError, Track,
 };
-use hub_engine::id::{BuildId, ProductId};
+use hub_engine::id::{BuildId, Channel, ProductId};
 use hub_engine::install::fs::{Fs, OsFs};
 use hub_engine::install::{InstallError, Machine};
 use hub_engine::launch::this_platform;
@@ -106,9 +106,15 @@ impl World {
 
         let embedded = Embedded::parse(&pub_keys.embedded(1, &[], json!([]))).unwrap();
         let trust = Trust::new(embedded, &store);
-        let accepted = trust.accept(&evidence, NOW).unwrap();
-
         let product = ProductId::parse("hub-test-app").unwrap();
+        let track = Track {
+            product: product.clone(),
+            channel: Channel::parse("stable").unwrap(),
+            os,
+            arch,
+        };
+        let accepted = trust.accept(&track, &evidence, NOW).unwrap();
+
         let build = BuildId::parse("v1").unwrap();
         let machine = Machine::new(&state, vec![library.clone()]);
         let lock = machine.lock(&product).unwrap();
@@ -464,7 +470,13 @@ async fn reactivate_replaces_same_build_id_and_refuses_when_running() {
         world
             .pub_keys
             .evidence_with(&release, key_auth_json(1, 1, &release), record, 1, 1);
-    let accepted = world.trust().accept(&evidence, NOW).unwrap();
+    let track = Track {
+        product: world.product.clone(),
+        channel: Channel::parse("stable").unwrap(),
+        os,
+        arch,
+    };
+    let accepted = world.trust().accept(&track, &evidence, NOW).unwrap();
 
     let machine = world.machine();
     let lock = machine.lock(&world.product).unwrap();
@@ -646,7 +658,13 @@ async fn windows_open_file_blocks_repair_and_reactivate_even_with_empty_running(
         world
             .pub_keys
             .evidence_with(&release, key_auth_json(1, 1, &release), record, 1, 1);
-    let accepted = world.trust().accept(&evidence, NOW).unwrap();
+    let track = Track {
+        product: world.product.clone(),
+        channel: Channel::parse("stable").unwrap(),
+        os,
+        arch,
+    };
+    let accepted = world.trust().accept(&track, &evidence, NOW).unwrap();
     let staging = machine.prepare_staging(&lock, &world.library).unwrap();
     let staged = download::stage(
         Arc::new(FolderSource::new(&world.objects)),

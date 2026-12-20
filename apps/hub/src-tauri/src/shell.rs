@@ -6,10 +6,14 @@
 //! - **Start with Windows** is a value under the player's own
 //!   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`: per user, no admin,
 //!   off until the player turns it on. It starts the exe that is running now,
-//!   quoted, with no arguments.
+//!   quoted, with `--minimized`, so signing in to Windows doesn't open the
+//!   full window (#106), as Steam and Epic do with `-silent`.
 
 /// The `Run` value's name.
 pub const RUN_VALUE: &str = "BuildMed Hub";
+
+/// The argument the `Run` value adds: the hub starts minimised.
+pub const MINIMIZED_ARG: &str = "--minimized";
 
 #[cfg(windows)]
 mod imp {
@@ -170,10 +174,42 @@ mod imp {
 
 pub use imp::{explore, open_browser};
 
-/// The `Run` command for the exe running now: its path, quoted.
+/// The `Run` command for the exe running now: its path, quoted, then
+/// `--minimized`.
 fn run_command() -> std::io::Result<String> {
     let exe = std::env::current_exe()?;
-    Ok(format!("\"{}\"", exe.display()))
+    Ok(command_for(&exe.display().to_string()))
+}
+
+fn command_for(exe: &str) -> String {
+    format!("\"{exe}\" {MINIMIZED_ARG}")
+}
+
+/// The `Run` value an earlier hub wrote for this exe (quoted, no
+/// arguments), and what it becomes now. Anything else is left alone: a
+/// value for another exe, or one the player changed.
+fn migrated(stored: &str, exe: &str) -> Option<String> {
+    stored
+        .eq_ignore_ascii_case(&format!("\"{exe}\""))
+        .then(|| command_for(exe))
+}
+
+/// At start: a `Run` value written before `--minimized` (#106) gains it,
+/// so players who turned Start with Windows on earlier get a minimised
+/// start too. Returns whether it rewrote the value.
+pub fn migrate_run_value() -> std::io::Result<bool> {
+    migrate_run_value_as(RUN_VALUE)
+}
+
+fn migrate_run_value_as(name: &str) -> std::io::Result<bool> {
+    let Some(stored) = imp::run_value(name)? else {
+        return Ok(false);
+    };
+    let exe = std::env::current_exe()?;
+    match migrated(&stored, &exe.display().to_string()) {
+        Some(command) => imp::set_run_value(name, Some(&command)).map(|()| true),
+        None => Ok(false),
+    }
 }
 
 /// Whether the hub starts with Windows for this player.
@@ -196,6 +232,31 @@ fn set_starts_with_windows_as(name: &str, on: bool) -> std::io::Result<bool> {
     Ok(starts_with_windows_as(name))
 }
 
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_old_value_for_this_exe_gains_minimized() {
+        let exe = r"C:\Program Files\BuildMed\Hub\BuildMed Hub.exe";
+        assert_eq!(
+            migrated(&format!("\"{exe}\""), exe),
+            Some(format!("\"{exe}\" --minimized"))
+        );
+        // Windows paths ignore case.
+        assert!(migrated(&format!("\"{}\"", exe.to_uppercase()), exe).is_some());
+        // Already migrated, another exe, or changed by the player: untouched.
+        for other in [
+            format!("\"{exe}\" --minimized"),
+            r#""C:\Other\BuildMed Hub.exe""#.to_owned(),
+            format!("\"{exe}\" --some-flag"),
+            exe.to_owned(),
+        ] {
+            assert_eq!(migrated(&other, exe), None, "{other}");
+        }
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
@@ -208,8 +269,16 @@ mod tests {
         assert!(set_starts_with_windows_as(&name, true).unwrap());
         let stored = imp::run_value(&name).unwrap().unwrap();
         let exe = std::env::current_exe().unwrap();
-        assert_eq!(stored, format!("\"{}\"", exe.display()));
+        assert_eq!(stored, format!("\"{}\" --minimized", exe.display()));
         assert!(!set_starts_with_windows_as(&name, false).unwrap());
+        // A value an earlier hub wrote is migrated, once.
+        imp::set_run_value(&name, Some(&format!("\"{}\"", exe.display()))).unwrap();
+        assert!(migrate_run_value_as(&name).unwrap());
+        assert_eq!(
+            imp::run_value(&name).unwrap().unwrap(),
+            format!("\"{}\" --minimized", exe.display())
+        );
+        assert!(!migrate_run_value_as(&name).unwrap());
         // Turning it off twice is fine.
         assert!(!set_starts_with_windows_as(&name, false).unwrap());
         assert_eq!(imp::run_value(&name).unwrap(), None);

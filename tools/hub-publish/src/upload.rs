@@ -20,7 +20,7 @@
 //!    descriptor, the roots, then the history pair. A 412 (another writer, or
 //!    an earlier attempt of ours whose answer was lost) is checked as in 5.
 //! 7. **Verify** every object written in 6 by reading it back.
-//! 8. **Publish last:** the key authorisation, then `release.sig`, then
+//! 8. **Publish last:** the download membership index, key authorisation, then `release.sig`, then
 //!    `release.json`, each replaced only if its ETag is still the one seen in
 //!    3 (`If-Match`), and read back.
 //!
@@ -35,12 +35,16 @@ use std::path::{Path, PathBuf};
 use hub_engine::descriptor::{BuildDescriptor, Codec};
 use hub_engine::digest::Blake3Digest;
 use hub_engine::record::{MAX_DESCRIPTOR_LEN, MAX_RECORD_LEN, Position, ReleaseRecord};
-use hub_engine::trust::documents::{KeyAuthorisation, MAX_TRUST_DOC_LEN, Root};
 use hub_engine::trust::sig::{self, MAX_SIGNATURE_FILE_LEN, Purpose};
+use hub_engine::trust::{KeyAuthorisation, MAX_TRUST_DOC_LEN, Root};
 
 use crate::budget::{Budget, BudgetError, Planned, Usage, UsageSource};
 use crate::output::{Track, json_name, read_plain};
-use crate::store::{Condition, ObjectStore, OpCounts, Put, StoreError};
+use crate::store::{Condition, ObjectInfo, ObjectStore, OpCounts, Put, StoreError};
+
+// Shared across two Cargo workspaces. Keep index.rs dependency-free.
+#[path = "../../../worker/src/index.rs"]
+mod index;
 
 /// The object both `upload` and `prune --apply` create while they run.
 pub const LOCK_KEY: &str = "locks/hub-publish.lock";
@@ -155,8 +159,16 @@ enum Kind {
     },
     /// Created once, never overwritten, always these bytes.
     Immutable,
-    /// The key authorisation and the current pair: replaced in place, last.
+    /// A bounded membership shard, replaced before the current evidence.
+    Membership,
+    /// Key authorisation and the current pair: replaced in place, last.
     Replaceable,
+}
+
+impl Kind {
+    fn replaceable(self) -> bool {
+        matches!(self, Self::Membership | Self::Replaceable)
+    }
 }
 
 struct Item {
@@ -207,6 +219,7 @@ impl Item {
         match self.kind {
             Kind::Chunk { encoded_length, .. } => encoded_length,
             Kind::Immutable => self.size,
+            Kind::Membership => index::MAX_BYTES as u64,
             Kind::Replaceable => MAX_RECORD_LEN as u64,
         }
     }
@@ -234,6 +247,78 @@ struct LocalTrack {
     record: ReleaseRecord,
     auth: KeyAuthorisation,
     items: Vec<Item>,
+}
+
+/// Keep downloads of a still-valid previous release working across an upload.
+/// Only carry forward rows from this exact trusted shard, and drop expired
+/// entries on rewrite. Untouched shards enforce the same expiry in the Worker.
+fn membership(
+    store: &dyn ObjectStore,
+    track: &str,
+    record: &ReleaseRecord,
+    items: &[Item],
+    now: u64,
+) -> Result<Vec<(Item, Option<ObjectInfo>)>, UploadError> {
+    let mut shards = BTreeMap::<String, BTreeMap<[u8; 32], u64>>::new();
+    let mut add = |kind, digest: Blake3Digest| {
+        let bytes = *digest.as_bytes();
+        shards
+            .entry(index::key(track, kind, bytes[0]))
+            .or_default()
+            .insert(bytes, record.expires_at());
+    };
+    add("descriptors", record.descriptor().blake3());
+    for item in items {
+        if let Kind::Chunk { digest, .. } = item.kind {
+            add("chunks", digest);
+        }
+    }
+    let mut result = Vec::new();
+    for (key, mut members) in shards {
+        let info = store.head(&key)?;
+        if info.is_some() {
+            let old =
+                store
+                    .get(&key, index::MAX_BYTES as u64)?
+                    .ok_or_else(|| UploadError::Conflict {
+                        key: key.clone(),
+                        why: "membership disappeared during upload".into(),
+                    })?;
+            let rows = index::rows(&key, &old).ok_or_else(|| UploadError::Conflict {
+                key: key.clone(),
+                why: "invalid download membership index".into(),
+            })?;
+            for row in rows {
+                let expiry = index::expiry(row);
+                if expiry > now {
+                    let digest = row[..32].try_into().expect("32-byte digest");
+                    let end = members.entry(digest).or_default();
+                    *end = (*end).max(expiry);
+                }
+            }
+        }
+        let mut bytes = format!("{key}\n").into_bytes();
+        for (digest, expiry) in members {
+            bytes.extend_from_slice(&digest);
+            bytes.extend_from_slice(&expiry.to_be_bytes());
+        }
+        if bytes.len() > index::MAX_BYTES {
+            return Err(UploadError::Invalid(format!(
+                "{key} exceeds the Worker index limit"
+            )));
+        }
+        result.push((
+            Item {
+                key,
+                kind: Kind::Membership,
+                path: PathBuf::new(),
+                size: bytes.len() as u64,
+                bytes: Some(bytes),
+            },
+            info,
+        ));
+    }
+    Ok(result)
 }
 
 fn read_local(req: &UploadRequest) -> Result<LocalTrack, UploadError> {
@@ -501,24 +586,39 @@ pub fn upload(
     let LocalTrack {
         record,
         auth,
-        items,
+        mut items,
     } = read_local(req)?;
     let position = record.position();
     let lock = BucketLock::acquire(store, "upload", req.now)?;
 
     // 3. Plan.
+    let prefix = track_prefix(&req.track);
     let mut remote = Vec::with_capacity(items.len());
     for item in &items {
         let info = store.head(&item.key)?;
         if let Some(info) = &info
-            && item.kind != Kind::Replaceable
+            && !item.kind.replaceable()
             && info.size != item.size
         {
             return Err(conflict(item, info.size));
         }
         remote.push(info);
     }
-    let prefix = track_prefix(&req.track);
+    let shards = membership(
+        store,
+        prefix.strip_prefix("releases/").expect("track prefix"),
+        &record,
+        &items,
+        req.now,
+    )?;
+    let shard_count = shards.len() as u64;
+    let first_replaceable = items
+        .iter()
+        .position(|i| i.kind.replaceable())
+        .expect("current pair");
+    let (indexes, heads): (Vec<_>, Vec<_>) = shards.into_iter().unzip();
+    items.splice(first_replaceable..first_replaceable, indexes);
+    remote.splice(first_replaceable..first_replaceable, heads);
     let current_key = format!("{prefix}/release.json");
     let mut already_current = false;
     if let Some(bytes) = store.get(&current_key, MAX_RECORD_LEN as u64)? {
@@ -564,7 +664,7 @@ pub fn upload(
                 planned.new_bytes += item.size;
                 writes += 1;
             }
-            Some(info) if item.kind == Kind::Replaceable => {
+            Some(info) if item.kind.replaceable() => {
                 planned.new_bytes += item.size.saturating_sub(info.size);
                 writes += 1;
             }
@@ -574,14 +674,15 @@ pub fn upload(
     // Each write may be retried once, and the lock is one more PUT.
     planned.class_a = 2 * writes + 1;
     // A read-back for every object, and slack for retries.
-    planned.class_b = 2 * items.len() as u64 + 16;
+    // Also read each old shard to merge it, and compare before replacing it.
+    planned.class_b = 2 * items.len() as u64 + 2 * shard_count + 16;
     let usage = budget
         .check(usage, planned, req.now)
         .map_err(UploadError::Budget)?;
 
     // 5. What R2 already holds must be what the descriptor and history say.
     for (item, info) in items.iter().zip(&remote) {
-        if info.is_some() && item.kind != Kind::Replaceable {
+        if info.is_some() && !item.kind.replaceable() {
             check_stored(store, item)?;
         }
     }
@@ -590,7 +691,7 @@ pub fn upload(
     let mut written = 0usize;
     let mut bytes_written = 0u64;
     for (item, info) in items.iter().zip(&remote) {
-        if info.is_some() || item.kind == Kind::Replaceable {
+        if info.is_some() || item.kind.replaceable() {
             continue;
         }
         let body = item.bytes()?;
@@ -604,9 +705,9 @@ pub fn upload(
         check_stored(store, item)?;
     }
 
-    // 8. The key authorisation and the current pair, last.
+    // 8. Membership first, then the key authorisation and current pair.
     for (item, info) in items.iter().zip(&remote) {
-        if item.kind != Kind::Replaceable {
+        if !item.kind.replaceable() {
             continue;
         }
         let body = item.bytes()?;

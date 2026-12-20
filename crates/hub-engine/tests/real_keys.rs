@@ -4,8 +4,8 @@
 //! files.
 
 use hub_engine::trust::Embedded;
-use hub_engine::trust::documents::{KeyAuthorisation, Root};
 use hub_engine::trust::sig::{PublicKey, Purpose, verify};
+use hub_engine::trust::{KeyAuthorisation, Root};
 
 const EMBEDDED: &[u8] = include_bytes!("../../../keys/embedded.json");
 const ROOT_JSON: &[u8] = include_bytes!("../../../keys/roots/1.json");

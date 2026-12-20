@@ -12,14 +12,18 @@
 //! [`TrustStore`], and raise the checkpoint with whatever newer state they
 //! verify. Neither ever lowers it.
 
-pub mod documents;
-#[cfg(not(windows))]
+pub(crate) mod documents;
 pub mod files;
 pub mod sig;
-pub mod state;
+pub(crate) mod state;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub use windows::WindowsTrustStore;
 
 use std::collections::BTreeMap;
 use std::io;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
@@ -27,11 +31,12 @@ use crate::descriptor::BuildDescriptor;
 use crate::digest::Blake3Digest;
 use crate::error::DocumentError;
 use crate::record::{Position, ReleaseRecord};
-use documents::{EpochStatus, KeyAuthorisation, Root};
+// The publisher and key ceremony also validate these signed documents.
+pub use documents::{EpochStatus, KeyAuthorisation, MAX_TRUST_DOC_LEN, Root};
 use sig::{Purpose, SigError};
-use state::{Anchor, Checkpoint, Floors, StoredRoot, Track};
+use state::{Anchor, Checkpoint, Floors, StoredRoot};
 
-pub use state::Embedded;
+pub use state::{Embedded, MAX_ROOTS, MAX_STATE_LEN, Track};
 
 /// Where trust state is kept between runs. This is the file-access seam: the
 /// Windows implementation resolves the paths in ADR 0004 and applies its safe
@@ -39,10 +44,48 @@ pub use state::Embedded;
 pub trait TrustStore {
     /// The machine anchor's bytes, or `None` if there is none.
     fn read_anchor(&self) -> io::Result<Option<Vec<u8>>>;
+    /// Hold the same exclusive lock from the first read through every save,
+    /// including a root learnt from evidence whose release is later refused.
+    fn lock_checkpoint(&self) -> io::Result<Box<dyn LockedCheckpoint + '_>>;
+}
+
+/// Only a live guard can read or replace the checkpoint. Drop releases the lock.
+pub trait LockedCheckpoint {
     /// This user's checkpoint's bytes, or `None` if there is none yet.
     fn read_checkpoint(&self) -> io::Result<Option<Vec<u8>>>;
     /// Replaces this user's checkpoint as a whole, atomically.
     fn replace_checkpoint(&self, bytes: &[u8]) -> io::Result<()>;
+}
+
+fn read_bounded(file: std::fs::File) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    file.take(MAX_STATE_LEN as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_STATE_LEN {
+        return Err(io::Error::other("trust state exceeds 4 MiB"));
+    }
+    Ok(bytes)
+}
+
+const LOCK_WAIT: Duration = Duration::from_secs(10);
+
+fn lock_checkpoint_file(file: &std::fs::File, timeout: Duration) -> io::Result<()> {
+    use std::fs::TryLockError;
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::Error(error)) => return Err(error),
+            Err(TryLockError::WouldBlock) if start.elapsed() >= timeout => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "another BuildMed Hub is busy updating the trust checkpoint. Try again.",
+                ));
+            }
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
 }
 
 /// A document's exact bytes and its signature file's bytes.
@@ -125,6 +168,10 @@ pub enum TrustError {
     EpochRetired,
     #[error("the release key's epoch was revoked")]
     EpochRevoked,
+    #[error("the signed record is for another product, channel or platform")]
+    WrongTrack,
+    #[error("the {0} was issued in the future")]
+    FutureIssue(&'static str),
     #[error("the {0} has expired")]
     Expired(&'static str),
     #[error("position {position:?} is below the accepted floor {floor:?}")]
@@ -134,8 +181,8 @@ pub enum TrustError {
 }
 
 /// A release record that passed every check for new metadata, and whose
-/// position has been recorded in the user's checkpoint. The caller still
-/// checks that it is the product, channel and platform it asked for.
+/// position has been recorded in the user's checkpoint. It matches the
+/// requested product, channel and platform.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcceptedRelease {
     record: ReleaseRecord,
@@ -223,11 +270,17 @@ impl<S: TrustStore> Trust<S> {
 
     /// Checks release metadata before it is installed or updated to, at Unix
     /// time `now`, and raises the user's floor to its position.
-    pub fn accept(&self, evidence: &Evidence, now: u64) -> Result<AcceptedRelease, TrustError> {
+    pub fn accept(
+        &self,
+        expected: &Track,
+        evidence: &Evidence,
+        now: u64,
+    ) -> Result<AcceptedRelease, TrustError> {
         let (record, mut local) = self.judge(evidence, Mode::Accept { now })?;
-        local
-            .kept
-            .raise_position(&track(&record), record.position());
+        if &track(&record) != expected {
+            return Err(TrustError::WrongTrack);
+        }
+        local.kept.raise_position(expected, record.position());
         self.save(&mut local)?;
         Ok(AcceptedRelease {
             record,
@@ -294,7 +347,7 @@ impl<S: TrustStore> Trust<S> {
         self.learn(roots).map(|_| ())
     }
 
-    fn learn(&self, roots: &[Signed]) -> Result<Local, TrustError> {
+    fn learn(&self, roots: &[Signed]) -> Result<Local<'_>, TrustError> {
         let mut local = self.load()?;
         if roots.is_empty() || roots.len() > state::MAX_ROOTS {
             return Err(TrustError::EvidenceRoots);
@@ -349,7 +402,11 @@ impl<S: TrustStore> Trust<S> {
 
     /// The checks both questions share. Roots learnt from the evidence are
     /// saved before anything about the release is judged.
-    fn judge(&self, evidence: &Evidence, mode: Mode) -> Result<(ReleaseRecord, Local), TrustError> {
+    fn judge(
+        &self,
+        evidence: &Evidence,
+        mode: Mode,
+    ) -> Result<(ReleaseRecord, Local<'_>), TrustError> {
         // Learn the evidence's roots first, whatever the verdict (ADR 0004).
         let local = self.learn(&evidence.roots)?;
 
@@ -421,6 +478,17 @@ impl<S: TrustStore> Trust<S> {
             if signer.key() != newest.key() {
                 return Err(TrustError::StaleKeyAuthorisation);
             }
+            // Learn verified revocations even if the clock is behind. Only
+            // new installs/updates depend on the clock, never offline launch.
+            if local.chain.roots.values().any(|r| r.root.issued_at() > now) {
+                return Err(TrustError::FutureIssue("root"));
+            }
+            if key_auth.issued_at() > now {
+                return Err(TrustError::FutureIssue("key authorisation"));
+            }
+            if record.issued_at() > now {
+                return Err(TrustError::FutureIssue("release record"));
+            }
             if now >= newest.expires_at() {
                 return Err(TrustError::Expired("root"));
             }
@@ -443,11 +511,12 @@ impl<S: TrustStore> Trust<S> {
     }
 
     /// Reads the three sources and verifies every root they hold.
-    fn load(&self) -> Result<Local, TrustError> {
-        let anchor = read(Source::Anchor, self.store.read_anchor())?
+    fn load(&self) -> Result<Local<'_>, TrustError> {
+        let guard = store_result(Source::Checkpoint, self.store.lock_checkpoint())?;
+        let anchor = store_result(Source::Anchor, self.store.read_anchor())?
             .map(|bytes| Anchor::parse(&bytes).map_err(|e| doc(Source::Anchor, "anchor", e)))
             .transpose()?;
-        let checkpoint = read(Source::Checkpoint, self.store.read_checkpoint())?
+        let checkpoint = store_result(Source::Checkpoint, guard.read_checkpoint())?
             .map(|bytes| {
                 Checkpoint::parse(&bytes).map_err(|e| doc(Source::Checkpoint, "checkpoint", e))
             })
@@ -482,6 +551,7 @@ impl<S: TrustStore> Trust<S> {
         }
         floors.raise(&checkpoint.floors);
         Ok(Local {
+            guard,
             chain,
             anchor_roots,
             floors,
@@ -497,7 +567,7 @@ impl<S: TrustStore> Trust<S> {
     /// revokes, which outlive its bytes once a hub update embeds it), or a
     /// higher position. Values already in the embedded set or the anchor
     /// aren't copied into it.
-    fn save(&self, local: &mut Local) -> Result<(), TrustError> {
+    fn save(&self, local: &mut Local<'_>) -> Result<(), TrustError> {
         let newest = local.chain.newest();
         if newest.version() > local.embedded_version {
             local.kept.revoked.extend(
@@ -527,12 +597,7 @@ impl<S: TrustStore> Trust<S> {
         if Checkpoint::parse(&bytes).is_err() {
             return Err(TrustError::CheckpointLimit);
         }
-        self.store
-            .replace_checkpoint(&bytes)
-            .map_err(|e| TrustError::Store {
-                from: Source::Checkpoint,
-                message: e.to_string(),
-            })?;
+        store_result(Source::Checkpoint, local.guard.replace_checkpoint(&bytes))?;
         local.saved = next;
         Ok(())
     }
@@ -548,7 +613,8 @@ fn track(record: &ReleaseRecord) -> Track {
 }
 
 /// Local trust state, merged from the three sources.
-struct Local {
+struct Local<'a> {
+    guard: Box<dyn LockedCheckpoint + 'a>,
     chain: Chain,
     /// The anchor's root, verified once the evidence's roots are in.
     anchor_roots: Vec<Parsed>,
@@ -693,7 +759,7 @@ fn parse_roots(from: Source, roots: &[Signed]) -> Result<Vec<Parsed>, TrustError
         .collect()
 }
 
-fn read(from: Source, result: io::Result<Option<Vec<u8>>>) -> Result<Option<Vec<u8>>, TrustError> {
+fn store_result<T>(from: Source, result: io::Result<T>) -> Result<T, TrustError> {
     result.map_err(|e| TrustError::Store {
         from,
         message: e.to_string(),

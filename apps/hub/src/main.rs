@@ -6,6 +6,7 @@
 //! `install`); the engine does the work in the Tauri process.
 
 mod bridge;
+mod confirm;
 mod demo;
 mod format;
 mod install;
@@ -58,7 +59,7 @@ fn App() -> impl IntoView {
         <div class="shell">
             // The title bar stays usable (minimise, close, drag) while the
             // dialog is open.
-            <TitleBar />
+            <TitleBar hub=hub />
             // The rest of the window is inert while the dialog is open, so focus
             // stays in it.
             <div class="body" inert=move || hub.dialog.get()>
@@ -96,7 +97,7 @@ fn hero_name(hub: Hub, product: &Product) -> String {
 
 /// The custom dark title bar: brand, sign-in and window controls.
 #[component]
-fn TitleBar() -> impl IntoView {
+fn TitleBar(hub: Hub) -> impl IntoView {
     view! {
         <header class="titlebar" data-tauri-drag-region>
             <div class="titlebar__brand" data-tauri-drag-region>
@@ -108,7 +109,14 @@ fn TitleBar() -> impl IntoView {
                 <button
                     class="signin"
                     type="button"
-                    title="Sign-in arrives with the mock sign-in issue"
+                    title="Signing in arrives in a later version. Your tester key is in Settings, Account."
+                    // Until sign-in arrives (#87), this opens Settings, Account,
+                    // which says so and holds the tester key (#106).
+                    on:click=move |_| {
+                        if !hub.dialog.get_untracked() {
+                            hub.open_account();
+                        }
+                    }
                 >
                     <span class="avatar" aria-hidden="true">
                         <svg viewBox="0 0 24 24" width="16" height="16">
@@ -262,7 +270,8 @@ fn Hero(selected: RwSignal<usize>, hub: Hub) -> impl IntoView {
             role="tabpanel"
             aria-labelledby=move || tile_id(&PRODUCTS[selected.get()])
         >
-            // Every product's art stays in the DOM so the switch can cross-fade.
+            // Every product's art stays in the DOM, loaded, so switching
+            // products shows the new art at once, with no flash.
             {PRODUCTS
                 .iter()
                 .enumerate()
@@ -281,15 +290,11 @@ fn Hero(selected: RwSignal<usize>, hub: Hub) -> impl IntoView {
                 let product = PRODUCTS[selected.get()];
                 view! {
                     <div class="hero__content">
-                        <div class="hero__brand rise">
-                            <img src="assets/logo.svg" alt="" width="44" height="44" />
-                            <span class="wordmark wordmark--large">"BuildMed"</span>
-                        </div>
-                        <h1 class="hero__title rise rise--2" title=move || hero_name(hub, &product)>
+                        <h1 class="hero__title" title=move || hero_name(hub, &product)>
                             {move || hero_name(hub, &product)}
                         </h1>
-                        <p class="hero__tagline rise rise--3">{product.tagline}</p>
-                        <div class="hero__actions rise rise--4">
+                        <p class="hero__tagline">{product.tagline}</p>
+                        <div class="hero__actions">
                             {match product.status {
                                 Status::ComingSoon => view! {
                                     <button class="action action--soon" type="button" disabled>

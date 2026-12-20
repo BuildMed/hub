@@ -8,8 +8,8 @@ use std::sync::Arc;
 use common::publish::{Published, descriptor_ref, file, noise, publish, text};
 use common::temp::TempDir;
 use common::{NOW, Publisher, TestKey, key_auth_json, record_value};
-use hub_engine::download::{self, FolderSource, Options};
-use hub_engine::id::{BuildId, ProductId};
+use hub_engine::download::{self, FolderSource, Options, Track};
+use hub_engine::id::{BuildId, Channel, ProductId};
 #[cfg(windows)]
 use hub_engine::install::InstallError;
 use hub_engine::install::Machine;
@@ -101,8 +101,14 @@ impl World {
         auth["products"] = json!(["hub-test-app", "medsim"]);
         let evidence = self.pub_keys.evidence_with(&release, auth, record, 1, 1);
 
-        let accepted = self.trust().accept(&evidence, NOW).unwrap();
         let product = ProductId::parse(product_name).unwrap();
+        let track = Track {
+            product: product.clone(),
+            channel: Channel::parse("stable").unwrap(),
+            os,
+            arch,
+        };
+        let accepted = self.trust().accept(&track, &evidence, NOW).unwrap();
         let machine = self.machine();
         let lock = machine.lock(&product).unwrap();
         let staging = machine.prepare_staging(&lock, library).unwrap();

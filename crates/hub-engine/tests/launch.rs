@@ -143,8 +143,15 @@ impl World {
         published.write_to(&source);
         let evidence = evidence(published, build_id, edit_record);
         let store = MemStore::default();
+        // Some launch fixtures deliberately install for a different platform.
+        let record = hub_engine::record::ReleaseRecord::parse(&evidence.record.bytes).unwrap();
+        let requested = hub_engine::trust::Track {
+            os: record.os(),
+            arch: record.arch(),
+            ..common::test_track()
+        };
         let accepted = Trust::new(embedded(&[]), &store)
-            .accept(&evidence, NOW)
+            .accept(&requested, &evidence, NOW)
             .unwrap();
         let machine = self.machine();
         let lock = machine.lock(&product()).unwrap();

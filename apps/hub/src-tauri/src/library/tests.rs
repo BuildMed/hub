@@ -140,8 +140,7 @@ impl World {
             library: library.clone(),
             state,
             embedded: Embedded::parse(&embedded).unwrap(),
-            trust,
-            anchor: true,
+            trust: crate::trust_store::HubTrustStore::development(trust),
         };
         Self {
             root,
@@ -1490,7 +1489,8 @@ fn repair_and_uninstall_refuse_while_product_is_running() {
 
 #[test]
 fn headless_remove_products_obeys_elevation_table_and_clears_state() {
-    use crate::headless::{HeadlessError, ReadOnlyCheckpoint, run_remove_products_with};
+    use crate::headless::{HeadlessError, ReadOnlyTrustStore, run_remove_products_with};
+    use crate::trust_store::HubTrustStore;
     use hub_engine::launch::RunningBuilds;
     use hub_engine::trust::Trust;
 
@@ -1507,7 +1507,7 @@ fn headless_remove_products_obeys_elevation_table_and_clears_state() {
     let make_trust = || {
         Trust::new(
             world.setup.embedded.clone(),
-            ReadOnlyCheckpoint::new(Some(ro_dir.clone())),
+            ReadOnlyTrustStore::new(HubTrustStore::development(ro_dir.clone())),
         )
     };
 
