@@ -6,10 +6,10 @@ use std::collections::{BTreeSet, HashSet};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use hub_engine::trust::documents::{EpochStatus, KeyAuthorisation, MAX_TRUST_DOC_LEN, Root};
 use hub_engine::trust::sig::{MAX_SIGNATURE_FILE_LEN, PublicKey, Purpose, verify};
-use hub_engine::trust::state::{MAX_ROOTS, MAX_STATE_LEN};
-use hub_engine::trust::{Embedded, Signed, Trust, TrustStore};
+use hub_engine::trust::{Embedded, LockedCheckpoint, Signed, Trust, TrustStore};
+use hub_engine::trust::{EpochStatus, KeyAuthorisation, MAX_TRUST_DOC_LEN, Root};
+use hub_engine::trust::{MAX_ROOTS, MAX_STATE_LEN};
 use hub_publish::key::SigningKey;
 use serde_json::{Value, json};
 
@@ -45,6 +45,12 @@ impl TrustStore for Offline {
     fn read_anchor(&self) -> io::Result<Option<Vec<u8>>> {
         Ok(None)
     }
+    fn lock_checkpoint(&self) -> io::Result<Box<dyn LockedCheckpoint + '_>> {
+        Ok(Box::new(Offline))
+    }
+}
+
+impl LockedCheckpoint for Offline {
     fn read_checkpoint(&self) -> io::Result<Option<Vec<u8>>> {
         Ok(None)
     }

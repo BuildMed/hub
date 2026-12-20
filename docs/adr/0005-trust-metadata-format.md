@@ -89,14 +89,15 @@ Where ADR 0003 or 0004 left room, the engine takes the stricter reading:
 - **Two different, validly signed roots for one version** stop everything (`RootConflict`).
 - **A key authorisation's signing root must list its epoch as `authorised`**, not just as listed.
 - **Learnt state is saved before judging,** on both paths. When a root learnt at launch or at download is newer, the checkpoint is raised before the release is judged, and a failure to write it refuses the release or the launch.
-- **A missing anchor** counts as "no anchor". It is written only from embedded values, so with no anchor a downgraded hub misses the newer hub's embedded root, revocations and positions; the checkpoint's `root_version` and `revoked_epochs` still make it fail closed for anything that user's hub learnt. Setup writes the anchor (#53), and #54 turns a wrongly owned one into an error.
+- **A missing anchor** counts as "no anchor". It is written only from embedded values, so with no anchor a downgraded hub misses the newer hub's embedded root, revocations and positions; the checkpoint's `root_version` and `revoked_epochs` still make it fail closed for anything that user's hub learnt. Setup writes the anchor (#53). On Windows the hub refuses a machine anchor or protected folder with unsafe ownership or permissions (#54).
+- **Concurrent hubs** hold an exclusive file lock in the user's trust folder from the first checkpoint read through verification and every replacement (#54). The lock file stays in place when the checkpoint is renamed. A hub that cannot acquire the lock within ten seconds reports that another hub is busy.
+- **Issue times** for verified roots, the key authorisation and the release record must be at or before the local clock for new metadata. Verified roots and their revocations are still learnt before that decision. Offline launch has no clock check.
 
 ## Residual risk
 
 - **Same position, different records:** a record at the current position is accepted again (repair), and the floor doesn't record which build held that position. Both records need a valid signature.
-- **Racing hubs:** two hub processes of the same user can race on the checkpoint: each raises it from what it read, so one raise can be lost. The checkpoint is never lowered below what either process read. The non-Windows store writes each replacement to its own exclusively created temporary file, so a race can't corrupt the file; #54 adds a lock on Windows.
-- **Unchecked clocks:** expiry uses the local clock, and issue times in the future aren't refused.
-- **A leaked current root key** can sign a next root version that clients accept. A client that has seen it then reports `RootConflict` against the real next version until a hub update embeds the real one, since checkpoint roots at or below the embedded version are ignored. If the forked chain in the checkpoint runs past the new embedded version, or a forked root revoked a legitimate epoch (revocations are cumulative, so that one stays in the checkpoint's `revoked_epochs`), the user's checkpoint also has to be reset by a repair path (with #54). This is ADR 0003's root-key recovery, not something the client can fix alone.
+- **Local clock:** a misconfigured clock can still cause valid metadata to be refused or expired metadata to be accepted.
+- **A leaked current root key** can sign a next root version that clients accept. A client that has seen it then reports `RootConflict` against the real next version until a hub update embeds the real one, since checkpoint roots at or below the embedded version are ignored. If the forked chain in the checkpoint runs past the new embedded version, or a forked root revoked a legitimate epoch (revocations are cumulative, so that one stays in the checkpoint's `revoked_epochs`), the user's checkpoint also has to be reset by a repair path (#56). This is ADR 0003's root-key recovery, not something the client can fix alone.
 
 ## Rejected
 

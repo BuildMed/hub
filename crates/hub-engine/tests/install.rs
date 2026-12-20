@@ -109,7 +109,9 @@ fn release(published: &Published, build_id: &str) -> AcceptedRelease {
     let evidence = p.evidence_with(&key, key_auth_json(1, 1, &key), record, 1, 1);
     let store = MemStore::default();
     let embedded = Embedded::parse(&p.embedded(1, &[], json!([]))).unwrap();
-    Trust::new(embedded, &store).accept(&evidence, NOW).unwrap()
+    Trust::new(embedded, &store)
+        .accept(&common::test_track(), &evidence, NOW)
+        .unwrap()
 }
 
 fn product() -> ProductId {

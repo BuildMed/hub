@@ -8,8 +8,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ct_codecs::{Base64, Decoder, Encoder};
 use hub_engine::record::{Arch, Os};
-use hub_engine::trust::documents::EpochStatus;
-use hub_engine::trust::{Embedded, Evidence, Signed, Trust, TrustError, TrustStore};
+use hub_engine::trust::EpochStatus;
+use hub_engine::trust::{
+    Embedded, Evidence, LockedCheckpoint, Signed, Track, Trust, TrustError, TrustStore,
+};
 use hub_keys::*;
 use hub_publish::key::SigningKey;
 use hub_publish::{ContainerMode, Launch, Release, publish};
@@ -279,12 +281,27 @@ fn the_tauri_key_signs_and_verifies_as_tauri_does() {
     assert!(pubkey.verify(b"other bytes", &signature, true).is_err());
 }
 
+fn track() -> Track {
+    Track {
+        product: hub_engine::id::ProductId::parse("hub-test-app").unwrap(),
+        channel: hub_engine::id::Channel::parse("stable").unwrap(),
+        os: Os::Windows,
+        arch: Arch::X86_64,
+    }
+}
+
 struct NoState(std::cell::RefCell<Option<Vec<u8>>>);
 
 impl TrustStore for &NoState {
     fn read_anchor(&self) -> std::io::Result<Option<Vec<u8>>> {
         Ok(None)
     }
+    fn lock_checkpoint(&self) -> std::io::Result<Box<dyn LockedCheckpoint + '_>> {
+        Ok(Box::new(*self))
+    }
+}
+
+impl LockedCheckpoint for &NoState {
     fn read_checkpoint(&self) -> std::io::Result<Option<Vec<u8>>> {
         Ok(self.0.borrow().clone())
     }
@@ -302,7 +319,7 @@ fn the_engine_accepts_a_release_signed_with_the_new_keys() {
     let evidence = release_evidence(&g.public_dir, &g.private_dir, 1);
     let store = NoState(Default::default());
     let accepted = Trust::new(embedded(&g.public_dir), &store)
-        .accept(&evidence, NOW + 60)
+        .accept(&track(), &evidence, NOW + 60)
         .unwrap();
     assert_eq!(accepted.record().position().sequence, 1);
 }
@@ -393,7 +410,7 @@ fn the_engine_walks_renewal_rotation_retirement_and_revocation() {
     let hub = Trust::new(embedded(&public), &store);
     let mut original = release_evidence(&public, &private, 1);
     let now = NOW + 60;
-    hub.accept(&original, now).unwrap();
+    hub.accept(&track(), &original, now).unwrap();
 
     // Keep the embedded floors even when they aren't mentioned by a root.
     let path = public.join(EMBEDDED_JSON);
@@ -426,7 +443,7 @@ fn the_engine_walks_renewal_rotation_retirement_and_revocation() {
     assert_eq!(auth.channels()[0].as_str(), "beta");
     assert_eq!(auth.products().len(), 2);
     let mut before_rotation = release_evidence(&fresh, &private, 1);
-    hub.accept(&before_rotation, now).unwrap();
+    hub.accept(&track(), &before_rotation, now).unwrap();
 
     let replacement = tmp.join("root");
     let (new_root, _) = generate_key(&replacement, Kind::Root, &pw).unwrap();
@@ -448,7 +465,7 @@ fn the_engine_walks_renewal_rotation_retirement_and_revocation() {
     assert_eq!(root.key().as_str(), new_root.public);
     before_rotation.roots = roots(&rotated);
     assert_eq!(
-        hub.accept(&before_rotation, now).unwrap_err(),
+        hub.accept(&track(), &before_rotation, now).unwrap_err(),
         TrustError::StaleKeyAuthorisation
     );
     let signed_again = tmp.join("new-auth");
@@ -456,7 +473,7 @@ fn the_engine_walks_renewal_rotation_retirement_and_revocation() {
     assert!(!signed_again.exists());
     let auth = authorise(&rotated, &new_private, &signed_again, &pw, now, &scope(1)).unwrap();
     assert_eq!(auth.root_version(), 3);
-    hub.accept(&release_evidence(&signed_again, &private, 1), now)
+    hub.accept(&track(), &release_evidence(&signed_again, &private, 1), now)
         .unwrap();
 
     let pair = tmp.join("release");
@@ -480,7 +497,7 @@ fn the_engine_walks_renewal_rotation_retirement_and_revocation() {
     assert_eq!(root.epoch(2).unwrap().key.as_str(), new_release.public);
     original.roots = roots(&retired);
     assert_eq!(
-        hub.accept(&original, now).unwrap_err(),
+        hub.accept(&track(), &original, now).unwrap_err(),
         TrustError::EpochRetired
     );
     assert!(
@@ -511,7 +528,7 @@ fn the_engine_walks_renewal_rotation_retirement_and_revocation() {
     .unwrap();
     original.roots = roots(&revoked);
     assert_eq!(
-        hub.accept(&original, now).unwrap_err(),
+        hub.accept(&track(), &original, now).unwrap_err(),
         TrustError::EpochRevoked
     );
     assert_eq!(
@@ -521,13 +538,13 @@ fn the_engine_walks_renewal_rotation_retirement_and_revocation() {
     let final_dir = tmp.join("final");
     authorise(&revoked, &new_private, &final_dir, &pw, now, &scope(2)).unwrap();
     let latest = release_evidence(&final_dir, &pair.join(PRIVATE_DIR), 2);
-    hub.accept(&latest, now).unwrap();
+    hub.accept(&track(), &latest, now).unwrap();
     for start in [&public, &final_dir] {
         let store = NoState(Default::default());
         let hub = Trust::new(embedded(start), &store);
-        hub.accept(&latest, now).unwrap();
+        hub.accept(&track(), &latest, now).unwrap();
         assert_eq!(
-            hub.accept(&original, now).unwrap_err(),
+            hub.accept(&track(), &original, now).unwrap_err(),
             TrustError::EpochRevoked
         );
     }
@@ -760,7 +777,7 @@ fn late_renewal_requires_explicit_days_and_skips_revoked_numbers() {
     let evidence = release_evidence_at(&final_dir, &pair.join(PRIVATE_DIR), 4, now);
     let store = NoState(Default::default());
     Trust::new(embedded(&public), &store)
-        .accept(&evidence, now)
+        .accept(&track(), &evidence, now)
         .unwrap();
 }
 

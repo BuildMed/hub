@@ -34,7 +34,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use ct_codecs::{Base64, Decoder, Encoder};
-use hub_engine::trust::documents::KeyAuthorisation;
+use hub_engine::trust::KeyAuthorisation;
 use hub_engine::trust::sig::{PublicKey, Purpose};
 use hub_publish::key::{KeyError, SigningKey, in_git_tree};
 use minisign::{KeyAlgorithm, KeyPair, PublicKeyBox, SecretKeyBox};

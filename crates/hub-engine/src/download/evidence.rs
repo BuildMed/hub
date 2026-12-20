@@ -22,7 +22,6 @@ use std::collections::BTreeSet;
 
 use crate::descriptor::BuildDescriptor;
 use crate::digest::Blake3Digest;
-use crate::id::{Channel, ProductId};
 use crate::record::{Arch, MAX_RECORD_LEN, Os};
 use crate::trust::documents::MAX_TRUST_DOC_LEN;
 use crate::trust::sig::MAX_SIGNATURE_FILE_LEN;
@@ -31,14 +30,7 @@ use crate::trust::{AcceptedRelease, Evidence, Signed};
 
 use super::{DownloadError, ObjectKey, Options, Source, SourceError, backoff};
 
-/// One release track: what a release record is published for.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Track {
-    pub product: ProductId,
-    pub channel: Channel,
-    pub os: Os,
-    pub arch: Arch,
-}
+pub use crate::trust::Track;
 
 impl Track {
     /// The folder of object keys holding this track's record and key authorisation.

@@ -140,8 +140,7 @@ impl World {
             library: library.clone(),
             state,
             embedded: Embedded::parse(&embedded).unwrap(),
-            trust,
-            anchor: true,
+            trust: crate::trust_store::HubTrustStore::development(trust),
         };
         Self {
             root,
