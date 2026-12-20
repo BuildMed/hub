@@ -1147,6 +1147,31 @@ p.gate__message {
   font-weight: 400;
 }
 
+/* Narrow (200% zoom at the smallest window): the section list sits above
+   the panel as a wrapping row, and each fact's label above its value, so
+   the content keeps the width it needs (#133). */
+@media (max-width: 760px) {
+  .settings__body {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 20px;
+  }
+
+  .settings__nav {
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .settings__item {
+    width: auto;
+  }
+
+  .settings__fact {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+}
+
 /* A feature that arrives later. */
 .settings__stub {
   padding: 14px 16px;

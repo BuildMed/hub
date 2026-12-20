@@ -123,8 +123,15 @@ pub enum Message {
 /// What the screen does when a command answers or the engine speaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
+    /// A `hub://sign-in` event: always the newest word.
     Status(Remote),
     StatusFailed(Code),
+    /// The answer to a status read begun at `generation` (see
+    /// [`Model::begin_read`]). Dropped if anything happened since.
+    StatusRead {
+        generation: u32,
+        result: Result<Remote, Code>,
+    },
     SignInDone {
         attempt: u32,
         result: Result<(), Code>,
@@ -152,6 +159,10 @@ pub struct Model {
     /// "Open the page again" is cancelling the old attempt; its new one
     /// starts only after that, and a second press waits for it.
     restarting: Option<u32>,
+    /// Bumped by every account action, answer and status, so a status
+    /// read that began before one of them can't undo it when it lands
+    /// (a fallback poll's `signedIn` after Sign out, say).
+    generation: u32,
     /// Sign out was pressed and hasn't answered yet.
     pub signing_out: bool,
     /// Why the last Sign out failed, shown beside it.
@@ -172,6 +183,7 @@ impl Model {
             attempt: None,
             attempts: 0,
             restarting: None,
+            generation: 0,
             signing_out: false,
             sign_out_error: None,
         }
@@ -181,6 +193,15 @@ impl Model {
         self.phase.is_open()
     }
 
+    /// A status read is starting: its answer goes back with this number.
+    pub fn begin_read(&self) -> u32 {
+        self.generation
+    }
+
+    fn bump(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+
     /// Sign in was pressed. Returns the attempt's number when `sign_in`
     /// should be called, or `None` if an attempt is already going (a
     /// second press, a double-click), so one press makes one attempt.
@@ -188,6 +209,7 @@ impl Model {
         if self.phase != Phase::SignedOut || self.attempt.is_some() {
             return None;
         }
+        self.bump();
         self.attempts += 1;
         self.attempt = Some(self.attempts);
         self.phase = Phase::SigningIn;
@@ -202,6 +224,7 @@ impl Model {
         if self.phase != Phase::SigningIn {
             return false;
         }
+        self.bump();
         self.attempt = None;
         self.restarting = None;
         self.phase = Phase::SignedOut;
@@ -241,6 +264,7 @@ impl Model {
         if self.phase != Phase::SignedIn || self.signing_out {
             return false;
         }
+        self.bump();
         self.signing_out = true;
         self.sign_out_error = None;
         // Whatever attempt signed this session in is over: its late
@@ -252,7 +276,17 @@ impl Model {
 
     pub fn apply(&mut self, event: Event) -> Then {
         match event {
+            Event::StatusRead { generation, result } => {
+                if generation != self.generation {
+                    return Then::Nothing;
+                }
+                self.apply(match result {
+                    Ok(remote) => Event::Status(remote),
+                    Err(code) => Event::StatusFailed(code),
+                })
+            }
             Event::Status(remote) => {
+                self.bump();
                 self.status(remote);
                 Then::Nothing
             }
@@ -275,12 +309,13 @@ impl Model {
                 if self.attempt != Some(attempt) {
                     return Then::Nothing;
                 }
+                self.bump();
                 self.attempt = None;
                 self.restarting = None;
                 match result {
                     Ok(()) => {
-                        self.phase = Phase::SignedIn;
-                        self.message = None;
+                        // The same transition as the engine's "signed in".
+                        self.status(Remote::SignedIn);
                         Then::Nothing
                     }
                     Err(Code::NotConfigured) => {
@@ -298,6 +333,7 @@ impl Model {
                 }
             }
             Event::SignOutDone(result) => {
+                self.bump();
                 self.signing_out = false;
                 match result {
                     Ok(()) => {
@@ -516,11 +552,10 @@ impl Account {
 
     fn read_status(&self) {
         let account = *self;
+        let generation = self.model.with_untracked(Model::begin_read);
         spawn_local(async move {
-            account.apply(match bridge::sign_in_status().await {
-                Ok(remote) => Event::Status(remote),
-                Err(code) => Event::StatusFailed(code),
-            });
+            let result = bridge::sign_in_status().await;
+            account.apply(Event::StatusRead { generation, result });
         });
     }
 
@@ -1283,6 +1318,80 @@ mod tests {
             announcement(Phase::SigningIn, (Phase::SignedOut, None)),
             "Sign-in cancelled."
         );
+    }
+
+    #[test]
+    fn a_stale_status_read_never_undoes_a_sign_out() {
+        // A fallback poll starts while signed in, and Sign out finishes
+        // before its answer lands.
+        let mut m = signed_in();
+        let poll = m.begin_read();
+        assert!(m.sign_out());
+        m.apply(Event::SignOutDone(Ok(())));
+        let then = m.apply(Event::StatusRead {
+            generation: poll,
+            result: Ok(Remote::SignedIn),
+        });
+        assert_eq!(then, Then::Nothing);
+        assert_eq!(m.phase, Phase::SignedOut, "the Library stays closed");
+        assert_eq!(m.message, Some(Message::SignedOutHere));
+
+        // A read begun after that is current and applies.
+        let poll = m.begin_read();
+        m.apply(Event::StatusRead {
+            generation: poll,
+            result: Ok(Remote::SignedOut),
+        });
+        assert_eq!(m.phase, Phase::SignedOut);
+    }
+
+    #[test]
+    fn newer_statuses_and_actions_supersede_a_read() {
+        let mut m = signed_out();
+        let poll = m.begin_read();
+        m.apply(Event::Status(Remote::SigningIn));
+        m.apply(Event::StatusRead {
+            generation: poll,
+            result: Ok(Remote::SignedOut),
+        });
+        assert_eq!(m.phase, Phase::SigningIn, "the event is newer");
+
+        let mut m = signed_out();
+        let poll = m.begin_read();
+        m.start().unwrap();
+        m.apply(Event::StatusRead {
+            generation: poll,
+            result: Err(Code::Store),
+        });
+        assert_eq!(m.phase, Phase::SigningIn);
+        assert_eq!(m.message, None);
+
+        // An unsuperseded read still settles startup.
+        let mut m = Model::default();
+        let first = m.begin_read();
+        m.apply(Event::StatusRead {
+            generation: first,
+            result: Ok(Remote::SignedIn),
+        });
+        assert!(m.is_open());
+    }
+
+    #[test]
+    fn a_new_sign_in_clears_an_old_sign_out_error_even_when_the_answer_comes_first() {
+        let mut m = signed_in();
+        m.sign_out();
+        m.apply(Event::SignOutDone(Err(Code::Store)));
+        // The session then ends, and the player signs in again; the
+        // command answers before the engine's event.
+        m.apply(Event::Status(Remote::SignedOut));
+        let attempt = m.start().unwrap();
+        m.apply(Event::SignInDone {
+            attempt,
+            result: Ok(()),
+        });
+        assert!(m.is_open());
+        assert_eq!(m.sign_out_error, None);
+        assert_eq!(m.message, None);
     }
 
     #[test]
