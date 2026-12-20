@@ -26,8 +26,9 @@
 //!    until the process has started;
 //! 7. checks every other file the descriptor lists (#35, [`integrity`]): its
 //!    length and Unix mode, and its BLAKE3 unless it is `size-only`, in
-//!    parallel, each pinned on Windows until the process has started; then
-//!    lists the tree again, so a file planted while the build was hashed is
+//!    parallel, each pinned on Windows until the process has started (folder
+//!    pins stay held in [`Launched`] until the product exits); then lists the
+//!    tree and `.hub\` again, so a file planted while the build was hashed is
 //!    refused too. A mismatch is an error whose [`LaunchError::needs_repair`]
 //!    is true: the hub offers Repair;
 //! 8. starts the process with the descriptor's arguments, its working
@@ -105,12 +106,20 @@ pub enum LaunchError {
     /// Reading the receipt, taking the lock or reaching the Library failed.
     #[error(transparent)]
     Install(InstallError),
-    /// The Library, the product's folder or its receipt is a link or reparse
-    /// point, or the Library or product folder can't be opened once the
-    /// receipt was read: nothing in the build is at fault, so Repair
-    /// wouldn't help. (A Library already missing, such as an unplugged
-    /// drive, fails reading the receipt: [`LaunchError::Install`], also not
-    /// repairable.)
+    /// The Library folder doesn't exist or its drive isn't connected:
+    /// nothing in the build is at fault, so Repair wouldn't help.
+    #[error("the Library at {path:?} isn't available; check that the drive is connected")]
+    LibraryMissing { path: PathBuf },
+    /// Another program (for example antivirus or backup software) holds a
+    /// build file or folder in a way that conflicts with pinning it for
+    /// launch; trying again once it finishes should work.
+    #[error("another program is using {path:?}; try again in a moment")]
+    InUse { path: PathBuf },
+    /// The Library, the product's folder, its receipt or `state\` is a link,
+    /// reparse point or unexpected entry, or the Library or product folder
+    /// can't be opened: nothing in the build is at fault, so Repair wouldn't
+    /// help. (A Library whose folder or drive is missing is
+    /// [`LaunchError::LibraryMissing`], also not repairable.)
     #[error("{path:?} can't be reached safely ({message})")]
     Unreachable { path: PathBuf, message: String },
     /// A link, reparse point or unexpected kind of entry in the build or on
@@ -184,6 +193,8 @@ impl LaunchError {
             | Self::ElevationUnknown(_)
             | Self::Busy
             | Self::NotInstalled
+            | Self::LibraryMissing { .. }
+            | Self::InUse { .. }
             | Self::Unreachable { .. }
             | Self::WrongPlatform { .. }
             | Self::NotAnExe(_)
@@ -214,10 +225,12 @@ fn trust_needs_repair(e: &TrustError) -> bool {
         | TrustError::StaleKeyAuthorisation
         | TrustError::EpochRetired
         | TrustError::EpochRevoked
+        | TrustError::WrongTrack
         | TrustError::Expired(_)
         | TrustError::BelowFloor { .. }
         | TrustError::DescriptorMismatch => true,
         TrustError::Store { .. }
+        | TrustError::FutureIssue(_)
         | TrustError::CheckpointLimit
         | TrustError::RootConflict { .. } => false,
     }
@@ -232,12 +245,36 @@ fn unreachable(path: &Path) -> impl Fn(FsError) -> LaunchError + '_ {
     }
 }
 
+/// Opens the Library root before reading the receipt so an already-missing
+/// Library or unplugged drive reports [`LaunchError::LibraryMissing`] rather
+/// than a generic install I/O error.
+fn open_library<F: Fs>(fs: &F, library: &Path) -> Result<F::Dir, LaunchError> {
+    fs.open_path(library).map_err(|e| match e {
+        FsError::NotFound => LaunchError::LibraryMissing {
+            path: library.to_owned(),
+        },
+        #[cfg(windows)]
+        FsError::Io(ref io_err) if windows::is_missing_drive(io_err) => {
+            LaunchError::LibraryMissing {
+                path: library.to_owned(),
+            }
+        }
+        other => LaunchError::Unreachable {
+            path: library.to_owned(),
+            message: other.to_string(),
+        },
+    })
+}
+
 fn at(path: &Path) -> impl Fn(FsError) -> LaunchError + '_ {
     move |e| match e {
         FsError::Unsafe => LaunchError::Unsafe {
             path: path.to_owned(),
         },
         FsError::NotFound => LaunchError::MissingFile {
+            path: path.to_owned(),
+        },
+        FsError::InUse => LaunchError::InUse {
             path: path.to_owned(),
         },
         other => LaunchError::Io {
@@ -391,17 +428,28 @@ impl Drop for RunningGuard {
     }
 }
 
-/// A product this hub started. Its build counts as running until the product
-/// and every process it started have exited, as [`Launched::wait`] confirms.
-/// Dropped without that, a thread waits for the exit instead; if waiting
-/// fails, the build stays counted as running for the rest of this hub's life,
-/// so it is never removed while it may be in use.
+/// State held while a launched product is running: its entry in
+/// [`RunningBuilds`] and, on Windows, the type-erased pinned folder handles
+/// for the build root and every descriptor subfolder so those folders
+/// can't be renamed or swapped while the product runs. Dropped together
+/// once the product's exit is confirmed.
+struct ActiveRun {
+    _running: RunningGuard,
+    _folder_pins: Option<Box<dyn Send>>,
+}
+
+/// A product this hub started. Its build counts as running (and, on Windows,
+/// its build folders stay pinned) until the product and every process it
+/// started have exited, as [`Launched::wait`] confirms. Dropped without that,
+/// a thread waits for the exit instead; if waiting fails, the build stays
+/// counted as running for the rest of this hub's life, so it is never removed
+/// while it may be in use.
 pub struct Launched {
     product: ProductId,
     build: BuildId,
     library: PathBuf,
     process: Option<Box<dyn Process>>,
-    running: Option<RunningGuard>,
+    active: Option<ActiveRun>,
 }
 
 impl std::fmt::Debug for Launched {
@@ -425,14 +473,15 @@ impl Launched {
 
     pub fn is_running(&mut self) -> io::Result<bool> {
         match &mut self.process {
-            Some(process) if self.running.is_some() => process.is_running(),
+            Some(process) if self.active.is_some() => process.is_running(),
             _ => Ok(false),
         }
     }
 
     /// Blocks until the product and every process it started have exited,
-    /// and only then stops counting its build as running. If waiting fails,
-    /// the build is still counted, and `wait` may be called again.
+    /// and only then stops counting its build as running and releases its
+    /// folder pins. If waiting fails, the build is still counted, and `wait`
+    /// may be called again.
     pub fn wait(&mut self) -> io::Result<Exited> {
         let process = self
             .process
@@ -440,7 +489,7 @@ impl Launched {
             .ok_or_else(|| io::Error::other("the product was already waited for"))?;
         let exit = process.wait()?;
         self.process = None;
-        self.running = None;
+        self.active = None;
         Ok(Exited {
             product: self.product.clone(),
             build: self.build.clone(),
@@ -452,30 +501,29 @@ impl Launched {
 
 impl Drop for Launched {
     fn drop(&mut self) {
-        let (Some(mut process), Some(running)) = (self.process.take(), self.running.take()) else {
+        let (Some(mut process), Some(active)) = (self.process.take(), self.active.take()) else {
             return;
         };
-        // The guard waits in a slot both sides can reach: if the thread
-        // can't be started, its closure is dropped, but the guard isn't in it.
-        let slot = Arc::new(Mutex::new(Some(running)));
+        // The active state waits in a slot both sides can reach: if the thread
+        // can't be started, its closure is dropped, but the state isn't in it.
+        let slot = Arc::new(Mutex::new(Some(active)));
         let watched = Arc::clone(&slot);
-        let take = |slot: &Mutex<Option<RunningGuard>>| {
-            slot.lock().unwrap_or_else(|e| e.into_inner()).take()
-        };
+        let take =
+            |slot: &Mutex<Option<ActiveRun>>| slot.lock().unwrap_or_else(|e| e.into_inner()).take();
         let started = std::thread::Builder::new()
             .name("buildmed-product-exit".into())
             .spawn(move || {
                 let exited = process.wait().is_ok();
-                let guard = take(&watched);
+                let active = take(&watched);
                 if exited {
-                    drop(guard);
+                    drop(active);
                 } else {
-                    // Never confirmed gone: keep counting it.
-                    std::mem::forget(guard);
+                    // Never confirmed gone: keep counting it and keep its pins.
+                    std::mem::forget(active);
                 }
             });
         if started.is_err() {
-            // No thread to wait with: keep counting the build.
+            // No thread to wait with: keep counting the build and keep its pins.
             std::mem::forget(take(&slot));
         }
     }
@@ -538,22 +586,26 @@ impl<P: Spawn> Launcher<P> {
         trust: &Trust<S>,
         library: &Path,
         product: &ProductId,
-    ) -> Result<Launched, LaunchError> {
+    ) -> Result<Launched, LaunchError>
+    where
+        // The background waiter can outlive the machine that opened the folders.
+        F::Dir: 'static,
+    {
         match (self.elevation)() {
             Ok(e) if e.may_launch() => {}
             Ok(_) => return Err(LaunchError::Elevated),
             Err(e) => return Err(LaunchError::ElevationUnknown(e.to_string())),
         }
         let lock = machine.lock(product)?;
+        let fs = machine.fs();
+        let lib = open_library(fs, library)?;
         let receipt = machine
             .receipt(library, product)?
             .ok_or(LaunchError::NotInstalled)?;
         let build = receipt.build().clone();
-        let fs = machine.fs();
 
         let product_path = library.join(product.as_str());
         let build_path = product_path.join(BUILDS).join(build.as_str());
-        let lib = fs.open_path(library).map_err(unreachable(library))?;
         let product_dir = fs
             .open_dir(&lib, product.as_str())
             .map_err(unreachable(&product_path))?;
@@ -573,6 +625,7 @@ impl<P: Spawn> Launcher<P> {
 
         // Authenticate the descriptor from the build's own evidence (ADR 0004, step 1).
         let (evidence, descriptor) = read_evidence(fs, trust, &build_dir, &build_path)?;
+        let root_count = evidence.roots.len() as u64;
         let authorised = trust
             .authorise_launch(&evidence, &descriptor)
             .map_err(LaunchError::Trust)?;
@@ -631,9 +684,11 @@ impl<P: Spawn> Launcher<P> {
         verify_entry(&pinned, exe_entry, &exe_path)?;
         let pins =
             integrity::verify_files(fs, &build_dir, &build_path, descriptor, Some(exe_entry))?;
-        // Hashing a large build takes a while: list the tree again, so a file
-        // planted meanwhile (a DLL beside the executable) is still refused.
+        // Hashing a large build takes a while: list the tree and `.hub\` again,
+        // so a file planted meanwhile (a DLL beside the executable, or an extra
+        // entry in `.hub\`) is still refused.
         check_tree(fs, &build_dir, &build_path, descriptor)?;
+        check_hub_tree(fs, &build_dir, &build_path, root_count)?;
         let program = fs
             .path_of(parent_dir)
             .map_err(at(&parent_path))?
@@ -662,15 +717,34 @@ impl<P: Spawn> Launcher<P> {
             .spawner
             .spawn(&plan)
             .map_err(|e| LaunchError::Spawn(e.to_string()))?;
-        drop(pins);
+        // Release file pins once the process has started so the product isn't
+        // blocked from opening its own files; keep folder pins in `Launched`
+        // until exit to protect the build root and descriptor subfolders
+        // while the loader or runtime resolves paths inside them (Windows).
+        let mut folder_pins = pins.into_folders();
         drop(pinned);
+        drop(working_dir);
+        drop(exe_parent);
+        if cfg!(windows) {
+            folder_pins.push(build_dir);
+        } else {
+            drop(build_dir);
+        }
+        let folder_pins: Option<Box<dyn Send>> = if folder_pins.is_empty() {
+            None
+        } else {
+            Some(Box::new(folder_pins))
+        };
         drop(lock);
         Ok(Launched {
             product: product.clone(),
             build,
             library: library.to_owned(),
             process: Some(process),
-            running: Some(running),
+            active: Some(ActiveRun {
+                _running: running,
+                _folder_pins: folder_pins,
+            }),
         })
     }
 
@@ -856,12 +930,8 @@ fn read_roots<F: Fs>(fs: &F, hub: &F::Dir, hub_path: &Path) -> (Vec<Signed>, Opt
     (roots, problem)
 }
 
-/// The rest of `.hub\`: exactly [`EVIDENCE_FILES`] beside `roots\`.
-fn read_signed_files<F: Fs>(
-    fs: &F,
-    hub: &F::Dir,
-    hub_path: &Path,
-) -> Result<BTreeMap<&'static str, Vec<u8>>, LaunchError> {
+/// Both listings of `.hub\` must contain exactly [`EVIDENCE_FILES`] and `roots\`.
+fn check_hub_listing<F: Fs>(fs: &F, hub: &F::Dir, hub_path: &Path) -> Result<(), LaunchError> {
     let mut seen = HashSet::new();
     for entry in fs.list_strict(hub).map_err(at(hub_path))? {
         let path = hub_path.join(&entry.name);
@@ -877,11 +947,25 @@ fn read_signed_files<F: Fs>(
         }
         seen.insert(entry.name);
     }
-    let mut files = BTreeMap::new();
-    for (name, max) in EVIDENCE_FILES {
+    for (name, _) in EVIDENCE_FILES {
         if !seen.contains(name) {
             return Err(evidence_error(hub_path.join(name), "missing"));
         }
+    }
+    if !seen.contains(ROOTS) {
+        return Err(evidence_error(hub_path.join(ROOTS), "missing"));
+    }
+    Ok(())
+}
+
+fn read_signed_files<F: Fs>(
+    fs: &F,
+    hub: &F::Dir,
+    hub_path: &Path,
+) -> Result<BTreeMap<&'static str, Vec<u8>>, LaunchError> {
+    check_hub_listing(fs, hub, hub_path)?;
+    let mut files = BTreeMap::new();
+    for (name, max) in EVIDENCE_FILES {
         files.insert(name, read_small(fs, hub, hub_path, name, max)?);
     }
     Ok(files)
@@ -1032,6 +1116,50 @@ fn walk<F: Fs>(
         }),
         None => Ok(()),
     }
+}
+
+/// Re-checks `.hub\` and `.hub\roots\`'s directory entries after hashing so
+/// anything planted or removed there while the build was hashed is refused.
+fn check_hub_tree<F: Fs>(
+    fs: &F,
+    build_dir: &F::Dir,
+    build_path: &Path,
+    expected_roots: u64,
+) -> Result<(), LaunchError> {
+    let hub_path = build_path.join(HUB_FOLDER);
+    let hub = fs.open_dir(build_dir, HUB_FOLDER).map_err(|e| match e {
+        FsError::NotFound => {
+            evidence_error(hub_path.clone(), "the build's signed evidence is missing")
+        }
+        other => at(&hub_path)(other),
+    })?;
+    check_hub_listing(fs, &hub, &hub_path)?;
+    let roots_path = hub_path.join(ROOTS);
+    let roots_dir = fs.open_dir(&hub, ROOTS).map_err(|e| match e {
+        FsError::NotFound => evidence_error(roots_path.clone(), "missing"),
+        other => at(&roots_path)(other),
+    })?;
+    let mut root_files = HashSet::new();
+    for entry in fs.list_strict(&roots_dir).map_err(at(&roots_path))? {
+        let path = roots_path.join(&entry.name);
+        let valid = root_file_version(&entry.name).is_some_and(|v| v >= 1 && v <= expected_roots);
+        if !valid {
+            return Err(evidence_error(path, "only root versions may be here"));
+        }
+        if entry.kind != EntryKind::File {
+            return Err(LaunchError::Unsafe { path });
+        }
+        root_files.insert(entry.name);
+    }
+    for version in 1..=expected_roots {
+        for ext in ["json", "sig"] {
+            let name = format!("{version}.{ext}");
+            if !root_files.contains(&name) {
+                return Err(evidence_error(roots_path.join(name), "missing"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Opens and pins each folder in turn from `root`, refusing links: while the
@@ -1214,6 +1342,8 @@ mod tests {
         for no in [
             LaunchError::Busy,
             LaunchError::Elevated,
+            LaunchError::LibraryMissing { path: path() },
+            LaunchError::InUse { path: path() },
             LaunchError::Unreachable {
                 path: path(),
                 message: String::new(),

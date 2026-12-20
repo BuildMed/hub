@@ -21,7 +21,7 @@ The signature covers the exact bytes and declares its format and purpose.
 ### Build descriptor
 
 Immutable, and addressed by its digest. It holds:
-- the launch entry point (executable, arguments, working directory);
+- the launch entry point (executable, arguments, working directory). On Windows, arguments are quoted by `CommandLineToArgvW` rules. Unreal parses its own command line (`FCommandLine`, `FParse`), where `\"` is not an escape, so descriptors for Unreal products must not include `"` or a trailing `\` in `entry.arguments`;
 - **the container mode:** `full-hash` (the default) or `iostore-runtime-verified` (ADR 0004, "What protects products in a writable Library");
 - for each file:
   - its canonical relative path, length and BLAKE3 hash, plus an executable bit where needed;

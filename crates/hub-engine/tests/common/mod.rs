@@ -113,7 +113,7 @@ pub fn base64(bytes: &[u8]) -> String {
 use std::cell::RefCell;
 use std::io;
 
-use hub_engine::trust::{Evidence, Signed, TrustStore};
+use hub_engine::trust::{Evidence, LockedCheckpoint, Signed, TrustStore};
 use serde_json::{Value, json};
 
 pub const RECORD: &[u8] = include_bytes!("../vectors/release-record.json");
@@ -294,6 +294,15 @@ pub fn stored(root: &Signed) -> Value {
     })
 }
 
+pub fn test_track() -> hub_engine::trust::Track {
+    hub_engine::trust::Track {
+        product: hub_engine::id::ProductId::parse("hub-test-app").unwrap(),
+        channel: hub_engine::id::Channel::parse("stable").unwrap(),
+        os: hub_engine::record::Os::Windows,
+        arch: hub_engine::record::Arch::X86_64,
+    }
+}
+
 pub fn position(epoch: u64, sequence: u64) -> Value {
     json!({
         "product": "hub-test-app",
@@ -318,6 +327,12 @@ impl TrustStore for &MemStore {
         Ok(self.anchor.clone())
     }
 
+    fn lock_checkpoint(&self) -> io::Result<Box<dyn LockedCheckpoint + '_>> {
+        Ok(Box::new(*self))
+    }
+}
+
+impl LockedCheckpoint for &MemStore {
     fn read_checkpoint(&self) -> io::Result<Option<Vec<u8>>> {
         Ok(self.checkpoint.borrow().clone())
     }
@@ -340,6 +355,6 @@ pub fn accepted_release(descriptor: Value) -> hub_engine::trust::AcceptedRelease
     let store = MemStore::default();
     let embedded = hub_engine::trust::Embedded::parse(&p.embedded(1, &[], json!([]))).unwrap();
     hub_engine::trust::Trust::new(embedded, &store)
-        .accept(&evidence, NOW)
+        .accept(&test_track(), &evidence, NOW)
         .unwrap()
 }

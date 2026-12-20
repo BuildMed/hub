@@ -18,16 +18,18 @@ pub const KV_NAME_PREFIX: &str = "tk:";
 /// A syntactically valid tester key, taken from an `Authorization` header. Never logged or displayed.
 pub struct TesterKey<'a>(&'a str);
 
+pub fn bearer(header: Option<&str>) -> Option<&str> {
+    let (scheme, credentials) = header?.trim_matches([' ', '\t']).split_once(' ')?;
+    scheme
+        .eq_ignore_ascii_case("bearer")
+        .then(|| credentials.trim_start_matches(' '))
+}
+
 impl<'a> TesterKey<'a> {
     /// Reads `Authorization: Bearer <key>`. Returns `None` when the header is absent or the key is malformed,
     /// so a bad request costs no KV read.
     pub fn from_authorization(header: Option<&'a str>) -> Option<Self> {
-        let header = header?.trim();
-        let (scheme, credentials) = header.split_once(' ')?;
-        if !scheme.eq_ignore_ascii_case("bearer") {
-            return None;
-        }
-        Self::parse(credentials.trim())
+        Self::parse(bearer(header)?)
     }
 
     pub fn parse(key: &'a str) -> Option<Self> {

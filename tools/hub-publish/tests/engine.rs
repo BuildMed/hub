@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use hub_engine::download::{FolderSource, Options, stage};
 use hub_engine::trust::sig::Purpose;
-use hub_engine::trust::{Embedded, Evidence, Signed, Trust, TrustStore};
+use hub_engine::trust::{Embedded, Evidence, LockedCheckpoint, Signed, Trust, TrustStore};
 use hub_publish::key::SigningKey;
 use hub_publish::publish;
 use serde_json::json;
@@ -78,6 +78,12 @@ impl TrustStore for &NoState {
     fn read_anchor(&self) -> std::io::Result<Option<Vec<u8>>> {
         Ok(None)
     }
+    fn lock_checkpoint(&self) -> std::io::Result<Box<dyn LockedCheckpoint + '_>> {
+        Ok(Box::new(*self))
+    }
+}
+
+impl LockedCheckpoint for &NoState {
     fn read_checkpoint(&self) -> std::io::Result<Option<Vec<u8>>> {
         Ok(self.0.borrow().clone())
     }
@@ -114,7 +120,18 @@ async fn the_engine_accepts_and_stages_both_versions_from_the_folder() {
         .unwrap();
 
         let (embedded, evidence) = evidence(&root, &release_key, &out);
-        let accepted = Trust::new(embedded, &store).accept(&evidence, NOW).unwrap();
+        let accepted = Trust::new(embedded, &store)
+            .accept(
+                &hub_engine::trust::Track {
+                    product: hub_engine::id::ProductId::parse("hub-test-app").unwrap(),
+                    channel: hub_engine::id::Channel::parse("stable").unwrap(),
+                    os: hub_engine::record::Os::Windows,
+                    arch: hub_engine::record::Arch::X86_64,
+                },
+                &evidence,
+                NOW,
+            )
+            .unwrap();
         let record = accepted.record();
         assert_eq!(record.position().sequence, sequence);
         assert_eq!(

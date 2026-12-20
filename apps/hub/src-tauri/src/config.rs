@@ -12,9 +12,8 @@
 //!   time goes in when the installer is built. The Library and `state\` are
 //!   the machine folders setup made, and the trust checkpoint is this user's
 //!   `%LOCALAPPDATA%\org.buildmed.hub\trust\checkpoint.json` (ADR 0005).
-//!   No machine anchor is read until #54 checks its owner, so a file a
-//!   standard user planted can't pose as one. A build made without the
-//!   variable says downloads aren't set up, and nothing can be installed.
+//!   The engine checks the machine anchor under ProgramData by handle.
+//!   A build made without the variable says downloads aren't set up.
 //! - **Debug builds** may read a development config instead, a JSON file
 //!   named by `--dev-config <file>` or `BUILDMED_HUB_DEV_CONFIG`. It names the
 //!   source and the trust values, and may move the Library and `state\` to a
@@ -23,9 +22,26 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::trust_store::HubTrustStore;
 use hub_engine::install::fs::{Fs, FsError, OsFs};
+use hub_engine::sign_in::{SignInError, Supabase};
 use hub_engine::trust::Embedded;
 use serde::Deserialize;
+
+/// Build-time public client settings only. An unconfigured build keeps the
+/// existing tester flow and installed products available.
+pub const ACCOUNT_SITE: &str = match option_env!("BUILDMED_HUB_ACCOUNT_URL") {
+    Some(origin) => origin,
+    None => "https://account.buildmed.org",
+};
+
+pub fn account_provider() -> Result<Supabase, SignInError> {
+    Supabase::new(
+        option_env!("BUILDMED_HUB_SUPABASE_URL").unwrap_or_default(),
+        option_env!("BUILDMED_HUB_SUPABASE_PUBLISHABLE_KEY").unwrap_or_default(),
+        option_env!("BUILDMED_HUB_OAUTH_CLIENT_ID").unwrap_or_default(),
+    )
+}
 
 /// Where products come from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,13 +61,7 @@ pub struct Setup {
     /// `%ProgramData%\BuildMed\Hub\state`.
     pub state: PathBuf,
     pub embedded: Embedded,
-    /// The folder holding this user's trust checkpoint (and, in a
-    /// development config, a machine anchor). A plain-file store until #54.
-    pub trust: PathBuf,
-    /// Whether `anchor.json` in `trust` is read. Only a development config
-    /// sets it: the built-in setup reads no anchor until #54 can check who
-    /// owns one.
-    pub anchor: bool,
+    pub trust: HubTrustStore,
 }
 
 /// The hub's configuration: a setup, or why products can't be installed.
@@ -92,7 +102,7 @@ impl Config {
                 EMBEDDED,
                 default_library(),
                 default_state(),
-                default_user_trust(),
+                HubTrustStore::built_in(),
             ),
         }
     }
@@ -106,13 +116,14 @@ pub fn built_in_setup(
     embedded: &[u8],
     library: Option<PathBuf>,
     state: Option<PathBuf>,
-    trust: Option<PathBuf>,
+    trust: Result<HubTrustStore, String>,
 ) -> Result<Setup, String> {
     let worker = worker
         .map(str::trim)
         .filter(|w| !w.is_empty())
         .ok_or(NOT_SET_UP)?;
-    let (Some(library), Some(state), Some(trust)) = (library, state, trust) else {
+    let trust = trust?;
+    let (Some(library), Some(state)) = (library, state) else {
         return Err(NOT_SET_UP.to_owned());
     };
     // A bad origin is the build's fault; say so rather than "no key" later.
@@ -120,16 +131,13 @@ pub fn built_in_setup(
         .map_err(|e| format!("This build's download address can't be used: {e}"))?;
     let embedded = Embedded::parse(embedded)
         .map_err(|e| format!("This build's embedded trust values can't be read: {e}"))?;
-    // The trust folder is this user's; the Library and `state\` are setup's
-    // to make, with their ACLs (ADR 0004), so they are only checked when used.
-    create_folders(&trust).map_err(|e| format!("{}: {e}", trust.display()))?;
+    // The engine opens and creates the user folders under its own handles.
     Ok(Setup {
         source: SourceConfig::Worker(worker.to_owned()),
         library,
         state,
         embedded,
         trust,
-        anchor: false,
     })
 }
 
@@ -233,8 +241,7 @@ impl DevConfig {
             library,
             state,
             embedded,
-            trust: self.trust,
-            anchor: true,
+            trust: HubTrustStore::development(self.trust),
         })
     }
 }
@@ -296,55 +303,16 @@ pub fn default_state() -> Option<PathBuf> {
     known::program_data().map(|p| p.join("BuildMed").join("Hub").join("state"))
 }
 
-/// `%LOCALAPPDATA%\org.buildmed.hub\trust`, this user's checkpoint folder
-/// (ADR 0005).
-pub fn default_user_trust() -> Option<PathBuf> {
-    known::local_app_data().map(|p| p.join("org.buildmed.hub").join("trust"))
-}
-
 #[cfg(windows)]
 mod known {
-    //! Known folders from `SHGetKnownFolderPath`, never the environment (ADR 0004).
-
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
     use std::path::PathBuf;
 
-    use windows_sys::Win32::System::Com::CoTaskMemFree;
-    use windows_sys::Win32::UI::Shell::{
-        FOLDERID_LocalAppData, FOLDERID_ProgramData, FOLDERID_ProgramFiles, KF_FLAG_DEFAULT,
-        SHGetKnownFolderPath,
-    };
-    use windows_sys::core::GUID;
-
-    fn known(id: &GUID) -> Option<PathBuf> {
-        let mut raw = std::ptr::null_mut();
-        // SAFETY: `id` is a valid folder ID; on return `raw` is a
-        // NUL-terminated wide string that must be freed with CoTaskMemFree,
-        // even on failure.
-        let path = unsafe {
-            let hr =
-                SHGetKnownFolderPath(id, KF_FLAG_DEFAULT as u32, std::ptr::null_mut(), &mut raw);
-            let path = (hr == 0 && !raw.is_null()).then(|| {
-                let len = (0..).take_while(|&i| *raw.add(i) != 0).count();
-                OsString::from_wide(std::slice::from_raw_parts(raw, len))
-            });
-            CoTaskMemFree(raw.cast());
-            path
-        };
-        path.map(PathBuf::from)
-    }
-
     pub fn program_files() -> Option<PathBuf> {
-        known(&FOLDERID_ProgramFiles)
+        hub_engine::known_folders::program_files().ok()
     }
 
     pub fn program_data() -> Option<PathBuf> {
-        known(&FOLDERID_ProgramData)
-    }
-
-    pub fn local_app_data() -> Option<PathBuf> {
-        known(&FOLDERID_LocalAppData)
+        hub_engine::known_folders::program_data().ok()
     }
 }
 
@@ -360,10 +328,6 @@ mod known {
     }
 
     pub fn program_data() -> Option<PathBuf> {
-        None
-    }
-
-    pub fn local_app_data() -> Option<PathBuf> {
         None
     }
 }
@@ -436,7 +400,7 @@ mod tests {
             (
                 Some(dir.join("Library")),
                 Some(dir.join("state")),
-                Some(dir.join("trust")),
+                Ok(HubTrustStore::development(dir.join("trust"))),
             )
         };
         let setup = |worker| {
@@ -461,16 +425,33 @@ mod tests {
         let made = setup(Some(origin)).unwrap();
         assert_eq!(made.source, SourceConfig::Worker(origin.to_owned()));
         assert_eq!(made.embedded.root_version(), 1);
-        assert!(!made.anchor, "no machine anchor until #54");
-        assert!(made.trust.is_dir());
+        assert!(!made.trust.checkpoint_dir().exists());
         // The Library and state\ are setup's to make, not the hub's.
         assert!(!made.library.exists() && !made.state.exists());
+        let (library, state, _) = folders();
+        assert_eq!(
+            built_in_setup(
+                Some(origin),
+                EMBEDDED,
+                library,
+                state,
+                Err("folder lookup failed".into())
+            )
+            .unwrap_err(),
+            "folder lookup failed"
+        );
         // No machine folders (another OS): installs are off.
         assert_eq!(
-            built_in_setup(Some(origin), EMBEDDED, None, None, None).unwrap_err(),
+            built_in_setup(
+                Some(origin),
+                EMBEDDED,
+                None,
+                None,
+                Err(NOT_SET_UP.to_owned())
+            )
+            .unwrap_err(),
             NOT_SET_UP
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(windows)]
@@ -481,7 +462,9 @@ mod tests {
         assert!(library.is_absolute());
         let state = default_state().unwrap();
         assert!(state.ends_with(r"BuildMed\Hub\state"), "{state:?}");
-        let trust = default_user_trust().unwrap();
+        let store = HubTrustStore::built_in().unwrap();
+        assert!(matches!(store, HubTrustStore::Windows(_)));
+        let trust = store.checkpoint_dir();
         assert!(trust.ends_with(r"org.buildmed.hub\trust"), "{trust:?}");
         assert!(trust.is_absolute());
     }

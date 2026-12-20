@@ -3,6 +3,7 @@
 - **Status:** accepted, 2026-12-18
 - **Decided by:** the owner (key offline on the signing PC with a backup; tester key and Worker; hard $0 cap). Key split set by the chief of staff from the second opinion.
 - **Second opinion:** Codex GPT-6.2 Sol, high: agree with changes
+- **Download access amendment, 2026-12-20 (#89)**. Claude Opus 5.5 at high effort gave the cross-family second opinion in batch review C of PR #121.
 
 ## Decision
 
@@ -32,12 +33,39 @@ These are defined before the first release:
 
 ### Download access (Cloudflare Worker, Free plan)
 
-- **Tester keys:** we issue each tester a key and store it in Workers KV. Keys can be revoked one at a time; a revocation takes effect once KV propagates it.
-- **Streaming:** the Worker checks the key, then **reads each chunk from R2 through a binding and streams it** (`new Response(object.body)`, with no buffering, decompression or hashing in the Worker). Each request makes exactly one R2 read. It never hands out presigned links. The CPU time per request (Free plan: 10 ms) is measured on authenticated 4 MiB requests before testers use it. Running out of quota (error 1027) is tested too.
-- **What the Worker cap does and doesn't bound:** the Free plan stops at 100,000 requests a day instead of billing, which caps download reads at about 3.1 million a month, under R2's 10 million free reads. It doesn't cap storage (10 GB-month), writes (1 million Class A a month), or reads and writes made outside the Worker (publishing, verifying, listing). **The Worker alone can't guarantee a $0 bill.** So `hub-publish` keeps a conservative budget for the whole account (storage under 8 GB, Class A under 500,000 a month, read from Cloudflare's usage analytics) and refuses to publish anything that would cross it. KV reads (100,000 a day free) are counted the same way.
-- **Credentials:** an R2 binding can't be made read-only (its API includes `put` and `delete`). The Worker's code calls only `get` and `head`, and that is reviewed. Because integrity comes from signatures, a compromised Worker could delete objects (lost availability, fixed by republishing) but couldn't make a launcher install tampered files. Bucket-scoped read-only S3 credentials inside the Worker were rejected because SigV4 signing costs CPU against the 10 ms limit. Publishing credentials are separate and stay on the signing PC.
-- **Where the tester key lives:** in the Rust engine (OS credential store), never in the webview. Logs redact keys.
-- **What the Worker is for:** it **authorises** downloads, nothing more. Integrity comes from the signed metadata and the chunk hashes, so a compromised Worker or bucket can't install tampered files.
+The Worker authorises each GET, HEAD and range request before reading the requested object. The launcher independently checks the signed metadata and chunk hashes. A compromised Worker or bucket can expose or withhold downloads but cannot make the launcher install tampered files.
+
+#### Licence passes and tester keys
+
+The issuer signs a compact v1 JWS with a dedicated online Ed25519 key, separate from the three offline pairs. The Worker accepts at most 1024 ASCII bytes, uses `kid` only to select a public key pinned in `LICENCE_PASS_KEYS`, verifies the original signing input and requires the exact v1 header and claims. An empty map disables passes. Checking locally avoids a call to the issuer for each chunk. A pass must satisfy `0 < exp - iat <= 300` and `iat <= now < exp` in whole Unix seconds. Revocation blocks renewal. Expiry stops new requests immediately and lets an existing stream finish.
+
+A valid pass permits shared `roots/<positive version>.json` and `.sig` files. It also permits `release.json`, `release.sig`, `key-auth.json` and `key-auth.sig` under exactly `releases/<product>/<channel>/<os>-<arch>/`. The Worker matches whole segments. V1 accepts only `stable/windows-x86_64`. Other paths are denied except for the indexed objects below.
+
+Until #90, tester keys remain an alternative with bucket-wide access. Workers KV stores a hash of each key and its status. Revocation takes effect once KV propagates it. The Rust engine keeps tester keys in the OS credential store, outside the webview. Keep bearer credentials out of URLs and logs.
+
+#### Trusted membership index v1
+
+A digest alone cannot identify a product. For `chunks/<digest>` and `descriptors/<digest>`, the Worker looks up the exact digest under the pass's product and track, separately for each object kind. The publisher builds the index from the verified release record and descriptor. This preserves shared content storage and avoids reading and parsing a potentially large descriptor on each download.
+
+| Field | Wire format |
+|---|---|
+| R2 key | `membership/v1/<product>/<channel>/<os>-<arch>/<kind>/<hh>`, where `kind` is `chunks` or `descriptors` and `hh` is the first digest byte as two lowercase hex digits |
+| Header | The full R2 key in ASCII followed by one LF byte, to detect a shard copied into the wrong scope |
+| Body | One or more consecutive 40-byte rows, unique and sorted in ascending lexicographic order by raw digest bytes. No separators or trailing bytes |
+| Bytes 0–31 | The 32 raw bytes of the BLAKE3 digest |
+| Bytes 32–39 | Unsigned 64-bit big-endian Unix seconds, the latest release expiry for this digest within this scope |
+
+Under the bucket lock, `hub-publish upload` merges still-live rows, verifies uploaded content, then writes changed shards conditionally and reads them back before publishing the current release pair. This keeps a previous release downloadable while it is valid. A shard over 256 KiB including its header stops publication. Re-running upload backfills the current release on an existing track.
+
+The Worker denies missing membership, a mismatched header, incomplete rows, oversized shards and rows with `now >= expiry`. It binary-searches the sorted rows. Each isolate caches up to 256 shards and 4 MiB for 30 seconds. Only positive matches skip a fresh read, so a new release is visible immediately. Manual removal may take up to 30 seconds to take effect. Every request independently checks both pass and row expiry.
+
+**R2 write access grants control over download scope.** The index relies on trusted bucket writes and has no separate signature. Anyone who can rewrite membership can grant a pass holder access to another product's content. Restrict writes to the publisher and protect the deployment path. The R2 binding itself cannot be made read-only, so the Worker's reviewed binding declares only `get` and `head`. Bucket-scoped S3 credentials in the Worker would add SigV4 signing to the CPU budget. Publishing credentials stay separate.
+
+#### Streaming and budget
+
+The Worker streams the object's R2 body directly, without buffering, decompressing or hashing it, and issues no presigned links. A tester-key request uses one KV lookup. Serving an object takes one R2 read, plus one R2 read for a pass-authorised chunk or descriptor without a positive cached membership match. A refusal can happen before either read. Measure both cold and warm authenticated 4 MiB requests against the 10 ms CPU limit before rollout and test quota exhaustion (error 1027).
+
+At 100,000 Worker requests a day and at most two reads each, Worker traffic can use 6.2 million of R2's 10 million free monthly Class B operations in 31 days. The Worker cap does not cover storage, writes or operations outside the Worker. The publisher checks account usage including its plan against budgets of 8 GB storage, 500,000 monthly Class A operations, 9 million monthly Class B operations and 80,000 daily KV reads. The Worker alone cannot guarantee a $0 bill.
 
 ## Rejected
 

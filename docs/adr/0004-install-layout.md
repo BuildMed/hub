@@ -273,7 +273,8 @@ Anything else under `.hub\` blocks the launch. Every Windows user can launch off
    So code, `.pak`, `.sig`, `.utoc`, `.ini`, `.uplugin`, `.uproject` and manifests are always hashed. Unreal's pak chunk hashes are CRC32, which isn't cryptographic, and a missing `.sig` only logs a warning by default.
 
    `iostore-runtime-verified` means the product ships signed IoStore containers (signatures in the `.utoc`, per-block SHA-1) and fails closed on any signature error. `size-only` files are fully hashed on repair, after every update and in a weekly background verify.
-4. **On any mismatch,** the engine refuses to launch and offers Repair.
+4. **List the tree again after hashing.** The engine checks the build tree, including the names and entry types in `.hub\` and `.hub\roots\`, against the descriptor and the evidence set it just verified. It doesn't read the evidence bytes again. This catches files added or removed during hashing.
+5. **On any mismatch,** the engine refuses to launch and offers Repair. A missing Library or disconnected drive (`LibraryMissing`) calls for checking the drive. A sharing conflict when opening a build file or folder (`InUse`) calls for trying again. Neither calls for Repair.
 
 **MedSim's launch contract** (a request for the issue on medsim-unreal):
 - signed IoStore containers;
@@ -283,11 +284,13 @@ Anything else under `.hub\` blocks the launch. Every Windows user can launch off
 Until MedSim shows that it fails closed, its descriptor doesn't declare `iostore-runtime-verified`.
 
 **DLL search:**
-- The engine starts the product with its working directory inside the build: the folder the descriptor names (ADR 0002), or the build root when it names none, opened and pinned by handle until `CreateProcessW` has returned (the loader's later lookups by path are the residual risk below). It gets a cleaned `PATH` (no Library folders in it). (Amended 2026-12-19 by the engine launch lane, #13: any folder inside the build is covered by the same signed descriptor.)
+- The engine starts the product in the working directory the descriptor names inside the build (ADR 0002), or in the build root when it names none. It gets a cleaned `PATH` with no Library folders in it.
+- On Windows the engine releases the checked file handles once the process has started (`CreateProcessW`, job assignment and `ResumeThread`). It keeps the build root and every subfolder implied by the descriptor pinned against rename or deletion until it confirms that the entire job, including child processes, has exited. If the caller drops `Launched` early, a background thread waits for that confirmation. (Amended 2026-12-20, #71 and #81.)
 - It doesn't load any DLL from the Library itself.
 
 **Residual risk, documented:**
-- The files stay writable while the product runs, so a process running as another user could swap a file between the check and its use.
+- Folder pins don't prevent a new file from appearing after the second listing or a checked file from being replaced after its pin is released. Another user could change what the loader finds later.
+- If the background waiter can't start or can't confirm exit, the hub deliberately leaks the Windows folder pins along with the build's running count until the hub exits. This can delay cleanup but prevents removal of a build that may still be in use.
 - Fully closing that would need admin-owned, read-only builds, which means a privileged service. That's deferred until code signing (see "Trust").
 - The product still checks `iostore-runtime-verified` containers itself when it loads them.
 - This mainly matters on PCs shared by several Windows users.

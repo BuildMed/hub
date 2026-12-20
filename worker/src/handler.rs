@@ -1,14 +1,14 @@
 //! The request flow, independent of the Workers runtime so it can be tested natively.
 //!
 //! 1. Only `GET` and `HEAD` (no KV or R2 read otherwise).
-//! 2. A well-formed `Authorization: Bearer bmhub_tk_…` header (no KV read otherwise).
-//! 3. A well-formed object key (no KV read otherwise).
-//! 4. One KV read: the key's entry must say `active`.
-//! 5. Exactly one R2 call: `head` for `HEAD`, `get` (optionally ranged) for `GET`. The body is handed to the
+//! 2. A bearer and a well-formed object key.
+//! 3. Check a tester key in KV, or verify the pass and authorise the exact object (including membership).
+//! 4. One R2 call for the object: `head` for `HEAD`, `get` (optionally ranged) for `GET`. The body is handed to the
 //!    response as the runtime's own stream: never buffered, decompressed or hashed here.
 
-use crate::access::{KeyStatus, TesterKey};
+use crate::access::{KeyStatus, TesterKey, bearer};
 use crate::http::{ByteRange, ServedRange, byte_range, object_key};
+use crate::pass::{self, Access};
 
 /// Present on every response this Worker writes, so a client can tell them from Cloudflare's own error pages
 /// (such as error 1027, the Free plan's daily request limit), which never carry it.
@@ -50,6 +50,9 @@ pub struct BackendError;
 pub trait Backend {
     /// A body stream owned by the runtime.
     type Body;
+    fn now(&self) -> u64;
+    fn pinned_key(&self, kid: &str) -> Option<String>;
+    async fn member(&self, shard: &str, digest: &[u8; 32], now: u64) -> Result<bool, BackendError>;
     async fn key_entry(&self, kv_name: &str) -> Result<Option<String>, BackendError>;
     async fn head(&self, key: &str) -> Result<Option<ObjectMeta>, BackendError>;
     async fn get(
@@ -107,6 +110,8 @@ pub enum ReplyBody<B> {
 pub enum Refusal {
     MethodNotAllowed,
     MissingOrMalformedKey,
+    InvalidPass,
+    OutOfScope,
     UnknownKey,
     RevokedKey,
     UnreadableKeyEntry,
@@ -120,8 +125,8 @@ impl Refusal {
     pub fn status(self) -> u16 {
         match self {
             Self::MethodNotAllowed => 405,
-            Self::MissingOrMalformedKey | Self::UnknownKey => 401,
-            Self::RevokedKey | Self::UnreadableKeyEntry => 403,
+            Self::MissingOrMalformedKey | Self::UnknownKey | Self::InvalidPass => 401,
+            Self::RevokedKey | Self::UnreadableKeyEntry | Self::OutOfScope => 403,
             Self::BadObjectKey => 400,
             Self::NotFound => 404,
             Self::RangeNotSatisfiable => 416,
@@ -133,6 +138,8 @@ impl Refusal {
         match self {
             Self::MethodNotAllowed => "method_not_allowed",
             Self::MissingOrMalformedKey => "key_missing",
+            Self::InvalidPass => "pass_invalid",
+            Self::OutOfScope => "pass_scope",
             Self::UnknownKey => "key_unknown",
             Self::RevokedKey => "key_revoked",
             Self::UnreadableKeyEntry => "key_entry_unreadable",
@@ -147,8 +154,10 @@ impl Refusal {
         match self {
             Self::MethodNotAllowed => "Only GET and HEAD are supported.",
             Self::MissingOrMalformedKey => {
-                "Send your tester key in an Authorization: Bearer header."
+                "Send a licence pass or tester key in an Authorization: Bearer header."
             }
+            Self::InvalidPass => "The licence pass is invalid or expired.",
+            Self::OutOfScope => "The licence pass does not cover this object.",
             Self::UnknownKey => "This tester key isn't recognised.",
             Self::RevokedKey => "This tester key has been revoked. Ask BuildMed for a new one.",
             Self::UnreadableKeyEntry => {
@@ -173,18 +182,33 @@ async fn serve<B: Backend>(backend: &B, request: &Request<'_>) -> Result<Reply<B
     if request.method == Method::Other {
         return Err(Refusal::MethodNotAllowed);
     }
-    let key = TesterKey::from_authorization(request.authorization)
-        .ok_or(Refusal::MissingOrMalformedKey)?;
+    let token = bearer(request.authorization).ok_or(Refusal::MissingOrMalformedKey)?;
     let object = object_key(request.path).ok_or(Refusal::BadObjectKey)?;
-    let entry = backend
-        .key_entry(&key.kv_name())
-        .await
-        .map_err(|BackendError| Refusal::Backend)?;
-    match KeyStatus::from_entry(entry.as_deref()) {
-        KeyStatus::Active => {}
-        KeyStatus::Unknown => return Err(Refusal::UnknownKey),
-        KeyStatus::Revoked => return Err(Refusal::RevokedKey),
-        KeyStatus::Unreadable => return Err(Refusal::UnreadableKeyEntry),
+    if let Some(key) = TesterKey::parse(token) {
+        let entry = backend
+            .key_entry(&key.kv_name())
+            .await
+            .map_err(|_| Refusal::Backend)?;
+        match KeyStatus::from_entry(entry.as_deref()) {
+            KeyStatus::Active => {}
+            KeyStatus::Unknown => return Err(Refusal::UnknownKey),
+            KeyStatus::Revoked => return Err(Refusal::RevokedKey),
+            KeyStatus::Unreadable => return Err(Refusal::UnreadableKeyEntry),
+        }
+    } else if token.contains('.') {
+        let now = backend.now();
+        let scope =
+            pass::verify(token, now, |kid| backend.pinned_key(kid)).ok_or(Refusal::InvalidPass)?;
+        if let Access::Member { shard, digest } = scope.access(object).ok_or(Refusal::OutOfScope)?
+            && !backend
+                .member(&shard, &digest, now)
+                .await
+                .map_err(|_| Refusal::Backend)?
+        {
+            return Err(Refusal::OutOfScope);
+        }
+    } else {
+        return Err(Refusal::MissingOrMalformedKey);
     }
 
     if request.method == Method::Head {
@@ -267,7 +291,7 @@ fn refuse<B>(refusal: Refusal) -> Reply<B> {
     ];
     match refusal {
         Refusal::MethodNotAllowed => headers.push(("allow", "GET, HEAD".to_owned())),
-        Refusal::MissingOrMalformedKey | Refusal::UnknownKey => {
+        Refusal::MissingOrMalformedKey | Refusal::UnknownKey | Refusal::InvalidPass => {
             headers.push((
                 "www-authenticate",
                 "Bearer realm=\"buildmed-hub\"".to_owned(),
@@ -311,6 +335,7 @@ mod tests {
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum Call {
         Kv(String),
+        Membership(String, [u8; 32]),
         Head(String),
         Get(String, Option<ByteRange>),
     }
@@ -318,6 +343,7 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         keys: HashMap<String, String>,
+        pin: Option<String>,
         objects: HashMap<String, Vec<u8>>,
         fail: bool,
         calls: RefCell<Vec<Call>>,
@@ -352,6 +378,29 @@ mod tests {
     /// Mirrors R2: a range starting past the end is refused, others are clamped and echoed as offset and length.
     impl Backend for Fake {
         type Body = Vec<u8>;
+        fn now(&self) -> u64 {
+            1_700_000_000
+        }
+        fn pinned_key(&self, kid: &str) -> Option<String> {
+            self.pin.clone().filter(|_| kid == "test-pass")
+        }
+        async fn member(
+            &self,
+            shard: &str,
+            digest: &[u8; 32],
+            now: u64,
+        ) -> Result<bool, BackendError> {
+            self.calls
+                .borrow_mut()
+                .push(Call::Membership(shard.to_owned(), *digest));
+            if self.fail {
+                return Err(BackendError);
+            }
+            Ok(self
+                .objects
+                .get(shard)
+                .is_some_and(|bytes| crate::index::contains(shard, bytes, digest, now)))
+        }
         async fn key_entry(&self, kv_name: &str) -> Result<Option<String>, BackendError> {
             self.calls.borrow_mut().push(Call::Kv(kv_name.to_owned()));
             if self.fail {
@@ -443,6 +492,69 @@ mod tests {
             .with_key(&revoked, "revoked")
             .with_object("chunks/ab/abc", b"0123456789");
         (format!("Bearer {key}"), format!("Bearer {revoked}"), fake)
+    }
+
+    fn signed_pass() -> (String, String) {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as b64};
+        use ed25519_compact::{KeyPair, Seed};
+        use std::hash::{BuildHasher, RandomState};
+
+        // Throwaway test fixture, independent of Node and any real key material.
+        let random = RandomState::new();
+        let seed = std::array::from_fn(|i| random.hash_one(i) as u8);
+        let pair = KeyPair::from_seed(Seed::new(seed));
+        let header =
+            b64.encode(r#"{"alg":"EdDSA","typ":"buildmed-licence-pass+jwt","kid":"test-pass"}"#);
+        let claims = b64.encode(concat!(
+            r#"{"iss":"buildmed-portal","aud":"buildmed-download","sub":"00000000-0000-4000-8000-000000000001","#,
+            r#""product":"medsim","track":"stable/windows-x86_64","iat":1700000000,"exp":1700000300,"#,
+            r#""jti":"00000000-0000-4000-8000-000000000002"}"#,
+        ));
+        let input = format!("{header}.{claims}");
+        let signature = b64.encode(pair.sk.sign(input.as_bytes(), None).as_ref());
+        (
+            format!("Bearer {input}.{signature}"),
+            b64.encode(pair.pk.as_ref()),
+        )
+    }
+
+    #[test]
+    fn licence_refusals_never_read_the_requested_object() {
+        let (auth, pin) = signed_pass();
+        let mut fake = Fake {
+            pin: Some(pin),
+            ..Fake::default()
+        };
+        let path = format!("/chunks/{}", "ab".repeat(32));
+        let other = "/releases/medsim-pro/stable/windows-x86_64/release.json";
+        let bad = format!("{auth}x");
+        for (credential, object, fail, status, code) in [
+            (&bad, path.as_str(), false, 401, "pass_invalid"),
+            (&auth, other, false, 403, "pass_scope"),
+            (&auth, &path, false, 403, "pass_scope"),
+            (&auth, &path, true, 502, "storage_unavailable"),
+        ] {
+            fake.fail = fail;
+            let reply = block_on(handle(
+                &fake,
+                request("GET", object, Some(credential), Some("bytes=0-1")),
+            ));
+            assert_eq!(reply.status, status);
+            assert!(error_code(&reply).contains(code));
+            assert_eq!(header(&reply, "www-authenticate").is_some(), status == 401);
+            let calls = fake.calls.take();
+            if status == 401 || object == other {
+                assert!(calls.is_empty());
+            } else {
+                assert_eq!(
+                    calls,
+                    [Call::Membership(
+                        "membership/v1/medsim/stable/windows-x86_64/chunks/ab".into(),
+                        [0xab; 32]
+                    )]
+                );
+            }
+        }
     }
 
     #[test]
@@ -633,6 +745,8 @@ mod tests {
         for refusal in [
             Refusal::MethodNotAllowed,
             Refusal::MissingOrMalformedKey,
+            Refusal::InvalidPass,
+            Refusal::OutOfScope,
             Refusal::UnknownKey,
             Refusal::RevokedKey,
             Refusal::UnreadableKeyEntry,

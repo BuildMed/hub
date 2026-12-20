@@ -47,6 +47,8 @@ jobs:
         run: shellcheck -x scripts/*.sh .githooks/pre-commit .githooks/pre-push
       - name: Hook tests
         run: bash scripts/test-hooks.sh
+      - name: Land and review-record tests
+        run: bash scripts/test-land.sh
       - name: Licence script tests
         run: python3 -I scripts/test_licences.py
       - name: Tester licence copy matches docs/legal/tester-eula.md
@@ -184,6 +186,7 @@ jobs:
       - name: Rust standard library notices match this toolchain
         if: needs.detect.outputs.workspace == 'true'
         run: |
+          if [ -f rust-toolchain.toml ] || [ -f rust-toolchain ]; then rustup toolchain install; fi
           rustup component add rust-src rust-docs
           python3 -I scripts/licences.py rust-std --check
 

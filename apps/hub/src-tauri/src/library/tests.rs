@@ -140,8 +140,7 @@ impl World {
             library: library.clone(),
             state,
             embedded: Embedded::parse(&embedded).unwrap(),
-            trust,
-            anchor: true,
+            trust: crate::trust_store::HubTrustStore::development(trust),
         };
         Self {
             root,
@@ -809,6 +808,16 @@ fn errors_map_to_the_kinds_the_ui_shows() {
     assert_eq!(
         launch_error(&LaunchError::Moved).kind,
         ErrorKind::Verification
+    );
+    let in_use = launch_error(&LaunchError::InUse { path: "x".into() });
+    assert_eq!(in_use.kind, ErrorKind::Busy);
+    assert!(in_use.message.contains("Try again"), "{}", in_use.message);
+    let missing_lib = launch_error(&LaunchError::LibraryMissing { path: "x".into() });
+    assert_eq!(missing_lib.kind, ErrorKind::Folder);
+    assert!(
+        missing_lib.message.contains("drive"),
+        "{}",
+        missing_lib.message
     );
     // What the webview gets, as Tauri serialises it.
     let wire = serde_json::to_value(download_error(&source(S::KeyRevoked))).unwrap();
