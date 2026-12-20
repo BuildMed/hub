@@ -13,11 +13,19 @@ The chief of staff's runbook for the first deploy, with Cloudflare access throug
 | R2 binding | `BUILDS` → bucket `buildmed-hub-builds` | The bucket exists; step 1 checks it |
 | KV binding | `TESTER_KEYS` → a new namespace titled `buildmed-hub-tester-keys` | Step 2 |
 | KV entries | `tk:<hex SHA-256 of a key>` → `active` or `revoked`, metadata `{"label", "created"[, "revoked"]}` | Step 7, from `scripts/tester-keys.py --api` |
-| Secrets, variables | **None.** The Worker holds no secret: KV holds only hashes of tester keys | |
+| JSON binding | `LICENCE_PASS_KEYS` maps key IDs to public keys. Default `{}` keeps passes disabled. | Step 4 |
+| Secrets | None. KV holds only hashes of tester keys. | |
 | Compatibility date | `2026-12-01` (as `wrangler.toml`) | |
 | Observability | Workers Logs on, sampling 1 (as `wrangler.toml`) | |
 
 Free-plan limits that matter: 100,000 Worker requests a day (then error 1027, never a bill), 10 ms CPU per request, KV 100,000 reads and 1,000 writes a day. R2 bills past its free tier, so `hub-publish` checks the budget before each upload (`tools/hub-publish/README.md`).
+
+## Enabling licence passes at go-live
+
+1. Before enabling passes, run the updated `hub-publish upload` on each current track using the normal budget and evidence checks. This also builds membership for an already-current release. Confirm the upload succeeds. Keep write access to `membership/v1/` restricted to the trusted publisher. A missing index blocks pass downloads of descriptors and chunks.
+2. The owner creates a dedicated online Ed25519 pair at go-live. Only the issuer receives the private key. For each allowed case-sensitive ID (`[A-Za-z0-9_-]{1,32}`), set the value in `LICENCE_PASS_KEYS` to the unpadded base64url encoding of the raw 32-byte public key. Use the JSON object in step 4 or the equivalent inline table in `wrangler.toml` under `[vars]`. Preserve the map on subsequent deployments. Keep it empty until real public keys exist.
+3. Install the public key before enabling the issuer. Check the exact release path, a descriptor, a ranged chunk and HEAD with a pass. Check another product and an unlisted digest return 403 and an expired pass returns 401. Keep passes out of command arguments, logs and URLs. Measure both cold and warm membership requests against the 10 ms CPU limit.
+4. For rotation add the new ID first, switch the issuer, then keep the previous ID until every old issuer has stopped and its last pass has expired (at most 300 seconds). Remove a compromised ID immediately. An empty map disables all passes while tester keys keep working.
 
 ## Steps
 
@@ -49,7 +57,8 @@ Free-plan limits that matter: 100,000 Worker requests a day (then error 1027, ne
      "compatibility_date": "2026-12-01",
      "bindings": [
        { "type": "r2_bucket", "name": "BUILDS", "bucket_name": "buildmed-hub-builds" },
-       { "type": "kv_namespace", "name": "TESTER_KEYS", "namespace_id": "<namespace id>" }
+       { "type": "kv_namespace", "name": "TESTER_KEYS", "namespace_id": "<namespace id>" },
+       { "type": "json", "name": "LICENCE_PASS_KEYS", "json": {} }
      ],
      "observability": { "enabled": true, "head_sampling_rate": 1 }
    }
