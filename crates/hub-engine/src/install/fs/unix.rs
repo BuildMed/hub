@@ -403,6 +403,24 @@ impl Fs for OsFs {
         remove_at(dir.fd.as_raw_fd(), &cname(name)?)
     }
 
+    fn remove_file(&self, dir: &Dir, name: &str) -> Result<(), FsError> {
+        let c = cname(name)?;
+        if kind_of(lstat_at(dir.fd.as_raw_fd(), &c)?.st_mode) != EntryKind::File {
+            return Err(FsError::Unsafe);
+        }
+        check(unsafe { libc::unlinkat(dir.fd.as_raw_fd(), c.as_ptr(), 0) })?;
+        Ok(())
+    }
+
+    fn remove_empty_dir(&self, dir: &Dir, name: &str) -> Result<(), FsError> {
+        let c = cname(name)?;
+        if kind_of(lstat_at(dir.fd.as_raw_fd(), &c)?.st_mode) != EntryKind::Dir {
+            return Err(FsError::Unsafe);
+        }
+        check(unsafe { libc::unlinkat(dir.fd.as_raw_fd(), c.as_ptr(), libc::AT_REMOVEDIR) })?;
+        Ok(())
+    }
+
     fn sync_dir(&self, dir: &Dir) -> Result<(), FsError> {
         check(unsafe { libc::fsync(dir.fd.as_raw_fd()) })?;
         Ok(())

@@ -202,6 +202,12 @@ pub trait Fs: Send + Sync {
     /// Removes the entry `name` and, for a folder, everything in it. A link or
     /// reparse point is removed itself, never followed.
     fn remove(&self, dir: &Self::Dir, name: &str) -> Result<(), FsError>;
+    /// Removes the plain regular file `name` in `dir`, refusing directories,
+    /// links and reparse points ([`FsError::Unsafe`]).
+    fn remove_file(&self, dir: &Self::Dir, name: &str) -> Result<(), FsError>;
+    /// Removes the empty real folder `name` in `dir`, refusing non-empty
+    /// folders, files, links and reparse points.
+    fn remove_empty_dir(&self, dir: &Self::Dir, name: &str) -> Result<(), FsError>;
     /// Makes the folder's entries durable (Unix `fsync`). On Windows, NTFS
     /// journals metadata in order, and flushing the file renamed last commits
     /// it ([`Fs::rename`] does that), so this does nothing there.

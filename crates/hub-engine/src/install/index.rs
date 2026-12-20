@@ -144,6 +144,14 @@ impl HubIndex {
             None => self.products.push(entry),
         }
     }
+
+    /// Removes `id` from the index, keeping its Library listed. Returns
+    /// whether an entry was removed.
+    pub fn remove_product(&mut self, id: &ProductId) -> bool {
+        let before = self.products.len();
+        self.products.retain(|p| &p.product != id);
+        self.products.len() != before
+    }
 }
 
 #[cfg(test)]
@@ -176,6 +184,11 @@ mod tests {
                 .as_str(),
             "v2"
         );
+        assert_eq!(HubIndex::parse(&index.to_bytes()).unwrap(), index);
+        assert!(index.remove_product(&ProductId::parse("medsim").unwrap()));
+        assert!(!index.remove_product(&ProductId::parse("medsim").unwrap()));
+        assert_eq!(index.products().len(), 1);
+        assert_eq!(index.libraries(), ["/lib/a", "/lib/b"]);
         assert_eq!(HubIndex::parse(&index.to_bytes()).unwrap(), index);
     }
 

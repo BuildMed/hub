@@ -816,18 +816,24 @@ fn a_quota_timer_cant_resume_after_cancel_or_a_newer_run() {
         }
     ));
     // The timer's claim works while its quota pause stands...
-    let (target, resumed) = lib.claim(PRODUCT, None, Some(run)).unwrap();
+    let (target, resumed) = lib
+        .claim(PRODUCT, None, JobKind::Install, Some(run))
+        .unwrap();
     rt.block_on(lib.clone().run_install(PRODUCT.into(), target, resumed));
     // ...an older timer's doesn't...
     assert_eq!(
-        lib.claim(PRODUCT, None, Some(run)).unwrap_err().kind,
+        lib.claim(PRODUCT, None, JobKind::Install, Some(run))
+            .unwrap_err()
+            .kind,
         ErrorKind::Busy
     );
     // ...and after Cancel, not even the current one's.
     rt.block_on(lib.cancel(PRODUCT)).unwrap();
     assert_eq!(state(&lib), ProductState::NotInstalled);
     assert_eq!(
-        lib.claim(PRODUCT, None, Some(resumed)).unwrap_err().kind,
+        lib.claim(PRODUCT, None, JobKind::Install, Some(resumed))
+            .unwrap_err()
+            .kind,
         ErrorKind::Busy
     );
 }
@@ -972,7 +978,9 @@ fn a_quota_stop_before_the_release_is_known_keeps_the_chosen_library() {
         panic!("{:?}", state(&lib))
     };
     // The timer's resume claims the chosen Library.
-    let (target, _) = lib.claim(PRODUCT, None, Some(run)).unwrap();
+    let (target, _) = lib
+        .claim(PRODUCT, None, JobKind::Install, Some(run))
+        .unwrap();
     assert_eq!(target, custom);
 }
 
@@ -1194,4 +1202,253 @@ fn a_speed_limit_still_installs() {
     let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
     rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
     assert!(matches!(state(&lib), ProductState::Installed { .. }));
+}
+
+#[test]
+fn repair_restores_corrupted_file_emits_progress_and_launches() {
+    let world = World::new("tauri-repair");
+    let (lib, views, _recorder) = library(&world, MemoryStore::new());
+    let rt = rt();
+
+    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+    assert!(matches!(state(&lib), ProductState::Installed { .. }));
+
+    // Corrupt a build file and verify Play fails until Repair fixes it.
+    let greeting = world
+        .library
+        .join(PRODUCT)
+        .join("builds")
+        .join("2026.12.19-0001")
+        .join("data")
+        .join("greeting.txt");
+    std::fs::write(&greeting, b"corrupted").unwrap();
+    assert_eq!(lib.play(PRODUCT).unwrap_err().kind, ErrorKind::Verification);
+
+    views.lock().unwrap().clear();
+    let (target, run) = lib.start_repair(PRODUCT).unwrap();
+    rt.block_on(lib.clone().run_repair(PRODUCT.into(), target, run));
+
+    assert!(matches!(state(&lib), ProductState::Installed { .. }));
+    assert_eq!(std::fs::read(&greeting).unwrap(), b"hello");
+
+    let emitted: Vec<ProductState> = views
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|v| v.state.clone())
+        .collect();
+    assert!(emitted.iter().any(|s| matches!(s, ProductState::Preparing)));
+    assert!(
+        emitted
+            .iter()
+            .any(|s| matches!(s, ProductState::Repairing { .. })),
+        "{emitted:?}"
+    );
+    assert!(matches!(
+        emitted.last(),
+        Some(ProductState::Installed { .. })
+    ));
+
+    // Play succeeds again after repair.
+    lib.play(PRODUCT).unwrap();
+}
+
+#[test]
+fn repair_reinstalls_when_hub_evidence_is_damaged() {
+    let world = World::new("tauri-repair-reinstall");
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    let rt = rt();
+
+    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+    assert!(matches!(state(&lib), ProductState::Installed { .. }));
+
+    // Delete `.hub/release.sig`: repair must fall back to reinstalling the
+    // channel's current release (same build ID via `reactivate`).
+    let sig = world
+        .library
+        .join(PRODUCT)
+        .join("builds")
+        .join("2026.12.19-0001")
+        .join(".hub")
+        .join("release.sig");
+    std::fs::remove_file(&sig).unwrap();
+
+    let (target, run) = lib.start_repair(PRODUCT).unwrap();
+    rt.block_on(lib.clone().run_repair(PRODUCT.into(), target, run));
+
+    assert!(matches!(state(&lib), ProductState::Installed { .. }));
+    assert!(sig.is_file());
+    lib.play(PRODUCT).unwrap();
+}
+
+#[test]
+fn uninstall_removes_product_updates_index_and_emits_events() {
+    let world = World::new("tauri-uninstall");
+    let (lib, views, _) = library(&world, MemoryStore::new());
+    let rt = rt();
+
+    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+    assert!(matches!(state(&lib), ProductState::Installed { .. }));
+
+    views.lock().unwrap().clear();
+    let outcome = rt.block_on(lib.uninstall(PRODUCT)).unwrap();
+    assert!(outcome.folder_removed);
+    assert!(outcome.left_behind.is_empty());
+    assert!(outcome.warnings.is_empty());
+    assert!(!world.library.join(PRODUCT).exists());
+
+    let emitted: Vec<ProductState> = views
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|v| v.state.clone())
+        .collect();
+    assert_eq!(
+        emitted,
+        vec![ProductState::Uninstalling, ProductState::NotInstalled]
+    );
+    assert_eq!(state(&lib), ProductState::NotInstalled);
+    assert!(
+        Machine::new(&world.setup.state, vec![world.library.clone()])
+            .index()
+            .unwrap()
+            .index
+            .products()
+            .is_empty()
+    );
+}
+
+#[test]
+fn repair_and_uninstall_refuse_while_product_is_running() {
+    struct Held(Arc<std::sync::Barrier>);
+    struct HeldProc(Arc<std::sync::Barrier>);
+    impl Process for HeldProc {
+        fn wait(&mut self) -> std::io::Result<ExitCode> {
+            self.0.wait();
+            Ok(ExitCode { code: Some(0) })
+        }
+        fn is_running(&mut self) -> std::io::Result<bool> {
+            Ok(true)
+        }
+    }
+    impl Spawn for Held {
+        fn spawn(&self, _: &Plan) -> std::io::Result<Box<dyn Process>> {
+            Ok(Box::new(HeldProc(self.0.clone())))
+        }
+    }
+
+    let world = World::new("tauri-running-refuse");
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let launcher =
+        Launcher::with_spawner(Held(barrier.clone())).with_elevation(|| Ok(Elevation::Standard));
+    let store: Box<dyn KeyStore> = Box::new(MemoryStore::new());
+    let lib = Arc::new(
+        Library::with_launcher(
+            Config {
+                setup: Ok(world.setup.clone()),
+            },
+            Ok(TesterKeys::new(store)),
+            Some(world.root.join("settings.json")),
+            launcher,
+            Box::new(|_| {}),
+        )
+        .with_options(
+            Options {
+                retries: 0,
+                backoff: Duration::from_millis(1),
+                ..Options::default()
+            },
+            now,
+        ),
+    );
+    let rt = rt();
+    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+
+    lib.play(PRODUCT).unwrap();
+    assert_eq!(lib.start_repair(PRODUCT).unwrap_err().kind, ErrorKind::Busy);
+    assert_eq!(
+        rt.block_on(lib.uninstall(PRODUCT)).unwrap_err().kind,
+        ErrorKind::Busy
+    );
+
+    // Release the running product so the waiter thread exits cleanly.
+    barrier.wait();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if !lib
+            .launcher
+            .running()
+            .is_running(&ProductId::parse(PRODUCT).unwrap())
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn headless_remove_products_obeys_elevation_table_and_clears_state() {
+    use crate::headless::{HeadlessError, ReadOnlyCheckpoint, run_remove_products_with};
+    use hub_engine::launch::RunningBuilds;
+    use hub_engine::trust::Trust;
+
+    let world = World::new("headless-remove");
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    let rt = rt();
+    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+    assert!(world.library.join(PRODUCT).is_dir());
+
+    let machine = Machine::new(&world.setup.state, vec![world.library.clone()]);
+    let running = RunningBuilds::default();
+    let ro_dir = world.root.join("no-trust-dir");
+    let make_trust = || {
+        Trust::new(
+            world.setup.embedded.clone(),
+            ReadOnlyCheckpoint::new(Some(ro_dir.clone())),
+        )
+    };
+
+    // ADR 0004: Elevated, AlwaysElevated and failed query all refuse and delete nothing.
+    for reading in [
+        Ok(Elevation::Elevated),
+        Ok(Elevation::AlwaysElevated),
+        Err(std::io::Error::from_raw_os_error(5)),
+    ] {
+        let err =
+            run_remove_products_with(|| reading, &machine, &make_trust(), &running).unwrap_err();
+        assert!(matches!(err, HeadlessError::Elevated(_)), "{err:?}");
+        assert!(world.library.join(PRODUCT).join("receipt.json").exists());
+    }
+
+    // Standard (unelevated) removes the product, clears state\index\ and
+    // state\locks\, and creates no per-user checkpoint folder.
+    let report = run_remove_products_with(
+        || Ok(Elevation::Standard),
+        &machine,
+        &make_trust(),
+        &running,
+    )
+    .unwrap();
+    assert_eq!(report.removed.len(), 1);
+    assert!(report.left_behind.is_empty(), "{:?}", report.left_behind);
+    assert!(report.state_cleared);
+    assert!(!world.library.join(PRODUCT).exists());
+    assert!(!ro_dir.exists(), "uninstall must not write per-user trust");
+    assert_eq!(
+        std::fs::read_dir(world.setup.state.join("index"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert_eq!(
+        std::fs::read_dir(world.setup.state.join("locks"))
+            .unwrap()
+            .count(),
+        0
+    );
 }

@@ -35,6 +35,14 @@ impl Elevation {
     pub fn may_launch(self) -> bool {
         matches!(self, Self::Standard | Self::AlwaysElevated)
     }
+
+    /// Whether a headless cleanup command (`--remove-products`,
+    /// `--delete-app-data`) may run with this token (ADR 0004, "Elevation
+    /// check"): only the unelevated `Standard` row runs; `Elevated`,
+    /// `AlwaysElevated` and a failed query all refuse.
+    pub fn may_cleanup(self) -> bool {
+        matches!(self, Self::Standard)
+    }
 }
 
 /// `TokenElevationType`'s values (`TOKEN_ELEVATION_TYPE`).
@@ -175,6 +183,9 @@ mod tests {
         assert!(Elevation::Standard.may_launch());
         assert!(Elevation::AlwaysElevated.may_launch());
         assert!(!Elevation::Elevated.may_launch());
+        assert!(Elevation::Standard.may_cleanup());
+        assert!(!Elevation::AlwaysElevated.may_cleanup());
+        assert!(!Elevation::Elevated.may_cleanup());
         let failed = elevation_from(|| Err(io::Error::from_raw_os_error(5)));
         assert!(failed.is_err());
         assert!(elevation_from(|| Ok((1, TYPE_LIMITED))).is_err());

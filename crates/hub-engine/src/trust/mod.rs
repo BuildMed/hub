@@ -181,8 +181,15 @@ pub struct Trust<S> {
 
 #[derive(Clone, Copy)]
 enum Mode {
-    Accept { now: u64 },
+    Accept {
+        now: u64,
+    },
     Launch,
+    /// Verifying that a product folder on disk was genuinely signed by
+    /// BuildMed so it may be uninstalled (#22): checks the root chain, key
+    /// authorisation, release signature and descriptor, even if the epoch was
+    /// later retired or revoked.
+    Managed,
 }
 
 impl<S: TrustStore> Trust<S> {
@@ -211,7 +218,29 @@ impl<S: TrustStore> Trust<S> {
         evidence: &Evidence,
         descriptor: &[u8],
     ) -> Result<AuthorisedLaunch, TrustError> {
-        let (record, _) = self.judge(evidence, Mode::Launch)?;
+        self.verify_build_evidence(evidence, descriptor, Mode::Launch)
+    }
+
+    /// Checks that an installed build's evidence and descriptor were genuinely
+    /// signed under the trust chain, so uninstall (#22) can verify a managed
+    /// product folder before deleting its files. Unlike
+    /// [`Trust::authorise_launch`], a revoked epoch still passes here so a
+    /// player can remove a build whose signing key was later revoked.
+    pub fn verify_managed_evidence(
+        &self,
+        evidence: &Evidence,
+        descriptor: &[u8],
+    ) -> Result<AuthorisedLaunch, TrustError> {
+        self.verify_build_evidence(evidence, descriptor, Mode::Managed)
+    }
+
+    fn verify_build_evidence(
+        &self,
+        evidence: &Evidence,
+        descriptor: &[u8],
+        mode: Mode,
+    ) -> Result<AuthorisedLaunch, TrustError> {
+        let (record, _) = self.judge(evidence, mode)?;
         let expected = record.descriptor();
         let digest = Blake3Digest::from(*blake3::hash(descriptor).as_bytes());
         if descriptor.len() as u64 != expected.size() || digest != expected.blake3() {
@@ -346,7 +375,9 @@ impl<S: TrustStore> Trust<S> {
             .epoch(key_auth.epoch())
             .filter(|e| e.key == *key_auth.key())
             .ok_or(TrustError::KeyNotAuthorised)?;
-        if entry.status == EpochStatus::Revoked || local.floors.revoked.contains(&entry.epoch) {
+        if !matches!(mode, Mode::Managed)
+            && (entry.status == EpochStatus::Revoked || local.floors.revoked.contains(&entry.epoch))
+        {
             return Err(TrustError::EpochRevoked);
         }
 

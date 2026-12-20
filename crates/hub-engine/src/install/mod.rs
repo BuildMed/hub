@@ -472,6 +472,33 @@ impl<F: Fs> Machine<F> {
         accepted: &AcceptedRelease,
         running: &[BuildId],
     ) -> Result<Activated, InstallError> {
+        self.activate_inner(lock, library, staged, accepted, running, false)
+    }
+
+    /// Like [`Machine::activate`], but allows replacing the currently active
+    /// build when it has the same build ID (used when Repair must reinstall a
+    /// build whose `.hub\` evidence or receipt was damaged). Refuses if the
+    /// build is in `running`.
+    pub fn reactivate(
+        &self,
+        lock: &ProductLock,
+        library: &Path,
+        staged: &StagedBuild,
+        accepted: &AcceptedRelease,
+        running: &[BuildId],
+    ) -> Result<Activated, InstallError> {
+        self.activate_inner(lock, library, staged, accepted, running, true)
+    }
+
+    fn activate_inner(
+        &self,
+        lock: &ProductLock,
+        library: &Path,
+        staged: &StagedBuild,
+        accepted: &AcceptedRelease,
+        running: &[BuildId],
+        replace_active: bool,
+    ) -> Result<Activated, InstallError> {
         let record = staged.record();
         let product = record.product();
         if lock.product() != product {
@@ -495,7 +522,8 @@ impl<F: Fs> Machine<F> {
             ReceiptState::Missing | ReceiptState::Bad(_) | ReceiptState::Wrong(_) => None,
         };
         let build = record.build_id();
-        if previous.as_ref() == Some(build) {
+        let replacing_same = previous.as_ref() == Some(build);
+        if replacing_same && !replace_active {
             return Err(InstallError::AlreadyActive);
         }
         if running.contains(build) {
@@ -508,19 +536,28 @@ impl<F: Fs> Machine<F> {
         // to be on disk (`KeptBecause::DurabilityUncertain`): then the receipt
         // is flushed first, and the build stays if it can't be (#77).
         let pending = format!("{PENDING}{build}");
-        let target_exists = self.fs.open_dir(&builds, build.as_str()).is_ok();
-        if target_exists && previous.is_some() {
-            self.fs
-                .sync_file(&product_dir, RECEIPT_FILE)
-                .map_err(|e| InstallError::Io {
-                    path: product_path.join(RECEIPT_FILE),
-                    message: format!("the receipt can't be flushed, so build {build} is kept: {e}"),
-                })?;
-        }
-        for name in [pending.as_str(), build.as_str()] {
-            match self.fs.remove(&builds, name) {
+        if !replacing_same {
+            let target_exists = self.fs.open_dir(&builds, build.as_str()).is_ok();
+            if target_exists && previous.is_some() {
+                self.fs
+                    .sync_file(&product_dir, RECEIPT_FILE)
+                    .map_err(|e| InstallError::Io {
+                        path: product_path.join(RECEIPT_FILE),
+                        message: format!(
+                            "the receipt can't be flushed, so build {build} is kept: {e}"
+                        ),
+                    })?;
+            }
+            for name in [pending.as_str(), build.as_str()] {
+                match self.fs.remove(&builds, name) {
+                    Ok(()) | Err(FsError::NotFound) => {}
+                    Err(e) => return Err(at(&builds_path.join(name))(e)),
+                }
+            }
+        } else {
+            match self.fs.remove(&builds, &pending) {
                 Ok(()) | Err(FsError::NotFound) => {}
-                Err(e) => return Err(at(&builds_path.join(name))(e)),
+                Err(e) => return Err(at(&builds_path.join(&pending))(e)),
             }
         }
 
@@ -571,6 +608,38 @@ impl<F: Fs> Machine<F> {
                 return Err(e);
             }
         };
+        // When replacing the same build ID in place, move the damaged active
+        // folder aside first so the new pinned folder can take its name.
+        let aside = if replacing_same {
+            static ASIDE_COUNTER: AtomicU64 = AtomicU64::new(0);
+            let backup = format!(
+                "{PENDING}old-{build}-{}-{}",
+                std::process::id(),
+                ASIDE_COUNTER.fetch_add(1, Ordering::Relaxed)
+            );
+            let mut tries = 0;
+            let moved = loop {
+                match self.fs.rename(&builds, build.as_str(), &builds, &backup) {
+                    Err(FsError::NotFound) => break Ok(None),
+                    Err(FsError::Io(_)) if tries < RENAME_RETRIES => {
+                        tries += 1;
+                        std::thread::sleep(RENAME_RETRY_WAIT);
+                    }
+                    Ok(()) => break Ok(Some(backup)),
+                    Err(e) => break Err(e),
+                }
+            };
+            match moved {
+                Ok(name) => name,
+                Err(e) => {
+                    self.discard_pending(&product_dir, new_receipt);
+                    undo(pending_dir, &pending);
+                    return Err(at(&builds_path.join(build.as_str()))(e));
+                }
+            }
+        } else {
+            None
+        };
         // Every handle inside the new build is closed by now: Windows won't
         // rename a folder with files open in it. A scanner briefly holding a
         // file inside is waited out rather than losing the whole fill.
@@ -591,6 +660,9 @@ impl<F: Fs> Machine<F> {
         if let Err(e) = renamed {
             self.discard_pending(&product_dir, new_receipt);
             undo(pending_dir, &pending);
+            if let Some(backup) = &aside {
+                let _ = self.fs.rename(&builds, backup, &builds, build.as_str());
+            }
             return Err(at(&builds_path.join(build.as_str()))(e));
         }
         // On Unix the folder's new name must be on disk before the receipt
@@ -598,6 +670,9 @@ impl<F: Fs> Machine<F> {
         if let Err(e) = self.fs.sync_dir(&builds) {
             self.discard_pending(&product_dir, new_receipt);
             undo(pending_dir, build.as_str());
+            if let Some(backup) = &aside {
+                let _ = self.fs.rename(&builds, backup, &builds, build.as_str());
+            }
             return Err(at(&builds_path)(e));
         }
 
@@ -607,6 +682,9 @@ impl<F: Fs> Machine<F> {
                 Ok(d) => d,
                 Err(e) => {
                     undo(pending_dir, build.as_str());
+                    if let Some(backup) = &aside {
+                        let _ = self.fs.rename(&builds, backup, &builds, build.as_str());
+                    }
                     return Err(e);
                 }
             };
@@ -836,7 +914,7 @@ impl<F: Fs> Machine<F> {
 
     /// Copies `source` to a new file, hashing as it goes; removes the copy
     /// and returns `false` if the bytes aren't the descriptor's.
-    fn copy_verified(
+    pub(crate) fn copy_verified(
         &self,
         source: File,
         dir: &F::Dir,
@@ -871,7 +949,12 @@ impl<F: Fs> Machine<F> {
         Ok(good)
     }
 
-    fn check_space(&self, dir: &F::Dir, path: &Path, needed: u64) -> Result<(), InstallError> {
+    pub(crate) fn check_space(
+        &self,
+        dir: &F::Dir,
+        path: &Path,
+        needed: u64,
+    ) -> Result<(), InstallError> {
         let available = self.fs.free_space(dir).map_err(at(path))?;
         if available < needed.saturating_add(SPACE_RESERVE) {
             return Err(InstallError::NoSpace { needed, available });
@@ -1210,6 +1293,56 @@ impl<F: Fs> Machine<F> {
         let _lock = self.lock_index()?;
         let old = self.read_index()?;
         self.rebuild_locked(old.as_ref())
+    }
+
+    /// Removes `product` from the Hub index under the index lock (#22).
+    pub fn remove_product_from_index(&self, product: &ProductId) -> Result<(), InstallError> {
+        self.update_index(|index| {
+            index.remove_product(product);
+        })
+    }
+
+    /// Reads the current `index.json` without rebuilding or rewriting it.
+    pub(crate) fn read_index_only(&self) -> Result<Option<HubIndex>, InstallError> {
+        let _lock = self.lock_index()?;
+        self.read_index()
+    }
+
+    /// Removes plain regular files inside `state\index\` and `state\locks\`,
+    /// leaving both folders empty (ADR 0004, `--remove-products` once every
+    /// managed product is gone). Any subfolder, link, reparse point or file
+    /// that can't be removed (for example a lock held by another running hub)
+    /// is left alone and returned.
+    pub fn clear_state_files(&self) -> Result<Vec<(PathBuf, String)>, InstallError> {
+        let mut left = Vec::new();
+        for sub in [INDEX_DIR, LOCKS] {
+            let dir_path = self.state.join(sub);
+            let dir = match self.state_dir(sub) {
+                Ok(d) => d,
+                Err(e) => {
+                    left.push((dir_path, e.to_string()));
+                    continue;
+                }
+            };
+            let entries = match self.fs.list_strict(&dir) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    left.push((dir_path, e.to_string()));
+                    continue;
+                }
+            };
+            for entry in entries {
+                let path = dir_path.join(&entry.name);
+                if entry.kind != EntryKind::File {
+                    left.push((path, "not a regular file".into()));
+                    continue;
+                }
+                if let Err(e) = self.fs.remove_file(&dir, &entry.name) {
+                    left.push((path, e.to_string()));
+                }
+            }
+        }
+        Ok(left)
     }
 
     /// Adds a Library the player chose (Settings, #36) to the Hub index, by
@@ -1567,14 +1700,14 @@ struct Trees<'a, D> {
 }
 
 /// Whether a file's length and (on Unix) mode are the descriptor entry's.
-fn fits(meta: &FileMeta, entry: &FileEntry) -> bool {
+pub(crate) fn fits(meta: &FileMeta, entry: &FileEntry) -> bool {
     let want = if entry.executable() { 0o755 } else { 0o644 };
     meta.len == entry.length() && meta.mode.is_none_or(|m| m == want)
 }
 
 /// The BLAKE3 digest of exactly `length` bytes, or `None` if the file is
 /// shorter or longer.
-fn hash_exact(file: File, length: u64) -> std::io::Result<Option<Blake3Digest>> {
+pub(crate) fn hash_exact(file: File, length: u64) -> std::io::Result<Option<Blake3Digest>> {
     let mut hasher = blake3::Hasher::new();
     let read = std::io::copy(&mut file.take(length.saturating_add(1)), &mut hasher)?;
     Ok((read == length).then(|| Blake3Digest::from(*hasher.finalize().as_bytes())))

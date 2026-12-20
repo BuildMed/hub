@@ -275,12 +275,29 @@ impl Staging {
     /// or of a finished file that no longer checks out, are copied into it,
     /// and the old name is then removed, which never touches another link.
     pub(crate) fn plan(&self, descriptor: &BuildDescriptor) -> Result<Plan, DownloadError> {
+        let all: Vec<usize> = (0..descriptor.files().len()).collect();
+        self.plan_subset(descriptor, &all, HashMap::new())
+    }
+
+    /// Like [`Staging::plan`], but stages only the descriptor indices in
+    /// `subset` (used by Repair, #21). For any file in `subset`, verified
+    /// chunks from an existing read-only `File` handle in `existing` (e.g. a
+    /// damaged installed file opened through `Fs::open_read`) are copied into
+    /// the fresh part file so only corrupted or missing chunks are refetched.
+    /// Existing handles are only read, never written to or removed.
+    pub(crate) fn plan_subset(
+        &self,
+        descriptor: &BuildDescriptor,
+        subset: &[usize],
+        mut existing: HashMap<usize, File>,
+    ) -> Result<Plan, DownloadError> {
         self.remove_extras(descriptor)?;
         let files = descriptor.files();
         let mut done_bytes = 0u64;
         let mut unfinished = Vec::new();
         let mut damaged = HashMap::new();
-        for (i, entry) in files.iter().enumerate() {
+        for &i in subset {
+            let entry = &files[i];
             let path = self.final_path(entry);
             let digest = hash_file(&path, entry.length())?;
             if digest == Some(entry.blake3()) && mode_ok(&path, entry.executable()) {
@@ -320,6 +337,7 @@ impl Staging {
                 Some(_) => Some(File::open(&old).map_err(io_error(&old))?),
                 None => None,
             };
+            let mut installed = existing.remove(&i);
             let mut fresh = create_fresh(&part)?;
             fresh.set_len(entry.length()).map_err(io_error(&part))?;
             for chunk in entry.chunks() {
@@ -328,13 +346,18 @@ impl Staging {
                     offset: chunk.offset(),
                 };
                 buf.resize(chunk.length() as usize, 0);
-                // A short or unreadable old file just means the chunk is missing.
-                let good = previous.as_mut().is_some_and(|f| {
-                    f.seek(SeekFrom::Start(chunk.offset()))
-                        .and_then(|_| f.read_exact(&mut buf))
-                        .is_ok()
-                        && Blake3Digest::from(*blake3::hash(&buf).as_bytes()) == chunk.blake3()
-                });
+                // Check the interrupted part first, then the installed file
+                // (read-only) to salvage intact chunks from a damaged file.
+                let read_good = |file: &mut Option<File>, buf: &mut [u8]| {
+                    file.as_mut().is_some_and(|f| {
+                        f.seek(SeekFrom::Start(chunk.offset()))
+                            .and_then(|_| f.read_exact(buf))
+                            .is_ok()
+                            && Blake3Digest::from(*blake3::hash(buf).as_bytes()) == chunk.blake3()
+                    })
+                };
+                let good =
+                    read_good(&mut previous, &mut buf) || read_good(&mut installed, &mut buf);
                 if good {
                     fresh
                         .seek(SeekFrom::Start(chunk.offset()))
@@ -357,6 +380,7 @@ impl Staging {
                 }
             }
             drop(previous);
+            drop(installed);
             if let Ok(m) = fs::symlink_metadata(&old) {
                 remove_entry(&old, &m)?;
             }
