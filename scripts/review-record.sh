@@ -9,8 +9,19 @@
 set -euo pipefail
 export GH_REPO=${GH_REPO:-BuildMed/hub}
 
+script_path=${BASH_SOURCE[0]}
+while [ -L "$script_path" ]; do
+    script_dir=$(cd -P -- "$(dirname -- "$script_path")" && pwd) || exit 2
+    script_path=$(readlink "$script_path") || exit 2
+    case $script_path in
+        /* | [A-Za-z]:/* | [A-Za-z]:\\*) ;;
+        *) script_path=$script_dir/$script_path ;;
+    esac
+done
+script_dir=$(cd -P -- "$(dirname -- "$script_path")" && pwd) || exit 2
+
 # shellcheck source=scripts/review-schema.sh
-source "$(dirname "$0")/review-schema.sh" || { echo "review-record: missing scripts/review-schema.sh" >&2; exit 2; }
+source "$script_dir/review-schema.sh" || { echo "review-record: missing scripts/review-schema.sh" >&2; exit 2; }
 
 usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 [ $# -ge 3 ] || usage

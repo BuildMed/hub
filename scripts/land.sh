@@ -6,8 +6,19 @@
 set -uo pipefail
 export GH_REPO=${GH_REPO:-BuildMed/hub}
 
+script_path=${BASH_SOURCE[0]}
+while [ -L "$script_path" ]; do
+    script_dir=$(cd -P -- "$(dirname -- "$script_path")" && pwd) || exit 2
+    script_path=$(readlink "$script_path") || exit 2
+    case $script_path in
+        /* | [A-Za-z]:/* | [A-Za-z]:\\*) ;;
+        *) script_path=$script_dir/$script_path ;;
+    esac
+done
+script_dir=$(cd -P -- "$(dirname -- "$script_path")" && pwd) || exit 2
+
 # shellcheck source=scripts/review-schema.sh
-source "$(dirname "$0")/review-schema.sh" || { echo "land: missing scripts/review-schema.sh" >&2; exit 2; }
+source "$script_dir/review-schema.sh" || { echo "land: missing scripts/review-schema.sh" >&2; exit 2; }
 
 usage() { sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 dry=0
@@ -169,18 +180,22 @@ fi
 echo "Landed #$pr."
 
 remote_branch_sha() { # branch: prints sha (empty if already gone), returns 0 if known, 1 on API error
-    local out
-    if out=$(gh api "repos/$GH_REPO/git/ref/heads/$1" --jq 'if type == "object" then .object.sha else "" end' 2>&1); then
+    local out err err_file rc=0
+    err_file=$(mktemp) || return 1
+    out=$(gh api "repos/$GH_REPO/git/ref/heads/$1" --jq 'if type == "object" then .object.sha else "" end' 2>"$err_file") || rc=$?
+    err=$(cat "$err_file")
+    rm -f "$err_file"
+    if [ "$rc" -eq 0 ]; then
         printf '%s' "$out"
         return 0
     fi
-    if grep -q 'HTTP 404' <<< "$out"; then
+    if grep -q 'HTTP 404' <<< "$err"; then
         return 0
     fi
     return 1
 }
 
-root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel 2>/dev/null) || root=
+root=$(git -C "$script_dir" rev-parse --show-toplevel 2>/dev/null) || root=
 if [ "$cross" = true ]; then
     echo "#$pr came from a fork; its branch isn't ours to delete, here or on GitHub."
     exit 0
@@ -191,13 +206,21 @@ if remote=$(remote_branch_sha "$branch"); then
         echo "$branch is already gone on GitHub."
     elif [ "$remote" != "$sha" ]; then
         echo "Kept $branch on GitHub: it moved to ${remote:0:7} after the merged ${sha:0:7}."
-    elif [ -n "$root" ] && git -C "$root" push --quiet --no-verify --force-with-lease="refs/heads/$branch:$sha" origin \
-            ":refs/heads/$branch" 2>/dev/null; then
-        echo "Deleted $branch on GitHub (only because it was still at ${sha:0:7})."
-    elif after=$(remote_branch_sha "$branch") && [ -z "$after" ]; then
-        echo "$branch is already gone on GitHub."
-    elif [ -n "$after" ] && [ "$after" != "$sha" ]; then
-        echo "Kept $branch on GitHub: it moved to ${after:0:7} after the merged ${sha:0:7}."
+    elif [ -n "$root" ]; then
+        push_err=''
+        if push_err=$(git -C "$root" push --quiet --no-verify --force-with-lease="refs/heads/$branch:$sha" origin \
+                ":refs/heads/$branch" 2>&1 >/dev/null); then
+            echo "Deleted $branch on GitHub (only because it was still at ${sha:0:7})."
+        elif after=$(remote_branch_sha "$branch") && [ -z "$after" ]; then
+            echo "$branch is already gone on GitHub."
+        elif [ -n "$after" ] && [ "$after" != "$sha" ]; then
+            echo "Kept $branch on GitHub: it moved to ${after:0:7} after the merged ${sha:0:7}."
+        elif [ -n "$push_err" ]; then
+            printf 'land: could not delete %s on GitHub at %s; check it and delete it by hand:\n%s\n' \
+                "$branch" "${sha:0:7}" "$push_err" >&2
+        else
+            echo "land: could not delete $branch on GitHub at ${sha:0:7}; check it and delete it by hand" >&2
+        fi
     else
         echo "land: could not delete $branch on GitHub at ${sha:0:7}; check it and delete it by hand" >&2
     fi
@@ -268,12 +291,12 @@ if [ ${#prunable_worktrees[@]} -gt 0 ]; then
 fi
 if [ -n "$busy" ]; then
     echo "Kept the local $branch: $busy has a bisect or rebase in progress (or couldn't be read). Afterwards, run:"
-    echo "  git branch -d \"$branch\""
+    echo "  git update-ref --no-deref -d \"refs/heads/$branch\" $sha"
     exit 0
 fi
 if [ -n "$worktree" ]; then
     echo "The local $branch is merged but checked out in $worktree. When that worktree is clean, run:"
-    echo "  git worktree remove \"$worktree\" && git branch -d \"$branch\""
+    echo "  git worktree remove \"$worktree\" && git update-ref --no-deref -d \"refs/heads/$branch\" $sha"
 elif git -C "$root" update-ref --no-deref -d "refs/heads/$branch" "$sha"; then
     git -C "$root" config --remove-section "branch.$branch" 2>/dev/null || true
     echo "Deleted the local $branch (it was at the merged ${sha:0:7})."
