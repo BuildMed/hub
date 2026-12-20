@@ -1,6 +1,6 @@
 # Download Worker
 
-ADR 0003's Cloudflare Worker, on the Free plan at a `workers.dev` address. It checks a tester key against Workers KV, then streams exactly one object from the R2 bucket `buildmed-hub-builds` per request. It **authorises** downloads and nothing more: integrity comes from the signed release records and chunk hashes (ADR 0002), so a compromised Worker or bucket still can't make the launcher install tampered files.
+ADR 0003's Cloudflare Worker, on the Free plan at the custom domain `dl.buildmed.org` (`DEPLOY.md`). It checks a tester key against Workers KV, then streams exactly one object from the R2 bucket `buildmed-hub-builds` per request. It **authorises** downloads and nothing more: integrity comes from the signed release records and chunk hashes (ADR 0002), so a compromised Worker or bucket still can't make the launcher install tampered files.
 
 It runs on Cloudflare, never on players' machines, so it doesn't ship with the launcher. It is a standalone Cargo workspace with its own `Cargo.lock`, kept out of any root workspace.
 

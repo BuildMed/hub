@@ -4,9 +4,10 @@
 name = "buildmed-hub-worker"
 main = "build/index.js"
 compatibility_date = "2026-12-01"
-# Served only at the workers.dev address (ADR 0003): no custom domain, no route, no preview URLs.
-workers_dev = true
+# Served only at the custom domain dl.buildmed.org (owner, 2026-12-20): workers.dev and preview URLs are off.
+workers_dev = false
 preview_urls = false
+routes = [{ pattern = "dl.buildmed.org", custom_domain = true }]
 
 [build]
 command = "worker-build --release"
@@ -17,8 +18,8 @@ bucket_name = "buildmed-hub-builds"
 
 [[kv_namespaces]]
 binding = "TESTER_KEYS"
-# Replaced at deploy time with the namespace ID `wrangler kv namespace create` prints (README, "Deploying").
-id = "00000000000000000000000000000000"
+# The deployed namespace `buildmed-hub-tester-keys` (created 2026-12-20). Not a credential.
+id = "6b59ec8f88d24487b9697828ad696453"
 
 [observability]
 enabled = true
