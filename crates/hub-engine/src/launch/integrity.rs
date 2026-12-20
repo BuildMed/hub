@@ -13,18 +13,20 @@
 //! **Pins (Windows):** every folder the descriptor implies is opened pinned
 //! ([`Fs::open_dir_pinned`]: nobody can rename or delete it) before any of
 //! its files is read, and every checked file is pinned (nobody can write,
-//! replace or rename it). The handles come back as [`Pins`], held until the
-//! process has started, so every path the product resolves at start names
-//! what was checked. Unix has no sharing modes, so a pin there would hold
-//! nothing: each file is closed once checked, and each file's folders are
-//! opened for it and closed after, so a build of thousands of files and
-//! hundreds of folders stays within the process's descriptor limit.
+//! replace or rename it). The handles come back as [`Pins`]: file pins are
+//! released once the process has started, while folder pins stay in
+//! [`Launched`](super::Launched) until the product exits, so every path the
+//! product resolves keeps naming what was checked. Unix has no sharing modes,
+//! so a pin there would hold nothing: each file is closed once checked, and
+//! each file's folders are opened for it and closed after, so a build of
+//! thousands of files and hundreds of folders stays within the process's
+//! descriptor limit.
 //!
 //! **Which error:** when several of these files fail, the one reported is the
 //! first in the descriptor's order (the entry executable is checked before
-//! all of them, so a change to it is reported first). After a failure, files after it in that order are
-//! skipped (a read in progress stops at its next buffer), and files before it
-//! are still checked.
+//! all of them, so a change to it is reported first). After a failure, files
+//! after it in that order are skipped (a read in progress stops at its next
+//! buffer), and files before it are still checked.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -48,11 +50,20 @@ const MAX_WORKERS: usize = 8;
 /// Whether a pinned handle protects anything on this platform.
 const PINS_HOLD: bool = cfg!(windows);
 
-/// The checked files' and folders' handles, held until the product has
-/// started (Windows; empty on Unix).
+/// The checked files' and folders' handles (Windows; empty on Unix).
+/// File pins are held until the process has started; folder pins are returned
+/// via [`Pins::into_folders`] so [`Launched`](super::Launched) can hold them
+/// until the product exits.
 pub(super) struct Pins<D> {
-    _folders: Vec<D>,
+    folders: Vec<D>,
     _files: Vec<File>,
+}
+
+impl<D> Pins<D> {
+    /// Drops the file pins and returns the pinned folder handles.
+    pub(super) fn into_folders(self) -> Vec<D> {
+        self.folders
+    }
 }
 
 /// Checks every descriptor file but `skip` (the entry executable, checked
@@ -153,7 +164,7 @@ fn verify_files_with<F: Fs>(
         return Err(e);
     }
     Ok(Pins {
-        _folders: folders
+        folders: folders
             .map(|f| f.into_values().filter_map(|f| f.dir.owned()).collect())
             .unwrap_or_default(),
         _files: pinned.into_inner().unwrap_or_else(|e| e.into_inner()),
@@ -381,7 +392,11 @@ mod tests {
         let mut offset = 0;
         while offset < len {
             let n = (len - offset).min(4 * MIB);
-            let digest = blake3::hash(format!("{path}@{offset}").as_bytes());
+            let digest = if len <= 4 * MIB {
+                hash
+            } else {
+                blake3::hash(format!("{path}@{offset}").as_bytes())
+            };
             chunks.push(json!({
                 "blake3": digest.to_hex().to_string(),
                 "length": n,
@@ -414,6 +429,74 @@ mod tests {
 
     #[cfg(not(target_os = "linux"))]
     fn evict(_path: &Path) {}
+
+    /// Reads and hashes every file in `layout` bypassing Windows' file cache
+    /// (`FILE_FLAG_NO_BUFFERING`), so the benchmark measures cold disk reads on
+    /// Windows where `evict` is a no-op. Every file in `launch_check_throughput`
+    /// is a multiple of 4 KiB.
+    #[cfg(windows)]
+    fn hash_unbuffered(root: &Path, layout: &[(String, u64, bool)], workers: usize) {
+        use std::alloc::{Layout, alloc_zeroed, dealloc};
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
+
+        struct AlignedBuf(*mut u8, Layout);
+        impl AlignedBuf {
+            fn new(size: usize) -> Self {
+                let layout = Layout::from_size_align(size, 4096).unwrap();
+                // SAFETY: non-zero layout; zeroed so `&mut [u8]` is initialized.
+                let ptr = unsafe { alloc_zeroed(layout) };
+                assert!(!ptr.is_null());
+                Self(ptr, layout)
+            }
+            fn as_mut_slice(&mut self) -> &mut [u8] {
+                // SAFETY: exclusively borrowed, initialized for `self.1.size()` bytes.
+                unsafe { std::slice::from_raw_parts_mut(self.0, self.1.size()) }
+            }
+        }
+        impl Drop for AlignedBuf {
+            fn drop(&mut self) {
+                // SAFETY: matches `alloc_zeroed` in `new`.
+                unsafe { dealloc(self.0, self.1) };
+            }
+        }
+
+        let mut work: Vec<(&str, u64)> = layout.iter().map(|(p, l, _)| (p.as_str(), *l)).collect();
+        work.sort_by_key(|(_, l)| std::cmp::Reverse(*l));
+        let next = AtomicUsize::new(0);
+        let worker = || {
+            let mut buf = AlignedBuf::new(READ_BUFFER);
+            let slice = buf.as_mut_slice();
+            while let Some(&(rel, len)) = work.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let mut f = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(FILE_FLAG_NO_BUFFERING)
+                    .open(root.join(rel))
+                    .unwrap();
+                let mut hasher = blake3::Hasher::new();
+                let mut read = 0u64;
+                while read < len {
+                    let n = f.read(slice).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&slice[..n]);
+                    read += n as u64;
+                }
+                assert_eq!(read, len);
+                let _ = hasher.finalize();
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 1..workers.clamp(1, work.len().max(1)) {
+                std::thread::Builder::new()
+                    .name("buildmed-bench-unbuffered".into())
+                    .spawn_scoped(scope, worker)
+                    .unwrap();
+            }
+            worker();
+        });
+    }
 
     /// The launch check's throughput on a synthetic MedSim-sized build:
     /// `BUILDMED_BENCH_GIB` GiB (default 4) in about a thousand files per GiB,
@@ -488,6 +571,11 @@ mod tests {
         let dir = OsFs.open_path(&root).unwrap();
 
         let gib_total = total as f64 / (1024.0 * MIB as f64);
+        let pass_label = if cfg!(target_os = "linux") {
+            "cold"
+        } else {
+            "cached"
+        };
         for workers in [1, 2, 4, 8] {
             for (path, _, _) in &layout {
                 evict(&root.join(path));
@@ -496,7 +584,17 @@ mod tests {
             verify_files_with(&OsFs, &dir, &root, &descriptor, None, workers).unwrap();
             let s = t.elapsed().as_secs_f64();
             eprintln!(
-                "cold, {workers} workers: {s:.2} s, {:.2} GiB/s",
+                "{pass_label}, {workers} workers: {s:.2} s, {:.2} GiB/s",
+                gib_total / s
+            );
+        }
+        #[cfg(windows)]
+        for workers in [1, 2, 4, 8] {
+            let t = Instant::now();
+            hash_unbuffered(&root, &layout, workers);
+            let s = t.elapsed().as_secs_f64();
+            eprintln!(
+                "unbuffered (FILE_FLAG_NO_BUFFERING), {workers} workers: {s:.2} s, {:.2} GiB/s",
                 gib_total / s
             );
         }

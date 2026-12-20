@@ -13,122 +13,15 @@
 //!
 //! "Query failed" covers a token that can't be opened, either query failing,
 //! and any pair the first three rows don't name (`0` with `Full`, `1` with
-//! `Limited`, an unknown type): fail closed. [`classify`] is the table;
-//! [`elevation_from`] is the seam the tests drive.
+//! `Limited`, an unknown type): fail closed. The token check itself lives in
+//! [`hub_engine::elevation`]; [`startup_for`] maps it to what the hub does at
+//! startup.
 //!
 //! Quitting on the `Full` row is how the hub "refuses to launch products"
 //! (#37): nothing else has started yet, so no download, Library write or
 //! product launch can happen in an elevated hub.
 
-/// How this process's token relates to administrator rights.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Elevation {
-    /// A normal, unelevated token.
-    Standard,
-    /// Elevated through UAC ("Run as administrator").
-    Elevated,
-    /// Elevated with no split token: UAC is off, or this is the built-in
-    /// Administrator account, so every process the user starts is elevated.
-    AlwaysElevated,
-}
-
-/// `TokenElevationType`'s values (`TOKEN_ELEVATION_TYPE`).
-const TYPE_DEFAULT: i32 = 1;
-const TYPE_FULL: i32 = 2;
-const TYPE_LIMITED: i32 = 3;
-
-/// ADR 0004's table: `TokenIsElevated` and `TokenElevationType` read
-/// together. `None` is the "query failed" row: a pair no other row names.
-pub fn classify(is_elevated: u32, elevation_type: i32) -> Option<Elevation> {
-    match (is_elevated, elevation_type) {
-        (0, TYPE_LIMITED | TYPE_DEFAULT) => Some(Elevation::Standard),
-        (1, TYPE_FULL) => Some(Elevation::Elevated),
-        (1, TYPE_DEFAULT) => Some(Elevation::AlwaysElevated),
-        _ => None,
-    }
-}
-
-/// Applies [`classify`] to a token reading. A failed query, or a pair the
-/// table doesn't name, is an error, which the callers treat as elevated.
-pub fn elevation_from(
-    query: impl FnOnce() -> std::io::Result<(u32, i32)>,
-) -> std::io::Result<Elevation> {
-    let (is_elevated, elevation_type) = query()?;
-    classify(is_elevated, elevation_type).ok_or_else(|| {
-        std::io::Error::other(format!(
-            "unexpected token elevation: TokenIsElevated {is_elevated}, \
-            TokenElevationType {elevation_type}"
-        ))
-    })
-}
-
-/// Reads this process's token, from ADR 0004's table.
-pub fn elevation() -> std::io::Result<Elevation> {
-    elevation_from(query_token)
-}
-
-/// Reads `TokenIsElevated` and `TokenElevationType` from this process's token.
-#[cfg(windows)]
-fn query_token() -> std::io::Result<(u32, i32)> {
-    use std::mem::size_of;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-    use windows_sys::Win32::Security::{
-        GetTokenInformation, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_QUERY, TokenElevation,
-        TokenElevationType,
-    };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    let mut token: HANDLE = std::ptr::null_mut();
-    // SAFETY: GetCurrentProcess returns a pseudo-handle that needs no closing,
-    // and `token` is a valid out-pointer for the duration of the call.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-
-    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
-    let mut returned = 0u32;
-    // SAFETY: `token` is open with TOKEN_QUERY; the buffer is a TOKEN_ELEVATION
-    // of exactly the size passed in.
-    let ok = unsafe {
-        GetTokenInformation(
-            token,
-            TokenElevation,
-            (&raw mut elevation).cast(),
-            size_of::<TOKEN_ELEVATION>() as u32,
-            &mut returned,
-        )
-    };
-    let mut error = (ok == 0).then(std::io::Error::last_os_error);
-
-    let mut elevation_type: TOKEN_ELEVATION_TYPE = 0;
-    if error.is_none() {
-        // SAFETY: as above, with a TOKEN_ELEVATION_TYPE buffer of the size passed in.
-        let ok = unsafe {
-            GetTokenInformation(
-                token,
-                TokenElevationType,
-                (&raw mut elevation_type).cast(),
-                size_of::<TOKEN_ELEVATION_TYPE>() as u32,
-                &mut returned,
-            )
-        };
-        error = (ok == 0).then(std::io::Error::last_os_error);
-    }
-    // SAFETY: `token` was opened above and is closed exactly once.
-    unsafe { CloseHandle(token) };
-
-    match error {
-        Some(error) => Err(error),
-        None => Ok((elevation.TokenIsElevated, elevation_type)),
-    }
-}
-
-/// macOS and Linux are checked when they come into scope (ADR 0001); until
-/// then they read as a standard user's token.
-#[cfg(not(windows))]
-fn query_token() -> std::io::Result<(u32, i32)> {
-    Ok((0, TYPE_DEFAULT))
-}
+pub use hub_engine::elevation::{Elevation, elevation};
 
 /// The `Full` row's message. ADR 0004 says "Restart BuildMed Hub from the
 /// Start menu"; the Start menu shortcut is optional in setup, so the message
@@ -226,10 +119,11 @@ fn show_error(message: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Elevation, Startup, TYPE_DEFAULT, TYPE_FULL, TYPE_LIMITED, classify, elevation_from,
-        startup_for,
+    use hub_engine::elevation::{
+        Elevation, TYPE_DEFAULT, TYPE_FULL, TYPE_LIMITED, classify, elevation_from,
     };
+
+    use super::{Startup, startup_for};
 
     /// Every row of ADR 0004's table, plus the pairs it sends to "query failed".
     #[test]

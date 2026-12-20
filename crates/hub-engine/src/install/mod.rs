@@ -149,9 +149,13 @@ fn io_at(path: &Path) -> impl Fn(std::io::Error) -> InstallError + '_ {
     }
 }
 
-/// Proof that this hub holds a product's lock. Dropping it releases the lock.
-/// Hold it from before [`stage`](crate::download::stage) until activation
-/// returns.
+/// Proof that this hub holds a product's activation lock. Dropping it releases
+/// the lock.
+///
+/// Take it for [`Machine::activate`], [`Machine::collect_old_builds`] and
+/// launching, not while downloading or staging, so players can still launch
+/// the installed build during an update. Two concurrent updates of one product
+/// are kept apart by a separate staging lock instead.
 #[derive(Debug)]
 pub struct ProductLock {
     product: ProductId,

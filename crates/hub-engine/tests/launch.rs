@@ -64,6 +64,17 @@ fn launch_child() {
             std::thread::sleep(Duration::from_millis(1500));
             std::fs::write(out, b"done").unwrap();
         }
+        "quick-parent" => {
+            #[allow(clippy::zombie_processes)]
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(child_args("quick-late", &out, &[]))
+                .spawn()
+                .unwrap();
+        }
+        "quick-late" => {
+            std::thread::sleep(Duration::from_millis(50));
+            std::fs::write(out, b"quick").unwrap();
+        }
         other => panic!("unknown child mode {other}"),
     }
 }
@@ -898,10 +909,140 @@ async fn a_file_removed_while_the_build_is_checked_blocks_the_launch() {
     assert!(r.plans().is_empty());
 }
 
+#[tokio::test]
+async fn a_file_planted_in_hub_while_hashing_blocks_the_launch() {
+    for rel in [".hub/planted.txt", ".hub/roots/2.json"] {
+        let world = installed("launch-planted-hub").await;
+        let plant = world.build_dir("v1").join(rel);
+        let machine = Machine::with_fs(
+            Planting {
+                trigger: "deep.txt",
+                plant: plant.clone(),
+                remove: false,
+            },
+            &world.state,
+            vec![world.library.clone()],
+        );
+        let (launcher, r) = recorder();
+        let store = MemStore::default();
+        let err = launcher
+            .launch(
+                &machine,
+                &Trust::new(embedded(&[]), &store),
+                &world.library,
+                &product(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&err, LaunchError::Evidence { path, .. } if *path == plant),
+            "{rel}: {err:?}"
+        );
+        assert!(err.needs_repair(), "{rel}: {err:?}");
+        assert!(r.plans().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_missing_library_reports_library_missing() {
+    let world = installed("launch-missing-lib").await;
+    let missing = world.root.join("disconnected-library");
+    let (launcher, r) = recorder();
+    let store = MemStore::default();
+    let err = launcher
+        .launch(
+            &world.machine(),
+            &Trust::new(embedded(&[]), &store),
+            &missing,
+            &product(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(&err, LaunchError::LibraryMissing { path } if *path == missing),
+        "{err:?}"
+    );
+    assert!(!err.needs_repair());
+    assert!(r.plans().is_empty());
+}
+
+/// On Windows, another program (such as antivirus or backup software) holding
+/// a build folder with `DELETE` access conflicts with `open_dir_pinned`,
+/// returning `LaunchError::InUse` ("try again") rather than a generic I/O
+/// error, and `needs_repair()` is false.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_sharing_violation_on_a_build_folder_reports_in_use() {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+
+    let world = installed("launch-sharing").await;
+    let held_dir = world.build_dir("v1");
+    let wide: Vec<u16> = held_dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: NUL-terminated UTF-16 path; the returned handle is checked before wrapping.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            DELETE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    assert_ne!(raw, INVALID_HANDLE_VALUE);
+    // SAFETY: CreateFileW succeeded, so we own the handle.
+    let holder = unsafe { OwnedHandle::from_raw_handle(raw as _) };
+
+    let (launcher, r) = recorder();
+    let err = launch_with(&world, &launcher, &[]).unwrap_err();
+    assert!(
+        matches!(&err, LaunchError::InUse { path } if *path == held_dir),
+        "{err:?}"
+    );
+    assert!(!err.needs_repair());
+    assert!(r.plans().is_empty());
+
+    // Once the other program releases its handle, launching works again.
+    drop(holder);
+    r.finish();
+    let mut launched = launch_with(&world, &launcher, &[]).unwrap();
+    launched.wait().unwrap();
+}
+
+/// On Windows, waiting for a job whose first process exited before its child
+/// wakes via the job completion port without polling.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn job_completion_port_waits_for_short_lived_child() {
+    let world = World::new("launch-iocp");
+    let out = world.out("quick.txt");
+    let arguments = child_args("quick-parent", &out, &[]);
+    world
+        .install(&app(&arguments, None, "v1 "), "v1", None)
+        .await;
+
+    let launcher = Launcher::new().with_elevation(standard);
+    let mut launched = launch_with(&world, &launcher, &[]).unwrap();
+    let exited = tokio::task::spawn_blocking(move || launched.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(std::fs::read(&out).unwrap(), b"quick");
+    assert_eq!(exited.exit.code, Some(0));
+    assert!(!launcher.running().is_running(&product()));
+}
+
 /// While the product starts, every file of the build that was checked is
 /// still pinned (nobody can write, replace or rename it), and so is every
 /// folder of the build (nobody can rename it and put another in its place).
-/// Once it has started, the pins are gone.
+/// Once it has started, file pins are released so the running product isn't
+/// blocked from opening its own files, while folder pins stay in [`Launched`]
+/// until the product exits.
 #[cfg(windows)]
 #[tokio::test]
 async fn every_checked_file_and_folder_stays_pinned_until_the_process_has_started() {
@@ -913,6 +1054,7 @@ async fn every_checked_file_and_folder_stays_pinned_until_the_process_has_starte
         files: Vec<PathBuf>,
         folders: Vec<PathBuf>,
         held: Arc<Mutex<Vec<Probed>>>,
+        done: Arc<(Mutex<bool>, Condvar)>,
     }
     fn try_rename(from: &Path) -> Option<i32> {
         let to = from.with_extension("moved");
@@ -938,10 +1080,7 @@ async fn every_checked_file_and_folder_stays_pinned_until_the_process_has_starte
             for d in &self.folders {
                 held.push((d.clone(), None, try_rename(d)));
             }
-            Ok(Box::new(Recorded(Arc::new((
-                Mutex::new(true),
-                Condvar::new(),
-            )))))
+            Ok(Box::new(Recorded(self.done.clone())))
         }
     }
     let world = World::new("launch-pins");
@@ -961,22 +1100,25 @@ async fn every_checked_file_and_folder_stays_pinned_until_the_process_has_starte
     .map(|f| build.join(f))
     .collect();
     // `media` holds one pinned file; `data` holds only a pinned folder and
-    // a file, so it is refused both ways.
-    let folders: Vec<PathBuf> = ["data/more", "data", "media"]
+    // a file, so it is refused both ways; `build` itself is also pinned.
+    let folders: Vec<PathBuf> = ["data/more", "data", "media", "bin"]
         .iter()
         .map(|f| build.join(f))
+        .chain(std::iter::once(build.clone()))
         .collect();
     let held = Arc::new(Mutex::new(Vec::new()));
+    let done = Arc::new((Mutex::new(false), Condvar::new()));
     let launcher = Launcher::with_spawner(Probe {
         files: files.clone(),
         folders: folders.clone(),
         held: held.clone(),
+        done: done.clone(),
     })
     .with_elevation(standard);
     let mut launched = launch_with(&world, &launcher, &[]).unwrap();
-    let held = held.lock().unwrap().clone();
-    assert_eq!(held.len(), files.len() + folders.len());
-    for (path, write, rename) in &held {
+    let held_during_spawn = held.lock().unwrap().clone();
+    assert_eq!(held_during_spawn.len(), files.len() + folders.len());
+    for (path, write, rename) in &held_during_spawn {
         if files.contains(path) {
             assert_eq!(*write, Some(SHARING), "{path:?} could be written");
         }
@@ -984,14 +1126,29 @@ async fn every_checked_file_and_folder_stays_pinned_until_the_process_has_starte
         // by pinned files below it would give access denied.
         assert_eq!(*rename, Some(SHARING), "{path:?} could be renamed");
     }
-    launched.wait().unwrap();
-    drop(launched);
-    // The pins went with the start.
+
+    // While the product runs: file pins are gone, but folder pins stay held in
+    // `Launched` until it exits, and a second launch of the same build works.
     for f in &files {
         std::fs::OpenOptions::new().write(true).open(f).unwrap();
     }
     for d in &folders {
-        assert_eq!(try_rename(d), None, "{d:?}");
+        assert_eq!(
+            try_rename(d),
+            Some(SHARING),
+            "{d:?} should stay pinned while running"
+        );
+    }
+    let mut second = launch_with(&world, &launcher, &[]).unwrap();
+
+    // Signal exit and wait on both launches: the folder pins are released.
+    *done.0.lock().unwrap() = true;
+    done.1.notify_all();
+    launched.wait().unwrap();
+    second.wait().unwrap();
+    drop((launched, second));
+    for d in &folders {
+        assert_eq!(try_rename(d), None, "{d:?} should be unpinned after exit");
     }
 }
 
@@ -1225,29 +1382,57 @@ async fn a_copied_or_moved_product_isnt_launched() {
 /// A process whose exit can't be confirmed keeps its build counted.
 #[tokio::test]
 async fn a_build_stays_running_until_its_exit_is_confirmed() {
-    struct Unknown;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+
+    struct Unknown {
+        waits: Arc<AtomicUsize>,
+        dropped: mpsc::Sender<()>,
+    }
     impl Process for Unknown {
         fn wait(&mut self) -> std::io::Result<ExitCode> {
+            self.waits.fetch_add(1, Ordering::SeqCst);
             Err(std::io::Error::other("the job can't be queried"))
         }
         fn is_running(&mut self) -> std::io::Result<bool> {
             Err(std::io::Error::other("the job can't be queried"))
         }
     }
-    struct Spawns;
+    impl Drop for Unknown {
+        fn drop(&mut self) {
+            let _ = self.dropped.send(());
+        }
+    }
+    struct Spawns {
+        waits: Arc<AtomicUsize>,
+        dropped: Mutex<Option<mpsc::Sender<()>>>,
+    }
     impl Spawn for Spawns {
         fn spawn(&self, _: &Plan) -> std::io::Result<Box<dyn Process>> {
-            Ok(Box::new(Unknown))
+            Ok(Box::new(Unknown {
+                waits: Arc::clone(&self.waits),
+                dropped: self.dropped.lock().unwrap().take().unwrap(),
+            }))
         }
     }
     let world = installed("launch-unknown").await;
-    let launcher = Launcher::with_spawner(Spawns).with_elevation(standard);
+    let waits = Arc::new(AtomicUsize::new(0));
+    let (tx, rx) = mpsc::channel();
+    let launcher = Launcher::with_spawner(Spawns {
+        waits: Arc::clone(&waits),
+        dropped: Mutex::new(Some(tx)),
+    })
+    .with_elevation(standard);
     let mut launched = launch_with(&world, &launcher, &[]).unwrap();
     assert!(launched.wait().is_err());
+    assert_eq!(waits.load(Ordering::SeqCst), 1);
     assert!(launcher.running().is_running(&product()));
-    // Dropped unconfirmed: still counted.
+    // Dropped unconfirmed: the background waiter calls `wait`, forgets the
+    // guard, and only then drops `Unknown`, signalling `rx` with no sleep.
     drop(launched);
-    std::thread::sleep(Duration::from_millis(100));
+    rx.recv_timeout(Duration::from_secs(5))
+        .expect("the background exit thread finished");
+    assert_eq!(waits.load(Ordering::SeqCst), 2);
     assert!(launcher.running().is_running(&product()));
 }
 

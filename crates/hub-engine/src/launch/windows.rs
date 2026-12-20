@@ -9,21 +9,26 @@
 //!   it is in. No limit allows breaking away, so every process the product
 //!   starts (an Unreal stub that starts the real game and exits, a crash
 //!   reporter) is counted. The job doesn't kill them when the hub exits.
-//! - **Running** means the job still has an active process.
+//! - **Running** means the job still has an active process. Waiting uses an
+//!   I/O completion port (`JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO`), with no
+//!   polling.
 
-use std::ffi::OsString;
+use std::ffi::{OsString, c_void};
 use std::io;
 use std::mem::size_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+use windows_sys::Win32::System::IO::{
+    CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED,
+};
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-    JobObjectBasicAccountingInformation, QueryInformationJobObject,
+    AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectAssociateCompletionPortInformation,
+    JobObjectBasicAccountingInformation, QueryInformationJobObject, SetInformationJobObject,
 };
 use windows_sys::Win32::System::Threading::{
     CREATE_DEFAULT_ERROR_MODE, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
@@ -33,8 +38,11 @@ use windows_sys::Win32::System::Threading::{
 
 use super::{ExitCode, LaunchError, Plan, Process, command_line};
 
-/// How often the job is checked once the first process has exited.
-const POLL: Duration = Duration::from_millis(200);
+/// Completion key attached to a job object's I/O completion port.
+const JOB_COMPLETION_KEY: usize = 1;
+/// `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO` (`winnt.h`), here to avoid another
+/// `windows-sys` feature.
+const JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO: u32 = 4;
 /// `MAX_PATH`, counting the terminating NUL.
 const MAX_PATH: usize = 260;
 
@@ -163,6 +171,29 @@ pub(super) fn spawn(plan: &Plan) -> io::Result<Box<dyn Process>> {
     // SAFETY: CreateJobObjectW succeeded, so we own the handle.
     let job = unsafe { OwnedHandle::from_raw_handle(job as _) };
 
+    // SAFETY: INVALID_HANDLE_VALUE creates a new completion port.
+    let iocp = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1) };
+    if iocp.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: CreateIoCompletionPort succeeded, so we own the handle.
+    let iocp = unsafe { OwnedHandle::from_raw_handle(iocp as _) };
+
+    let port = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+        CompletionKey: JOB_COMPLETION_KEY as *mut c_void,
+        CompletionPort: iocp.as_raw_handle() as HANDLE,
+    };
+    // SAFETY: both handles are valid and `port` is correctly sized. Associated
+    // before any process joins the job so ACTIVE_PROCESS_ZERO cannot be missed.
+    check(unsafe {
+        SetInformationJobObject(
+            job.as_raw_handle() as HANDLE,
+            JobObjectAssociateCompletionPortInformation,
+            (&raw const port).cast(),
+            size_of::<JOBOBJECT_ASSOCIATE_COMPLETION_PORT>() as u32,
+        )
+    })?;
+
     let startup = STARTUPINFOW {
         cb: size_of::<STARTUPINFOW>() as u32,
         ..Default::default()
@@ -207,6 +238,7 @@ pub(super) fn spawn(plan: &Plan) -> io::Result<Box<dyn Process>> {
     }
     Ok(Box::new(JobProcess {
         job,
+        iocp,
         process,
         exit: None,
     }))
@@ -214,6 +246,7 @@ pub(super) fn spawn(plan: &Plan) -> io::Result<Box<dyn Process>> {
 
 struct JobProcess {
     job: OwnedHandle,
+    iocp: OwnedHandle,
     process: OwnedHandle,
     exit: Option<ExitCode>,
 }
@@ -261,10 +294,29 @@ impl Process for JobProcess {
                 exit
             }
         };
-        while self.active()? > 0 {
-            std::thread::sleep(POLL);
+        if self.active()? == 0 {
+            return Ok(exit);
         }
-        Ok(exit)
+        loop {
+            let mut msg = 0u32;
+            let mut key = 0usize;
+            let mut overlapped: *mut OVERLAPPED = null_mut();
+            // SAFETY: `iocp` is our open completion port and all out-pointers
+            // are valid for the call. `overlapped` carries a job event value
+            // (not a memory pointer) and is never dereferenced.
+            check(unsafe {
+                GetQueuedCompletionStatus(
+                    self.iocp.as_raw_handle() as HANDLE,
+                    &mut msg,
+                    &mut key,
+                    &mut overlapped,
+                    INFINITE,
+                )
+            })?;
+            if key == JOB_COMPLETION_KEY && msg == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO {
+                return Ok(exit);
+            }
+        }
     }
 
     fn is_running(&mut self) -> io::Result<bool> {
