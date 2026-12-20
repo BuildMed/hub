@@ -38,7 +38,7 @@ The engine reads `TokenElevation.TokenIsElevated` and `TokenElevationType` toget
 
 **Owners:** the "owned by Administrators or SYSTEM" rule applies to exactly two kinds of object: the machine-wide folders setup creates ("Machine-wide folders": `%ProgramFiles%\BuildMed\`, `Library\` itself, `%ProgramData%\BuildMed\`, `Hub\`, `state\`, `state\index\`, `state\locks\`, `trust\`), and the hub's install folder with everything in it, including any parents setup creates for a custom install folder. OS-managed roots may keep the owner Windows gives them: drive roots, `%ProgramFiles%` and `%ProgramData%` may be owned by TrustedInstaller, SYSTEM or Administrators. Some objects are created unelevated, so they are owned by whichever user made them, and the rule doesn't apply to them: product folders and everything inside them, custom Libraries and their parents, the files in `state\index\` and `state\locks\`, and per-user checkpoints. Their safety comes from the signed evidence checked before launch, not from their owner.
 
-**Writing protected files:** they're always written as a new temporary file (`CREATE_NEW`) in the same folder, then renamed into place with `MoveFileEx(MOVEFILE_REPLACE_EXISTING)`. An existing protected file is never opened for writing.
+**Writing protected files:** setup creates a new temporary file in the same folder and replaces the destination atomically. It never opens an existing protected file for writing. For the machine anchor (#53, 2026-12-20), setup uses `FILE_CREATE` relative to the open `trust\` handle. It flushes the new file, renames it by handle with `FileRenameInformationEx` (replace and POSIX flags, the same folder handle as destination), then flushes the committed handle. Readers sharing delete keep the old copy. A failed final flush stops setup and leaves the committed name in place.
 
 ## The launcher
 
@@ -157,7 +157,7 @@ Otherwise **setup stops** and names the folder. A typical cause is a standard us
 
 **Listing and recursion limits (PR #125, 2026-12-20).** When opening a directory for listing returns `STATUS_SHARING_VIOLATION`, setup and uninstall retry up to five times with a 250 ms pause before each retry. This gives short-lived holders such as indexers time to release the folder and bounds the wait during a silent update. Other errors return immediately. Setup refuses a protected tree it cannot list.
 
-Setup checks the existing install tree and `trust\` recursively, including each descendant's owner, link count, reparse status and DACL. Inherit-only grants on subfolders count because new files inherit them. Uninstall removes `trust\` recursively by handle without following links. Both walks count the starting folder as depth zero and allow 32 levels of subfolders to bound stack use. Setup refuses deeper trees. Uninstall leaves over-limit folders in place and reports incomplete removal.
+Setup checks the existing install tree recursively, including each descendant's owner, link count, reparse status and DACL. Inherit-only grants on subfolders count because new files inherit them. Inside `trust\` setup accepts only `anchor.json` and its temporary sibling `anchor.tmp`, both regular single-link files with the inherited permissions. On a real uninstall the uninstaller removes `trust\` recursively by handle without following links. The recursive walks count the starting folder as depth zero and allow 32 levels of subfolders to bound stack use. Setup refuses deeper trees. Uninstall leaves over-limit folders in place and reports incomplete removal.
 
 **After setting permissions, setup checks again:**
 - it reads the resulting ACLs back;
@@ -218,7 +218,11 @@ Tests, run as two standard accounts:
   - the authorised epochs, and the **revoked epochs** listed by that root;
   - the highest accepted position for each product, channel and platform.
 
-  The installer raises it from the values embedded in the release and never lowers it, writing with the rule in "Writing protected files".
+  The installer raises it from the values embedded in the release and never lowers it, writing with the rule in "Writing protected files". NSIS reinstalls and upgrades proceed in place. Running the previous uninstaller first would erase the anchor before setup could compare it. A real uninstall through Windows Apps still removes it.
+
+  **Setup protocol (#53, 2026-12-20).** Setup acquires `anchor.tmp` exclusively before reading `anchor.json`. A previous temporary must pass the same checks and open exclusively for deletion before setup can discard it by handle. This prevents two setups from merging against the same old copy. The new file explicitly names Administrators as owner and inherits SYSTEM and Administrators full control and Users read only. Setup verifies those grants on the open file. A separate installer helper receives the input and output handles as standard streams and uses the engine's bounded parsers. It takes no paths and starts no hub. Setup runs it in a fresh protected subfolder of the verified install folder, removes it after use and publishes the temporary only on an explicit successful merge. Setup writes, runs and deletes the helper executable by path inside that handle-created folder because the verified install folder is owned by Administrators, the staging DACL grants Users nothing and setup holds the staging handle (`$3`) without share-delete. Setup disables backup, restore and take-ownership privileges for the helper and limits inherited handles to the trust files.
+
+  Setup raises the anchor before replacing the hub. If copying fails, the old hub keeps the raised anchor. It can verify a one-version step directly and fails closed on larger jumps until it can verify the intermediate roots.
 - **Per-user checkpoints** (`%LOCALAPPDATA%\org.buildmed.hub\trust\`) hold the same fields, plus the bytes of **every root version above the newest embedded one**, so the chain to the newest can be walked. Other standard users can't write there, and the unelevated hub raises them every time it accepts newer metadata.
 
 **Rules:**

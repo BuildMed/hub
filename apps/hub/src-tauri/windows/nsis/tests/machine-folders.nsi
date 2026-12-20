@@ -588,7 +588,7 @@ Section
   FileOpen $0 "$PD\BuildMed\Hub\trust\root.json" w
   FileClose $0
   !insertmacro RunSetup 1
-  !insertmacro ExpectOk "an ordinary file in trust" 0
+  !insertmacro ExpectStop "unexpected ordinary file in trust" "root.json"
   ; --- Children of trust\: check their DACLs and their own children (#52).
   ; A file in trust\ granting Users write access stops setup.
   !insertmacro SetSddl "$PD\BuildMed\Hub\trust\root.json" "D:P(A;;FA;;;SY)(A;;FA;;;$Me)(A;;0x120116;;;BU)"
@@ -600,17 +600,11 @@ Section
   !insertmacro SetSddl "$PD\BuildMed\Hub\trust\sub" "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;$Me)(A;;FR;;;BU)(A;OICIIO;FA;;;BU)"
   !insertmacro RunSetup 1
   !insertmacro ExpectStop "trust subfolder with inherit-only Users:F" "sub"
-  ; A clean subfolder in trust\ with a nested file granting Users write stops setup.
+  ; Even a clean subfolder with a narrow DACL is unexpected.
   !insertmacro SetSddl "$PD\BuildMed\Hub\trust\sub" "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;$Me)(A;OICI;FR;;;BU)"
-  FileOpen $0 "$PD\BuildMed\Hub\trust\sub\deep.json" w
-  FileClose $0
-  !insertmacro SetSddl "$PD\BuildMed\Hub\trust\sub\deep.json" "D:P(A;;FA;;;SY)(A;;FA;;;$Me)(A;;0x120116;;;BU)"
   !insertmacro RunSetup 1
-  !insertmacro ExpectStop "nested trust file with Users write" "deep.json"
-  ; A clean nested file inside trust\sub\ passes.
-  !insertmacro SetSddl "$PD\BuildMed\Hub\trust\sub\deep.json" "D:P(A;;FA;;;SY)(A;;FA;;;$Me)(A;;FR;;;BU)"
-  !insertmacro RunSetup 1
-  !insertmacro ExpectOk "nested trust subfolder and file with narrow DACLs" 0
+  !insertmacro ExpectStop "unexpected subfolder in trust" "Unexpected item"
+  RMDir "$PD\BuildMed\Hub\trust\sub"
   ; --- Ordinal "." and ".." in BuildMedForEachChild: a file named U+2024 in
   ; state\ must NOT be skipped as ".".
   IntFmt $R5 "%c" 0x2024
@@ -886,7 +880,7 @@ Section
     CreateDirectory "$R9"
   ${Next}
   !insertmacro RunSetup 1
-  !insertmacro ExpectStop "trust: depth 33 refused" "nested too deeply"
+  !insertmacro ExpectStop "trust: depth 33 refused at first child" "Unexpected item"
   StrCpy $R0 $PD
   Call BuildMedRemoveTrustAt
   !insertmacro ExpectStop "remove trust: depth 33 refused" "Left in place"

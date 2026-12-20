@@ -102,13 +102,11 @@ Function SetupPageShow
   ${NSD_OnClick} $SetupAdvancedLink SetupPageOpenAdvanced
 
   Call BuildMedInstallButton
-  ; Back only leads somewhere when the reinstall page came first and the
-  ; previous install is still there (not when the player chose to uninstall it).
-  ReadRegStr $0 SHCTX "${UNINSTKEY}" "UninstallString"
-  ${If} $0 == ""
-    !insertmacro BuildMedBackButton ${SW_HIDE}
-  ${Else}
+  ; Only a WiX migration shows the preceding reinstall page.
+  ${If} $WixSearchResult != ""
     !insertmacro BuildMedBackButton ${SW_SHOW}
+  ${Else}
+    !insertmacro BuildMedBackButton ${SW_HIDE}
   ${EndIf}
   GetDlgItem $0 $HWNDPARENT 1
   ${NSD_SetFocus} $0

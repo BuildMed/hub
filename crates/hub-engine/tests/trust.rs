@@ -23,6 +23,90 @@ fn trust<'a>(p: &Publisher, upto: usize, store: &'a MemStore) -> Trust<&'a MemSt
     )
 }
 
+// ---- Installer and machine anchor ----
+
+#[test]
+fn setup_only_raises_the_machine_anchor() {
+    let mut p = Publisher::new();
+    p.push_root(
+        "root-2",
+        &[(1, "release-1", "revoked"), (2, "release-2", "authorised")],
+    );
+    let mut beta = position(1, u64::MAX);
+    beta["channel"] = json!("beta");
+    let one = Embedded::parse(&p.embedded(1, &[7], json!([position(1, 90), beta]))).unwrap();
+    let fresh = one.raised_anchor(None).unwrap().unwrap();
+    let mut beta2 = beta.clone();
+    beta2["sequence"] = json!(4);
+    let two = Embedded::parse(&p.embedded(2, &[8], json!([position(2, 5), beta2]))).unwrap();
+    let raised = two.raised_anchor(Some(&fresh)).unwrap().unwrap();
+    assert_eq!(two.raised_anchor(Some(&raised)).unwrap().unwrap(), raised);
+    assert_eq!(one.raised_anchor(Some(&raised)).unwrap(), None);
+    let as_json = |b: &[u8]| serde_json::from_slice::<serde_json::Value>(b).unwrap();
+    assert_eq!(
+        as_json(&raised),
+        as_json(&p.anchor(2, &[1, 7, 8], json!([beta, position(2, 5)])))
+    );
+
+    // The same root can ship with higher floors. A missing track must survive.
+    let update = Embedded::parse(&p.embedded(2, &[], json!([position(2, 9)]))).unwrap();
+    let anchor = update.raised_anchor(Some(&raised)).unwrap();
+    assert_eq!(
+        as_json(anchor.as_ref().unwrap()),
+        as_json(&p.anchor(2, &[1, 7, 8], json!([beta, position(2, 9)])))
+    );
+    let store = MemStore {
+        anchor,
+        ..Default::default()
+    };
+    let hub = trust(&p, 2, &store);
+    assert!(matches!(
+        hub.accept(&test_track(), &p.evidence("release-2", 2, 8, 2, 2), NOW),
+        Err(TrustError::BelowFloor { .. })
+    ));
+    hub.accept(&test_track(), &p.evidence("release-2", 2, 9, 2, 2), NOW)
+        .unwrap();
+}
+
+#[test]
+fn setup_refuses_invalid_or_forked_anchors_and_unreadable_unions() {
+    let mut p = Publisher::new();
+    p.push_root("root-2", &[(1, "release-1", "authorised")]);
+    let embedded = Embedded::parse(&p.embedded(2, &[], json!([position(1, 1)]))).unwrap();
+    let mut fork = Publisher::new();
+    fork.roots.clear();
+    fork.root_keys.clear();
+    fork.push_root("other", &[(1, "release-1", "authorised")]);
+    let mut bad =
+        json!({"schema":1, "positions":[], "revoked_epochs":[], "root":stored(&p.roots[0])});
+    bad["root"]["sig"] = json!("broken");
+    for bytes in [
+        vec![],
+        b"{}".to_vec(),
+        serde_json::to_vec(&bad).unwrap(),
+        fork.anchor(1, &[], json!([])),
+        p.anchor(1, &[2, 1], json!([])),
+        p.anchor(1, &[], json!([position(1, 1), position(1, 2)])),
+    ] {
+        assert!(embedded.raised_anchor(Some(&bytes)).is_err());
+    }
+    let positions: Vec<_> = (0..4096)
+        .map(|i| {
+            let mut t = position(1, 1);
+            t["product"] = json!(format!("test-{i}"));
+            t
+        })
+        .collect();
+    let full = p.anchor(1, &[], json!(positions));
+    assert!(
+        Embedded::parse(&p.embedded(2, &[], json!([])))
+            .unwrap()
+            .raised_anchor(Some(&full))
+            .is_ok()
+    );
+    assert!(embedded.raised_anchor(Some(&full)).is_err());
+}
+
 // ---- Signatures and keys ----
 
 #[test]
