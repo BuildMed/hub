@@ -536,6 +536,84 @@ fn a_lower_position_is_refused_and_a_held_lock_stops_a_second_writer() {
 }
 
 #[test]
+fn credentials_file_works_by_flag_or_environment_only_outside_git() {
+    use std::fs;
+    use std::process::Command;
+
+    let tmp = TempDir::new("credentials");
+    let s3 = FakeS3::start();
+    let config = s3.config();
+    fs::create_dir(tmp.join("config")).unwrap();
+    let file = tmp.join("config/credentials");
+    fs::write(
+        &file,
+        format!(
+            "HUB_R2_ENDPOINT={}\nHUB_R2_ACCESS_KEY_ID={}\nHUB_R2_SECRET_ACCESS_KEY={}\n",
+            config.endpoint,
+            config.credentials.access_key_id,
+            common::fake_s3::fake_secret()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    // Planning signs a read-only bucket listing against the loopback fake.
+    let plan = |by_flag: bool| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_hub-publish"));
+        cmd.current_dir(tmp.path())
+            .args(["prune", "--plan-out", "plan.json"])
+            .env_remove("HUB_R2_CREDENTIALS")
+            .env_remove("HUB_R2_ENDPOINT")
+            .env_remove("HUB_R2_ACCESS_KEY_ID")
+            .env_remove("HUB_R2_SECRET_ACCESS_KEY");
+        if by_flag {
+            cmd.args(["--credentials", "config/credentials"]);
+        } else {
+            cmd.env("HUB_R2_CREDENTIALS", &file);
+        }
+        cmd.output().unwrap()
+    };
+    for by_flag in [true, false] {
+        let result = plan(by_flag);
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        fs::remove_file(tmp.join("plan.json")).unwrap();
+    }
+    fs::create_dir(tmp.join(".git")).unwrap();
+    for by_flag in [true, false] {
+        let result = plan(by_flag);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("inside a Git working tree"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn credentials_checks_follow_a_link_to_the_file() {
+    use hub_publish::store::R2Config;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let tmp = TempDir::new("linked-credentials");
+    let target = tmp.join("folder/credentials");
+    let link = tmp.join("link");
+    std::fs::create_dir(tmp.join("folder")).unwrap();
+    std::fs::write(&target, "").unwrap();
+    symlink(&target, &link).unwrap();
+    let refusal = || R2Config::load(Some(&link), |_| None).unwrap_err();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(refusal().contains("chmod 600"));
+    std::fs::write(tmp.join("folder/.git"), "gitdir: elsewhere").unwrap();
+    assert!(refusal().contains("inside a Git working tree"));
+}
+
+#[test]
 fn a_bad_signature_is_refused_by_the_store() {
     let s3 = FakeS3::start();
     let mut wrong = common::fake_s3::credentials();
