@@ -205,7 +205,8 @@ def run_installer_compile(makensis: Path) -> int:
             content = relaunch_file.read_text(encoding="mbcs", errors="replace") if relaunch_file.exists() else "<not started>"
             check("--from-abort" in content, "BuildMedRelaunchOldHub relaunched old hub with /ARGS", content)
         else:
-            print("skip  BuildMedRelaunchOldHub probe check: no desktop shell in this session")
+            prefix = "::notice::" if os.environ.get("GITHUB_ACTIONS") == "true" else ""
+            print(f"{prefix}SKIPPED BuildMedRelaunchOldHub probe check (no desktop shell in this session)")
     finally:
         time.sleep(0.5)
         shutil.rmtree(out, ignore_errors=True)

@@ -218,6 +218,7 @@ FunctionEnd
 ; checks as "Advanced options", without adding a "BuildMed Hub" folder.
 ; Abort in .onInit quits setup before anything is written.
 Function BuildMedCheckInitInstallDir
+  Push $0
   StrCpy $R1 ""
   StrCpy $R6 0 ; 1 when the command line has a /D= option
   ; `/D=` as typed. NSIS removes it from $CMDLINE before .onInit, strips
@@ -288,9 +289,11 @@ Function BuildMedCheckInitInstallDir
     ${Else}
       MessageBox MB_ICONSTOP|MB_OK "$R1"
     ${EndIf}
+    Pop $0
     Abort
   ${EndIf}
   StrCpy $INSTDIR "$R0"
+  Pop $0
 FunctionEnd
 
 Function AdvancedPageLeave

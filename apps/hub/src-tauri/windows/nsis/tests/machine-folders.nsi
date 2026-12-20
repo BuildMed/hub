@@ -876,6 +876,21 @@ Section
     IntOp $Failures $Failures + 1
     FileWrite $Results "FAIL  remove trust (absent): $R1$\r$\n"
   ${EndIf}
+  ; An empty directory just beyond the recursion limit must still be left
+  ; in place. Merely skipping descent would let disposition delete it.
+  !insertmacro FreshRoots
+  !insertmacro RunSetup 1
+  StrCpy $R9 "$PD\BuildMed\Hub\trust"
+  ${For} $0 1 33
+    StrCpy $R9 "$R9\d"
+    CreateDirectory "$R9"
+  ${Next}
+  !insertmacro RunSetup 1
+  !insertmacro ExpectStop "trust: depth 33 refused" "nested too deeply"
+  StrCpy $R0 $PD
+  Call BuildMedRemoveTrustAt
+  !insertmacro ExpectStop "remove trust: depth 33 refused" "Left in place"
+  !insertmacro ExpectExists "$R9" 1
   ; A junction at Hub\ stops removal and leaves the target's trust\ untouched.
   !insertmacro FreshRoots
   CreateDirectory "$Fixtures\hub_real\trust"
@@ -916,6 +931,38 @@ Section
   ${EndIf}
   !insertmacro ExpectSddl "$PF\BuildMed Hub" "${WANT_PARENT}"
 
+  ; Upgrade from a Program Files ACL with extra package and servicing
+  ; entries. Let Windows inherit both grants from the fixture parent.
+  !insertmacro FreshRoots
+  !insertmacro SetSddl "$PF" "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;$Me)(A;OICI;0x1200a9;;;BU)(A;OICI;0x1200a9;;;S-1-15-2-1)(A;OICI;FA;;;${BM_SID_TRUSTED_INSTALLER})"
+  CreateDirectory "$PF\BuildMed Hub"
+  FileOpen $0 "$PF\BuildMed Hub\BuildMed Hub.exe" w
+  FileClose $0
+  !insertmacro RunPrepInstDir "$PF\BuildMed Hub"
+  ${If} $R1 == ""
+  ${AndIf} $BuildMedInstDirRewritten = 1
+    FileWrite $Results "pass  instdir: upgrade without uninstall.exe normalises the folder DACL$\r$\n"
+  ${Else}
+    IntOp $Failures $Failures + 1
+    FileWrite $Results "FAIL  instdir: upgrade reason=<$R1> rewritten=$BuildMedInstDirRewritten$\r$\n"
+  ${EndIf}
+  !insertmacro ExpectSddl "$PF\BuildMed Hub" "${WANT_PARENT}"
+  !insertmacro RunPrepInstDir "$PF\BuildMed Hub"
+  ${If} $R1 == ""
+  ${AndIf} $BuildMedInstDirRewritten = 0
+    FileWrite $Results "pass  instdir: upgrade with matching descriptor needs no rewrite$\r$\n"
+  ${Else}
+    IntOp $Failures $Failures + 1
+    FileWrite $Results "FAIL  instdir: matching descriptor reason=<$R1> rewritten=$BuildMedInstDirRewritten$\r$\n"
+  ${EndIf}
+  CreateDirectory "$PF\BuildMed Hub\uninstall.exe"
+  !insertmacro RunPrepInstDir "$PF\BuildMed Hub"
+  !insertmacro ExpectStop "instdir: uninstaller is a directory" "uninstall.exe isn't a regular file"
+  Delete "$PF\BuildMed Hub\BuildMed Hub.exe"
+  CreateDirectory "$PF\BuildMed Hub\BuildMed Hub.exe"
+  !insertmacro RunPrepInstDir "$PF\BuildMed Hub"
+  !insertmacro ExpectStop "instdir: hub is a directory" "BuildMed Hub.exe isn't a regular file"
+
   ; 3. Existing empty folder with Users:F: refused and left unchanged.
   !insertmacro FreshRoots
   CreateDirectory "$PF\BuildMed Hub"
@@ -925,6 +972,7 @@ Section
   StrCpy $R3 $R2
   !insertmacro RunPrepInstDir "$PF\BuildMed Hub"
   !insertmacro ExpectStop "instdir: existing empty folder with Users:F refused" "BuildMed Hub"
+  !insertmacro ExpectStop "instdir: unsafe folder names the administrator action" "An administrator must fix or delete that folder"
   StrCpy $R0 "$PF\BuildMed Hub"
   Call TestSddl
   ${If} $R2 S== $R3
