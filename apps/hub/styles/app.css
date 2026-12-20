@@ -13,7 +13,7 @@
   /* Text. All three pass WCAG AA on every surface above. */
   --text: #ededee;
   --text-2: #a9a9ae;
-  --text-3: #86868c;
+  --text-3: #8e8e94;
   /* The accent, from the logo's teal (#00a9cc), a shade calmer. */
   --accent: #2aa7c2;
   --accent-hover: #3fb4cd;
@@ -21,7 +21,8 @@
   --accent-soft: rgba(42, 167, 194, 0.22);
   /* Status. */
   --danger: #c9363b;
-  --danger-hover: #d6444a;
+  /* Darker on hover, so white text stays above 4.5:1 (6.4:1). */
+  --danger-hover: #b02e33;
   --danger-text: #ff928f;
   --warning-text: #e8b562;
 
@@ -110,15 +111,17 @@ h3 {
     color 150ms ease;
 }
 
-/* Press: a small scale, so the button answers the moment it's pressed. */
-.action:active:not(:disabled):not(.action--progress),
-.action--resume:active,
-.dialog__primary:active:not(:disabled),
-.settings__button:active:not([aria-disabled="true"]),
-.status__button:active,
-.tester-key__button:active:not([aria-disabled="true"]),
-.settings__back:active,
-.signin:active {
+/* Press: a small scale, so the button answers the moment it's pressed.
+   Pointer presses only: a keyboard press (which shows the focus ring)
+   doesn't move, so keys stay instant. */
+.action:active:not(:focus-visible):not(:disabled):not(.action--progress),
+.action--resume:active:not(:focus-visible),
+.dialog__primary:active:not(:focus-visible):not(:disabled),
+.settings__button:active:not(:focus-visible):not([aria-disabled="true"]),
+.status__button:active:not(:focus-visible),
+.tester-key__button:active:not(:focus-visible):not([aria-disabled="true"]),
+.settings__back:active:not(:focus-visible),
+.signin:active:not(:focus-visible) {
   transform: scale(0.97);
 }
 
@@ -1580,6 +1583,11 @@ h3 {
 
   .toggle__thumb {
     transition-duration: 0ms;
+  }
+
+  /* The bar jumps to each new value instead of sliding. */
+  .action__fill {
+    transition: none;
   }
 
   /* No endless sweep: a still, half-filled bar says "working". */

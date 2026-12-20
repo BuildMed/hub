@@ -11,6 +11,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use crate::bridge::{self, HubError, Offer, Status, Step};
+use crate::confirm::{self, TwoPress};
 use crate::demo::{self, Data};
 use crate::focus_by_id;
 use crate::format;
@@ -22,12 +23,6 @@ const ACTION_ID: &str = "hero-action";
 const DIALOG_ID: &str = "install-dialog";
 const CANCEL_HINT_ID: &str = "cancel-hint";
 
-/// How long an armed Cancel waits for its second press. Long enough for a
-/// screen reader user to hear the hint and press again.
-const DISARM_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
-/// A second press sooner than this after arming is a double-click, ignored.
-const DOUBLE_PRESS_MS: f64 = 400.0;
-
 /// The Hub Test App's state and the actions on it, shared by the hero, the
 /// dialog and the demo switcher.
 #[derive(Clone, Copy)]
@@ -38,15 +33,9 @@ pub struct Hub {
     pub dialog: RwSignal<bool>,
     /// A one-off message about the last action (a refused Pause, say).
     pub notice: RwSignal<Option<String>>,
-    /// Cancel asks once more before it discards a download (#108): armed
-    /// by the first press, disarmed by Escape, a phase change or
-    /// `DISARM_AFTER`, never by losing focus, so a press that doesn't move
-    /// focus (UI Automation's Invoke, a screen reader) still completes it.
-    pub confirm_cancel: RwSignal<bool>,
-    /// When Cancel was armed (ms since the epoch), so a double-click can't
-    /// arm and confirm in one slip.
-    armed_at: StoredValue<f64>,
-    disarm_timer: StoredValue<Option<TimeoutHandle>>,
+    /// Cancel asks once more before it discards a download (#108). It
+    /// disarms on Escape, after a while, or when the phase changes.
+    pub confirm_cancel: TwoPress,
     /// Set in a plain browser: the fixture data and state shown.
     pub demo: RwSignal<Option<(Data, String)>>,
     pub settings_open: RwSignal<bool>,
@@ -62,9 +51,7 @@ impl Hub {
             auto_update: RwSignal::new(true),
             dialog: RwSignal::new(false),
             notice: RwSignal::new(None),
-            confirm_cancel: RwSignal::new(false),
-            armed_at: StoredValue::new(0.0),
-            disarm_timer: StoredValue::new(None),
+            confirm_cancel: TwoPress::new(),
             demo: RwSignal::new(None),
             settings_open,
             settings_section,
@@ -75,7 +62,7 @@ impl Hub {
                 bridge::listen(move |view| hub.apply(view)).await;
                 match bridge::products().await {
                     Ok(views) => views.into_iter().for_each(|v| hub.apply(v)),
-                    Err(e) => hub.status.set(Some(Status::Unavailable(e.message))),
+                    Err(e) => hub.set_status(Status::Unavailable(e.message)),
                 }
             });
         } else {
@@ -87,15 +74,22 @@ impl Hub {
 
     fn apply(&self, view: bridge::ProductView) {
         if view.product == PRODUCT {
-            if !matches!(
-                view.status,
-                Status::Installing { .. } | Status::Paused { .. }
-            ) {
-                self.disarm();
-            }
             self.auto_update.set(view.auto_update);
-            self.status.set(Some(view.status));
+            self.set_status(view.status);
         }
+    }
+
+    /// Every new status goes through here. A change of phase (Downloading
+    /// to Paused, say) disarms Cancel; a progress event, which only moves
+    /// the byte counts, doesn't.
+    fn set_status(&self, next: Status) {
+        let moved_on = self
+            .status
+            .with_untracked(|now| phase_of(now.clone()) != phase_of(Some(next.clone())));
+        if moved_on {
+            self.confirm_cancel.disarm();
+        }
+        self.status.set(Some(next));
     }
 
     pub fn show_demo(&self, data: Data, state: &str) {
@@ -119,10 +113,10 @@ impl Hub {
             );
             self.ticker.set_value(handle.ok());
         }
-        self.status.set(Some(status));
+        self.set_status(status);
         self.dialog.set(dialog);
         self.notice.set(None);
-        self.disarm();
+        self.confirm_cancel.disarm();
         self.demo.set(Some((data, state.to_owned())));
         demo::remember(data, state);
     }
@@ -148,7 +142,7 @@ impl Hub {
         hub.notice.set(None);
         if let Some(data) = hub.demo_data() {
             let (status, _) = demo::status(data, "downloading");
-            hub.status.set(Some(status));
+            hub.set_status(status);
             return;
         }
         spawn_local(async move { hub.report(bridge::install(PRODUCT, folder, auto_update).await) });
@@ -156,9 +150,9 @@ impl Hub {
 
     pub fn pause(&self) {
         let hub = *self;
-        hub.disarm();
+        hub.confirm_cancel.disarm();
         if let Some(data) = hub.demo_data() {
-            hub.status.set(Some(demo::status(data, "paused").0));
+            hub.set_status(demo::status(data, "paused").0);
             return;
         }
         spawn_local(async move { hub.report(bridge::pause(PRODUCT).await) });
@@ -167,52 +161,21 @@ impl Hub {
     /// The first press arms Cancel; a second, later press discards.
     pub fn cancel(&self) {
         let hub = *self;
-        let now = js_sys::Date::now();
-        if !hub.confirm_cancel.get_untracked() {
-            hub.arm(now);
+        if !hub.confirm_cancel.press() {
             return;
         }
-        if now - hub.armed_at.get_value() < DOUBLE_PRESS_MS {
-            // The second half of a double-click: one slip, not two presses.
-            return;
-        }
-        hub.disarm();
         if let Some(data) = hub.demo_data() {
-            hub.status.set(Some(demo::status(data, "not-installed").0));
+            hub.set_status(demo::status(data, "not-installed").0);
             return;
         }
         spawn_local(async move { hub.report(bridge::cancel(PRODUCT).await) });
-    }
-
-    fn arm(&self, now: f64) {
-        let hub = *self;
-        hub.clear_disarm_timer();
-        hub.armed_at.set_value(now);
-        hub.confirm_cancel.set(true);
-        let timer = set_timeout_with_handle(move || hub.disarm(), DISARM_AFTER);
-        hub.disarm_timer.set_value(timer.ok());
-    }
-
-    /// Puts Cancel back to its first press.
-    pub fn disarm(&self) {
-        self.clear_disarm_timer();
-        if self.confirm_cancel.get_untracked() {
-            self.confirm_cancel.set(false);
-        }
-    }
-
-    fn clear_disarm_timer(&self) {
-        if let Some(handle) = self.disarm_timer.get_value() {
-            handle.clear();
-        }
-        self.disarm_timer.set_value(None);
     }
 
     pub fn play(&self) {
         let hub = *self;
         hub.notice.set(None);
         if let Some(data) = hub.demo_data() {
-            hub.status.set(Some(demo::status(data, "running").0));
+            hub.set_status(demo::status(data, "running").0);
             return;
         }
         spawn_local(async move { hub.report(bridge::play(PRODUCT).await) });
@@ -356,12 +319,12 @@ pub fn ActionArea(hub: Hub) -> impl IntoView {
     // and Esc is theirs.
     let handle = window_event_listener(ev::keydown, move |ev| {
         if ev.key() == "Escape"
-            && hub.confirm_cancel.get_untracked()
+            && hub.confirm_cancel.armed_untracked()
             && !hub.dialog.get_untracked()
             && !hub.settings_open.get_untracked()
         {
             ev.prevent_default();
-            hub.disarm();
+            hub.confirm_cancel.disarm();
         }
     });
     on_cleanup(move || handle.remove());
@@ -486,15 +449,16 @@ fn controls(hub: Hub, pausable: bool) -> impl IntoView {
                 })}
             <button
                 class="status__button status__button--cancel"
-                class:is-armed=move || hub.confirm_cancel.get()
+                class:is-armed=move || hub.confirm_cancel.armed()
                 type="button"
                 aria-describedby=CANCEL_HINT_ID
+                on:keydown=confirm::ignore_key_repeat
                 on:click=move |_| hub.cancel()
             >
-                {move || if hub.confirm_cancel.get() { "Discard download" } else { "Cancel" }}
+                {move || if hub.confirm_cancel.armed() { "Discard download" } else { "Cancel" }}
             </button>
         </div>
-        <Show when=move || hub.confirm_cancel.get()>
+        <Show when=move || hub.confirm_cancel.armed()>
             <p id=CANCEL_HINT_ID class="status__hint" role="status">
                 "Press again to stop and delete what was downloaded. Esc keeps it."
             </p>

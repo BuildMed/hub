@@ -6,6 +6,7 @@
 //! `install`); the engine does the work in the Tauri process.
 
 mod bridge;
+mod confirm;
 mod demo;
 mod format;
 mod install;
