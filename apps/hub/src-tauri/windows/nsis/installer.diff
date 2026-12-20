@@ -298,7 +298,19 @@
  FunctionEnd
  
  {{#if deep_link_protocols}}
-@@ -608,6 +707,9 @@
+@@ -598,6 +697,11 @@
+   {{/each}}
+ 
+ 
++  ; BuildMed: remove abandoned helper stages by handle.
++  StrCpy $BuildMedInstDir $INSTDIR
++  StrCpy $BuildMedAdmin "BA"
++  Call un.BuildMedCleanInstallStages
++
+   ; Delete uninstaller
+   Delete "$INSTDIR\uninstall.exe"
+ 
+@@ -608,6 +712,9 @@
  
    ; Remove shortcuts if not updating
    ${If} $UpdateMode <> 1
@@ -308,7 +320,7 @@
      !insertmacro DeleteAppUserModelId
  
      ; Remove start menu shortcut
-@@ -648,8 +750,12 @@
+@@ -648,8 +755,12 @@
    ; This ensures the program does not launch automatically after uninstallation if it exists.
    ; If it doesn't exist, it does nothing.
    ; We do this when not updating (to preserve the registry value on updates)

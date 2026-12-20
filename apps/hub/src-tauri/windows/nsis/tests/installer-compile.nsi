@@ -38,6 +38,7 @@ Name "BuildMed Hub compile check"
 Var InstallerArgs
 Var PassiveMode
 Var UpdateMode
+Var WixSearchResult
 Var PreviousInstallDir
 Var CmdLineInstallDir
 Var CreateDesktopShortcut
@@ -98,6 +99,52 @@ Section Install
     Return
   ${EndIf}
 
+  ; Simulate a crash before the first install copied its main executable.
+  ClearErrors
+  ${GetOptions} $R0 "/stage=" $BuildMedInstDir
+  ${IfNot} ${Errors}
+    StrCpy $BuildMedAdmin "${TEST_SID}"
+    StrCpy $BuildMedTestSid "${TEST_SID}"
+    StrCpy $BuildMedMainExe "BuildMed Hub.exe"
+    Call BuildMedPrepareInstallDir
+    ${If} $R1 != ""
+      SetErrorLevel 1
+      Return
+    ${EndIf}
+    ${GetParameters} $R0
+    ClearErrors
+    ${GetOptions} $R0 "/clean" $0
+    ${IfNotThen} ${Errors} ${|} Return ${|}
+    StrCpy $R0 $BuildMedInstDir
+    Call BuildMedOpenPath
+    StrCpy $BMNtParent $BMNtHandle
+    StrCpy $BMNtName ".hub-setup-123"
+    StrCpy $BMNtAccess ${BM_DELETE_ACCESS}
+    StrCpy $BMNtShare 3
+    StrCpy $BMNtDisp ${BM_FILE_CREATE}
+    StrCpy $BMNtOpts ${BM_OPT_DIR_NOFOLLOW}
+    Push "O:${TEST_SID}${BM_STAGE_DACL}"
+    Call BuildMedMakeSD
+    Pop $BMNtSD
+    Pop $0
+    Call BuildMedNtOpen
+    System::Call 'kernel32::LocalFree(p $BMNtSD)'
+    System::Call 'ntdll::NtClose(p $BMNtParent)'
+    ${If} $BMNtStatus <> 0
+      SetErrorLevel 2
+      Return
+    ${EndIf}
+    FileOpen $0 "$BuildMedInstDir\.hub-setup-123\hub-anchor.exe" w
+    FileClose $0
+    ; A second setup must not clean a live stage.
+    Push $BMNtHandle
+    Call BuildMedPrepareInstallDir
+    Pop $0
+    System::Call 'ntdll::NtClose(p r0)'
+    ${IfThen} $R1 == "" ${|} SetErrorLevel 3 ${|}
+    Return
+  ${EndIf}
+
   ; Test BuildMedRelaunchOldHub: when $UpdateMode = 1, relaunches
   ; "$INSTDIR\BuildMed Hub.exe" forwarding /ARGS; when 0, launches nothing.
   ClearErrors
@@ -137,6 +184,13 @@ Section Uninstall
   ${EndIf}
 
   ${un.GetParameters} $R2
+  ClearErrors
+  ${GetOptions} $R2 "/stage=" $BuildMedInstDir
+  ${IfNot} ${Errors}
+    StrCpy $BuildMedAdmin "${TEST_SID}"
+    Call un.BuildMedCleanInstallStages
+    Return
+  ${EndIf}
   ClearErrors
   ${GetOptions} $R2 "/pd=" $R0
   ${If} ${Errors}

@@ -4,6 +4,7 @@
 ; which runs the checks without elevation. Needs LogicLib, FileFunc,
 ; ${PRODUCTNAME} and ${MAINBINARYNAME}.
 
+!include "${__FILEDIR__}\stage-name.nsh"
 !ifndef BUILDMED_EXACT_DEFINED
 !define BUILDMED_EXACT_DEFINED
 ; Stack in: two strings. Stack out: 1 when their UTF-16 code units match
@@ -554,8 +555,13 @@ Function BuildMedCheckInstallDir
       Pop $R5
       ${If} $R4 <> 1
       ${AndIf} $R5 <> 1
-        StrCpy $R1 "$R0 already has other files in it. Choose an empty folder or a new one."
-        ${ExitDo}
+        ; A crashed setup may have staged the helper before copying
+        ; the hub. Only the later handle check can verify and remove it.
+        !insertmacro BuildMedStageName "" $R3 $R4 $R5
+        ${If} $R5 <> 1
+          StrCpy $R1 "$R0 already has other files in it. Choose an empty folder or a new one."
+          ${ExitDo}
+        ${EndIf}
       ${EndIf}
       ClearErrors
       FindNext $R2 $R3

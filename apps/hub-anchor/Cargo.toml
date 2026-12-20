@@ -15,5 +15,6 @@ targets = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
 [dependencies]
 hub-engine = { path = "../../crates/hub-engine" }
 
+# Build-only: links the VC runtime statically on MSVC (build.rs). The launcher already uses it through tauri-build.
 [build-dependencies]
 static_vcruntime = "3.0.0"

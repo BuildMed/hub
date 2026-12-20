@@ -420,10 +420,11 @@ Function BuildMedOwnerOf
   Exch $0
 FunctionEnd
 
+!macro BuildMedSddlFunctions un
 ; $R2 in and out: an SDDL string. Drops the DACL's "AI" and "AR" flags, which
 ; only record how the ACEs got there, and keeps "P" (protected). Everything
 ; else must match exactly.
-Function BuildMedSddlNormalize
+Function ${un}BuildMedSddlNormalize
   Push $0
   Push $1
   Push $2
@@ -464,7 +465,7 @@ FunctionEnd
 ; DACL, 4: DACL only) on top. Out: its SDDL, normalized, "${BM_SDDL_TOO_LONG}"
 ; if the descriptor was readable but its SDDL is NSIS_MAX_STRLEN or longer,
 ; or "" if it can't be read.
-Function BuildMedSddlOf
+Function ${un}BuildMedSddlOf
   Exch $0 ; information
   Exch
   Exch $1 ; handle
@@ -482,7 +483,7 @@ Function BuildMedSddlOf
       System::Call 'kernel32::lstrlenW(p r4)i.r3'
       ${If} $3 < ${NSIS_MAX_STRLEN}
         System::Call 'kernel32::lstrcpynW(w .R2, p r4, i ${NSIS_MAX_STRLEN})'
-        Call BuildMedSddlNormalize
+        Call ${un}BuildMedSddlNormalize
       ${Else}
         StrCpy $R2 "${BM_SDDL_TOO_LONG}"
       ${EndIf}
@@ -500,6 +501,12 @@ Function BuildMedSddlOf
   Pop $1
   Exch $0
 FunctionEnd
+
+!macroend
+!insertmacro BuildMedSddlFunctions ""
+!ifndef BUILDMED_MACHINE_FOLDERS_TEST
+  !insertmacro BuildMedSddlFunctions "un."
+!endif
 
 ; Stack in: SDDL. Out (top first): a security descriptor (free it with
 ; LocalFree), and its SDDL as Windows writes it, normalized. The descriptor is
@@ -1168,10 +1175,9 @@ Function BuildMedCheckChildren
 FunctionEnd
 
 ; Checks the files in trust\ or the existing install tree, by handle:
-; not a reparse point, owned by
-; Administrators or SYSTEM, hard-link count of 1, and DACL granting untrusted
-; principals at most $BMTreeAllow (including inherit-only ACEs on subfolders,
-; because new files inherit them).
+; no reparse point, owner Administrators or SYSTEM, hard-link count of 1,
+; and a DACL granting untrusted principals at most $BMTreeAllow. On
+; subfolders, inherit-only ACEs count because new files inherit them.
 Function BuildMedCheckTreeChild
   Push $0
   Push $1
@@ -1337,12 +1343,6 @@ FunctionEnd
   System::Call 'kernel32::SetFileInformationByHandle(p ${handle}, i ${BM_FILE_DISPOSITION_INFO_EX}, *i ${BM_DELETE_FLAGS}, i 4)i.${result} ?e'
   Pop ${error}
 !macroend
-
-!ifdef BM_ANCHOR_EXE
-  !include "${TAURIDIR}\windows\nsis\anchor.nsh"
-!else ifndef BUILDMED_MACHINE_FOLDERS_TEST
-  !error "BuildMed setup requires the machine trust helper"
-!endif
 
 ; BuildMedCleanStore's callback: deletes one child if it must go.
 Function BuildMedCleanChild
@@ -1530,6 +1530,15 @@ Function BuildMedDisablePrivileges
   Pop $1
   Pop $0
 FunctionEnd
+
+!include "${__FILEDIR__}\stage-name.nsh"
+!include "${__FILEDIR__}\setup-staging.nsh"
+
+!ifdef BM_ANCHOR_EXE
+  !include "${TAURIDIR}\windows\nsis\anchor.nsh"
+!else ifndef BUILDMED_MACHINE_FOLDERS_TEST
+  !error "BuildMed setup requires the machine trust helper"
+!endif
 
 ; Builds or checks every machine-wide folder (see the top of this file). In:
 ; $BuildMedPF, $BuildMedPD, $BuildMedCleanState, $BuildMedAdmin and
@@ -2012,6 +2021,15 @@ Function BuildMedPrepareInstallDir
       Pop $R1
       Goto prep_done
     ${EndIf}
+  ${EndIf}
+
+  ; A failed first install can leave a stage without a main executable.
+  ; Clean it only after verifying the install folder, before testing emptiness.
+  ${If} $4 = 0
+    StrCpy $BMLHandle $3
+    Call BuildMedCleanStages
+    StrCpy $R1 $BMStageError
+    ${IfThen} $R1 != "" ${|} Goto prep_done ${|}
   ${EndIf}
 
   ; Re-list the install folder by handle: a new folder must be empty; an

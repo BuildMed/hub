@@ -697,6 +697,11 @@ Section Uninstall
   {{/each}}
 
 
+  ; BuildMed: remove abandoned helper stages by handle.
+  StrCpy $BuildMedInstDir $INSTDIR
+  StrCpy $BuildMedAdmin "BA"
+  Call un.BuildMedCleanInstallStages
+
   ; Delete uninstaller
   Delete "$INSTDIR\uninstall.exe"
 

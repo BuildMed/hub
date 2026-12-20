@@ -8,7 +8,8 @@ use hub_engine::trust::{Embedded, MAX_STATE_LEN};
 
 const EMBEDDED: &[u8] = include_bytes!("../../../keys/embedded.json");
 
-// Only these two explicit results permit setup to continue. A crash, short
+// Keep in sync with BM_ANCHOR_* in windows/nsis/anchor.nsh.
+// Only the first two results permit setup to continue. A crash, short
 // write or unexpected exit (even zero) must never publish a partial file.
 const REPLACE: u8 = 10;
 const KEEP_NEWER: u8 = 11;

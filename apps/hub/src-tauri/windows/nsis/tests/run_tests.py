@@ -87,16 +87,19 @@ def run_machine_folders(makensis: Path, defines: list[str]) -> int:
         return code if code else sum(line.startswith("FAIL") for line in results.splitlines())
 
 
+def fixture_sid() -> str:
+    import csv
+    user = subprocess.check_output(["whoami", "/user", "/fo", "csv", "/nh"], encoding="mbcs")
+    return next(csv.reader(user.splitlines()))[1]
+
+
 def run_anchor(makensis: Path, elevated: bool) -> int:
     """Run the real merge helper and the engine reader against the same files."""
     with tempfile.TemporaryDirectory() as out:
         exe = Path(out) / "anchor-tests.exe"
         args = [str(makensis), "-V2", f"-DOUTFILE={exe}"]
         if not elevated:
-            import csv
-            user = subprocess.check_output(["whoami", "/user", "/fo", "csv", "/nh"], encoding="mbcs")
-            sid = next(csv.reader(user.splitlines()))[1]
-            args.append(f"-DTEST_SID={sid}")
+            args.append(f"-DTEST_SID={fixture_sid()}")
         subprocess.run([*args, str(HERE / "anchor.nsi")], check=True)
         return subprocess.run(
             ["cargo", "test", "--locked", "-p", "hub-engine", "--lib",
@@ -152,7 +155,8 @@ def run_installer_compile(makensis: Path) -> int:
     try:
         exe = out / "installer-compile-tests.exe"
         proc = subprocess.run(
-            [str(makensis), "-V2", f"-DOUTFILE={exe}", str(HERE / "installer-compile.nsi")],
+            [str(makensis), "-V2", f"-DOUTFILE={exe}", f"-DTEST_SID={fixture_sid()}",
+             str(HERE / "installer-compile.nsi")],
             capture_output=True,
             text=True,
         )
@@ -166,6 +170,32 @@ def run_installer_compile(makensis: Path) -> int:
         check(uninst.exists(), "WriteUninstaller produced uninst-test.exe")
         if not uninst.exists():
             return failures
+
+        root = out / "stage-test"
+        stage = root / ".hub-setup-123"
+        helper = stage / "hub-anchor.exe"
+        def leave_stage():
+            subprocess.run([str(exe), f"/stage={root}"], check=True)
+            check(helper.is_file(), "live staging handle prevents concurrent cleanup")
+
+        leave_stage()
+        subprocess.run([str(exe), f"/stage={root}", "/clean"], check=True)
+        check(not stage.exists(), "setup removes an abandoned stage before checking emptiness")
+        leave_stage()
+        uninstall = f'"{uninst}" /S /stage="{root}" _?={out}'
+        link = out / "other-name"
+        os.link(helper, link)
+        subprocess.run(uninstall, check=True)
+        check(helper.exists() and link.exists(), "uninstall refuses a hard-linked helper")
+        link.unlink()
+        subprocess.run(uninstall, check=True)
+        check(not stage.exists(), "uninstall removes an abandoned stage")
+        stage.mkdir()
+        helper.write_bytes(b"other")
+        subprocess.run(uninstall, check=True)
+        check(helper.exists(), "uninstall leaves a lookalike with the wrong DACL")
+        check(subprocess.run([str(exe), f"/stage={root}", "/clean"]).returncode == 1
+              and helper.exists(), "setup refuses a lookalike with the wrong DACL")
 
         # 2. Real Section Uninstall: recursive removal of non-empty trust\ with
         #    a read-only nested file and an internal junction whose target must stay.

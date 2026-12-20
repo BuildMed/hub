@@ -3,9 +3,35 @@
 ; The Rust helper parses and merges bounded JSON. Setup owns all file I/O
 ; and gives it just the old file as stdin and the fresh file as stdout.
 
+; Keep in sync with REPLACE, KEEP_NEWER and INVALID in apps/hub-anchor/src/main.rs.
+!define BM_ANCHOR_REPLACE 10
+!define BM_ANCHOR_KEEP_NEWER 11
+!define BM_ANCHOR_INVALID 12
+; Match hub_engine::trust::MAX_STATE_LEN (4 MiB).
+!define BM_MAX_STATE_LEN 4194304
+; FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | SYNCHRONOUS_IO_NONALERT.
+!define BM_OPT_FILE_NOFOLLOW 0x200060
+; BM_DELETE_ACCESS plus FILE_WRITE_DATA.
+!define BM_ANCHOR_WRITE_ACCESS 0x130082
+; FILE_SHARE_READ | FILE_SHARE_DELETE, matching WindowsTrustStore.
+!define BM_ANCHOR_SHARE 5
+; NtSetInformationFile, FILE_RENAME_INFORMATION_EX on 32-bit NSIS.
+!define BM_FILE_RENAME_INFORMATION_EX 65
+!define BM_RENAME_REPLACE_POSIX 3
+!define BM_ANCHOR_NAME_BYTES 22 ; anchor.json, 11 UTF-16 units
+!define /math BM_ANCHOR_RENAME_SIZE 12 + ${BM_ANCHOR_NAME_BYTES}
+; CreateProcessW with STARTUPINFOEX and an explicit inheritance list.
+!define BM_ERROR_INSUFFICIENT_BUFFER 122
+!define BM_HANDLE_FLAG_INHERIT 1
+!define BM_STARTF_USESTDHANDLES 0x100
+!define BM_PROC_THREAD_ATTRIBUTE_HANDLE_LIST 0x20002
+!define BM_CREATE_NO_WINDOW 0x08000000
+!define BM_EXTENDED_STARTUPINFO_PRESENT 0x00080000
+!define /math BM_ANCHOR_PROCESS_FLAGS ${BM_CREATE_NO_WINDOW} | ${BM_EXTENDED_STARTUPINFO_PRESENT}
+
 ; $BMNtHandle in, $4 = 1 only for an ordinary file with setup's inherited
-; permissions. Check the actual handle used for I/O, including on recovery.
-Function BuildMedAnchorFile
+; permissions. Clobbers $5. Check the actual handle used for I/O, including on recovery.
+Function BuildMedCheckAnchorFile
   Push $BMNtHandle
   Call BuildMedHandleInfo
   IntOp $4 $BMAttrs & ${BM_ATTR_DIRECTORY_OR_REPARSE}
@@ -35,20 +61,45 @@ FunctionEnd
 ; directory. Out: $4 = helper exit code, or 1 for a launch/wait failure.
 Function BuildMedMergeAnchor
   StrCpy $4 1
-  System::Call 'kernel32::SetHandleInformation(p r0, i 1, i 1)i.r5'
-  ${IfThen} $5 = 0 ${|} Return ${|}
+  Push $R2
+  Push $R3
+  ; Restrict inheritance to the output and, for a merge, the input file.
+  ; The first call reports the required buffer size via its last argument.
+  System::Call 'kernel32::InitializeProcThreadAttributeList(p 0, i 1, i 0, *p .r5)i.r9 ?e'
+  Pop $9
+  StrCpy $R1 "Setup can't allocate a handle list."
+  ${IfThen} $9 <> ${BM_ERROR_INSUFFICIENT_BUFFER} ${|} Goto merge_done ${|}
+  System::Alloc $5
+  Pop $R2
+  ${IfThen} $R2 = 0 ${|} Goto merge_done ${|}
+  StrCpy $R1 "Setup can't initialise a handle list ($5 bytes)."
+  System::Call 'kernel32::InitializeProcThreadAttributeList(p R2, i 1, i 0, *p r5)i.r9'
+  ${IfThen} $9 = 0 ${|} Goto merge_free ${|}
+  System::Call '*(p r0, p r1)p.R3'
+  StrCpy $5 ${NSIS_PTR_SIZE}
   StrCpy $6 '"$2\hub-anchor.exe" --new'
   ${If} $1 <> 0
-    System::Call 'kernel32::SetHandleInformation(p r1, i 1, i 1)i.r5'
-    ${IfThen} $5 = 0 ${|} Return ${|}
+    IntOp $5 $5 * 2
     StrCpy $6 '"$2\hub-anchor.exe" --merge'
   ${EndIf}
-  ; STARTF_USESTDHANDLES. No shell, console window or executable search.
-  System::Call '*(&l4, p, p, p, i, i, i, i, i, i, i, i 0x100, &i2, &i2, p, p r1, p r0, p 0)p.r7'
+  StrCpy $R1 "Setup can't limit handle inheritance ($5 bytes)."
+  System::Call 'kernel32::UpdateProcThreadAttribute(p R2, i 0, p ${BM_PROC_THREAD_ATTRIBUTE_HANDLE_LIST}, p R3, p r5, p 0, p 0)i.r9'
+  ${IfThen} $9 = 0 ${|} Goto merge_cleanup ${|}
+  StrCpy $R1 "Setup can't pass the anchor handles."
+  System::Call 'kernel32::SetHandleInformation(p r0, i ${BM_HANDLE_FLAG_INHERIT}, i ${BM_HANDLE_FLAG_INHERIT})i.r5'
+  ${IfThen} $5 = 0 ${|} Goto merge_cleanup ${|}
+  ${If} $1 <> 0
+    System::Call 'kernel32::SetHandleInformation(p r1, i ${BM_HANDLE_FLAG_INHERIT}, i ${BM_HANDLE_FLAG_INHERIT})i.r5'
+    ${IfThen} $5 = 0 ${|} Goto merge_cleanup ${|}
+  ${EndIf}
+  System::Call '*(&l4, p, p, p, i, i, i, i, i, i, i, i ${BM_STARTF_USESTDHANDLES}, &i2, &i2, p, p r1, p r0, p 0, p R2)p.r7'
   System::Call '*(p, p, i, i)p.r8'
   StrCpy $9 "$2\hub-anchor.exe"
-  System::Call 'kernel32::CreateProcessW(w r9, w r6, p 0, p 0, i 1, i 0x08000000, p 0, w r2, p r7, p r8)i.r5'
+  System::Call 'kernel32::CreateProcessW(w r9, w r6, p 0, p 0, i 1, i ${BM_ANCHOR_PROCESS_FLAGS}, p 0, w r2, p r7, p r8)i.r5 ?e'
+  Pop $9
+  StrCpy $R1 "Setup can't run the machine trust helper (error $9)."
   ${If} $5 <> 0
+    StrCpy $R1 "Setup couldn't complete the machine trust merge."
     System::Call '*$8(p .r5, p .r6)'
     System::Call 'kernel32::CloseHandle(p r6)'
     System::Call 'kernel32::WaitForSingleObject(p r5, i -1)i.r6'
@@ -60,6 +111,18 @@ Function BuildMedMergeAnchor
   ${EndIf}
   System::Free $8
   System::Free $7
+  merge_cleanup:
+  System::Call 'kernel32::SetHandleInformation(p r0, i ${BM_HANDLE_FLAG_INHERIT}, i 0)'
+  ${If} $1 <> 0
+    System::Call 'kernel32::SetHandleInformation(p r1, i ${BM_HANDLE_FLAG_INHERIT}, i 0)'
+  ${EndIf}
+  System::Call 'kernel32::DeleteProcThreadAttributeList(p R2)'
+  System::Free $R3
+  merge_free:
+  System::Free $R2
+  merge_done:
+  Pop $R3
+  Pop $R2
 FunctionEnd
 
 ; Out: $R1 empty on success, otherwise the message shown by BuildMedMachineFolders.
@@ -87,12 +150,11 @@ Function BuildMedRaiseAnchor
   StrCpy $BMNtAccess ${BM_DELETE_ACCESS}
   StrCpy $BMNtShare 0
   StrCpy $BMNtDisp ${BM_FILE_OPEN}
-  ; FILE_NON_DIRECTORY_FILE | FILE_OPEN_REPARSE_POINT | SYNCHRONOUS_IO_NONALERT
-  StrCpy $BMNtOpts 0x200060
+  StrCpy $BMNtOpts ${BM_OPT_FILE_NOFOLLOW}
   StrCpy $BMNtSD 0
   Call BuildMedNtOpen
   ${If} $BMNtStatus = 0
-    Call BuildMedAnchorFile
+    Call BuildMedCheckAnchorFile
     ${If} $4 = 1
       !insertmacro BuildMedDeleteByHandle $BMNtHandle r4 $5
     ${EndIf}
@@ -110,23 +172,23 @@ Function BuildMedRaiseAnchor
   Pop $5
   ${IfThen} $BMNtSD = 0 ${|} Goto anchor_done ${|}
   StrCpy $BMNtDisp ${BM_FILE_CREATE}
-  StrCpy $BMNtAccess 0x130082 ; DELETE | READ_CONTROL | SYNCHRONIZE | READ_ATTRIBUTES | WRITE_DATA
+  StrCpy $BMNtAccess ${BM_ANCHOR_WRITE_ACCESS}
   Call BuildMedNtOpen
   System::Call 'kernel32::LocalFree(p $BMNtSD)'
   StrCpy $BMNtSD 0
   ${IfThen} $BMNtStatus <> 0 ${|} Goto anchor_done ${|}
   StrCpy $0 $BMNtHandle
-  Call BuildMedAnchorFile
+  Call BuildMedCheckAnchorFile
   ${IfThen} $4 <> 1 ${|} Goto anchor_done ${|}
 
   StrCpy $BMNtName "anchor.json"
   StrCpy $BMNtDisp ${BM_FILE_OPEN}
-  StrCpy $BMNtShare 5 ; share read and delete, never write
-  StrCpy $BMNtAccess 0x120089 ; FILE_GENERIC_READ
+  StrCpy $BMNtShare ${BM_ANCHOR_SHARE}
+  StrCpy $BMNtAccess ${BM_ALLOW_TRUST}
   Call BuildMedNtOpen
   ${If} $BMNtStatus = 0
     StrCpy $1 $BMNtHandle
-    Call BuildMedAnchorFile
+    Call BuildMedCheckAnchorFile
     ${If} $4 <> 1
       StrCpy $R1 "Setup can't trust the owner or permissions of anchor.json."
       Goto anchor_done
@@ -157,14 +219,14 @@ Function BuildMedRaiseAnchor
     Goto anchor_done
   ${EndIf}
   System::Call 'kernel32::GetCurrentProcessId()i.r5'
-  StrCpy $BMNtName ".hub-setup-$5"
+  StrCpy $BMNtName "${BM_STAGE_PREFIX}$5"
   StrCpy $2 "$BuildMedInstDir\$BMNtName"
   StrCpy $BMNtDisp ${BM_FILE_CREATE}
   StrCpy $BMNtAccess ${BM_DELETE_ACCESS}
   StrCpy $BMNtShare 3
   StrCpy $BMNtOpts ${BM_OPT_DIR_NOFOLLOW}
   StrCpy $4 "O:$BuildMedAdmin"
-  Push "$4D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;$BuildMedAdmin)(A;OIIO;FR;;;OW)"
+  Push "$4${BM_STAGE_DACL}"
   Call BuildMedMakeSD
   Pop $BMNtSD
   Pop $5
@@ -181,15 +243,25 @@ Function BuildMedRaiseAnchor
   ClearErrors
   File "/oname=$2\hub-anchor.exe" "${BM_ANCHOR_EXE}"
   ${IfThen} ${Errors} ${|} Goto anchor_done ${|}
+  ; Only setup needs backup, restore and take-ownership. Fail closed if
+  ; any disable fails. Re-enable for subsequent state-folder repairs.
+  StrCpy $R1 ""
+  Call BuildMedDisablePrivileges
+  ${IfThen} $R1 != "" ${|} Goto anchor_done ${|}
   Call BuildMedMergeAnchor
-  ${If} $4 = 11
+  !insertmacro BuildMedEnablePrivileges $5
+  ${If} $5 <> 0
+    StrCpy $R1 "Setup can't restore its folder maintenance privileges (error $5)."
+    Goto anchor_done
+  ${EndIf}
+  ${If} $4 = ${BM_ANCHOR_KEEP_NEWER}
     DetailPrint "Keeping the newer machine trust anchor."
     StrCpy $R1 ""
     Goto anchor_done
-  ${ElseIf} $4 = 12
+  ${ElseIf} $4 = ${BM_ANCHOR_INVALID}
     StrCpy $R1 "Setup can't verify anchor.json against this release or save the combined trust data within its limits. The original was left in place."
     Goto anchor_done
-  ${ElseIf} $4 <> 10
+  ${ElseIf} $4 <> ${BM_ANCHOR_REPLACE}
     Goto anchor_done
   ${EndIf}
 
@@ -205,16 +277,16 @@ Function BuildMedRaiseAnchor
   System::Call 'kernel32::GetFileSizeEx(p r0, *l .r5)i.r4'
   ${If} $4 = 0
   ${OrIf} $5 <= 0
-  ${OrIf} $5 > 4194304
+  ${OrIf} $5 > ${BM_MAX_STATE_LEN}
     Goto anchor_done
   ${EndIf}
   System::Call 'kernel32::FlushFileBuffers(p r0)i.r4'
   ${IfThen} $4 = 0 ${|} Goto anchor_done ${|}
   ; 32-bit NSIS: FILE_RENAME_INFORMATION_EX, replace + POSIX semantics,
   ; RootDirectory = pinned trust handle, 11 UTF-16 units without the NUL.
-  System::Call '*(i 3, p $BMHTrust, i 22, &w12 "anchor.json")p.r5'
+  System::Call '*(i ${BM_RENAME_REPLACE_POSIX}, p $BMHTrust, i ${BM_ANCHOR_NAME_BYTES}, &w12 "anchor.json")p.r5'
   System::Call '*(p, p)p.r6'
-  System::Call 'ntdll::NtSetInformationFile(p r0, p r6, p r5, i 34, i 65)i.r4'
+  System::Call 'ntdll::NtSetInformationFile(p r0, p r6, p r5, i ${BM_ANCHOR_RENAME_SIZE}, i ${BM_FILE_RENAME_INFORMATION_EX})i.r4'
   System::Free $6
   System::Free $5
   ${IfThen} $4 <> 0 ${|} Goto anchor_done ${|}
@@ -226,7 +298,13 @@ Function BuildMedRaiseAnchor
 
   anchor_done:
   ${If} $3 <> 0
-    Delete "$2\hub-anchor.exe"
+    ; A scanner may still have the image open when the process exits.
+    ${For} $5 0 ${BM_LIST_RETRIES}
+      ${IfThen} $5 > 0 ${|} Sleep ${BM_LIST_RETRY_MS} ${|}
+      ClearErrors
+      Delete "$2\hub-anchor.exe"
+      ${IfNotThen} ${Errors} ${|} ${ExitFor} ${|}
+    ${Next}
     !insertmacro BuildMedDeleteByHandle r3 r4 $5
     System::Call 'ntdll::NtClose(p r3)'
     ${If} $4 = 0
