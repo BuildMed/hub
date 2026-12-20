@@ -35,7 +35,15 @@ mod imp {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
-        let verb = wide("explore");
+        execute("explore", &path)
+    }
+
+    pub fn open_browser(url: &str) -> std::io::Result<()> {
+        execute("open", &wide(url))
+    }
+
+    fn execute(verb: &str, path: &[u16]) -> std::io::Result<()> {
+        let verb = wide(verb);
         // SAFETY: every string is NUL-terminated and outlives the call; no
         // window owns the request.
         let result = unsafe {
@@ -143,6 +151,10 @@ mod imp {
         std::io::Error::new(std::io::ErrorKind::Unsupported, "Windows only")
     }
 
+    pub fn open_browser(_url: &str) -> std::io::Result<()> {
+        Err(unsupported())
+    }
+
     pub fn explore(_folder: &Path) -> std::io::Result<()> {
         Err(unsupported())
     }
@@ -156,7 +168,7 @@ mod imp {
     }
 }
 
-pub use imp::explore;
+pub use imp::{explore, open_browser};
 
 /// The `Run` command for the exe running now: its path, quoted.
 fn run_command() -> std::io::Result<String> {
