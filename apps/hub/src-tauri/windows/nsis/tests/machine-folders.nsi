@@ -23,6 +23,7 @@ OutFile "${OUTFILE}"
 
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
+!include "Win\RestartManager.nsh"
 
 !define BUILDMED_MACHINE_FOLDERS_TEST
 !include "..\machine-folders.nsh"
@@ -122,6 +123,7 @@ FunctionEnd
 
 ; Runs setup's folder code on the fixtures.
 !macro RunSetup clean
+  StrCpy $BMInstIdValid 0
   StrCpy $BuildMedPF $PF
   StrCpy $BuildMedPD $PD
   StrCpy $BuildMedCleanState ${clean}
@@ -131,6 +133,126 @@ FunctionEnd
     StrCpy $BuildMedTestSid ""
   !endif
   Call BuildMedSetUpMachineFolders
+!macroend
+
+; Runs BuildMedPrepareInstallDir on one fixture folder.
+!macro RunPrepInstDir dir
+  StrCpy $BuildMedInstDir "${dir}"
+  StrCpy $BuildMedPF $PF
+  StrCpy $BuildMedAdmin $Me
+  StrCpy $BuildMedTestSid $Me
+  !ifdef ELEVATED
+    StrCpy $BuildMedTestSid ""
+  !endif
+  StrCpy $BuildMedMainExe "BuildMed Hub.exe"
+  Call BuildMedPrepareInstallDir
+!macroend
+
+; Sets a >1024-char protected SDDL (exceeding NSIS_MAX_STRLEN) on $0 with
+; $Me Full and 35 harmless FR ACEs for distinct untrusted SIDs. Out: $0 = 1 on
+; success.
+Function TestSetLongNarrowSddl
+  Exch $0 ; path
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  System::Alloc 8192
+  Pop $1
+  StrCpy $2 "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;$Me)"
+  System::Call 'kernel32::lstrcpyW(p r1, w r2)'
+  StrCpy $3 2001
+  ${DoWhile} $3 <= 2035
+    StrCpy $2 "(A;;FR;;;S-1-5-21-1-2-3-$3)"
+    System::Call 'kernel32::lstrcatW(p r1, w r2)'
+    IntOp $3 $3 + 1
+  ${Loop}
+  StrCpy $4 0
+  System::Call 'advapi32::ConvertStringSecurityDescriptorToSecurityDescriptorW(p r1, i 1, *p .r4, p 0)i.r5'
+  System::Free $1
+  ${If} $5 <> 0
+    System::Call 'advapi32::SetFileSecurityW(w r0, i 0x80000004, p r4)i.r0'
+    System::Call 'kernel32::LocalFree(p r4)'
+    ${IfThen} $0 <> 0 ${|} StrCpy $0 1 ${|}
+  ${Else}
+    StrCpy $0 0
+  ${EndIf}
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
+; Tests BuildMedCheckDacl directly on the DACL parsed from an SDDL string.
+; Stack in: SDDL, allowed mask, includeIO (top). Out: BuildMedCheckDacl's
+; result ("" or reason) on top.
+Function TestCheckDaclSddl
+  Pop $R5 ; includeIO
+  Pop $R4 ; allowed
+  Exch $0 ; SDDL
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  StrCpy $1 0
+  System::Call 'advapi32::ConvertStringSecurityDescriptorToSecurityDescriptorW(w r0, i 1, *p .r1, p 0)i.r2'
+  ${If} $2 = 0
+    StrCpy $0 "<bad sddl>"
+  ${Else}
+    StrCpy $2 0 ; present
+    StrCpy $3 0 ; dacl
+    StrCpy $4 0 ; defaulted
+    System::Call 'advapi32::GetSecurityDescriptorDacl(p r1, *i .r2, *p .r3, *i .r4)i.r4'
+    ${If} $4 = 0
+    ${OrIf} $2 = 0
+      StrCpy $0 "<no dacl>"
+    ${Else}
+      Push $3
+      Push $R4
+      Push $R5
+      Call BuildMedCheckDacl
+      Pop $0
+    ${EndIf}
+    System::Call 'kernel32::LocalFree(p r1)'
+  ${EndIf}
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
+!macro CheckDaclPass label sddl allow io
+  Push "${sddl}"
+  Push ${allow}
+  Push ${io}
+  Call TestCheckDaclSddl
+  Pop $R2
+  ${If} $R2 == ""
+    FileWrite $Results "pass  dacl   ${label}$\r$\n"
+  ${Else}
+    IntOp $Failures $Failures + 1
+    FileWrite $Results "FAIL  dacl   ${label}  reason=<$R2>$\r$\n"
+  ${EndIf}
+!macroend
+
+!macro CheckDaclFail label sddl allow io needle
+  Push "${sddl}"
+  Push ${allow}
+  Push ${io}
+  Call TestCheckDaclSddl
+  Pop $R2
+  System::Call 'kernel32::FindStringOrdinal(i 0, w R2, i -1, w "${needle}", i -1, i 1)i.R3'
+  ${If} $R2 != ""
+  ${AndIf} $R3 >= 0
+    FileWrite $Results "pass  dacl   ${label}  [$R2]$\r$\n"
+  ${Else}
+    IntOp $Failures $Failures + 1
+    FileWrite $Results "FAIL  dacl   ${label}  reason=<$R2> expected ${needle}$\r$\n"
+  ${EndIf}
 !macroend
 
 ; Setup must succeed, with `rewrites` folders rewritten.
@@ -244,6 +366,20 @@ Function TestMySid
 FunctionEnd
 
 Section
+  ; Helper mode: hold a folder open with share 0 for 400 ms, then close it
+  ; (used by the transient sharing-violation retry test).
+  ${GetParameters} $R1
+  ClearErrors
+  ${GetOptions} $R1 "/hold=" $R0
+  ${IfNot} ${Errors}
+    System::Call 'kernel32::CreateFileW(w R0, i 0x80000000, i 0, p 0, i 3, i 0x02000000, p 0)p.R6'
+    ${If} $R6 <> -1
+      Sleep 400
+      System::Call 'kernel32::CloseHandle(p R6)'
+    ${EndIf}
+    Return
+  ${EndIf}
+
   StrCpy $Failures 0
   FileOpen $Results "$EXEDIR\machine-folders-results.txt" w
   Call TestMySid
@@ -434,6 +570,36 @@ Section
   FileClose $0
   !insertmacro RunSetup 1
   !insertmacro ExpectOk "an ordinary file in trust" 0
+  ; --- Children of trust\: check their DACLs and their own children (#52).
+  ; A file in trust\ granting Users write access stops setup.
+  !insertmacro SetSddl "$PD\BuildMed\Hub\trust\root.json" "D:P(A;;FA;;;SY)(A;;FA;;;$Me)(A;;0x120116;;;BU)"
+  !insertmacro RunSetup 1
+  !insertmacro ExpectStop "trust file with Users write" "root.json"
+  Delete "$PD\BuildMed\Hub\trust\root.json"
+  ; A subfolder in trust\ with inherit-only Users:F stops setup.
+  CreateDirectory "$PD\BuildMed\Hub\trust\sub"
+  !insertmacro SetSddl "$PD\BuildMed\Hub\trust\sub" "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;$Me)(A;;FR;;;BU)(A;OICIIO;FA;;;BU)"
+  !insertmacro RunSetup 1
+  !insertmacro ExpectStop "trust subfolder with inherit-only Users:F" "sub"
+  ; A clean subfolder in trust\ with a nested file granting Users write stops setup.
+  !insertmacro SetSddl "$PD\BuildMed\Hub\trust\sub" "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;$Me)(A;OICI;FR;;;BU)"
+  FileOpen $0 "$PD\BuildMed\Hub\trust\sub\deep.json" w
+  FileClose $0
+  !insertmacro SetSddl "$PD\BuildMed\Hub\trust\sub\deep.json" "D:P(A;;FA;;;SY)(A;;FA;;;$Me)(A;;0x120116;;;BU)"
+  !insertmacro RunSetup 1
+  !insertmacro ExpectStop "nested trust file with Users write" "deep.json"
+  ; A clean nested file inside trust\sub\ passes.
+  !insertmacro SetSddl "$PD\BuildMed\Hub\trust\sub\deep.json" "D:P(A;;FA;;;SY)(A;;FA;;;$Me)(A;;FR;;;BU)"
+  !insertmacro RunSetup 1
+  !insertmacro ExpectOk "nested trust subfolder and file with narrow DACLs" 0
+  ; --- Ordinal "." and ".." in BuildMedForEachChild: a file named U+2024 in
+  ; state\ must NOT be skipped as ".".
+  IntFmt $R5 "%c" 0x2024
+  FileOpen $0 "$PD\BuildMed\Hub\state\$R5" w
+  FileClose $0
+  !insertmacro RunSetup 1
+  !insertmacro ExpectStop "file named U+2024 in state is caught, not skipped as ." "state"
+  Delete "$PD\BuildMed\Hub\state\$R5"
 
   ; --- state\index\ and state\locks\: users' data is repaired, not trusted.
   !insertmacro FreshRoots
@@ -577,7 +743,12 @@ Section
   !insertmacro RunSetup 1
   !insertmacro ExpectOk "Library held open with no sharing" 0
   System::Call 'kernel32::CloseHandle(p R6)'
-  ; A protected folder setup must list still stops it, and says why.
+  ; A transient holder (400 ms) on trust\ succeeds after retrying.
+  Exec '"$EXEPATH" /hold="$PD\BuildMed\Hub\trust"'
+  Sleep 100
+  !insertmacro RunSetup 1
+  !insertmacro ExpectOk "trust held open transiently: retries and succeeds" 0
+  ; A persistent holder on a protected folder setup must list still stops it.
   System::Call 'kernel32::CreateFileW(w "$PD\BuildMed\Hub\trust", i 0x80000000, i 0, p 0, i 3, i 0x02000000, p 0)p.R6'
   ${If} $R6 = -1
     IntOp $Failures $Failures + 1
@@ -586,6 +757,274 @@ Section
   !insertmacro RunSetup 1
   !insertmacro ExpectStop "trust held open with no sharing" "another program has it open"
   System::Call 'kernel32::CloseHandle(p R6)'
+
+  ; --- Very long existing DACL (>= NSIS_MAX_STRLEN): BuildMedSddlOf returns
+  ; <TOO_LONG> instead of "", so setup rewrites it rather than stopping (#52).
+  !insertmacro FreshRoots
+  !insertmacro RunSetup 1
+  Push "$PD\BuildMed\Hub\state"
+  Call TestSetLongNarrowSddl
+  Pop $R2
+  ${If} $R2 <> 1
+    IntOp $Failures $Failures + 1
+    FileWrite $Results "FAIL  fixture: can't set long narrow SDDL$\r$\n"
+  ${EndIf}
+  !insertmacro RunSetup 1
+  !insertmacro ExpectOk "very long narrow DACL on state: rewritten cleanly" 1
+  !insertmacro ExpectSddl "$PD\BuildMed\Hub\state" "${WANT_PARENT}"
+
+  ; --- Ordinal "." and ".." in BuildMedOpenPath: ".<soft hyphen>" is a real
+  ; folder name, not ".", so the handle walk must accept it (#52).
+  IntFmt $R5 "%c" 0xAD
+  CreateDirectory "$Fixtures\dotshy\.$R5"
+  StrCpy $R0 "$Fixtures\dotshy\.$R5"
+  Call BuildMedOpenPath
+  ${If} $R1 == ""
+    System::Call 'ntdll::NtClose(p $BMNtHandle)'
+    FileWrite $Results "pass  walk opens a .<soft hyphen> folder$\r$\n"
+  ${Else}
+    IntOp $Failures $Failures + 1
+    FileWrite $Results "FAIL  walk refused a .<soft hyphen> folder: $R1$\r$\n"
+  ${EndIf}
+
+  ; --- Object ACEs (types 5 and 11) in BuildMedCheckDacl (#52).
+  StrCpy $BuildMedTestSid $Me
+  !ifdef ELEVATED
+    StrCpy $BuildMedTestSid ""
+  !endif
+  !define G1 "bf967aba-0de6-11d0-a285-00aa003049e2"
+  !define G2 "bf967a86-0de6-11d0-a285-00aa003049e2"
+  !insertmacro CheckDaclFail "type 5 (OA), 0 GUIDs, untrusted" "D:P(OA;;FA;;;WD)" ${BM_ALLOW_PARENT} 0 "S-1-1-0"
+  !insertmacro CheckDaclFail "type 5 (OA), ObjectType GUID, untrusted" "D:P(OA;;FA;${G1};;WD)" ${BM_ALLOW_PARENT} 0 "S-1-1-0"
+  !insertmacro CheckDaclFail "type 5 (OA), InheritedObjectType GUID, untrusted" "D:P(OA;;FA;;${G2};WD)" ${BM_ALLOW_PARENT} 0 "S-1-1-0"
+  !insertmacro CheckDaclFail "type 5 (OA), both GUIDs, untrusted" "D:P(OA;;FA;${G1};${G2};WD)" ${BM_ALLOW_PARENT} 0 "S-1-1-0"
+  !insertmacro CheckDaclPass "type 5 (OA), both GUIDs, trusted SY" "D:P(OA;;FA;${G1};${G2};SY)" ${BM_ALLOW_PARENT} 0
+  !insertmacro CheckDaclPass "type 5 (OA), both GUIDs, inherit-only skipped" "D:P(OA;OICIIO;FA;${G1};${G2};WD)" ${BM_ALLOW_PARENT} 0
+  !insertmacro CheckDaclFail "type 5 (OA), both GUIDs, inherit-only checked" "D:P(OA;OICIIO;FA;${G1};${G2};WD)" ${BM_ALLOW_PARENT} 1 "S-1-1-0"
+  !insertmacro CheckDaclFail "type 11 (ZA), 0 GUIDs, untrusted" "D:P(ZA;;FA;;;WD;(Member_of {SID(BA)}))" ${BM_ALLOW_PARENT} 0 "S-1-1-0"
+  !insertmacro CheckDaclFail "type 11 (ZA), both GUIDs, untrusted" "D:P(ZA;;FA;${G1};${G2};WD;(Member_of {SID(BA)}))" ${BM_ALLOW_PARENT} 0 "S-1-1-0"
+  !insertmacro CheckDaclPass "type 11 (ZA), both GUIDs, trusted BA" "D:P(ZA;;FA;${G1};${G2};BA;(Member_of {SID(BA)}))" ${BM_ALLOW_PARENT} 0
+
+  ; --- BuildMedHubRunning (#52): missing/not-running exe -> 0, running exe -> 1.
+  Push "$Fixtures\not-running-hub.exe"
+  Call BuildMedHubRunning
+  Pop $R2
+  ${If} $R2 = 0
+    FileWrite $Results "pass  BuildMedHubRunning: non-running exe -> 0$\r$\n"
+  ${Else}
+    IntOp $Failures $Failures + 1
+    FileWrite $Results "FAIL  BuildMedHubRunning: non-running exe -> $R2$\r$\n"
+  ${EndIf}
+  Push "$EXEPATH"
+  Call BuildMedHubRunning
+  Pop $R2
+  ${If} $R2 = 1
+    FileWrite $Results "pass  BuildMedHubRunning: running exe -> 1$\r$\n"
+  ${Else}
+    IntOp $Failures $Failures + 1
+    FileWrite $Results "FAIL  BuildMedHubRunning: running exe -> $R2$\r$\n"
+  ${EndIf}
+
+  ; --- Recursive handle-based trust\ removal (BuildMedRemoveTrustAt, #52).
+  !insertmacro FreshRoots
+  !insertmacro RunSetup 1
+  CreateDirectory "$PD\BuildMed\Hub\trust\roots"
+  FileOpen $0 "$PD\BuildMed\Hub\trust\anchor.json" w
+  FileClose $0
+  FileOpen $0 "$PD\BuildMed\Hub\trust\roots\1.json" w
+  FileClose $0
+  SetFileAttributes "$PD\BuildMed\Hub\trust\roots\1.json" READONLY
+  CreateDirectory "$Fixtures\trust_jn_target"
+  FileOpen $0 "$Fixtures\trust_jn_target\keep.txt" w
+  FileClose $0
+  !insertmacro Mklink '/J "$PD\BuildMed\Hub\trust\link" "$Fixtures\trust_jn_target"'
+  StrCpy $R0 $PD
+  Call BuildMedRemoveTrustAt
+  ${If} $R1 == ""
+    FileWrite $Results "pass  remove trust: recursive by handle succeeded$\r$\n"
+  ${Else}
+    IntOp $Failures $Failures + 1
+    FileWrite $Results "FAIL  remove trust: $R1$\r$\n"
+  ${EndIf}
+  !insertmacro ExpectExists "$PD\BuildMed\Hub\trust" 0
+  !insertmacro ExpectExists "$Fixtures\trust_jn_target\keep.txt" 1
+  ; Removing again when already absent succeeds cleanly.
+  StrCpy $R0 $PD
+  Call BuildMedRemoveTrustAt
+  ${If} $R1 == ""
+    FileWrite $Results "pass  remove trust: absent trust\ is a no-op$\r$\n"
+  ${Else}
+    IntOp $Failures $Failures + 1
+    FileWrite $Results "FAIL  remove trust (absent): $R1$\r$\n"
+  ${EndIf}
+  ; A junction at Hub\ stops removal and leaves the target's trust\ untouched.
+  !insertmacro FreshRoots
+  CreateDirectory "$Fixtures\hub_real\trust"
+  FileOpen $0 "$Fixtures\hub_real\trust\keep.json" w
+  FileClose $0
+  CreateDirectory "$PD\BuildMed"
+  !insertmacro Mklink '/J "$PD\BuildMed\Hub" "$Fixtures\hub_real"'
+  StrCpy $R0 $PD
+  Call BuildMedRemoveTrustAt
+  !insertmacro ExpectStop "remove trust: junction at Hub\ refused" "Left in place"
+  !insertmacro ExpectExists "$Fixtures\hub_real\trust\keep.json" 1
+  RMDir "$PD\BuildMed\Hub"
+
+  ; --- Install folder by handle (BuildMedPrepareInstallDir, #45 + #52).
+  ; 1. Missing folder: created with final SD.
+  !insertmacro FreshRoots
+  !insertmacro RunPrepInstDir "$PF\BuildMed Hub"
+  ${If} $R1 == ""
+  ${AndIf} $BuildMedInstDirRewritten = 0
+    FileWrite $Results "pass  instdir: missing folder created with final SD$\r$\n"
+  ${Else}
+    IntOp $Failures $Failures + 1
+    FileWrite $Results "FAIL  instdir: missing folder reason=<$R1> rewritten=$BuildMedInstDirRewritten$\r$\n"
+  ${EndIf}
+  !insertmacro ExpectSddl "$PF\BuildMed Hub" "${WANT_PARENT}"
+
+  ; 2. Existing empty folder with narrow DACL + CREATOR OWNER: rewritten through handle.
+  !insertmacro FreshRoots
+  CreateDirectory "$PF\BuildMed Hub"
+  !insertmacro SetSddl "$PF\BuildMed Hub" "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;$Me)(A;OICI;0x1200a9;;;BU)(A;OICIIO;GA;;;CO)"
+  !insertmacro RunPrepInstDir "$PF\BuildMed Hub"
+  ${If} $R1 == ""
+  ${AndIf} $BuildMedInstDirRewritten = 1
+    FileWrite $Results "pass  instdir: existing empty narrow folder rewritten$\r$\n"
+  ${Else}
+    IntOp $Failures $Failures + 1
+    FileWrite $Results "FAIL  instdir: existing empty narrow reason=<$R1> rewritten=$BuildMedInstDirRewritten$\r$\n"
+  ${EndIf}
+  !insertmacro ExpectSddl "$PF\BuildMed Hub" "${WANT_PARENT}"
+
+  ; 3. Existing empty folder with Users:F: refused and left unchanged.
+  !insertmacro FreshRoots
+  CreateDirectory "$PF\BuildMed Hub"
+  !insertmacro SetSddl "$PF\BuildMed Hub" "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;$Me)(A;OICI;FA;;;BU)"
+  StrCpy $R0 "$PF\BuildMed Hub"
+  Call TestSddl
+  StrCpy $R3 $R2
+  !insertmacro RunPrepInstDir "$PF\BuildMed Hub"
+  !insertmacro ExpectStop "instdir: existing empty folder with Users:F refused" "BuildMed Hub"
+  StrCpy $R0 "$PF\BuildMed Hub"
+  Call TestSddl
+  ${If} $R2 S== $R3
+    FileWrite $Results "pass  instdir: refused folder left unchanged$\r$\n"
+  ${Else}
+    IntOp $Failures $Failures + 1
+    FileWrite $Results "FAIL  instdir: refused folder changed: $R2$\r$\n"
+  ${EndIf}
+
+  ; 4. Existing empty folder with very long narrow SDDL: rewritten cleanly.
+  !insertmacro FreshRoots
+  CreateDirectory "$PF\BuildMed Hub"
+  Push "$PF\BuildMed Hub"
+  Call TestSetLongNarrowSddl
+  Pop $R2
+  !insertmacro RunPrepInstDir "$PF\BuildMed Hub"
+  ${If} $R1 == ""
+  ${AndIf} $BuildMedInstDirRewritten = 1
+    FileWrite $Results "pass  instdir: existing empty folder with very long SDDL rewritten$\r$\n"
+  ${Else}
+    IntOp $Failures $Failures + 1
+    FileWrite $Results "FAIL  instdir: very long SDDL reason=<$R1> rewritten=$BuildMedInstDirRewritten$\r$\n"
+  ${EndIf}
+  !insertmacro ExpectSddl "$PF\BuildMed Hub" "${WANT_PARENT}"
+
+  ; 5. Install folder is a junction: refused, target unchanged.
+  !insertmacro FreshRoots
+  CreateDirectory "$Fixtures\inst_target"
+  !insertmacro Mklink '/J "$PF\BuildMed Hub" "$Fixtures\inst_target"'
+  !insertmacro RunPrepInstDir "$PF\BuildMed Hub"
+  !insertmacro ExpectStop "instdir: junction refused" "link or junction"
+  RMDir "$PF\BuildMed Hub"
+
+  ; 6. Existing non-empty folder without main exe: refused.
+  !insertmacro FreshRoots
+  CreateDirectory "$PF\BuildMed Hub"
+  !insertmacro SetSddl "$PF\BuildMed Hub" "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;$Me)(A;OICI;0x1200a9;;;BU)"
+  FileOpen $0 "$PF\BuildMed Hub\other.txt" w
+  FileClose $0
+  !insertmacro RunPrepInstDir "$PF\BuildMed Hub"
+  !insertmacro ExpectStop "instdir: non-empty without main exe refused" "already has other files"
+
+  ; 7. Existing valid install (main exe, uninstall.exe, narrow subfolder): accepted.
+  !insertmacro FreshRoots
+  CreateDirectory "$PF\BuildMed Hub"
+  !insertmacro SetSddl "$PF\BuildMed Hub" "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;$Me)(A;OICI;0x1200a9;;;BU)"
+  FileOpen $0 "$PF\BuildMed Hub\BuildMed Hub.exe" w
+  FileClose $0
+  FileOpen $0 "$PF\BuildMed Hub\uninstall.exe" w
+  FileClose $0
+  CreateDirectory "$PF\BuildMed Hub\resources"
+  FileOpen $0 "$PF\BuildMed Hub\resources\ok.txt" w
+  FileClose $0
+  !insertmacro RunPrepInstDir "$PF\BuildMed Hub"
+  ${If} $R1 == ""
+    FileWrite $Results "pass  instdir: valid existing install accepted$\r$\n"
+  ${Else}
+    IntOp $Failures $Failures + 1
+    FileWrite $Results "FAIL  instdir: valid existing install reason=<$R1>$\r$\n"
+  ${EndIf}
+
+  ; 8. Existing install with subfolder having inherit-only Users:F: refused.
+  !insertmacro SetSddl "$PF\BuildMed Hub\resources" "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;$Me)(A;;0x1200a9;;;BU)(A;OICIIO;FA;;;BU)"
+  !insertmacro RunPrepInstDir "$PF\BuildMed Hub"
+  !insertmacro ExpectStop "instdir: existing install subfolder inherit-only Users:F refused" "resources"
+  !insertmacro SetSddl "$PF\BuildMed Hub\resources" "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;$Me)(A;OICI;0x1200a9;;;BU)"
+
+  ; 9. Existing install with a file granting Users write: refused.
+  !insertmacro SetSddl "$PF\BuildMed Hub\resources\ok.txt" "D:P(A;;FA;;;SY)(A;;FA;;;$Me)(A;;0x120116;;;BU)"
+  !insertmacro RunPrepInstDir "$PF\BuildMed Hub"
+  !insertmacro ExpectStop "instdir: existing install file with Users write refused" "ok.txt"
+  !insertmacro SetSddl "$PF\BuildMed Hub\resources\ok.txt" "D:P(A;;FA;;;SY)(A;;FA;;;$Me)(A;;0x1200a9;;;BU)"
+
+  ; 10. Existing install with a hard link inside: refused.
+  FileOpen $0 "$Fixtures\inst_hl_target.txt" w
+  FileClose $0
+  !insertmacro Mklink '/H "$PF\BuildMed Hub\hard.dll" "$Fixtures\inst_hl_target.txt"'
+  !insertmacro RunPrepInstDir "$PF\BuildMed Hub"
+  !insertmacro ExpectStop "instdir: existing install hard link refused" "hard link"
+  Delete "$PF\BuildMed Hub\hard.dll"
+
+  ; 11. Volume + file ID collision with $PF\BuildMed (catches short-name aliases, #52).
+  !insertmacro FreshRoots
+  !insertmacro RunSetup 1
+  !insertmacro RunPrepInstDir "$PF\BuildMed"
+  !insertmacro ExpectStop "instdir: same volume+file ID as BuildMed refused" "same folder"
+  ; And when instdir is distinct, RunSetup after RunPrepInstDir succeeds with
+  ; $BMInstIdValid = 1 intact.
+  !insertmacro FreshRoots
+  !insertmacro RunPrepInstDir "$PF\BuildMed Hub"
+  StrCpy $BuildMedPF $PF
+  StrCpy $BuildMedPD $PD
+  StrCpy $BuildMedCleanState 1
+  StrCpy $BuildMedAdmin $Me
+  StrCpy $BuildMedTestSid $Me
+  !ifdef ELEVATED
+    StrCpy $BuildMedTestSid ""
+  !endif
+  Call BuildMedSetUpMachineFolders
+  !insertmacro ExpectOk "setup after distinct instdir succeeds with ID check active" 0
+
+!ifdef ELEVATED
+  ; 12. Elevated: existing empty install dir owned by Users is refused.
+  !insertmacro FreshRoots
+  CreateDirectory "$PF\BuildMed Hub"
+  Push "SeRestorePrivilege"
+  Push 2
+  Call BuildMedSetPrivilege
+  Pop $R2
+  System::Call 'advapi32::ConvertStringSidToSidW(w "S-1-5-32-545", *p .R3)i.R2'
+  System::Call 'advapi32::SetNamedSecurityInfoW(w "$PF\BuildMed Hub", i 1, i 1, p R3, p 0, p 0, p 0)i.R2'
+  System::Call 'kernel32::LocalFree(p R3)'
+  Push "SeRestorePrivilege"
+  Push 0
+  Call BuildMedSetPrivilege
+  Pop $R3
+  !insertmacro RunPrepInstDir "$PF\BuildMed Hub"
+  !insertmacro ExpectStop "instdir (elevated): owned by Users refused" "owned by S-1-5-32-545"
+!endif
 
   RMDir /r $Fixtures
   FileWrite $Results "failures $Failures$\r$\n"

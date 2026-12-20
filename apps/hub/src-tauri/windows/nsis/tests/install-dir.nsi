@@ -30,6 +30,63 @@ FunctionEnd
 Var Results
 Var Failures
 Var Fixtures
+Var TestU2024
+Var TestU205F
+Var TestU204D
+Var TestShy
+Var TestSid
+
+; Current user's SID string, for the unelevated access-denied fixture.
+Function TestMySid
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  System::Call 'advapi32::OpenProcessToken(p -1, i 8, *p .r1)i.r0'
+  System::Alloc 256
+  Pop $2
+  System::Call 'advapi32::GetTokenInformation(p r1, i 1, p r2, i 256, *i .r3)i.r0'
+  System::Call '*$2(p .r3)'
+  StrCpy $0 ""
+  System::Call 'advapi32::ConvertSidToStringSidW(p r3, *p .r0)i.r3'
+  ${If} $3 <> 0
+    System::Call 'kernel32::lstrcpynW(w .r3, p r0, i ${NSIS_MAX_STRLEN})'
+    System::Call 'kernel32::LocalFree(p r0)'
+    StrCpy $0 $3
+  ${Else}
+    StrCpy $0 ""
+  ${EndIf}
+  System::Free $2
+  System::Call 'kernel32::CloseHandle(p r1)'
+  Pop $3
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+
+; Stack in: path, then protected SDDL on top. Out: 1 on success.
+Function TestSetProtectedSddl
+  Exch $0 ; SDDL
+  Exch
+  Exch $1 ; path
+  Push $2
+  Push $3
+  StrCpy $2 0
+  System::Call 'advapi32::ConvertStringSecurityDescriptorToSecurityDescriptorW(w r0, i 1, *p .r2, p 0)i.r3'
+  ${If} $3 <> 0
+    System::Call 'advapi32::SetFileSecurityW(w r1, i 0x80000004, p r2)i.r0'
+    System::Call 'kernel32::LocalFree(p r2)'
+    ${If} $0 <> 0
+      StrCpy $0 1
+    ${EndIf}
+  ${Else}
+    StrCpy $0 0
+  ${EndIf}
+  Pop $3
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
 
 ; Folder checks: `ok` is 1 when the folder must be accepted, `expect` is the
 ; canonical folder expected back (only compared when accepted).
@@ -148,12 +205,26 @@ Section
     FileWrite $Results `rawcmd <$R0> present=$R1 instdir <$INSTDIR> cmdline <$CMDLINE>$\r$\n`
   ${EndIf}
 
+  ; Build look-alike Unicode code points at run time so they stay visible.
+  IntFmt $TestShy "%c" 0x00AD   ; soft hyphen
+  IntFmt $TestU2024 "%c" 0x2024 ; ONE DOT LEADER (linguistic == ".")
+  IntFmt $TestU205F "%c" 0x205F ; MEDIUM MATHEMATICAL SPACE (linguistic == " ")
+  IntFmt $TestU204D "%c" 0x204D ; BLACK RIGHTWARDS BULLET (linguistic quote check)
+  Call TestMySid
+  Pop $TestSid
+
   ; Fixtures: an empty folder, a folder with other files, an existing install.
   GetTempFileName $Fixtures
   Delete $Fixtures
   CreateDirectory "$Fixtures\empty"
   CreateDirectory "$Fixtures\other"
   FileOpen $0 "$Fixtures\other\uninstall.exe" w
+  FileClose $0
+  CreateDirectory "$Fixtures\u2024dir"
+  FileOpen $0 "$Fixtures\u2024dir\$TestU2024" w
+  FileClose $0
+  CreateDirectory "$Fixtures\shydir"
+  FileOpen $0 "$Fixtures\shydir\$TestShy" w
   FileClose $0
   CreateDirectory "$Fixtures\hub\${PRODUCTNAME}"
   FileOpen $0 "$Fixtures\hub\${PRODUCTNAME}\${MAINBINARYNAME}.exe" w
@@ -167,6 +238,18 @@ Section
   CreateDirectory "$Fixtures\badhub\${PRODUCTNAME}\uninstall.exe"
   FileOpen $0 "$Fixtures\badhub\${PRODUCTNAME}\${MAINBINARYNAME}.exe" w
   FileClose $0
+  ; Access-denied fixture: denying FILE_LIST_DIRECTORY (0x1) on the parent and
+  ; FILE_READ_ATTRIBUTES (0x80) on the child makes GetFileAttributesW fail with
+  ; ERROR_ACCESS_DENIED (5) even without elevation.
+  CreateDirectory "$Fixtures\denied_parent\denied_child"
+  Push "$Fixtures\denied_parent\denied_child"
+  Push "D:P(D;;0x80;;;$TestSid)(A;;FA;;;$TestSid)"
+  Call TestSetProtectedSddl
+  Pop $0
+  Push "$Fixtures\denied_parent"
+  Push "D:P(D;;0x1;;;$TestSid)(A;;FA;;;$TestSid)"
+  Call TestSetProtectedSddl
+  Pop $0
 
   !insertmacro ProductFolder "D:\" "D:\${PRODUCTNAME}"
   !insertmacro ProductFolder "D:\Apps" "D:\Apps\${PRODUCTNAME}"
@@ -209,6 +292,14 @@ Section
   !insertmacro CheckDir "C:\Program Files\Foo.\${PRODUCTNAME}" 0 ""
   !insertmacro CheckDir "C:\Program Files\Foo \${PRODUCTNAME}" 0 ""
   !insertmacro CheckDir "C:\Program Files\Foo­." 0 ""
+  !insertmacro CheckDir "C:\Program Files\$TestShy." 0 ""
+  !insertmacro CheckDir "C:\Program Files\$TestU2024." 0 ""
+  !insertmacro CheckDir "C:\Program Files\$TestShy..\x" 0 ""
+  ; Look-alike characters that Windows does NOT reserve must not be wrongly refused.
+  !insertmacro CheckDir "$PROGRAMFILES64\Foo$TestU2024" 1 "$PROGRAMFILES64\Foo$TestU2024"
+  !insertmacro CheckDir "$PROGRAMFILES64\Foo$TestU205F" 1 "$PROGRAMFILES64\Foo$TestU205F"
+  !insertmacro CheckDir "$PROGRAMFILES64\C$TestShyON" 1 "$PROGRAMFILES64\C$TestShyON"
+  !insertmacro CheckDir "$PROGRAMFILES64\CON$TestU2024" 1 "$PROGRAMFILES64\CON$TestU2024"
   !insertmacro CheckDir "C:\Program Files\aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\${PRODUCTNAME}" 0 ""
 
   ; The raw /D= value, before NSIS strips anything.
@@ -228,6 +319,13 @@ Section
   !insertmacro RawDir '"C:\Temp\setup.exe" /S /R /ARGS "foo \" hi" /D=' 1 ''
   !insertmacro RawDir 'C:\Temp\setup.exe /S /D=C:\x' 1 'C:\x'
   !insertmacro RawDir '"C:\Temp\setup.exe" /SD=C:\x' 0 ''
+  ; /D= counts only directly after an ordinary ASCII space (0x20), matching NSIS.
+  !insertmacro RawDir '"C:\Temp\setup.exe" "foo"/D=C:\x' 0 ''
+  !insertmacro RawDir '"C:\Temp\setup.exe"/D=C:\x' 0 ''
+  !insertmacro RawDir '"C:\Temp\setup.exe" "foo"bar /D=C:\x' 1 'C:\x'
+  !insertmacro RawDir 'C:\Temp\setup.exe$TestU205F/D=C:\x' 0 ''
+  !insertmacro RawDir 'C:\Temp\setup.exe /D=C:\x$TestU205F' 1 'C:\x$TestU205F'
+  !insertmacro RawDir 'C:\Temp\setup.exe $TestU204Da /D=C:\x$TestU204D' 1 'C:\x$TestU204D'
 
   ; The default Library's tree is refused in every build.
   !insertmacro CheckDir "$PROGRAMFILES64\BuildMed" 0 ""
@@ -245,10 +343,10 @@ Section
   !insertmacro SamePath "C:\Program Files" "c:\program files" 1
   !insertmacro SamePath "C:\Program­ Files" "C:\Program Files" 0
   !insertmacro SamePath "C:\Program Files\Café" "C:\Program Files\Café" 0
-  !insertmacro CheckDir "C:\WINDOWS­\${PRODUCTNAME}" 0 ""
 
 !ifndef BUILDMED_TEST_ANY_FOLDER
   ; The installer's build: only folders inside Program Files.
+  !insertmacro CheckDir "C:\WINDOWS­\${PRODUCTNAME}" 0 ""
   !insertmacro CheckDir "$PROGRAMFILES64\${PRODUCTNAME}" 1 "$PROGRAMFILES64\${PRODUCTNAME}"
   !insertmacro CheckDir "$PROGRAMFILES64\${PRODUCTNAME}\\" 1 "$PROGRAMFILES64\${PRODUCTNAME}"
   !insertmacro CheckDir "$PROGRAMFILES64\BuildMed\${PRODUCTNAME}" 0 ""
@@ -275,6 +373,8 @@ Section
   !insertmacro CheckDir "$Fixtures\hub\${PRODUCTNAME}" 1 "$Fixtures\hub\${PRODUCTNAME}"
   !insertmacro CheckDir "$Fixtures\empty\..\empty" 1 "$Fixtures\empty"
   !insertmacro CheckDir "$Fixtures\other" 0 ""
+  !insertmacro CheckDir "$Fixtures\u2024dir" 0 ""
+  !insertmacro CheckDir "$Fixtures\shydir" 0 ""
   !insertmacro CheckDir "$Fixtures\afile" 0 ""
   !insertmacro CheckDir "$Fixtures\afile\${PRODUCTNAME}" 0 ""
   !insertmacro CheckDir "$Fixtures\fakehub" 0 ""
@@ -282,10 +382,30 @@ Section
   !insertmacro CheckDir "$Fixtures\junction\${PRODUCTNAME}" 0 ""
   !insertmacro CheckDir "$Fixtures\badhub\${PRODUCTNAME}" 0 ""
   !insertmacro CheckDir "$PROGRAMFILES64\BuildMedX\${PRODUCTNAME}" 1 "$PROGRAMFILES64\BuildMedX\${PRODUCTNAME}"
-  ; Not covered: an attribute lookup failing with access denied. Without
-  ; elevation the test can't make Windows refuse it (it falls back to the
-  ; parent's directory listing).
+  ; A look-alike of $WINDIR is not inside $WINDIR under ordinal comparison.
+  !insertmacro CheckDir "C:\WINDOWS$TestShy\${PRODUCTNAME}" 1 "C:\WINDOWS$TestShy\${PRODUCTNAME}"
+  ; Failed attribute lookup (ERROR_ACCESS_DENIED = 5) refuses the folder.
+  StrCpy $R0 "$Fixtures\denied_parent\denied_child"
+  Call BuildMedCheckInstallDir
+  System::Call 'kernel32::FindStringOrdinal(i 0, w R1, i -1, w "error 5", i -1, i 1) i .R2'
+  ${If} $R1 != ""
+  ${AndIf} $R2 >= 0
+    FileWrite $Results "pass  check  access-denied fixture  [$R1]$\r$\n"
+  ${Else}
+    IntOp $Failures $Failures + 1
+    FileWrite $Results "FAIL  check  access-denied fixture  reason=<$R1>$\r$\n"
+  ${EndIf}
 !endif
+
+  ; Restore DACLs on the access-denied fixture so RMDir can clean it up.
+  Push "$Fixtures\denied_parent"
+  Push "D:P(A;OICI;FA;;;$TestSid)"
+  Call TestSetProtectedSddl
+  Pop $0
+  Push "$Fixtures\denied_parent\denied_child"
+  Push "D:P(A;OICI;FA;;;$TestSid)"
+  Call TestSetProtectedSddl
+  Pop $0
 
   RMDir "$Fixtures\junction" ; the link only, never its target
 

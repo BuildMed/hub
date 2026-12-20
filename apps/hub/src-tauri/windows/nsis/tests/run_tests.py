@@ -1,11 +1,11 @@
 """Build and run the NSIS installer tests (Windows only, no elevation): the
-install-folder checks, the machine-wide folders, starting the hub as the
-desktop user, and the tester licence page.
+install-folder checks, the machine-wide folders, the non-test installer/uninstaller
+compile and uninstall checks, starting the hub as the desktop user, and the
+tester licence page.
 
-Usage: python run_tests.py [--elevated [--run-as-user-only] | --eula-only] [path to makensis.exe]
+Usage: python run_tests.py [--elevated] [--install-dir-only | --machine-folders-only | --compile-only | --run-as-user-only | --eula-only | --finish-only] [path to makensis.exe]
 --elevated runs the machine-wide folder and run-as-user tests, from an
-elevated prompt; with --run-as-user-only (CI), only the run-as-user tests.
---eula-only (CI) runs only the tester licence page tests.
+elevated prompt.
 Defaults to the NSIS that tauri-cli downloads (%LOCALAPPDATA%\\tauri\\NSIS).
 """
 
@@ -41,16 +41,22 @@ def run(makensis: Path, defines: list[str]) -> int:
             (long_args, r"C:\Program Files\Custom", "rawcmd TOOLONG"),
             ('/ARGS "foo \\" hi"', r"C:\Program Files\Foo?Bar", r"rawcmd <C:\Program Files\Foo?Bar> present=1 instdir <C:\Program Files\FooBar>"),
             ('/ARGS "foo \\" hi"', "<empty>", "rawcmd <> present=1"),
+            # No ordinary space before /D=: NSIS ignores it, and so must BuildMedRawCmdLineDir.
+            ('"foo"/D=C:\\x', "", "rawcmd <> present=0 instdir <>"),
+            ("<nospace-exe>", r"C:\x", "rawcmd <> present=0 instdir <>"),
         ]
         for extra, raw, expected in cases:
             # /D= must come last and unquoted, as NSIS requires.
             command = subprocess.list2cmdline([str(exe)])
-            if extra:
-                command += " " + extra
-            if raw == "<empty>":
-                command += " /D="
-            elif raw:
-                command += f" /D={raw}"
+            if extra == "<nospace-exe>":
+                command += f"/D={raw}"
+            else:
+                if extra:
+                    command += " " + extra
+                if raw == "<empty>":
+                    command += " /D="
+                elif raw:
+                    command += f" /D={raw}"
             code = subprocess.run(command).returncode
             # NSIS's FileWrite writes the system ANSI code page.
             results = results_file.read_text(encoding="mbcs", errors="replace")
@@ -104,6 +110,104 @@ def run_run_as_user(makensis: Path, defines: list[str]) -> int:
     finally:
         time.sleep(1)  # the probe may still be closing its file
         shutil.rmtree(out, ignore_errors=True)
+
+
+def run_installer_compile(makensis: Path) -> int:
+    """Compile all non-test installer headers (without BUILDMED_MACHINE_FOLDERS_TEST),
+    run the real generated uninstaller's un.BuildMedRemoveTrustAt on %TEMP% fixtures,
+    and test BuildMedRelaunchOldHub."""
+    out = own_temp_dir()
+    failures = 0
+
+    def check(ok: bool, label: str, detail: str = "") -> None:
+        nonlocal failures
+        if ok:
+            print(f"pass  {label}")
+        else:
+            failures += 1
+            print(f"FAIL  {label}  [{detail}]")
+
+    try:
+        exe = out / "installer-compile-tests.exe"
+        proc = subprocess.run(
+            [str(makensis), "-V2", f"-DOUTFILE={exe}", str(HERE / "installer-compile.nsi")],
+            capture_output=True,
+            text=True,
+        )
+        check(proc.returncode == 0, "compile non-test installer/uninstaller headers", proc.stderr or proc.stdout)
+        if proc.returncode != 0:
+            return failures
+
+        # 1. Write the real uninstaller into out\uninst-test.exe.
+        uninst = out / "uninst-test.exe"
+        subprocess.run([str(exe), f"/write-uninst={out}"], check=True)
+        check(uninst.exists(), "WriteUninstaller produced uninst-test.exe")
+        if not uninst.exists():
+            return failures
+
+        # 2. Real Section Uninstall: recursive removal of non-empty trust\ with
+        #    a read-only nested file and an internal junction whose target must stay.
+        pd1 = out / "pd1"
+        trust1 = pd1 / "BuildMed" / "Hub" / "trust"
+        (trust1 / "roots").mkdir(parents=True)
+        (trust1 / "anchor.json").write_text("{}", encoding="utf-8")
+        ro_file = trust1 / "roots" / "1.json"
+        ro_file.write_text("{}", encoding="utf-8")
+        os.chmod(ro_file, 0o444)
+        outside = out / "outside_target"
+        outside.mkdir()
+        keep1 = outside / "keep.txt"
+        keep1.write_text("keep", encoding="utf-8")
+        subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(trust1 / "link"), str(outside)], check=True, capture_output=True)
+        res1 = out / "uninst-res1.txt"
+        # _?=<dir> makes an NSIS uninstaller run synchronously in place.
+        subprocess.run(f'"{uninst}" /S /pd="{pd1}" /results="{res1}" _?={out}', check=True)
+        out1 = res1.read_text(encoding="mbcs", errors="replace").strip() if res1.exists() else "<missing>"
+        check(out1 == "ok" and not trust1.exists(), "un.BuildMedRemoveTrustAt removed non-empty trust\\", out1)
+        check(keep1.exists(), "un.BuildMedRemoveTrustAt left internal junction target untouched")
+
+        # 3. Real Section Uninstall: junction at Hub\ must be refused and target untouched.
+        pd2 = out / "pd2"
+        (pd2 / "BuildMed").mkdir(parents=True)
+        hub_target = out / "hub_target"
+        (hub_target / "trust").mkdir(parents=True)
+        keep2 = hub_target / "trust" / "keep.json"
+        keep2.write_text("{}", encoding="utf-8")
+        subprocess.run(["cmd.exe", "/c", "mklink", "/J", str(pd2 / "BuildMed" / "Hub"), str(hub_target)], check=True, capture_output=True)
+        res2 = out / "uninst-res2.txt"
+        try:
+            subprocess.run(f'"{uninst}" /S /pd="{pd2}" /results="{res2}" _?={out}', check=True)
+            out2 = res2.read_text(encoding="mbcs", errors="replace").strip() if res2.exists() else "<missing>"
+            check(out2.startswith("err Left in place:"), "un.BuildMedRemoveTrustAt refused junction at Hub\\", out2)
+            check(keep2.exists(), "un.BuildMedRemoveTrustAt left Hub\\ junction target untouched")
+        finally:
+            subprocess.run(["cmd.exe", "/c", "rmdir", str(pd2 / "BuildMed" / "Hub")], capture_output=True)
+
+        # 4. Update-abort relaunch: BuildMedRelaunchOldHub starts the old hub
+        #    when $UpdateMode=1 and forwards /ARGS, and does nothing when 0.
+        probe_dir = out / "relaunch_probe"
+        probe_dir.mkdir()
+        shutil.copy2(exe, probe_dir / "BuildMed Hub.exe")
+        relaunch_file = probe_dir / "relaunch.txt"
+        code = subprocess.run([str(exe), f"/test-relaunch={probe_dir}"]).returncode
+        check(code == 0, "BuildMedRelaunchOldHub did nothing when UpdateMode=0", f"code={code}")
+        deadline = time.time() + 10.0
+        while not relaunch_file.exists() and time.time() < deadline:
+            time.sleep(0.1)
+        # Note: if there is no desktop shell (headless session) while elevated,
+        # BuildMedRunAsUser fails closed by design; check if a shell exists.
+        import ctypes
+        has_shell = bool(ctypes.WinDLL("user32").GetShellWindow())
+        if has_shell:
+            content = relaunch_file.read_text(encoding="mbcs", errors="replace") if relaunch_file.exists() else "<not started>"
+            check("--from-abort" in content, "BuildMedRelaunchOldHub relaunched old hub with /ARGS", content)
+        else:
+            print("skip  BuildMedRelaunchOldHub probe check: no desktop shell in this session")
+    finally:
+        time.sleep(0.5)
+        shutil.rmtree(out, ignore_errors=True)
+    print(f"failures: {failures}")
+    return failures
 
 
 class Wizard:
@@ -335,19 +439,47 @@ def run_eula_page(makensis: Path) -> int:
 def main() -> int:
     sys.stdout.reconfigure(errors="replace")
     args = sys.argv[1:]
+    flags = {
+        "--elevated",
+        "--install-dir-only",
+        "--machine-folders-only",
+        "--compile-only",
+        "--run-as-user-only",
+        "--eula-only",
+        "--finish-only",
+    }
     elevated = "--elevated" in args
-    run_as_user_only = "--run-as-user-only" in args
-    eula_only = "--eula-only" in args
-    args = [a for a in args if a not in ("--elevated", "--run-as-user-only", "--eula-only")]
+    only = [a for a in args if a in flags and a != "--elevated"]
+    args = [a for a in args if a not in flags]
     makensis = Path(args[0]) if args else Path(os.environ["LOCALAPPDATA"]) / "tauri" / "NSIS" / "makensis.exe"
-    if eula_only:
+    if "--install-dir-only" in only:
+        print("== installer build (Program Files only)")
+        failures = run(makensis, [])
+        print("== test build (BUILDMED_TEST_ANY_FOLDER)")
+        return failures + run(makensis, ["BUILDMED_TEST_ANY_FOLDER"])
+    if "--machine-folders-only" in only:
+        if elevated:
+            print("== machine-wide folders, elevated")
+            return run_machine_folders(makensis, ["ELEVATED"])
+        print("== machine-wide folders")
+        return run_machine_folders(makensis, [])
+    if "--compile-only" in only:
+        print("== non-test installer/uninstaller compile and uninstall checks")
+        return run_installer_compile(makensis)
+    if "--eula-only" in only:
         # CI's Windows job, unelevated in effect: the licence page and its marker (HKCU test key).
         print("== the tester licence page")
         return run_eula_page(makensis)
-    if elevated and run_as_user_only:
-        # CI's Windows job: its runner is an administrator, elevated.
-        print("== starting the hub as the desktop user, elevated")
-        return run_run_as_user(makensis, ["ELEVATED"])
+    if "--finish-only" in only:
+        print("== the finish page when the hub can't be started")
+        return run_finish_page(makensis)
+    if "--run-as-user-only" in only:
+        if elevated:
+            # CI's Windows job: its runner is an administrator, elevated.
+            print("== starting the hub as the desktop user, elevated")
+            return run_run_as_user(makensis, ["ELEVATED"])
+        print("== starting the hub as the desktop user")
+        return run_run_as_user(makensis, [])
     if elevated:
         # Run from an elevated prompt: setup's own path (Administrators,
         # backup privileges, folders owned by other accounts).
@@ -361,6 +493,8 @@ def main() -> int:
     failures += run(makensis, ["BUILDMED_TEST_ANY_FOLDER"])
     print("== machine-wide folders")
     failures += run_machine_folders(makensis, [])
+    print("== non-test installer/uninstaller compile and uninstall checks")
+    failures += run_installer_compile(makensis)
     print("== starting the hub as the desktop user")
     failures += run_run_as_user(makensis, [])
     print("== the finish page when the hub can't be started")

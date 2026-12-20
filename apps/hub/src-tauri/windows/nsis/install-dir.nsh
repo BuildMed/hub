@@ -4,6 +4,30 @@
 ; which runs the checks without elevation. Needs LogicLib, FileFunc,
 ; ${PRODUCTNAME} and ${MAINBINARYNAME}.
 
+!ifndef BUILDMED_EXACT_DEFINED
+!define BUILDMED_EXACT_DEFINED
+; Stack in: two strings. Stack out: 1 when their UTF-16 code units match
+; exactly (ordinal, case-sensitive), else 0. NSIS's == and S== are both
+; linguistic (lstrcmpiW / lstrcmpW): they equate e.g. U+2024 with ".",
+; U+205F with " ", and "<soft hyphen>." with ".". CompareStringOrdinal with
+; bIgnoreCase=0 compares raw UTF-16 code units and returns CSTR_EQUAL (2).
+Function BuildMedExact
+  Exch $0 ; second string
+  Exch
+  Exch $1 ; first string
+  Push $2
+  System::Call 'kernel32::CompareStringOrdinal(w r1, i -1, w r0, i -1, i 0) i .r2'
+  ${If} $2 = 2
+    StrCpy $0 1
+  ${Else}
+    StrCpy $0 0
+  ${EndIf}
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
+!endif
+
 ; $R0: a folder. Resolves "." and ".." in a full path, drops trailing
 ; backslashes (keeping a drive root's "D:\"), then adds a "BuildMed Hub"
 ; folder unless $R0 already ends in one, so setup always installs into a
@@ -11,8 +35,13 @@
 Function BuildMedProductFolder
   Push $R2
   Push $R3
+  Push $R4
   StrCpy $R2 "$R0" 2 1
-  ${If} $R2 == ":\"
+  Push $R2
+  Push ":\"
+  Call BuildMedExact
+  Pop $R4
+  ${If} $R4 = 1
     System::Call 'kernel32::GetFullPathNameW(w R0, i ${NSIS_MAX_STRLEN}, w .R2, p 0) i .R3'
     ${If} $R3 > 0
     ${AndIf} $R3 < ${NSIS_MAX_STRLEN}
@@ -20,86 +49,107 @@ Function BuildMedProductFolder
     ${EndIf}
   ${EndIf}
   ${Do}
-    StrCpy $R2 "$R0" "" -1
     StrLen $R3 "$R0"
-    ${If} $R2 != "\"
-    ${OrIf} $R3 <= 3
-      ${ExitDo}
-    ${EndIf}
+    ${IfThen} $R3 <= 3 ${|} ${ExitDo} ${|}
+    StrCpy $R2 "$R0" "" -1
+    Push $R2
+    Push "\"
+    Call BuildMedExact
+    Pop $R4
+    ${IfThen} $R4 <> 1 ${|} ${ExitDo} ${|}
     StrCpy $R0 "$R0" -1
   ${Loop}
-  ${GetFileName} "$R0" $R2
-  ${If} $R2 != "${PRODUCTNAME}"
+  ; Last component after the last exact "\" (0x5C), avoiding NSIS's
+  ; linguistic ${GetFileName}.
+  StrLen $R3 "$R0"
+  IntOp $R4 $R3 - 1
+  ${DoWhile} $R4 >= 0
+    StrCpy $R2 "$R0" 1 $R4
+    Push $R2
+    Push "\"
+    Call BuildMedExact
+    Pop $R3
+    ${IfThen} $R3 = 1 ${|} ${ExitDo} ${|}
+    IntOp $R4 $R4 - 1
+  ${Loop}
+  IntOp $R4 $R4 + 1
+  StrCpy $R2 "$R0" "" $R4
+  Push $R2
+  Push "${PRODUCTNAME}"
+  Call BuildMedSamePath
+  Pop $R4
+  ${If} $R4 <> 1
     StrCpy $R2 "$R0" "" -1
-    ${If} $R2 == "\"
+    Push $R2
+    Push "\"
+    Call BuildMedExact
+    Pop $R4
+    ${If} $R4 = 1
       StrCpy $R0 "$R0${PRODUCTNAME}"
     ${Else}
       StrCpy $R0 "$R0\${PRODUCTNAME}"
     ${EndIf}
   ${EndIf}
+  Pop $R4
   Pop $R3
   Pop $R2
 FunctionEnd
 
 ; Stack in: one path component. Stack out: 1 when Windows reserves it (a
-; device name such as CON, COM1, COM¹ or CONIN$$, with or without an extension, or a name
-; ending in a dot or a space), else 0.
+; device name such as CON, COM1, COM¹ or CONIN$$, with or without an extension,
+; or a name ending in an ordinary dot or space), else 0. All comparisons are
+; ordinal (UTF-16 code units, not NSIS's linguistic == / S==).
 Function BuildMedIsReservedName
   Exch $0
   Push $1
   Push $2
   Push $3
+  Push $4
+  StrLen $3 "$0"
+  ${If} $3 = 0
+    StrCpy $0 0
+    Goto reserved_done
+  ${EndIf}
   StrCpy $1 "$0" "" -1
-  ${If} $1 S== "."
-  ${OrIf} $1 S== " "
+  Push $1
+  Push "."
+  Call BuildMedExact
+  Pop $2
+  Push $1
+  Push " "
+  Call BuildMedExact
+  Pop $4
+  ${If} $2 = 1
+  ${OrIf} $4 = 1
     StrCpy $0 1
     Goto reserved_done
   ${EndIf}
-  ; The part before the first dot (found by position, see BuildMedCheckNames).
-  StrLen $3 "$0"
+  ; The part before the first exact "." (U+002E).
+  System::Call '*(&w${NSIS_MAX_STRLEN} r0) p .r4'
   StrCpy $2 0
   ${DoWhile} $2 < $3
-    StrCpy $1 "$0" 1 $2
-    ${IfThen} $1 S== "." ${|} ${ExitDo} ${|}
+    IntOp $1 $2 * 2
+    IntOp $1 $4 + $1
+    System::Call '*$1(&i2 .r1)'
+    IntOp $1 $1 & 0xFFFF
+    ${IfThen} $1 = 0x2E ${|} ${ExitDo} ${|}
     IntOp $2 $2 + 1
   ${Loop}
+  System::Free $4
   StrCpy $1 "$0" $2
   StrCpy $0 0
-  ${Switch} $1 ; ${Case} compares without case
-    ${Case} "CON"
-    ${Case} "PRN"
-    ${Case} "AUX"
-    ${Case} "NUL"
-    ${Case} "COM1"
-    ${Case} "COM2"
-    ${Case} "COM3"
-    ${Case} "COM4"
-    ${Case} "COM5"
-    ${Case} "COM6"
-    ${Case} "COM7"
-    ${Case} "COM8"
-    ${Case} "COM9"
-    ${Case} "LPT1"
-    ${Case} "LPT2"
-    ${Case} "LPT3"
-    ${Case} "LPT4"
-    ${Case} "LPT5"
-    ${Case} "LPT6"
-    ${Case} "LPT7"
-    ${Case} "LPT8"
-    ${Case} "LPT9"
-    ${Case} "CONIN$$"
-    ${Case} "CONOUT$$"
-    ${Case} "COM¹"
-    ${Case} "COM²"
-    ${Case} "COM³"
-    ${Case} "LPT¹"
-    ${Case} "LPT²"
-    ${Case} "LPT³"
+  ; Ordinal case-insensitive match against the reserved device names. Guard
+  ; against "|" inside $1 so it can never span two entries.
+  System::Call 'kernel32::FindStringOrdinal(i 0, w r1, i -1, w "|", i -1, i 0) i .r2'
+  ${If} $2 < 0
+    StrCpy $4 "|$1|"
+    System::Call 'kernel32::FindStringOrdinal(i 0, w "|CON|PRN|AUX|NUL|COM1|COM2|COM3|COM4|COM5|COM6|COM7|COM8|COM9|LPT1|LPT2|LPT3|LPT4|LPT5|LPT6|LPT7|LPT8|LPT9|CONIN$$|CONOUT$$|COM¹|COM²|COM³|LPT¹|LPT²|LPT³|", i -1, w r4, i -1, i 1) i .r2'
+    ${If} $2 >= 0
       StrCpy $0 1
-      ${Break}
-  ${EndSwitch}
+    ${EndIf}
+  ${EndIf}
   reserved_done:
+  Pop $4
   Pop $3
   Pop $2
   Pop $1
@@ -111,83 +161,121 @@ FunctionEnd
 ; "Foo" would look the same). $R1: empty when every name in it is allowed,
 ; or else the reason. Rejects the characters Windows forbids in names, and
 ; any component Windows reserves (CON, COM1, "name.", "name "), apart from
-; the "." and ".." components themselves.
+; the exact "." and ".." components themselves. Every character and component
+; test inspects raw UTF-16 code units (never NSIS's linguistic == or S==).
 Function BuildMedCheckNames
+  Push $0
+  Push $1
+  Push $2
   Push $R2
   Push $R3
   Push $R4
   Push $R5
   StrCpy $R1 ""
 
-  ; No control characters (code points below 0x20, such as a tab), which
-  ; NSIS's string compares can't see: read the UTF-16 code units directly.
+  ; Read the UTF-16 code units once for every scan below.
   StrLen $R4 "$R0"
   System::Call '*(&w${NSIS_MAX_STRLEN} R0) p .R3'
+
+  ; 1. No control characters (code units below 0x20, such as a tab).
   StrCpy $R5 0
   ${DoWhile} $R5 < $R4
     IntOp $R2 $R5 * 2
-    IntOp $R2 $R3 + $R2 ; address of code unit $R5
+    IntOp $R2 $R3 + $R2
     System::Call '*$R2(&i2 .R2)'
     IntOp $R2 $R2 & 0xFFFF
     ${If} $R2 < 0x20
-      System::Free $R3
       StrCpy $R1 "Folder names can't contain control characters such as tabs. Choose another folder."
       Goto names_done
     ${EndIf}
     IntOp $R5 $R5 + 1
   ${Loop}
-  System::Free $R3
 
-  ; The drive's ":" is index 1, so the scan starts at 2.
+  ; 2. No characters Windows forbids in names (< > " | ? * : /). The drive's
+  ; ":" is index 1, so the scan starts at 2.
   StrCpy $R5 2
   ${DoWhile} $R5 < $R4
-    StrCpy $R2 "$R0" 1 $R5
-    ${If} $R2 == "<"
-    ${OrIf} $R2 == ">"
-    ${OrIf} $R2 == '"'
-    ${OrIf} $R2 == "|"
-    ${OrIf} $R2 == "?"
-    ${OrIf} $R2 == "*"
-    ${OrIf} $R2 == ":"
-    ${OrIf} $R2 == "/"
+    IntOp $R2 $R5 * 2
+    IntOp $R2 $R3 + $R2
+    System::Call '*$R2(&i2 .R2)'
+    IntOp $R2 $R2 & 0xFFFF
+    ${If} $R2 = 0x3C ; <
+    ${OrIf} $R2 = 0x3E ; >
+    ${OrIf} $R2 = 0x22 ; "
+    ${OrIf} $R2 = 0x7C ; |
+    ${OrIf} $R2 = 0x3F ; ?
+    ${OrIf} $R2 = 0x2A ; *
+    ${OrIf} $R2 = 0x3A ; :
+    ${OrIf} $R2 = 0x2F ; /
       StrCpy $R1 "Folder names can't contain < > $\" | ? * : or /. Use \ between folders, and choose another folder."
       Goto names_done
     ${EndIf}
     IntOp $R5 $R5 + 1
   ${Loop}
 
-  ; Components end at a backslash or at the end of the text. Both are found
-  ; by position and exact match: NSIS's == is linguistic and takes a soft
-  ; hyphen for "", which would split "Foo<soft hyphen>." into "Foo" and ".".
+  ; 3. Components end at an exact backslash (0x5C) or at the end of the text.
+  ; "." and ".." are skipped only on exact code units (so "<soft hyphen>."
+  ; and "<U+2024>." still reach BuildMedIsReservedName and are refused).
+  StrCpy $0 3 ; start of current component
   StrCpy $R5 3
-  StrCpy $R3 ""
   ${DoWhile} $R5 <= $R4
-    StrCpy $R2 "$R0" 1 $R5
-    ${If} $R2 S== "\"
-    ${OrIf} $R5 = $R4
-      ${If} $R3 != ""
-      ${AndIf} $R3 != "."
-      ${AndIf} $R3 != ".."
-        Push $R3
-        Call BuildMedIsReservedName
-        Pop $R2
-        ${If} $R2 = 1
-          StrCpy $R1 "$\"$R3$\" is a name Windows reserves. Choose another folder."
-          Goto names_done
+    StrCpy $R2 0
+    ${If} $R5 < $R4
+      IntOp $R2 $R5 * 2
+      IntOp $R2 $R3 + $R2
+      System::Call '*$R2(&i2 .R2)'
+      IntOp $R2 $R2 & 0xFFFF
+    ${EndIf}
+    ${If} $R5 = $R4
+    ${OrIf} $R2 = 0x5C ; backslash
+      IntOp $1 $R5 - $0 ; component length
+      ${If} $1 > 0
+        StrCpy $2 0 ; 1 when exact "." or ".."
+        ${If} $1 = 1
+          IntOp $R2 $0 * 2
+          IntOp $R2 $R3 + $R2
+          System::Call '*$R2(&i2 .R2)'
+          IntOp $R2 $R2 & 0xFFFF
+          ${IfThen} $R2 = 0x2E ${|} StrCpy $2 1 ${|}
+        ${ElseIf} $1 = 2
+          IntOp $R2 $0 * 2
+          IntOp $R2 $R3 + $R2
+          System::Call '*$R2(&i2 .R2)'
+          IntOp $R2 $R2 & 0xFFFF
+          ${If} $R2 = 0x2E
+            IntOp $R2 $0 + 1
+            IntOp $R2 $R2 * 2
+            IntOp $R2 $R3 + $R2
+            System::Call '*$R2(&i2 .R2)'
+            IntOp $R2 $R2 & 0xFFFF
+            ${IfThen} $R2 = 0x2E ${|} StrCpy $2 1 ${|}
+          ${EndIf}
+        ${EndIf}
+        ${If} $2 = 0
+          StrCpy $1 "$R0" $1 $0
+          Push $1
+          Call BuildMedIsReservedName
+          Pop $R2
+          ${If} $R2 = 1
+            StrCpy $R1 "$\"$1$\" is a name Windows reserves. Choose another folder."
+            Goto names_done
+          ${EndIf}
         ${EndIf}
       ${EndIf}
-      StrCpy $R3 ""
-    ${Else}
-      StrCpy $R3 "$R3$R2"
+      IntOp $0 $R5 + 1
     ${EndIf}
     IntOp $R5 $R5 + 1
   ${Loop}
 
   names_done:
+  System::Free $R3
   Pop $R5
   Pop $R4
   Pop $R3
   Pop $R2
+  Pop $2
+  Pop $1
+  Pop $0
 FunctionEnd
 
 ; $R0: the folder to install in. On return $R0 is its canonical form, and $R1
@@ -227,30 +315,34 @@ Function BuildMedCheckInstallDir
   Push $R5
   StrCpy $R1 ""
 
-  ; A full local path, "X:\...".
-  StrCpy $R2 "$R0" 2
-  StrCpy $R3 "$R0" 2 1
-  ${If} $R2 == "\\"
-  ${OrIf} $R3 != ":\"
+  ; A full local path, "X:\...", where X is an ASCII drive letter, followed
+  ; by exact ":" (0x3A) and "\" (0x5C). Checking raw UTF-16 code units avoids
+  ; linguistic look-alikes and rejects UNC paths, relative paths and "1:\x".
+  StrLen $R4 "$R0"
+  ${If} $R4 < 3
     StrCpy $R1 "Enter a full folder path on a local drive, such as $PROGRAMFILES64\${PRODUCTNAME}."
     Goto done
   ${EndIf}
-  ; ...where X is a drive letter (otherwise "?:\x" or "1:\x" would be resolved
-  ; as a relative path). StrCmp ignores case.
-  StrCpy $R2 "$R0" 1
-  StrCpy $R4 "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-  StrCpy $R5 0
-  ${Do}
-    StrCpy $R3 "$R4" 1 $R5
-    ${If} $R3 == ""
-      StrCpy $R1 "Enter a full folder path on a local drive, such as $PROGRAMFILES64\${PRODUCTNAME}."
-      Goto done
-    ${EndIf}
-    ${If} $R3 == $R2
-      ${ExitDo}
-    ${EndIf}
-    IntOp $R5 $R5 + 1
-  ${Loop}
+  System::Call '*(&w4 R0) p .R3'
+  System::Call '*$R3(&i2 .R2, &i2 .R4, &i2 .R5)'
+  System::Free $R3
+  IntOp $R2 $R2 & 0xFFFF
+  IntOp $R4 $R4 & 0xFFFF
+  IntOp $R5 $R5 & 0xFFFF
+  StrCpy $R3 0
+  ${If} $R2 >= 0x41
+  ${AndIf} $R2 <= 0x5A
+    StrCpy $R3 1
+  ${ElseIf} $R2 >= 0x61
+  ${AndIf} $R2 <= 0x7A
+    StrCpy $R3 1
+  ${EndIf}
+  ${If} $R3 <> 1
+  ${OrIf} $R4 <> 0x3A
+  ${OrIf} $R5 <> 0x5C
+    StrCpy $R1 "Enter a full folder path on a local drive, such as $PROGRAMFILES64\${PRODUCTNAME}."
+    Goto done
+  ${EndIf}
 
   Call BuildMedCheckNames
   ${If} $R1 != ""
@@ -266,17 +358,23 @@ Function BuildMedCheckInstallDir
   ${EndIf}
   StrCpy $R0 "$R2"
   StrCpy $R3 "$R0" 2 1
-  ${If} $R3 != ":\"
+  Push $R3
+  Push ":\"
+  Call BuildMedExact
+  Pop $R4
+  ${If} $R4 <> 1
     StrCpy $R1 "That folder path isn't valid. Choose another folder."
     Goto done
   ${EndIf}
   ${Do}
-    StrCpy $R2 "$R0" "" -1
     StrLen $R3 "$R0"
-    ${If} $R2 != "\"
-    ${OrIf} $R3 <= 3
-      ${ExitDo}
-    ${EndIf}
+    ${IfThen} $R3 <= 3 ${|} ${ExitDo} ${|}
+    StrCpy $R2 "$R0" "" -1
+    Push $R2
+    Push "\"
+    Call BuildMedExact
+    Pop $R4
+    ${IfThen} $R4 <> 1 ${|} ${ExitDo} ${|}
     StrCpy $R0 "$R0" -1
   ${Loop}
 
@@ -307,9 +405,17 @@ Function BuildMedCheckInstallDir
   Call BuildMedSamePath
   Pop $R4
   ${If} $R4 = 1
+    StrLen $R5 "$R0"
+    ${If} $R5 = $R3
+      StrCpy $R1 "${PRODUCTNAME} can't be installed in $WINDIR. Choose another folder."
+      Goto done
+    ${EndIf}
     StrCpy $R2 "$R0" 1 $R3
-    ${If} $R2 == ""
-    ${OrIf} $R2 == "\"
+    Push $R2
+    Push "\"
+    Call BuildMedExact
+    Pop $R4
+    ${If} $R4 = 1
       StrCpy $R1 "${PRODUCTNAME} can't be installed in $WINDIR. Choose another folder."
       Goto done
     ${EndIf}
@@ -366,7 +472,11 @@ Function BuildMedCheckInstallDir
     ${EndIf}
     ${If} $R5 < $R4
       StrCpy $R2 "$R0" 1 $R5
-      ${IfThen} $R2 != "\" ${|} ${Continue} ${|}
+      Push $R2
+      Push "\"
+      Call BuildMedExact
+      Pop $R3
+      ${IfThen} $R3 <> 1 ${|} ${Continue} ${|}
     ${EndIf}
     StrCpy $R2 "$R0" $R5
     System::Call 'kernel32::GetFileAttributesW(w R2) i .R3 ?e'
@@ -427,23 +537,29 @@ Function BuildMedCheckInstallDir
       StrCpy $R1 "Setup can't read $R0. Choose another folder."
       Goto done
     ${EndIf}
-    ${DoWhile} $R3 != ""
-      ; "." and ".." by length and exact match: NSIS's == would also take
-      ; ".<soft hyphen>", a real file, for ".".
+    ${Do}
+      ; Stop only when FindNext ends the listing (StrLen, not $R3 != "",
+      ; because NSIS's != treats a file named "<soft hyphen>" as empty).
       StrLen $R4 "$R3"
-      StrCpy $R5 0
-      ${If} $R4 = 1
-      ${AndIf} $R3 S== "."
-        StrCpy $R5 1
-      ${ElseIf} $R4 = 2
-      ${AndIf} $R3 S== ".."
-        StrCpy $R5 1
-      ${EndIf}
-      ${If} $R5 = 0
+      ${IfThen} $R4 = 0 ${|} ${ExitDo} ${|}
+      ; "." and ".." by ordinal code-unit equality: NSIS's S== is linguistic
+      ; and equates "<U+2024>" with ".".
+      Push $R3
+      Push "."
+      Call BuildMedExact
+      Pop $R4
+      Push $R3
+      Push ".."
+      Call BuildMedExact
+      Pop $R5
+      ${If} $R4 <> 1
+      ${AndIf} $R5 <> 1
         StrCpy $R1 "$R0 already has other files in it. Choose an empty folder or a new one."
         ${ExitDo}
       ${EndIf}
+      ClearErrors
       FindNext $R2 $R3
+      ${IfThen} ${Errors} ${|} StrCpy $R3 "" ${|}
     ${Loop}
     FindClose $R2
   ${EndIf}
@@ -463,20 +579,24 @@ FunctionEnd
 Function BuildMedCanonicalPath
   Push $R2
   Push $R3
+  Push $R4
   System::Call 'kernel32::GetFullPathNameW(w R0, i ${NSIS_MAX_STRLEN}, w .R2, p 0) i .R3'
   ${If} $R3 > 0
   ${AndIf} $R3 < ${NSIS_MAX_STRLEN}
     StrCpy $R0 "$R2"
   ${EndIf}
   ${Do}
-    StrCpy $R2 "$R0" "" -1
     StrLen $R3 "$R0"
-    ${If} $R2 != "\"
-    ${OrIf} $R3 <= 3
-      ${ExitDo}
-    ${EndIf}
+    ${IfThen} $R3 <= 3 ${|} ${ExitDo} ${|}
+    StrCpy $R2 "$R0" "" -1
+    Push $R2
+    Push "\"
+    Call BuildMedExact
+    Pop $R4
+    ${IfThen} $R4 <> 1 ${|} ${ExitDo} ${|}
     StrCpy $R0 "$R0" -1
   ${Loop}
+  Pop $R4
   Pop $R3
   Pop $R2
 FunctionEnd
@@ -536,8 +656,10 @@ Function BuildMedOverlaps
   ${AndIf} $2 = $3
     StrCpy $0 1
   ${ElseIf} $5 = 1
-  ${AndIf} $4 S== "\"
-    StrCpy $0 1
+    Push $4
+    Push "\"
+    Call BuildMedExact
+    Pop $0
   ${Else}
     StrCpy $0 0
   ${EndIf}
@@ -578,67 +700,103 @@ FunctionEnd
 ; $INSTDIR, and ignores a relative or empty one, so setup checks this raw
 ; value instead.
 ;
-; It walks the arguments the way NSIS's own parser does: skip spaces; an
-; argument that starts with a double quote runs to the next double quote
-; (no escapes) and is never an option; any other argument runs to the next
-; space, and is /D= only if it starts with exactly "/D=" (case matters:
-; "/d=" is not the option). The first /D= wins, and its value runs to the
-; end of the line, because /D= must be last and can't be quoted (NSIS docs).
-; All character tests are exact (S==), since NSIS's == is linguistic.
+; It walks the arguments the way NSIS's own parser does, by raw UTF-16 code
+; units (never NSIS's linguistic == or S==): skip ordinary spaces (0x20); an
+; argument that starts with an ordinary double quote (0x22) runs to the next
+; double quote (no escapes) and is never an option; any other argument runs
+; to the next ordinary space, and is /D= only if it immediately follows an
+; ordinary space (so `"foo"/D=C:\x` and `"setup.exe"/D=C:\x` don't match) and
+; starts with the exact code units `/`, `D`, `=` (case matters: `/d=` is not
+; the option). The first /D= wins, and its value runs to the end of the line,
+; because /D= must be last and can't be quoted (NSIS docs). Trailing ordinary
+; spaces (0x20) are dropped.
 Function BuildMedRawCmdLineDir
+  Push $0
   Push $1
   Push $2
   Push $3
   Push $4
+  Push $5
   StrLen $1 "$R0"
-  StrCpy $2 0  ; position
+  System::Call '*(&w${NSIS_MAX_STRLEN} R0) p .r0'
+  StrCpy $2 0 ; position
+  StrCpy $4 0 ; 1 immediately after an ordinary space (0x20)
   StrCpy $R1 0
   ${DoWhile} $2 < $1
-    ; Skip spaces between arguments.
-    StrCpy $3 "$R0" 1 $2
-    ${If} $3 S== " "
+    IntOp $5 $2 * 2
+    IntOp $5 $0 + $5
+    System::Call '*$5(&i2 .r3)'
+    IntOp $3 $3 & 0xFFFF
+    ${If} $3 = 0x20 ; ordinary space
+      StrCpy $4 1
       IntOp $2 $2 + 1
       ${Continue}
     ${EndIf}
-    ${If} $3 S== '"'
-      ; A quoted argument: to the next double quote, then on.
+    ${If} $3 = 0x22 ; ordinary double quote
+      StrCpy $4 0
       IntOp $2 $2 + 1
       ${DoWhile} $2 < $1
-        StrCpy $3 "$R0" 1 $2
+        IntOp $5 $2 * 2
+        IntOp $5 $0 + $5
+        System::Call '*$5(&i2 .r3)'
+        IntOp $3 $3 & 0xFFFF
         IntOp $2 $2 + 1
-        ${IfThen} $3 S== '"' ${|} ${ExitDo} ${|}
+        ${IfThen} $3 = 0x22 ${|} ${ExitDo} ${|}
       ${Loop}
       ${Continue}
     ${EndIf}
-    ; An unquoted argument, after a space (the first argument is the exe).
-    ${If} $2 > 0
-      StrCpy $4 "$R0" 3 $2
-      ${If} $4 S== "/D="
-        IntOp $2 $2 + 3
-        StrCpy $R0 "$R0" "" $2
-        StrCpy $R1 1
-        ${ExitDo}
+    ; An unquoted argument: /D= only directly after an ordinary space.
+    ${If} $4 = 1
+      IntOp $5 $2 + 3
+      ${If} $5 <= $1
+      ${AndIf} $3 = 0x2F ; '/'
+        IntOp $5 $2 + 1
+        IntOp $5 $5 * 2
+        IntOp $5 $0 + $5
+        System::Call '*$5(&i2 .r3, &i2 .r5)'
+        IntOp $3 $3 & 0xFFFF
+        IntOp $5 $5 & 0xFFFF
+        ${If} $3 = 0x44 ; 'D'
+        ${AndIf} $5 = 0x3D ; '='
+          IntOp $2 $2 + 3
+          StrCpy $R0 "$R0" "" $2
+          StrCpy $R1 1
+          ${ExitDo}
+        ${EndIf}
       ${EndIf}
     ${EndIf}
-    ; To the next space.
+    StrCpy $4 0
+    ; To the next ordinary space.
     ${DoWhile} $2 < $1
-      StrCpy $3 "$R0" 1 $2
-      ${IfThen} $3 S== " " ${|} ${ExitDo} ${|}
+      IntOp $5 $2 * 2
+      IntOp $5 $0 + $5
+      System::Call '*$5(&i2 .r3)'
+      IntOp $3 $3 & 0xFFFF
+      ${IfThen} $3 = 0x20 ${|} ${ExitDo} ${|}
       IntOp $2 $2 + 1
     ${Loop}
   ${Loop}
+  System::Free $0
   ${If} $R1 = 1
-    ; Drop trailing spaces (the shell may leave one).
+    ; Drop trailing ordinary spaces (the shell may leave one).
     ${Do}
+      StrLen $1 "$R0"
+      ${IfThen} $1 = 0 ${|} ${ExitDo} ${|}
       StrCpy $3 "$R0" "" -1
-      ${IfThen} $3 S!= " " ${|} ${ExitDo} ${|}
+      Push $3
+      Push " "
+      Call BuildMedExact
+      Pop $4
+      ${IfThen} $4 <> 1 ${|} ${ExitDo} ${|}
       StrCpy $R0 "$R0" -1
     ${Loop}
   ${Else}
     StrCpy $R0 ""
   ${EndIf}
+  Pop $5
   Pop $4
   Pop $3
   Pop $2
   Pop $1
+  Pop $0
 FunctionEnd
