@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc};
 
 use crate::config::{Config, Setup, SourceConfig};
-use crate::trust_store::DevTrustStore;
+use crate::trust_store::HubTrustStore;
 
 mod folders;
 mod throttle;
@@ -613,11 +613,8 @@ impl<P: Spawn + 'static> Library<P> {
         Machine::new(&setup.state, self.libraries(setup))
     }
 
-    fn trust(setup: &Setup) -> Trust<DevTrustStore> {
-        Trust::new(
-            setup.embedded.clone(),
-            DevTrustStore::new(&setup.trust).with_anchor(setup.anchor),
-        )
+    fn trust(setup: &Setup) -> Trust<HubTrustStore> {
+        Trust::new(setup.embedded.clone(), setup.trust.clone())
     }
 
     fn source(&self, setup: &Setup) -> Result<AnySource, UiError> {
@@ -671,22 +668,11 @@ impl<P: Spawn + 'static> Library<P> {
                 return Err(e.error.into());
             }
         };
-        let accepted = {
-            let _trust = self.trust_guard();
-            Self::trust(setup).accept(&evidence, (self.now)())
-        }
-        .map_err(|e| trust_error(&e))?;
-        let record = accepted.record();
-        if record.product() != &track.product
-            || record.channel() != &track.channel
-            || record.os() != track.os
-            || record.arch() != track.arch
         {
-            return Err(UiError::new(ErrorKind::Verification, VERIFICATION)
-                .with("the signed record is for another product, channel or platform")
-                .into());
+            let _trust = self.trust_guard();
+            Self::trust(setup).accept(track, &evidence, (self.now)())
         }
-        Ok(accepted)
+        .map_err(|e| trust_error(&e).into())
     }
 
     fn learn_roots(&self, setup: &Setup, roots: &[Signed]) {
@@ -1505,7 +1491,7 @@ fn check_library(raw: &str, setup: &Setup, libraries: &[PathBuf]) -> Result<Path
     }
     let mut path = PathBuf::from(root);
     path.extend(&parts);
-    for own in [&setup.state, &setup.trust] {
+    for own in [&setup.state, &setup.trust.checkpoint_dir()] {
         if within(&path, own) || within(own, &path) {
             return Err(folder_error(
                 "That folder belongs to BuildMed Hub itself. Choose another one.",

@@ -94,7 +94,9 @@ fn evidence_and_descriptor_come_from_a_published_folder() {
 
     let store = MemStore::default();
     let embedded = Embedded::parse(&p.embedded(1, &[], json!([]))).unwrap();
-    let accepted = Trust::new(embedded, &store).accept(&fetched, NOW).unwrap();
+    let accepted = Trust::new(embedded, &store)
+        .accept(&track(), &fetched, NOW)
+        .unwrap();
     let (descriptor, bytes) = rt
         .block_on(fetch_descriptor(&source, &accepted, &options()))
         .unwrap();
