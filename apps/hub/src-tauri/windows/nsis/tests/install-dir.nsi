@@ -34,9 +34,10 @@ Var TestU2024
 Var TestU205F
 Var TestU204D
 Var TestShy
+!ifdef BUILDMED_TEST_ANY_FOLDER
 Var TestSid
 
-; Current user's SID string, for the unelevated access-denied fixture.
+; Current user's SID string, for the access-denied fixture.
 Function TestMySid
   Push $0
   Push $1
@@ -87,6 +88,18 @@ Function TestSetProtectedSddl
   Pop $1
   Exch $0
 FunctionEnd
+
+!macro SetFixtureDacl path sddl
+  Push "${path}"
+  Push "${sddl}"
+  Call TestSetProtectedSddl
+  Pop $0
+  ${If} $0 <> 1
+    IntOp $Failures $Failures + 1
+    FileWrite $Results "FAIL  setting fixture DACL on ${path}$\r$\n"
+  ${EndIf}
+!macroend
+!endif
 
 ; Folder checks: `ok` is 1 when the folder must be accepted, `expect` is the
 ; canonical folder expected back (only compared when accepted).
@@ -210,8 +223,6 @@ Section
   IntFmt $TestU2024 "%c" 0x2024 ; ONE DOT LEADER (linguistic == ".")
   IntFmt $TestU205F "%c" 0x205F ; MEDIUM MATHEMATICAL SPACE (linguistic == " ")
   IntFmt $TestU204D "%c" 0x204D ; BLACK RIGHTWARDS BULLET (linguistic quote check)
-  Call TestMySid
-  Pop $TestSid
 
   ; Fixtures: an empty folder, a folder with other files, an existing install.
   GetTempFileName $Fixtures
@@ -238,18 +249,6 @@ Section
   CreateDirectory "$Fixtures\badhub\${PRODUCTNAME}\uninstall.exe"
   FileOpen $0 "$Fixtures\badhub\${PRODUCTNAME}\${MAINBINARYNAME}.exe" w
   FileClose $0
-  ; Access-denied fixture: denying FILE_LIST_DIRECTORY (0x1) on the parent and
-  ; FILE_READ_ATTRIBUTES (0x80) on the child makes GetFileAttributesW fail with
-  ; ERROR_ACCESS_DENIED (5) even without elevation.
-  CreateDirectory "$Fixtures\denied_parent\denied_child"
-  Push "$Fixtures\denied_parent\denied_child"
-  Push "D:P(D;;0x80;;;$TestSid)(A;;FA;;;$TestSid)"
-  Call TestSetProtectedSddl
-  Pop $0
-  Push "$Fixtures\denied_parent"
-  Push "D:P(D;;0x1;;;$TestSid)(A;;FA;;;$TestSid)"
-  Call TestSetProtectedSddl
-  Pop $0
 
   !insertmacro ProductFolder "D:\" "D:\${PRODUCTNAME}"
   !insertmacro ProductFolder "D:\Apps" "D:\Apps\${PRODUCTNAME}"
@@ -384,10 +383,27 @@ Section
   !insertmacro CheckDir "$PROGRAMFILES64\BuildMedX\${PRODUCTNAME}" 1 "$PROGRAMFILES64\BuildMedX\${PRODUCTNAME}"
   ; A look-alike of $WINDIR is not inside $WINDIR under ordinal comparison.
   !insertmacro CheckDir "C:\WINDOWS$TestShy\${PRODUCTNAME}" 1 "C:\WINDOWS$TestShy\${PRODUCTNAME}"
-  ; Failed attribute lookup (ERROR_ACCESS_DENIED = 5) refuses the folder.
+
+  ; Last test: drop privileges in this test process only. In particular,
+  ; SeChangeNotifyPrivilege normally bypasses FILE_TRAVERSE checks. Deny
+  ; traversal and listing on the parent and reading attributes on the child.
+  Call TestMySid
+  Pop $TestSid
+  CreateDirectory "$Fixtures\denied_parent\denied_child"
+  !insertmacro SetFixtureDacl "$Fixtures\denied_parent\denied_child" "D:P(D;;0x80;;;$TestSid)(A;;FA;;;$TestSid)"
+  !insertmacro SetFixtureDacl "$Fixtures\denied_parent" "D:P(D;;0x21;;;$TestSid)(A;;FA;;;$TestSid)"
+  System::Call 'advapi32::OpenProcessToken(p -1, i 0x20, *p .r1)i.r0'
+  ${If} $0 <> 0
+    System::Call 'advapi32::AdjustTokenPrivileges(p r1, i 1, p 0, i 0, p 0, p 0)i.r0'
+    System::Call 'kernel32::CloseHandle(p r1)'
+  ${EndIf}
+  ${If} $0 = 0
+    IntOp $Failures $Failures + 1
+    FileWrite $Results "FAIL  disabling test process privileges$\r$\n"
+  ${EndIf}
   StrCpy $R0 "$Fixtures\denied_parent\denied_child"
   Call BuildMedCheckInstallDir
-  System::Call 'kernel32::FindStringOrdinal(i 0, w R1, i -1, w "error 5", i -1, i 1) i .R2'
+  System::Call 'kernel32::FindStringOrdinal(i 0, w R1, i -1, w "denied_child (error 5)", i -1, i 0) i .R2'
   ${If} $R1 != ""
   ${AndIf} $R2 >= 0
     FileWrite $Results "pass  check  access-denied fixture  [$R1]$\r$\n"
@@ -395,17 +411,10 @@ Section
     IntOp $Failures $Failures + 1
     FileWrite $Results "FAIL  check  access-denied fixture  reason=<$R1>$\r$\n"
   ${EndIf}
+  ; Restore the parent first so we can reach the child again.
+  !insertmacro SetFixtureDacl "$Fixtures\denied_parent" "D:P(A;OICI;FA;;;$TestSid)"
+  !insertmacro SetFixtureDacl "$Fixtures\denied_parent\denied_child" "D:P(A;OICI;FA;;;$TestSid)"
 !endif
-
-  ; Restore DACLs on the access-denied fixture so RMDir can clean it up.
-  Push "$Fixtures\denied_parent"
-  Push "D:P(A;OICI;FA;;;$TestSid)"
-  Call TestSetProtectedSddl
-  Pop $0
-  Push "$Fixtures\denied_parent\denied_child"
-  Push "D:P(A;OICI;FA;;;$TestSid)"
-  Call TestSetProtectedSddl
-  Pop $0
 
   RMDir "$Fixtures\junction" ; the link only, never its target
 
