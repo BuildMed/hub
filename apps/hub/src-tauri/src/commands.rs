@@ -11,6 +11,7 @@ use tauri::{AppHandle, State};
 
 use crate::library::{
     DownloadPrefs, ErrorKind, InstallOffer, Library, LibraryInfo, ProductView, UiError,
+    UninstallOutcome,
 };
 use crate::shell;
 
@@ -61,6 +62,28 @@ pub async fn install_cancel(library: State<'_, Lib>, product: String) -> Result<
 #[tauri::command(async)]
 pub fn product_play(library: State<'_, Lib>, product: String) -> Result<(), UiError> {
     library.play(&product)
+}
+
+/// Repairs an installed product's active build (#21). Progress and the
+/// outcome arrive as `hub://product` events, consistent with install.
+#[tauri::command(async)]
+pub fn product_repair(library: State<'_, Lib>, product: String) -> Result<(), UiError> {
+    let (target, run) = library.start_repair(&product)?;
+    let library = Arc::clone(&library);
+    tauri::async_runtime::spawn(library.run_repair(product, target, run));
+    Ok(())
+}
+
+/// Uninstalls an installed product (#22): removes only verified, managed
+/// files, keeps player data, updates the Hub index, and emits `hub://product`
+/// state changes (`uninstalling` -> `not_installed`).
+#[tauri::command(async)]
+pub async fn product_uninstall(
+    library: State<'_, Lib>,
+    product: String,
+) -> Result<UninstallOutcome, UiError> {
+    let library = Arc::clone(&library);
+    library.uninstall(&product).await
 }
 
 // ---- Settings (#36) ----

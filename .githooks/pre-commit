@@ -18,9 +18,16 @@ if [ "$check_root" -eq 1 ] || [ "$check_worker" -eq 1 ]; then
         printf 'pre-commit: cargo is not on PATH, so formatting is not checked here; CI checks it.\n' >&2
         exit 0
     fi
-    snap=$(mktemp -d) || exit 1
-    trap 'rm -rf "$snap"' EXIT
-    if ! (cd "$root" && git checkout-index -a --prefix="$snap/"); then
+    tmp=$(mktemp -d) || exit 1
+    trap 'rm -rf "$tmp"' EXIT
+    snap=$tmp/snap
+    mkdir "$snap" || exit 1
+    if ! (cd "$root" && git ls-files -z --cached -- \
+            '*.rs' 'Cargo.toml' '*/Cargo.toml' \
+            'rustfmt.toml' '.rustfmt.toml' '*/rustfmt.toml' '*/.rustfmt.toml' \
+            'rust-toolchain.toml' 'rust-toolchain' '*/rust-toolchain.toml' '*/rust-toolchain' \
+            '.cargo/config.toml' '.cargo/config' '*/.cargo/config.toml' '*/.cargo/config' > "$tmp/files" \
+        && git checkout-index --stdin -z --prefix="$snap/" < "$tmp/files"); then
         printf 'pre-commit: could not snapshot the index to check Rust formatting.\n' >&2
         exit 1
     fi

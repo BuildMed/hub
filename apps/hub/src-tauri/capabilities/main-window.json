@@ -22,6 +22,8 @@
     "allow-install-pause",
     "allow-install-cancel",
     "allow-product-play",
+    "allow-product-repair",
+    "allow-product-uninstall",
     "allow-library-folders",
     "allow-library-add",
     "allow-library-set-default",

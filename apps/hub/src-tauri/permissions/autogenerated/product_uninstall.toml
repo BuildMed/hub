@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-product-uninstall"
+description = "Enables the product_uninstall command without any pre-configured scope."
+commands.allow = ["product_uninstall"]
+
+[[permission]]
+identifier = "deny-product-uninstall"
+description = "Denies the product_uninstall command without any pre-configured scope."
+commands.deny = ["product_uninstall"]

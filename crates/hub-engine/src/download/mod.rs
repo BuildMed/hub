@@ -34,6 +34,8 @@ mod staging;
 #[cfg(not(target_family = "wasm"))]
 mod worker;
 
+use std::collections::HashMap;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::Arc;
@@ -285,7 +287,100 @@ pub async fn stage<S: Source + 'static>(
         let (s, d) = (staging.clone(), descriptor.clone());
         blocking(move || s.plan(&d)).await?
     };
-    report.state.done_bytes = plan.done_bytes;
+    run_plan(source, &staging, &descriptor, plan, 0, options, &mut report).await?;
+
+    Ok(StagedBuild {
+        dir: staging.dir().to_owned(),
+        build_root: staging.build_root(),
+        record,
+        descriptor: Arc::unwrap_or_clone(descriptor),
+        descriptor_bytes,
+    })
+}
+
+/// An already-authenticated build descriptor, passed to [`stage_subset`].
+pub(crate) struct VerifiedDescriptor {
+    pub(crate) descriptor: Arc<BuildDescriptor>,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) digest: crate::digest::Blake3Digest,
+}
+
+/// Output of [`stage_subset`]: the repaired files assembled in staging.
+pub(crate) struct StagedSubset {
+    pub(crate) downloaded_bytes: u64,
+}
+
+/// Stages only the descriptor file indices in `subset` into `staging`,
+/// salvaging any verified chunks from `existing` (read-only handles to
+/// damaged installed files) and fetching only the remaining chunks from
+/// `source`. Reuses [`stage`]'s concurrency, retries, range resume, bounded
+/// zstd decoding, quota pause, cancellation and progress events (#21).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn stage_subset<S: Source + 'static>(
+    source: Arc<S>,
+    verified: VerifiedDescriptor,
+    staging_root: &Path,
+    subset: Vec<usize>,
+    existing: HashMap<usize, File>,
+    already_done_bytes: u64,
+    options: &Options,
+    events: Option<mpsc::Sender<Event>>,
+) -> Result<StagedSubset, DownloadError> {
+    let VerifiedDescriptor {
+        descriptor,
+        bytes: descriptor_bytes,
+        digest: descriptor_digest,
+    } = verified;
+    let mut report = Reporter::new(events, options.progress_interval);
+    report.state.total_bytes = descriptor.total_length();
+    report.state.done_bytes = already_done_bytes;
+
+    let root = staging_root.to_owned();
+    let staging = Arc::new(blocking(move || Staging::open(&root, descriptor_digest)).await?);
+    let expect = Expect::Descriptor {
+        size: descriptor_bytes.len() as u64,
+        blake3: descriptor_digest,
+    };
+    let saved = {
+        let (s, e) = (staging.clone(), expect);
+        blocking(move || s.read_descriptor(&e)).await?
+    };
+    if saved.is_none() {
+        let (s, b) = (staging.clone(), descriptor_bytes);
+        blocking(move || s.write_descriptor(&b)).await?;
+    }
+    check_cancel(options)?;
+
+    let plan = {
+        let (s, d) = (staging.clone(), descriptor.clone());
+        blocking(move || s.plan_subset(&d, &subset, existing)).await?
+    };
+    run_plan(
+        source,
+        &staging,
+        &descriptor,
+        plan,
+        already_done_bytes,
+        options,
+        &mut report,
+    )
+    .await?;
+
+    Ok(StagedSubset {
+        downloaded_bytes: report.state.downloaded_bytes,
+    })
+}
+
+async fn run_plan<S: Source + 'static>(
+    source: Arc<S>,
+    staging: &Arc<Staging>,
+    descriptor: &Arc<BuildDescriptor>,
+    plan: staging::Plan,
+    base_done_bytes: u64,
+    options: &Options,
+    report: &mut Reporter,
+) -> Result<(), DownloadError> {
+    report.state.done_bytes = base_done_bytes.saturating_add(plan.done_bytes);
     report.phase(Phase::Downloading);
 
     // Jobs stop on `stop`: set when the caller cancels or a job fails. Every
@@ -337,14 +432,7 @@ pub async fn stage<S: Source + 'static>(
         blocking(move || s.finish(&d, &unfinished)).await?;
     }
     report.phase(Phase::Done);
-
-    Ok(StagedBuild {
-        dir: staging.dir().to_owned(),
-        build_root: staging.build_root(),
-        record,
-        descriptor: Arc::unwrap_or_clone(descriptor),
-        descriptor_bytes,
-    })
+    Ok(())
 }
 
 struct JobDone {
