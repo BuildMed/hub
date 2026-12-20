@@ -1505,11 +1505,9 @@ fn only_refusals_the_build_is_to_blame_for_offer_repair() {
     }));
     assert_eq!(receipt.kind, ErrorKind::Verification);
     // The hub's own trust state isn't: no Repair, and not worded as a download.
-    for e in [TrustError::CheckpointLimit] {
-        let ui = launch_error(&LaunchError::Trust(e));
-        assert_ne!(ui.kind, ErrorKind::Verification, "{}", ui.message);
-        assert!(!ui.message.contains("Repair"), "{}", ui.message);
-    }
+    let ui = launch_error(&LaunchError::Trust(TrustError::CheckpointLimit));
+    assert_ne!(ui.kind, ErrorKind::Verification, "{}", ui.message);
+    assert!(!ui.message.contains("Repair"), "{}", ui.message);
     assert_eq!(
         launch_error(&LaunchError::Moved).kind,
         ErrorKind::Verification
