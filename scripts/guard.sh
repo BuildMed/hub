@@ -113,6 +113,28 @@ image_magic_kind() { # hex of first 16 bytes, byte size -> prints raster, other,
     esac
 }
 
+check_image_path() { # path, is_raster (0|1), optional label suffix (caller enables nocasematch)
+    local path="$1" is_raster="$2" suffix="${3:-}"
+    local base_name="${path##*/}" ok=0 dir
+    if [ "$is_raster" -eq 1 ] && [[ $base_name =~ $screenshot_names ]]; then
+        report "screenshot${suffix}: $path. Post screenshots on the pull request, never in the repo."
+        ext_image_reported+="$path"$'\n'
+        return 0
+    fi
+    for dir in "${image_dirs[@]+"${image_dirs[@]}"}"; do
+        case $path in "$dir"*) ok=1; break ;; esac
+    done
+    if [ "$ok" -ne 1 ]; then
+        report "image outside the first-party art folders in $image_paths_file${suffix}: $path. Screenshots go on the pull request; first-party or CC0/CC-BY art goes in a listed folder."
+        ext_image_reported+="$path"$'\n'
+    fi
+}
+
+append_utf16_blob() { # encoding (UTF-16LE|UTF-16BE): decodes $tmp/blob, strips NULs and appends to $tmp/added
+    iconv -f "$1" -t UTF-8 "$tmp/blob" > "$tmp/u16" 2>/dev/null || return 1
+    { tr -d '\0' < "$tmp/u16" && printf '\n'; } >> "$tmp/added"
+}
+
 ext_image_reported=$'\n'
 shopt -s nocasematch
 for path in "${paths[@]+"${paths[@]}"}"; do
@@ -121,19 +143,9 @@ for path in "${paths[@]+"${paths[@]}"}"; do
     fi
     if [[ $path =~ $image_exts ]]; then
         base_name=${path##*/}
-        if [[ $base_name =~ $raster_exts ]] && [[ $base_name =~ $screenshot_names ]]; then
-            report "screenshot: $path. Post screenshots on the pull request, never in the repo."
-            ext_image_reported+="$path"$'\n'
-        else
-            ok=0
-            for dir in "${image_dirs[@]+"${image_dirs[@]}"}"; do
-                case $path in "$dir"*) ok=1 ;; esac
-            done
-            if [ "$ok" -ne 1 ]; then
-                report "image outside the first-party art folders in $image_paths_file: $path. Screenshots go on the pull request; first-party or CC0/CC-BY art goes in a listed folder."
-                ext_image_reported+="$path"$'\n'
-            fi
-        fi
+        is_raster=0
+        [[ $base_name =~ $raster_exts ]] && is_raster=1
+        check_image_path "$path" "$is_raster"
     fi
 done
 shopt -u nocasematch
@@ -163,17 +175,11 @@ while IFS= read -r entry; do
     bom=${head16:0:4}
     case $bom in
         fffe)
-            if iconv -f UTF-16LE -t UTF-8 "$tmp/blob" > "$tmp/u16" 2>/dev/null; then
-                { tr -d '\0' < "$tmp/u16" && printf '\n'; } >> "$tmp/added"
-            else
-                report "can't read $path as UTF-16; refused so it can't hide a secret"
-            fi ;;
+            append_utf16_blob UTF-16LE ||
+                report "can't read $path as UTF-16; refused so it can't hide a secret" ;;
         feff)
-            if iconv -f UTF-16BE -t UTF-8 "$tmp/blob" > "$tmp/u16" 2>/dev/null; then
-                { tr -d '\0' < "$tmp/u16" && printf '\n'; } >> "$tmp/added"
-            else
-                report "can't read $path as UTF-16; refused so it can't hide a secret"
-            fi ;;
+            append_utf16_blob UTF-16BE ||
+                report "can't read $path as UTF-16; refused so it can't hide a secret" ;;
         *)
             if [ "$size" -ge 2 ]; then
                 tr -d '\0' < "$tmp/blob" > "$tmp/nonul" || die "can't scan $path ($blob)"
@@ -182,14 +188,8 @@ while IFS= read -r entry; do
                     le_ok=0
                     be_ok=0
                     if [ $((size % 2)) -eq 0 ]; then
-                        if iconv -f UTF-16LE -t UTF-8 "$tmp/blob" > "$tmp/u16" 2>/dev/null; then
-                            { tr -d '\0' < "$tmp/u16" && printf '\n'; } >> "$tmp/added"
-                            le_ok=1
-                        fi
-                        if iconv -f UTF-16BE -t UTF-8 "$tmp/blob" > "$tmp/u16" 2>/dev/null; then
-                            { tr -d '\0' < "$tmp/u16" && printf '\n'; } >> "$tmp/added"
-                            be_ok=1
-                        fi
+                        append_utf16_blob UTF-16LE && le_ok=1
+                        append_utf16_blob UTF-16BE && be_ok=1
                     fi
                     if [ "$le_ok" -eq 0 ] || [ "$be_ok" -eq 0 ]; then
                         { cat "$tmp/nonul" && printf '\n'; } >> "$tmp/added"
@@ -210,20 +210,9 @@ while IFS= read -r entry; do
         case $other_image_blobs in *$'\n'"$blob"$'\n'*) magic=other ;; esac
     fi
     [ -n "$magic" ] || continue
-    base_name=${path##*/}
-    if [ "$magic" = raster ] && [[ $base_name =~ $screenshot_names ]]; then
-        report "screenshot (image signature): $path. Post screenshots on the pull request, never in the repo."
-        ext_image_reported+="$path"$'\n'
-    else
-        ok=0
-        for dir in "${image_dirs[@]+"${image_dirs[@]}"}"; do
-            case $path in "$dir"*) ok=1 ;; esac
-        done
-        if [ "$ok" -ne 1 ]; then
-            report "image outside the first-party art folders in $image_paths_file (image signature): $path. Screenshots go on the pull request; first-party or CC0/CC-BY art goes in a listed folder."
-            ext_image_reported+="$path"$'\n'
-        fi
-    fi
+    is_raster=0
+    [ "$magic" = raster ] && is_raster=1
+    check_image_path "$path" "$is_raster" " (image signature)"
 done < "$tmp/blobs"
 shopt -u nocasematch
 
