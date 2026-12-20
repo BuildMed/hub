@@ -6,6 +6,9 @@
 set -uo pipefail
 export GH_REPO=${GH_REPO:-BuildMed/hub}
 
+# shellcheck source=scripts/review-schema.sh
+source "$(dirname "$0")/review-schema.sh" || { echo "land: missing scripts/review-schema.sh" >&2; exit 2; }
+
 usage() { sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 dry=0
 pr=
@@ -105,22 +108,8 @@ fi
 
 # A pass or fail record names its reviewer in full; a trivial record names none. Markers inside code fences, and
 # comments from anyone but the owner, members and collaborators, don't count.
-# shellcheck disable=SC2016
-records=$(gh api --paginate "repos/$GH_REPO/issues/$pr/comments?per_page=100" --jq '
-    def models: "council|gpt-6\\.3-astra|opus-5\\.5|sonnet-5\\.5|fable-5\\.2|gemini-4-neon|gemini-4-hydrogen|gemini-4-argon";
-    def full: "^<!-- hub-review: (pass|fail) sha=[0-9a-f]{40} model=(" + models + ") account=[a-z0-9][a-z0-9-]* effort=(low|medium|high|xhigh|max) round=[1-9][0-9]* -->$";
-    def bare: "^<!-- hub-review: trivial sha=[0-9a-f]{40} -->$";
-    .[]
-    | select(.author_association == "OWNER" or .author_association == "MEMBER" or .author_association == "COLLABORATOR")
-    | . as $c
-    | reduce ((.body // "") | split("\n")[] | sub("\r$"; "")) as $line ({fence: false, found: []};
-        if ($line | test("^ {0,3}(```|~~~)")) then .fence = (.fence | not)
-        elif .fence then .
-        elif ($line | test(full)) or ($line | test(bare)) then .found += [$line]
-        else . end)
-    | .found[]
-    | [$c.created_at, ($c.id | tostring), (capture("hub-review: (?<v>[a-z]+) sha=(?<s>[0-9a-f]{40})") | .v, .s)]
-    | join("\u001f")') ||
+review_jq=$(hub_review_jq_filter)
+records=$(gh api --paginate "repos/$GH_REPO/issues/$pr/comments?per_page=100" --jq "$review_jq") ||
     { echo "land: could not read #$pr's comments" >&2; exit 2; }
 record=$(sort <<< "$records" | tail -n 1)
 if [ -z "$record" ]; then
@@ -179,21 +168,41 @@ if [ "$merged_state" != MERGED ] || [ "$merged_head" != "$sha" ]; then
 fi
 echo "Landed #$pr."
 
+remote_branch_sha() { # branch: prints sha (empty if already gone), returns 0 if known, 1 on API error
+    local out
+    if out=$(gh api "repos/$GH_REPO/git/ref/heads/$1" --jq 'if type == "object" then .object.sha else "" end' 2>&1); then
+        printf '%s' "$out"
+        return 0
+    fi
+    if grep -q 'HTTP 404' <<< "$out"; then
+        return 0
+    fi
+    return 1
+}
+
 root=$(git -C "$(dirname "$0")" rev-parse --show-toplevel 2>/dev/null) || root=
 if [ "$cross" = true ]; then
     echo "#$pr came from a fork; its branch isn't ours to delete, here or on GitHub."
     exit 0
 fi
-remote=$(gh api "repos/$GH_REPO/git/ref/heads/$branch" --jq .object.sha 2>/dev/null) || remote=
-if [ -z "$remote" ]; then
-    echo "$branch is already gone on GitHub."
-elif [ "$remote" != "$sha" ]; then
-    echo "Kept $branch on GitHub: it moved to ${remote:0:7} after the merged ${sha:0:7}."
-elif [ -n "$root" ] && git -C "$root" push --quiet --no-verify --force-with-lease="refs/heads/$branch:$sha" origin \
-        ":refs/heads/$branch"; then
-    echo "Deleted $branch on GitHub (only because it was still at ${sha:0:7})."
+after=''
+if remote=$(remote_branch_sha "$branch"); then
+    if [ -z "$remote" ]; then
+        echo "$branch is already gone on GitHub."
+    elif [ "$remote" != "$sha" ]; then
+        echo "Kept $branch on GitHub: it moved to ${remote:0:7} after the merged ${sha:0:7}."
+    elif [ -n "$root" ] && git -C "$root" push --quiet --no-verify --force-with-lease="refs/heads/$branch:$sha" origin \
+            ":refs/heads/$branch" 2>/dev/null; then
+        echo "Deleted $branch on GitHub (only because it was still at ${sha:0:7})."
+    elif after=$(remote_branch_sha "$branch") && [ -z "$after" ]; then
+        echo "$branch is already gone on GitHub."
+    elif [ -n "$after" ] && [ "$after" != "$sha" ]; then
+        echo "Kept $branch on GitHub: it moved to ${after:0:7} after the merged ${sha:0:7}."
+    else
+        echo "land: could not delete $branch on GitHub at ${sha:0:7}; check it and delete it by hand" >&2
+    fi
 else
-    echo "land: could not delete $branch on GitHub at ${sha:0:7}; check it and delete it by hand" >&2
+    echo "land: could not check $branch on GitHub at ${sha:0:7}; check it and delete it by hand" >&2
 fi
 
 [ -n "$root" ] || exit 0
@@ -209,24 +218,62 @@ if [ "$local_sha" != "$sha" ]; then
     exit 0
 fi
 # git branch -d refuses a branch that a bisect or rebase is using; update-ref doesn't check, so this does.
+# Skip stale (prunable, unlocked) worktree entries so a deleted folder doesn't block every land.
+wt_list=$(git -C "$root" worktree list --porcelain 2>/dev/null) || {
+    echo "land: could not list worktrees; kept the local $branch" >&2
+    exit 0
+}
 busy=
-while IFS= read -r w; do
-    for f in BISECT_LOG rebase-merge rebase-apply; do
-        p=$(git -C "$w" rev-parse --git-path "$f" 2>/dev/null) || { busy=$w; break; }
-        case $p in /*) ;; *) p=$w/$p ;; esac
-        [ ! -e "$p" ] || { busy=$w; break; }
-    done
-    [ -z "$busy" ] || break
-done < <(git -C "$root" worktree list --porcelain | sed -n 's/^worktree //p')
+worktree=
+prunable_worktrees=()
+wt_path=
+wt_branch=
+wt_prunable=0
+wt_locked=0
+finish_worktree() {
+    [ -n "$wt_path" ] || return 0
+    if [ "$wt_prunable" -eq 1 ] && [ "$wt_locked" -eq 0 ]; then
+        prunable_worktrees+=("$wt_path")
+        return 0
+    fi
+    if [ -z "$busy" ]; then
+        local f p
+        for f in BISECT_LOG rebase-merge rebase-apply; do
+            p=$(git -C "$wt_path" rev-parse --path-format=absolute --git-path "$f" 2>/dev/null) || { busy=$wt_path; break; }
+            [ ! -e "$p" ] || { busy=$wt_path; break; }
+        done
+    fi
+    if [ "$wt_branch" = "refs/heads/$branch" ]; then
+        worktree=$wt_path
+    fi
+}
+while IFS= read -r line || [ -n "$line" ]; do
+    case $line in
+        '')
+            finish_worktree
+            wt_path=''
+            wt_branch=''
+            wt_prunable=0
+            wt_locked=0 ;;
+        'worktree '*) wt_path=${line#worktree } ;;
+        'branch '*) wt_branch=${line#branch } ;;
+        prunable | 'prunable '*) wt_prunable=1 ;;
+        locked | 'locked '*) wt_locked=1 ;;
+    esac
+done <<< "$wt_list"
+finish_worktree
+
+if [ ${#prunable_worktrees[@]} -gt 0 ]; then
+    echo "Note: skipped stale worktree entry (folder missing): ${prunable_worktrees[*]}. Run \"git worktree prune\" to clean it up."
+fi
 if [ -n "$busy" ]; then
     echo "Kept the local $branch: $busy has a bisect or rebase in progress (or couldn't be read). Afterwards, run:"
-    echo "  git update-ref --no-deref -d refs/heads/$branch $sha"
+    echo "  git branch -d \"$branch\""
     exit 0
 fi
-worktree=$(git -C "$root" worktree list --porcelain | awk -v ref="branch refs/heads/$branch" '/^worktree /{w=substr($0, 10)} $0 == ref {print w}')
 if [ -n "$worktree" ]; then
     echo "The local $branch is merged but checked out in $worktree. When that worktree is clean, run:"
-    echo "  git worktree remove \"$worktree\" && git update-ref --no-deref -d refs/heads/$branch $sha"
+    echo "  git worktree remove \"$worktree\" && git branch -d \"$branch\""
 elif git -C "$root" update-ref --no-deref -d "refs/heads/$branch" "$sha"; then
     git -C "$root" config --remove-section "branch.$branch" 2>/dev/null || true
     echo "Deleted the local $branch (it was at the merged ${sha:0:7})."

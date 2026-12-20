@@ -43,10 +43,18 @@ pub fn check_out(out: &Path) -> Result<(), Error> {
     Ok(())
 }
 
-/// Check again here: the destination may have changed during the prompt.
-pub fn create_out(out: &Path) -> Result<Lockdown, Error> {
+/// Only clean up a folder this call created, never an existing destination.
+pub fn with_output<T>(out: &Path, write: impl FnOnce() -> Result<T, Error>) -> Result<T, Error> {
     check_out(out)?;
     create_dir(out, false)?;
+    let result = write();
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(out);
+    }
+    result
+}
+
+pub fn create_private(out: &Path) -> Result<Lockdown, Error> {
     let private = out.join(PRIVATE_DIR);
     create_dir(&private, true)?;
     Ok(lock_down(&private))
