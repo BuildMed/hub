@@ -214,10 +214,12 @@ fn trust_needs_repair(e: &TrustError) -> bool {
         | TrustError::StaleKeyAuthorisation
         | TrustError::EpochRetired
         | TrustError::EpochRevoked
+        | TrustError::WrongTrack
         | TrustError::Expired(_)
         | TrustError::BelowFloor { .. }
         | TrustError::DescriptorMismatch => true,
         TrustError::Store { .. }
+        | TrustError::FutureIssue(_)
         | TrustError::CheckpointLimit
         | TrustError::RootConflict { .. } => false,
     }

@@ -12,9 +12,8 @@
 //!   time goes in when the installer is built. The Library and `state\` are
 //!   the machine folders setup made, and the trust checkpoint is this user's
 //!   `%LOCALAPPDATA%\org.buildmed.hub\trust\checkpoint.json` (ADR 0005).
-//!   No machine anchor is read until #54 checks its owner, so a file a
-//!   standard user planted can't pose as one. A build made without the
-//!   variable says downloads aren't set up, and nothing can be installed.
+//!   The engine checks the machine anchor under ProgramData by handle.
+//!   A build made without the variable says downloads aren't set up.
 //! - **Debug builds** may read a development config instead, a JSON file
 //!   named by `--dev-config <file>` or `BUILDMED_HUB_DEV_CONFIG`. It names the
 //!   source and the trust values, and may move the Library and `state\` to a
@@ -23,6 +22,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::trust_store::HubTrustStore;
 use hub_engine::install::fs::{Fs, FsError, OsFs};
 use hub_engine::trust::Embedded;
 use serde::Deserialize;
@@ -45,13 +45,7 @@ pub struct Setup {
     /// `%ProgramData%\BuildMed\Hub\state`.
     pub state: PathBuf,
     pub embedded: Embedded,
-    /// The folder holding this user's trust checkpoint (and, in a
-    /// development config, a machine anchor). A plain-file store until #54.
-    pub trust: PathBuf,
-    /// Whether `anchor.json` in `trust` is read. Only a development config
-    /// sets it: the built-in setup reads no anchor until #54 can check who
-    /// owns one.
-    pub anchor: bool,
+    pub trust: HubTrustStore,
 }
 
 /// The hub's configuration: a setup, or why products can't be installed.
@@ -92,7 +86,7 @@ impl Config {
                 EMBEDDED,
                 default_library(),
                 default_state(),
-                default_user_trust(),
+                HubTrustStore::built_in(),
             ),
         }
     }
@@ -106,7 +100,7 @@ pub fn built_in_setup(
     embedded: &[u8],
     library: Option<PathBuf>,
     state: Option<PathBuf>,
-    trust: Option<PathBuf>,
+    trust: Option<HubTrustStore>,
 ) -> Result<Setup, String> {
     let worker = worker
         .map(str::trim)
@@ -120,16 +114,13 @@ pub fn built_in_setup(
         .map_err(|e| format!("This build's download address can't be used: {e}"))?;
     let embedded = Embedded::parse(embedded)
         .map_err(|e| format!("This build's embedded trust values can't be read: {e}"))?;
-    // The trust folder is this user's; the Library and `state\` are setup's
-    // to make, with their ACLs (ADR 0004), so they are only checked when used.
-    create_folders(&trust).map_err(|e| format!("{}: {e}", trust.display()))?;
+    // The engine opens and creates the user folders under its own handles.
     Ok(Setup {
         source: SourceConfig::Worker(worker.to_owned()),
         library,
         state,
         embedded,
         trust,
-        anchor: false,
     })
 }
 
@@ -233,8 +224,7 @@ impl DevConfig {
             library,
             state,
             embedded,
-            trust: self.trust,
-            anchor: true,
+            trust: HubTrustStore::Development(self.trust),
         })
     }
 }
@@ -296,12 +286,6 @@ pub fn default_state() -> Option<PathBuf> {
     known::program_data().map(|p| p.join("BuildMed").join("Hub").join("state"))
 }
 
-/// `%LOCALAPPDATA%\org.buildmed.hub\trust`, this user's checkpoint folder
-/// (ADR 0005).
-pub fn default_user_trust() -> Option<PathBuf> {
-    known::local_app_data().map(|p| p.join("org.buildmed.hub").join("trust"))
-}
-
 #[cfg(windows)]
 mod known {
     //! Known folders from `SHGetKnownFolderPath`, never the environment (ADR 0004).
@@ -312,8 +296,7 @@ mod known {
 
     use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::UI::Shell::{
-        FOLDERID_LocalAppData, FOLDERID_ProgramData, FOLDERID_ProgramFiles, KF_FLAG_DEFAULT,
-        SHGetKnownFolderPath,
+        FOLDERID_ProgramData, FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
     };
     use windows_sys::core::GUID;
 
@@ -342,10 +325,6 @@ mod known {
     pub fn program_data() -> Option<PathBuf> {
         known(&FOLDERID_ProgramData)
     }
-
-    pub fn local_app_data() -> Option<PathBuf> {
-        known(&FOLDERID_LocalAppData)
-    }
 }
 
 #[cfg(not(windows))]
@@ -360,10 +339,6 @@ mod known {
     }
 
     pub fn program_data() -> Option<PathBuf> {
-        None
-    }
-
-    pub fn local_app_data() -> Option<PathBuf> {
         None
     }
 }
@@ -436,7 +411,7 @@ mod tests {
             (
                 Some(dir.join("Library")),
                 Some(dir.join("state")),
-                Some(dir.join("trust")),
+                Some(HubTrustStore::Development(dir.join("trust"))),
             )
         };
         let setup = |worker| {
@@ -461,8 +436,7 @@ mod tests {
         let made = setup(Some(origin)).unwrap();
         assert_eq!(made.source, SourceConfig::Worker(origin.to_owned()));
         assert_eq!(made.embedded.root_version(), 1);
-        assert!(!made.anchor, "no machine anchor until #54");
-        assert!(made.trust.is_dir());
+        assert!(!made.trust.checkpoint_dir().exists());
         // The Library and state\ are setup's to make, not the hub's.
         assert!(!made.library.exists() && !made.state.exists());
         // No machine folders (another OS): installs are off.
@@ -470,7 +444,6 @@ mod tests {
             built_in_setup(Some(origin), EMBEDDED, None, None, None).unwrap_err(),
             NOT_SET_UP
         );
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(windows)]
@@ -481,7 +454,9 @@ mod tests {
         assert!(library.is_absolute());
         let state = default_state().unwrap();
         assert!(state.ends_with(r"BuildMed\Hub\state"), "{state:?}");
-        let trust = default_user_trust().unwrap();
+        let store = HubTrustStore::built_in().unwrap();
+        assert!(matches!(store, HubTrustStore::Windows(_)));
+        let trust = store.checkpoint_dir();
         assert!(trust.ends_with(r"org.buildmed.hub\trust"), "{trust:?}");
         assert!(trust.is_absolute());
     }

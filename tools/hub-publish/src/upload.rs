@@ -35,8 +35,8 @@ use std::path::{Path, PathBuf};
 use hub_engine::descriptor::{BuildDescriptor, Codec};
 use hub_engine::digest::Blake3Digest;
 use hub_engine::record::{MAX_DESCRIPTOR_LEN, MAX_RECORD_LEN, Position, ReleaseRecord};
-use hub_engine::trust::documents::{KeyAuthorisation, MAX_TRUST_DOC_LEN, Root};
 use hub_engine::trust::sig::{self, MAX_SIGNATURE_FILE_LEN, Purpose};
+use hub_engine::trust::{KeyAuthorisation, MAX_TRUST_DOC_LEN, Root};
 
 use crate::budget::{Budget, BudgetError, Planned, Usage, UsageSource};
 use crate::output::{Track, json_name, read_plain};

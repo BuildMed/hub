@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ct_codecs::{Base64, Decoder, Encoder};
 use hub_engine::record::{Arch, Os};
-use hub_engine::trust::{Embedded, Evidence, Signed, Trust, TrustStore};
+use hub_engine::trust::{Embedded, Evidence, LockedCheckpoint, Signed, Trust, TrustStore};
 use hub_keys::*;
 use hub_publish::key::SigningKey;
 use hub_publish::{ContainerMode, Launch, Release, publish};
@@ -309,6 +309,12 @@ impl TrustStore for &NoState {
     fn read_anchor(&self) -> std::io::Result<Option<Vec<u8>>> {
         Ok(None)
     }
+    fn lock_checkpoint(&self) -> std::io::Result<Box<dyn LockedCheckpoint + '_>> {
+        Ok(Box::new(*self))
+    }
+}
+
+impl LockedCheckpoint for &NoState {
     fn read_checkpoint(&self) -> std::io::Result<Option<Vec<u8>>> {
         Ok(self.0.borrow().clone())
     }
@@ -378,7 +384,16 @@ fn the_engine_accepts_a_release_signed_with_the_new_keys() {
     let embedded = Embedded::parse(&read(g.public_dir.join(EMBEDDED_JSON))).unwrap();
     let store = NoState(Default::default());
     let accepted = Trust::new(embedded, &store)
-        .accept(&evidence, NOW + 60)
+        .accept(
+            &hub_engine::trust::Track {
+                product: hub_engine::id::ProductId::parse("hub-test-app").unwrap(),
+                channel: hub_engine::id::Channel::parse("stable").unwrap(),
+                os: hub_engine::record::Os::Windows,
+                arch: hub_engine::record::Arch::X86_64,
+            },
+            &evidence,
+            NOW + 60,
+        )
         .unwrap();
     assert_eq!(accepted.record().position().sequence, 1);
 }

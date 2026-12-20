@@ -3,6 +3,10 @@
 //! Downloads, verifies, installs, repairs, launches and uninstalls products
 //! (ADR 0001). It holds no UI code, so a native shell could be added later.
 
+// Windows store unit tests reuse the integration tests' signed fixtures.
+#[cfg(all(test, windows))]
+extern crate self as hub_engine;
+
 pub mod descriptor;
 pub mod digest;
 pub mod download;

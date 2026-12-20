@@ -68,7 +68,44 @@ pub struct Dir {
     handle: OwnedHandle,
 }
 
+impl AsRawHandle for Dir {
+    fn as_raw_handle(&self) -> std::os::windows::io::RawHandle {
+        self.handle.as_raw_handle()
+    }
+}
+
 impl Dir {
+    /// The per-user known folder itself may be redirected (ADR 0004).
+    /// Only the shell-resolved boundary is followed, never a child.
+    pub(crate) fn resolved_user_folder(path: &Path) -> Result<Self, FsError> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let file = File::options()
+            .access_mode(DIR_ACCESS)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        Ok(Self {
+            handle: checked(file.into(), true)?.0,
+        })
+    }
+
+    /// Read the security descriptor without asking for FILE_TRAVERSE:
+    /// setup grants Users only FILE_GENERIC_READ on the trust folder.
+    pub(crate) fn trust_child(&self, name: &str, create: bool) -> Result<Self, FsError> {
+        let handle = nt_open(
+            self.raw(),
+            &wide(name)?,
+            FILE_GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            if create { FILE_OPEN_IF } else { FILE_OPEN },
+            FILE_DIRECTORY_FILE,
+        )?;
+        Ok(Self {
+            handle: checked(handle, true)?.0,
+        })
+    }
+
     fn raw(&self) -> HANDLE {
         self.handle.as_raw_handle() as HANDLE
     }

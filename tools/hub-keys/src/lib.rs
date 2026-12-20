@@ -31,8 +31,8 @@ use std::path::{Path, PathBuf};
 
 use ct_codecs::{Base64, Decoder, Encoder};
 use hub_engine::trust::Embedded;
-use hub_engine::trust::documents::{EpochStatus, KeyAuthorisation, Root};
 use hub_engine::trust::sig::{PublicKey as EnginePublicKey, Purpose, verify};
+use hub_engine::trust::{EpochStatus, KeyAuthorisation, Root};
 use hub_publish::key::{KeyError, SigningKey, in_git_tree};
 use minisign::{KeyAlgorithm, KeyPair, PublicKeyBox, SecretKeyBox};
 use serde_json::json;

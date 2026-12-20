@@ -30,7 +30,7 @@ fn accepts_a_release_under_the_embedded_root() {
     let p = Publisher::new();
     let store = MemStore::default();
     let accepted = trust(&p, 1, &store)
-        .accept(&p.evidence("release-1", 1, 3, 1, 1), NOW)
+        .accept(&test_track(), &p.evidence("release-1", 1, 3, 1, 1), NOW)
         .unwrap();
     assert_eq!(accepted.record().position(), pos(1, 3));
     assert_eq!(accepted.record().product().as_str(), "hub-test-app");
@@ -46,7 +46,9 @@ fn refuses_a_record_changed_after_signing() {
         .replace("\"sequence\": 3", "\"sequence\": 4")
         .into_bytes();
     assert_eq!(
-        trust(&p, 1, &store).accept(&evidence, NOW).unwrap_err(),
+        trust(&p, 1, &store)
+            .accept(&test_track(), &evidence, NOW)
+            .unwrap_err(),
         TrustError::Signature {
             what: "release record",
             error: SigError::Invalid
@@ -60,7 +62,7 @@ fn refuses_a_record_signed_by_a_key_the_root_never_authorised() {
     let store = MemStore::default();
     // A key authorisation for an unlisted key, signed by the real root.
     let err = trust(&p, 1, &store)
-        .accept(&p.evidence("intruder", 1, 3, 1, 1), NOW)
+        .accept(&test_track(), &p.evidence("intruder", 1, 3, 1, 1), NOW)
         .unwrap_err();
     assert_eq!(err, TrustError::KeyNotAuthorised);
 }
@@ -73,7 +75,9 @@ fn refuses_a_key_authorisation_not_signed_by_the_root() {
     let mut evidence = p.evidence("release-1", 1, 3, 1, 1);
     evidence.key_auth = sign_value(&key_auth_json(1, 1, &release), &release, KEY_AUTH);
     assert_eq!(
-        trust(&p, 1, &store).accept(&evidence, NOW).unwrap_err(),
+        trust(&p, 1, &store)
+            .accept(&test_track(), &evidence, NOW)
+            .unwrap_err(),
         TrustError::Signature {
             what: "key authorisation",
             error: SigError::WrongKey
@@ -90,7 +94,9 @@ fn refuses_a_record_whose_key_or_epoch_differs_from_its_authorisation() {
     record["epoch"] = json!(2);
     let evidence = p.evidence_with(&release, key_auth_json(1, 1, &release), record, 1, 1);
     assert_eq!(
-        trust(&p, 1, &store).accept(&evidence, NOW).unwrap_err(),
+        trust(&p, 1, &store)
+            .accept(&test_track(), &evidence, NOW)
+            .unwrap_err(),
         TrustError::KeyMismatch
     );
 }
@@ -108,7 +114,9 @@ fn refuses_a_product_or_channel_outside_the_keys_scope() {
         auth[field] = value;
         let evidence = p.evidence_with(&release, auth, record_value(&release, 1, 3), 1, 1);
         assert_eq!(
-            trust(&p, 1, &store).accept(&evidence, NOW).unwrap_err(),
+            trust(&p, 1, &store)
+                .accept(&test_track(), &evidence, NOW)
+                .unwrap_err(),
             TrustError::OutOfScope,
             "{field}"
         );
@@ -127,7 +135,7 @@ fn a_rotation_signed_by_the_old_and_new_root_is_followed() {
     let store = MemStore::default();
     // The hub embeds only root 1; the evidence carries root 2.
     let accepted = trust(&p, 1, &store)
-        .accept(&p.evidence("release-2", 2, 1, 2, 2), NOW)
+        .accept(&test_track(), &p.evidence("release-2", 2, 1, 2, 2), NOW)
         .unwrap();
     assert_eq!(accepted.record().position(), pos(2, 1));
 }
@@ -149,7 +157,9 @@ fn a_rotation_signed_by_only_one_root_is_refused() {
         let mut evidence = p.evidence("release-1", 1, 3, 1, 2);
         evidence.roots[1].signature = sig.into_bytes();
         let store = MemStore::default();
-        let err = trust(&p, 1, &store).accept(&evidence, NOW).unwrap_err();
+        let err = trust(&p, 1, &store)
+            .accept(&test_track(), &evidence, NOW)
+            .unwrap_err();
         assert!(
             matches!(
                 err,
@@ -174,7 +184,9 @@ fn roots_are_walked_one_version_at_a_time() {
     let mut evidence = p.evidence("release-1", 1, 3, 3, 3);
     evidence.roots.remove(1);
     assert_eq!(
-        trust(&p, 1, &store).accept(&evidence, NOW).unwrap_err(),
+        trust(&p, 1, &store)
+            .accept(&test_track(), &evidence, NOW)
+            .unwrap_err(),
         TrustError::EvidenceRoots
     );
 }
@@ -197,7 +209,9 @@ fn a_root_at_or_below_the_embedded_version_must_match_the_history() {
     let mut evidence = p.evidence("release-1", 1, 3, 2, 2);
     evidence.roots[0] = other;
     assert_eq!(
-        trust(&p, 2, &store).accept(&evidence, NOW).unwrap_err(),
+        trust(&p, 2, &store)
+            .accept(&test_track(), &evidence, NOW)
+            .unwrap_err(),
         TrustError::RootNotInHistory {
             from: Source::Evidence,
             version: 1
@@ -220,7 +234,7 @@ fn a_root_that_drops_an_epoch_or_moves_one_backwards_is_refused() {
         p.push_root("root-3", &epochs);
         let store = MemStore::default();
         let err = trust(&p, 1, &store)
-            .accept(&p.evidence("release-1", 1, 3, 1, 3), NOW)
+            .accept(&test_track(), &p.evidence("release-1", 1, 3, 1, 3), NOW)
             .unwrap_err();
         assert_eq!(
             err,
@@ -241,10 +255,11 @@ fn two_different_roots_for_one_version_are_refused() {
     q.push_root("root-2", &[(1, "release-1", "retired")]);
     let store = MemStore::default();
     let t = trust(&p, 1, &store);
-    t.accept(&p.evidence("release-1", 1, 3, 2, 2), NOW).unwrap();
+    t.accept(&test_track(), &p.evidence("release-1", 1, 3, 2, 2), NOW)
+        .unwrap();
     // The checkpoint now holds p's root 2; q's is just as validly signed.
     assert_eq!(
-        t.accept(&q.evidence("release-1", 1, 3, 2, 2), NOW)
+        t.accept(&test_track(), &q.evidence("release-1", 1, 3, 2, 2), NOW)
             .unwrap_err(),
         TrustError::RootConflict { version: 2 }
     );
@@ -262,7 +277,10 @@ fn a_retired_epoch_takes_no_new_releases_but_still_launches() {
     let store = MemStore::default();
     let t = trust(&p, 2, &store);
     let old = p.evidence("release-1", 1, 3, 1, 1);
-    assert_eq!(t.accept(&old, NOW).unwrap_err(), TrustError::EpochRetired);
+    assert_eq!(
+        t.accept(&test_track(), &old, NOW).unwrap_err(),
+        TrustError::EpochRetired
+    );
     t.authorise_launch(&old, DESCRIPTOR).unwrap();
 }
 
@@ -276,7 +294,10 @@ fn a_revoked_epoch_neither_updates_nor_launches() {
     let store = MemStore::default();
     let t = trust(&p, 2, &store);
     let old = p.evidence("release-1", 1, 3, 1, 1);
-    assert_eq!(t.accept(&old, NOW).unwrap_err(), TrustError::EpochRevoked);
+    assert_eq!(
+        t.accept(&test_track(), &old, NOW).unwrap_err(),
+        TrustError::EpochRevoked
+    );
     assert_eq!(
         t.authorise_launch(&old, DESCRIPTOR).unwrap_err(),
         TrustError::EpochRevoked
@@ -301,7 +322,7 @@ fn an_epoch_revoked_by_any_local_source_stays_revoked() {
     let store = MemStore::default();
     assert_eq!(
         Trust::new(embedded, &store)
-            .accept(&evidence, NOW)
+            .accept(&test_track(), &evidence, NOW)
             .unwrap_err(),
         TrustError::EpochRevoked
     );
@@ -321,7 +342,9 @@ fn an_epoch_the_newest_root_doesnt_list_is_refused() {
         1,
     );
     assert_eq!(
-        trust(&p, 1, &store).accept(&evidence, NOW).unwrap_err(),
+        trust(&p, 1, &store)
+            .accept(&test_track(), &evidence, NOW)
+            .unwrap_err(),
         TrustError::KeyNotAuthorised
     );
 }
@@ -363,16 +386,18 @@ fn a_lower_position_is_refused_and_the_same_one_accepted() {
     let p = Publisher::new();
     let store = MemStore::default();
     let t = trust(&p, 1, &store);
-    t.accept(&p.evidence("release-1", 1, 5, 1, 1), NOW).unwrap();
+    t.accept(&test_track(), &p.evidence("release-1", 1, 5, 1, 1), NOW)
+        .unwrap();
     assert_eq!(
-        t.accept(&p.evidence("release-1", 1, 4, 1, 1), NOW)
+        t.accept(&test_track(), &p.evidence("release-1", 1, 4, 1, 1), NOW)
             .unwrap_err(),
         TrustError::BelowFloor {
             floor: pos(1, 5),
             position: pos(1, 4)
         }
     );
-    t.accept(&p.evidence("release-1", 1, 5, 1, 1), NOW).unwrap();
+    t.accept(&test_track(), &p.evidence("release-1", 1, 5, 1, 1), NOW)
+        .unwrap();
 }
 
 #[test]
@@ -387,10 +412,12 @@ fn a_new_epoch_starts_its_own_sequence() {
     );
     let store = MemStore::default();
     let t = trust(&p, 2, &store);
-    t.accept(&p.evidence("release-1", 1, 9, 2, 2), NOW).unwrap();
-    t.accept(&p.evidence("release-2", 2, 1, 2, 2), NOW).unwrap();
+    t.accept(&test_track(), &p.evidence("release-1", 1, 9, 2, 2), NOW)
+        .unwrap();
+    t.accept(&test_track(), &p.evidence("release-2", 2, 1, 2, 2), NOW)
+        .unwrap();
     assert!(matches!(
-        t.accept(&p.evidence("release-1", 1, 10, 2, 2), NOW),
+        t.accept(&test_track(), &p.evidence("release-1", 1, 10, 2, 2), NOW),
         Err(TrustError::BelowFloor { .. })
     ));
 }
@@ -400,11 +427,11 @@ fn the_floor_survives_a_restart_and_is_per_track() {
     let p = Publisher::new();
     let store = MemStore::default();
     trust(&p, 1, &store)
-        .accept(&p.evidence("release-1", 1, 5, 1, 1), NOW)
+        .accept(&test_track(), &p.evidence("release-1", 1, 5, 1, 1), NOW)
         .unwrap();
     let t = trust(&p, 1, &store);
     assert!(matches!(
-        t.accept(&p.evidence("release-1", 1, 4, 1, 1), NOW),
+        t.accept(&test_track(), &p.evidence("release-1", 1, 4, 1, 1), NOW),
         Err(TrustError::BelowFloor { .. })
     ));
     // Another platform has its own floor.
@@ -412,7 +439,9 @@ fn the_floor_survives_a_restart_and_is_per_track() {
     let mut record = record_value(&release, 1, 1);
     record["arch"] = json!("aarch64");
     let evidence = p.evidence_with(&release, key_auth_json(1, 1, &release), record, 1, 1);
-    t.accept(&evidence, NOW).unwrap();
+    let mut other = test_track();
+    other.arch = hub_engine::record::Arch::Aarch64;
+    t.accept(&other, &evidence, NOW).unwrap();
 }
 
 #[test]
@@ -430,8 +459,8 @@ fn the_floor_is_the_highest_of_embedded_anchor_and_checkpoint() {
         .checkpoint
         .replace(Some(checkpoint(&[], json!([position(1, 2)]))));
     let t = trust(&p, 1, &store);
-    assert!(below(t.accept(&evidence(6), NOW)));
-    t.accept(&evidence(7), NOW).unwrap();
+    assert!(below(t.accept(&test_track(), &evidence(6), NOW)));
+    t.accept(&test_track(), &evidence(7), NOW).unwrap();
 
     // The checkpoint is higher than the anchor.
     let store = MemStore {
@@ -441,14 +470,20 @@ fn the_floor_is_the_highest_of_embedded_anchor_and_checkpoint() {
     store
         .checkpoint
         .replace(Some(checkpoint(&[], json!([position(1, 7)]))));
-    assert!(below(trust(&p, 1, &store).accept(&evidence(6), NOW)));
+    assert!(below(trust(&p, 1, &store).accept(
+        &test_track(),
+        &evidence(6),
+        NOW
+    )));
 
     // The embedded values are highest.
     let store = MemStore::default();
     let embedded = Embedded::parse(&p.embedded(1, &[], json!([position(1, 9)]))).unwrap();
-    assert!(below(
-        Trust::new(embedded, &store).accept(&evidence(8), NOW)
-    ));
+    assert!(below(Trust::new(embedded, &store).accept(
+        &test_track(),
+        &evidence(8),
+        NOW
+    )));
 }
 
 #[test]
@@ -456,7 +491,8 @@ fn installed_builds_launch_below_the_floor() {
     let p = Publisher::new();
     let store = MemStore::default();
     let t = trust(&p, 1, &store);
-    t.accept(&p.evidence("release-1", 1, 5, 1, 1), NOW).unwrap();
+    t.accept(&test_track(), &p.evidence("release-1", 1, 5, 1, 1), NOW)
+        .unwrap();
     t.authorise_launch(&p.evidence("release-1", 1, 4, 1, 1), DESCRIPTOR)
         .unwrap();
 }
@@ -471,7 +507,8 @@ fn expired_metadata_is_refused_but_still_launches() {
     let evidence = p.evidence("release-1", 1, 3, 1, 1);
     // The vector record expires at 1_798_156_800.
     assert_eq!(
-        t.accept(&evidence, 1_798_156_800).unwrap_err(),
+        t.accept(&test_track(), &evidence, 1_798_156_800)
+            .unwrap_err(),
         TrustError::Expired("release record")
     );
     t.authorise_launch(&evidence, DESCRIPTOR).unwrap();
@@ -481,7 +518,7 @@ fn expired_metadata_is_refused_but_still_launches() {
     auth["expires_at"] = json!(NOW);
     let evidence = p.evidence_with(&release, auth, record_value(&release, 1, 3), 1, 1);
     assert_eq!(
-        t.accept(&evidence, NOW).unwrap_err(),
+        t.accept(&test_track(), &evidence, NOW).unwrap_err(),
         TrustError::Expired("key authorisation")
     );
     t.authorise_launch(&evidence, DESCRIPTOR).unwrap();
@@ -494,7 +531,7 @@ fn expired_metadata_is_refused_but_still_launches() {
     auth["expires_at"] = json!(LATER + 10);
     let evidence = p.evidence_with(&release, auth, record, 2, 2);
     assert_eq!(
-        t.accept(&evidence, LATER).unwrap_err(),
+        t.accept(&test_track(), &evidence, LATER).unwrap_err(),
         TrustError::Expired("root")
     );
     t.authorise_launch(&evidence, DESCRIPTOR).unwrap();
@@ -518,7 +555,10 @@ fn an_anchor_root_that_cant_be_verified_blocks_everything() {
         from: Source::Anchor,
         version: 3,
     };
-    assert_eq!(t.accept(&evidence, NOW).unwrap_err(), unverified);
+    assert_eq!(
+        t.accept(&test_track(), &evidence, NOW).unwrap_err(),
+        unverified
+    );
     assert_eq!(
         t.authorise_launch(&evidence, DESCRIPTOR).unwrap_err(),
         unverified
@@ -556,7 +596,7 @@ fn a_corrupt_checkpoint_is_an_error_not_a_reset() {
     let store = MemStore::default();
     store.checkpoint.replace(Some(b"{".to_vec()));
     let err = trust(&p, 1, &store)
-        .accept(&p.evidence("release-1", 1, 3, 1, 1), NOW)
+        .accept(&test_track(), &p.evidence("release-1", 1, 3, 1, 1), NOW)
         .unwrap_err();
     assert!(
         matches!(
@@ -580,13 +620,13 @@ fn the_checkpoint_carries_roots_above_the_embedded_one() {
     );
     let store = MemStore::default();
     trust(&p, 1, &store)
-        .accept(&p.evidence("release-2", 2, 1, 2, 2), NOW)
+        .accept(&test_track(), &p.evidence("release-2", 2, 1, 2, 2), NOW)
         .unwrap();
     // A later run with no root 2 in hand still knows epoch 1 is retired. Only
     // the saved root says so: retirement isn't in any revocation list.
     let t = trust(&p, 1, &store);
     assert_eq!(
-        t.accept(&p.evidence("release-1", 1, 3, 1, 1), NOW)
+        t.accept(&test_track(), &p.evidence("release-1", 1, 3, 1, 1), NOW)
             .unwrap_err(),
         TrustError::EpochRetired
     );
@@ -600,8 +640,8 @@ fn nothing_is_written_when_nothing_is_learnt() {
     let evidence = p.evidence("release-1", 1, 3, 1, 1);
     t.authorise_launch(&evidence, DESCRIPTOR).unwrap();
     assert_eq!(*store.writes.borrow(), 0);
-    t.accept(&evidence, NOW).unwrap();
-    t.accept(&evidence, NOW).unwrap();
+    t.accept(&test_track(), &evidence, NOW).unwrap();
+    t.accept(&test_track(), &evidence, NOW).unwrap();
     assert_eq!(*store.writes.borrow(), 1);
 }
 
@@ -687,7 +727,8 @@ fn a_known_root_with_a_bad_signature_file_is_refused() {
     p.push_root("root-2", &[(1, "release-1", "authorised")]);
     let store = MemStore::default();
     let t = trust(&p, 1, &store);
-    t.accept(&p.evidence("release-1", 1, 3, 2, 2), NOW).unwrap();
+    t.accept(&test_track(), &p.evidence("release-1", 1, 3, 2, 2), NOW)
+        .unwrap();
     // The same root 2, now cached in the checkpoint, with no signatures.
     let mut evidence = p.evidence("release-1", 1, 3, 2, 2);
     evidence.roots[1].signature.clear();
@@ -715,7 +756,7 @@ fn a_root_signature_file_over_the_size_limit_is_refused() {
     evidence.roots[1].signature = padded.into_bytes();
     let store = MemStore::default();
     assert!(matches!(
-        trust(&p, 1, &store).accept(&evidence, NOW),
+        trust(&p, 1, &store).accept(&test_track(), &evidence, NOW),
         Err(TrustError::RootSignature {
             error: SigError::Encoding,
             ..
@@ -755,7 +796,7 @@ fn a_key_that_only_shares_an_authorised_key_id_is_refused() {
     let store = MemStore::default();
     let t = trust(&p, 1, &store);
     assert_eq!(
-        t.accept(&evidence, NOW).unwrap_err(),
+        t.accept(&test_track(), &evidence, NOW).unwrap_err(),
         TrustError::KeyNotAuthorised
     );
     assert_eq!(
@@ -779,11 +820,12 @@ fn new_metadata_needs_an_authorisation_from_the_current_root_key() {
     // Signed by root 1's key, which root 2 replaced.
     let old = p.evidence("release-1", 1, 3, 1, 1);
     assert_eq!(
-        t.accept(&old, NOW).unwrap_err(),
+        t.accept(&test_track(), &old, NOW).unwrap_err(),
         TrustError::StaleKeyAuthorisation
     );
     t.authorise_launch(&old, DESCRIPTOR).unwrap();
-    t.accept(&p.evidence("release-1", 1, 3, 2, 2), NOW).unwrap();
+    t.accept(&test_track(), &p.evidence("release-1", 1, 3, 2, 2), NOW)
+        .unwrap();
 }
 
 #[test]
@@ -883,7 +925,7 @@ fn a_downgraded_hub_keeps_learnt_revocations_and_fails_closed() {
         .unwrap();
     // Hub B (embeds root 2) runs and compacts the checkpoint.
     trust(&p, 2, &store)
-        .accept(&p.evidence("release-2", 2, 2, 2, 2), NOW)
+        .accept(&test_track(), &p.evidence("release-2", 2, 2, 2, 2), NOW)
         .unwrap();
     // Back on hub A, which can't reach root 2 on its own: it fails closed
     // rather than launching the revoked epoch.
@@ -918,5 +960,75 @@ fn a_hub_update_replaces_a_forked_root_in_the_checkpoint() {
         .unwrap();
     // The update embeds the real root 2; the forked copy no longer matters.
     let t = trust(&p, 2, &store);
-    t.accept(&p.evidence("release-1", 1, 3, 2, 2), NOW).unwrap();
+    t.accept(&test_track(), &p.evidence("release-1", 1, 3, 2, 2), NOW)
+        .unwrap();
+}
+
+#[test]
+fn wrong_track_never_advances_a_floor_but_still_learns_roots() {
+    use hub_engine::id::{Channel, ProductId};
+    use hub_engine::record::{Arch, Os};
+    let mut p = Publisher::new();
+    p.push_root("root-2", &[(1, "release-1", "authorised")]);
+    let store = MemStore::default();
+    let t = trust(&p, 1, &store);
+    let evidence = p.evidence("release-1", 1, 8, 2, 2);
+    let mut tracks = [test_track(), test_track(), test_track(), test_track()];
+    tracks[0].product = ProductId::parse("another").unwrap();
+    tracks[1].channel = Channel::parse("beta").unwrap();
+    tracks[2].os = Os::Linux;
+    tracks[3].arch = Arch::Aarch64;
+    for requested in tracks {
+        assert_eq!(
+            t.accept(&requested, &evidence, NOW),
+            Err(TrustError::WrongTrack)
+        );
+    }
+    let saved: serde_json::Value =
+        serde_json::from_slice(store.checkpoint.borrow().as_ref().unwrap()).unwrap();
+    assert_eq!(saved["root_version"], 2);
+    assert_eq!(saved["positions"], json!([]));
+    t.accept(&test_track(), &p.evidence("release-1", 1, 1, 2, 2), NOW)
+        .unwrap();
+}
+
+#[test]
+fn future_issue_times_block_new_metadata_only_and_equality_is_valid() {
+    let p = Publisher::new();
+    let store = MemStore::default();
+    let t = trust(&p, 1, &store);
+    let key = TestKey::new("release-1");
+    let mut auth = key_auth_json(1, 1, &key);
+    let mut record = record_value(&key, 1, 3);
+    for (what, now) in [
+        ("root", NOW - 1001),
+        ("key authorisation", NOW),
+        ("release record", NOW),
+    ] {
+        auth["issued_at"] = json!(if what == "key authorisation" {
+            NOW + 1
+        } else {
+            NOW - 1000
+        });
+        record["issued_at"] = json!(if what == "release record" {
+            NOW + 1
+        } else {
+            NOW - 1000
+        });
+        let evidence = p.evidence_with(&key, auth.clone(), record.clone(), 1, 1);
+        assert_eq!(
+            t.accept(&test_track(), &evidence, now),
+            Err(TrustError::FutureIssue(what))
+        );
+        t.authorise_launch(&evidence, DESCRIPTOR).unwrap();
+        assert!(store.checkpoint.borrow().is_none());
+    }
+    auth["issued_at"] = json!(NOW - 1000);
+    record["issued_at"] = json!(NOW - 1000);
+    t.accept(
+        &test_track(),
+        &p.evidence_with(&key, auth, record, 1, 1),
+        NOW - 1000,
+    )
+    .unwrap();
 }
