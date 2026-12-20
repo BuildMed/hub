@@ -10,7 +10,7 @@ const logs = [];
 let worker;
 
 before(async () => {
-  worker = await startWorker({ keys, onLog: (line) => logs.push(line) });
+  worker = await startWorker({ keys: { ...keys, broken: "invalid-pin" }, onLog: (line) => logs.push(line) });
 });
 after(async () => {
   await worker?.mf.dispose();
@@ -58,6 +58,17 @@ test("expired, unknown, wrongly signed and oversized passes are refused even on 
   } finally {
     await bare.mf.dispose();
   }
+});
+
+test("a malformed configured pin logs only its ID once per isolate", async () => {
+  const bad = token({}, { kid: "broken" });
+  for (let i = 0; i < 2; i++) {
+    const response = await fetch("roots/1.json", bad);
+    assert.equal(response.status, 401);
+    await response.text();
+  }
+  assert.equal(logs.filter((line) => line.includes("LICENCE_PASS_KEYS public key for kid broken")).length, 1);
+  assert.ok(logs.every((line) => !line.includes("invalid-pin") && !line.includes(bad)));
 });
 
 test("GET, HEAD and ranges require typed membership, including on cache hits", async () => {

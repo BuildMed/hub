@@ -335,6 +335,7 @@ mod tests {
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum Call {
         Kv(String),
+        Membership(String, [u8; 32]),
         Head(String),
         Get(String, Option<ByteRange>),
     }
@@ -342,6 +343,7 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         keys: HashMap<String, String>,
+        pin: Option<String>,
         objects: HashMap<String, Vec<u8>>,
         fail: bool,
         calls: RefCell<Vec<Call>>,
@@ -377,13 +379,27 @@ mod tests {
     impl Backend for Fake {
         type Body = Vec<u8>;
         fn now(&self) -> u64 {
-            0
+            1_700_000_000
         }
-        fn pinned_key(&self, _: &str) -> Option<String> {
-            None
+        fn pinned_key(&self, kid: &str) -> Option<String> {
+            self.pin.clone().filter(|_| kid == "test-pass")
         }
-        async fn member(&self, _: &str, _: &[u8; 32], _: u64) -> Result<bool, BackendError> {
-            panic!("tester keys never need membership")
+        async fn member(
+            &self,
+            shard: &str,
+            digest: &[u8; 32],
+            now: u64,
+        ) -> Result<bool, BackendError> {
+            self.calls
+                .borrow_mut()
+                .push(Call::Membership(shard.to_owned(), *digest));
+            if self.fail {
+                return Err(BackendError);
+            }
+            Ok(self
+                .objects
+                .get(shard)
+                .is_some_and(|bytes| crate::index::contains(shard, bytes, digest, now)))
         }
         async fn key_entry(&self, kv_name: &str) -> Result<Option<String>, BackendError> {
             self.calls.borrow_mut().push(Call::Kv(kv_name.to_owned()));
@@ -476,6 +492,69 @@ mod tests {
             .with_key(&revoked, "revoked")
             .with_object("chunks/ab/abc", b"0123456789");
         (format!("Bearer {key}"), format!("Bearer {revoked}"), fake)
+    }
+
+    fn signed_pass() -> (String, String) {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as b64};
+        use ed25519_compact::{KeyPair, Seed};
+        use std::hash::{BuildHasher, RandomState};
+
+        // Throwaway test fixture, independent of Node and any real key material.
+        let random = RandomState::new();
+        let seed = std::array::from_fn(|i| random.hash_one(i) as u8);
+        let pair = KeyPair::from_seed(Seed::new(seed));
+        let header =
+            b64.encode(r#"{"alg":"EdDSA","typ":"buildmed-licence-pass+jwt","kid":"test-pass"}"#);
+        let claims = b64.encode(concat!(
+            r#"{"iss":"buildmed-portal","aud":"buildmed-download","sub":"00000000-0000-4000-8000-000000000001","#,
+            r#""product":"medsim","track":"stable/windows-x86_64","iat":1700000000,"exp":1700000300,"#,
+            r#""jti":"00000000-0000-4000-8000-000000000002"}"#,
+        ));
+        let input = format!("{header}.{claims}");
+        let signature = b64.encode(pair.sk.sign(input.as_bytes(), None).as_ref());
+        (
+            format!("Bearer {input}.{signature}"),
+            b64.encode(pair.pk.as_ref()),
+        )
+    }
+
+    #[test]
+    fn licence_refusals_never_read_the_requested_object() {
+        let (auth, pin) = signed_pass();
+        let mut fake = Fake {
+            pin: Some(pin),
+            ..Fake::default()
+        };
+        let path = format!("/chunks/{}", "ab".repeat(32));
+        let other = "/releases/medsim-pro/stable/windows-x86_64/release.json";
+        let bad = format!("{auth}x");
+        for (credential, object, fail, status, code) in [
+            (&bad, path.as_str(), false, 401, "pass_invalid"),
+            (&auth, other, false, 403, "pass_scope"),
+            (&auth, &path, false, 403, "pass_scope"),
+            (&auth, &path, true, 502, "storage_unavailable"),
+        ] {
+            fake.fail = fail;
+            let reply = block_on(handle(
+                &fake,
+                request("GET", object, Some(credential), Some("bytes=0-1")),
+            ));
+            assert_eq!(reply.status, status);
+            assert!(error_code(&reply).contains(code));
+            assert_eq!(header(&reply, "www-authenticate").is_some(), status == 401);
+            let calls = fake.calls.take();
+            if status == 401 || object == other {
+                assert!(calls.is_empty());
+            } else {
+                assert_eq!(
+                    calls,
+                    [Call::Membership(
+                        "membership/v1/medsim/stable/windows-x86_64/chunks/ab".into(),
+                        [0xab; 32]
+                    )]
+                );
+            }
+        }
     }
 
     #[test]

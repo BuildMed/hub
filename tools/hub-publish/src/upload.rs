@@ -42,6 +42,7 @@ use crate::budget::{Budget, BudgetError, Planned, Usage, UsageSource};
 use crate::output::{Track, json_name, read_plain};
 use crate::store::{Condition, ObjectInfo, ObjectStore, OpCounts, Put, StoreError};
 
+// Shared across two Cargo workspaces. Keep index.rs dependency-free.
 #[path = "../../../worker/src/index.rs"]
 mod index;
 
@@ -158,8 +159,16 @@ enum Kind {
     },
     /// Created once, never overwritten, always these bytes.
     Immutable,
-    /// Membership, key authorisation and the current pair: replaced in place, last.
+    /// A bounded membership shard, replaced before the current evidence.
+    Membership,
+    /// Key authorisation and the current pair: replaced in place, last.
     Replaceable,
+}
+
+impl Kind {
+    fn replaceable(self) -> bool {
+        matches!(self, Self::Membership | Self::Replaceable)
+    }
 }
 
 struct Item {
@@ -210,7 +219,7 @@ impl Item {
         match self.kind {
             Kind::Chunk { encoded_length, .. } => encoded_length,
             Kind::Immutable => self.size,
-            Kind::Replaceable if self.key.starts_with("membership/") => index::MAX_BYTES as u64,
+            Kind::Membership => index::MAX_BYTES as u64,
             Kind::Replaceable => MAX_RECORD_LEN as u64,
         }
     }
@@ -301,7 +310,7 @@ fn membership(
         result.push((
             Item {
                 key,
-                kind: Kind::Replaceable,
+                kind: Kind::Membership,
                 path: PathBuf::new(),
                 size: bytes.len() as u64,
                 bytes: Some(bytes),
@@ -588,7 +597,7 @@ pub fn upload(
     for item in &items {
         let info = store.head(&item.key)?;
         if let Some(info) = &info
-            && item.kind != Kind::Replaceable
+            && !item.kind.replaceable()
             && info.size != item.size
         {
             return Err(conflict(item, info.size));
@@ -605,7 +614,7 @@ pub fn upload(
     let shard_count = shards.len() as u64;
     let first_replaceable = items
         .iter()
-        .position(|i| i.kind == Kind::Replaceable)
+        .position(|i| i.kind.replaceable())
         .expect("current pair");
     let (indexes, heads): (Vec<_>, Vec<_>) = shards.into_iter().unzip();
     items.splice(first_replaceable..first_replaceable, indexes);
@@ -655,7 +664,7 @@ pub fn upload(
                 planned.new_bytes += item.size;
                 writes += 1;
             }
-            Some(info) if item.kind == Kind::Replaceable => {
+            Some(info) if item.kind.replaceable() => {
                 planned.new_bytes += item.size.saturating_sub(info.size);
                 writes += 1;
             }
@@ -673,7 +682,7 @@ pub fn upload(
 
     // 5. What R2 already holds must be what the descriptor and history say.
     for (item, info) in items.iter().zip(&remote) {
-        if info.is_some() && item.kind != Kind::Replaceable {
+        if info.is_some() && !item.kind.replaceable() {
             check_stored(store, item)?;
         }
     }
@@ -682,7 +691,7 @@ pub fn upload(
     let mut written = 0usize;
     let mut bytes_written = 0u64;
     for (item, info) in items.iter().zip(&remote) {
-        if info.is_some() || item.kind == Kind::Replaceable {
+        if info.is_some() || item.kind.replaceable() {
             continue;
         }
         let body = item.bytes()?;
@@ -698,7 +707,7 @@ pub fn upload(
 
     // 8. Membership first, then the key authorisation and current pair.
     for (item, info) in items.iter().zip(&remote) {
-        if item.kind != Kind::Replaceable {
+        if !item.kind.replaceable() {
             continue;
         }
         let body = item.bytes()?;

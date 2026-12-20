@@ -5,7 +5,6 @@ use ed25519_compact::{PublicKey, Signature};
 use serde::{Deserialize, Serialize};
 
 use crate::http::MAX_SAFE;
-use crate::index;
 
 const TRACK: &str = "stable/windows-x86_64";
 
@@ -68,8 +67,16 @@ pub fn verify(token: &str, now: u64, pinned: impl FnOnce(&str) -> Option<String>
     {
         return None;
     }
-    let raw = URL_SAFE_NO_PAD.decode(pinned(h.kid)?).ok()?;
-    let key = PublicKey::from_slice(&raw).ok()?;
+    let configured = pinned(h.kid)?;
+    let Some(key) = URL_SAFE_NO_PAD
+        .decode(configured)
+        .ok()
+        .and_then(|raw| PublicKey::from_slice(&raw).ok())
+    else {
+        #[cfg(target_arch = "wasm32")]
+        crate::runtime::log_bad_pin(h.kid);
+        return None;
+    };
     let sig = Signature::from_slice(&URL_SAFE_NO_PAD.decode(signature).ok()?).ok()?;
     key.verify(input.as_bytes(), &sig).ok()?;
 
@@ -148,13 +155,4 @@ impl Scope {
             _ => None,
         }
     }
-}
-
-/// Only a live row matching the full digest and shard key grants access.
-pub fn contains(key: &str, bytes: &[u8], digest: &[u8; 32], now: u64) -> bool {
-    let Some(rows) = index::rows(key, bytes) else {
-        return false;
-    };
-    rows.binary_search_by(|row| row[..32].cmp(digest))
-        .is_ok_and(|i| now < index::expiry(&rows[i]))
 }

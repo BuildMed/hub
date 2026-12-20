@@ -1,4 +1,4 @@
-//! The Workers runtime side: the fetch entry point and the two bindings.
+//! The Workers runtime side: the fetch entry point and the three bindings.
 //!
 //! The bindings are declared here rather than through `worker::Bucket` and `worker::KvStore`, so that the only
 //! methods this Worker can call are the ones listed below: `get` and `head` on R2, `get` on KV. An R2 binding
@@ -8,7 +8,7 @@
 use js_sys::futures::JsFuture;
 use js_sys::{Object, Promise, Reflect};
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use wasm_bindgen::prelude::*;
 use worker::{Context, Env, event};
 
@@ -135,6 +135,10 @@ fn log_failure(what: &str, error: &JsValue) {
     worker::console_error!("{what} failed: {message}");
 }
 
+const CACHE_TTL_SECS: u64 = 30;
+const MAX_CACHED_SHARDS: usize = 256;
+const MAX_CACHE_BYTES: usize = 4 * 1024 * 1024;
+
 // One cache per isolate. Only a positive lookup can skip R2, so a new
 // release is accessible immediately even with an older shard in memory.
 struct Cached {
@@ -144,7 +148,15 @@ struct Cached {
 }
 
 thread_local! {
+    static BAD_PINS: RefCell<BTreeSet<String>> = const { RefCell::new(BTreeSet::new()) };
     static CACHE: RefCell<VecDeque<Cached>> = const { RefCell::new(VecDeque::new()) };
+}
+
+/// Only configured IDs reach here. Log once per ID per isolate, never the value.
+pub(crate) fn log_bad_pin(kid: &str) {
+    if BAD_PINS.with_borrow_mut(|seen| seen.insert(kid.to_owned())) {
+        worker::console_error!("Invalid LICENCE_PASS_KEYS public key for kid {kid}");
+    }
 }
 
 impl Backend for Bindings {
@@ -160,15 +172,21 @@ impl Backend for Bindings {
         if !Object::has_own(keys, &name) {
             return None;
         }
-        Reflect::get(keys, &name).ok()?.as_string()
+        // A present non-string value is a malformed pin, unlike an unknown ID.
+        Some(
+            Reflect::get(keys, &name)
+                .ok()?
+                .as_string()
+                .unwrap_or_default(),
+        )
     }
 
     async fn member(&self, key: &str, digest: &[u8; 32], now: u64) -> Result<bool, BackendError> {
         if CACHE.with_borrow(|cache| {
             cache.iter().any(|item| {
                 item.key == key
-                    && now.saturating_sub(item.loaded) < 30
-                    && crate::pass::contains(key, &item.bytes, digest, now)
+                    && now.saturating_sub(item.loaded) < CACHE_TTL_SECS
+                    && index::contains(key, &item.bytes, digest, now)
             })
         }) {
             return Ok(true);
@@ -187,13 +205,13 @@ impl Backend for Bindings {
             .await
             .map_err(|_| BackendError)?;
         let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
-        if !crate::pass::contains(key, &bytes, digest, now) {
+        if !index::contains(key, &bytes, digest, now) {
             return Ok(false);
         }
         CACHE.with_borrow_mut(|cache| {
             cache.retain(|item| item.key != key);
             let mut size = bytes.len() + cache.iter().map(|item| item.bytes.len()).sum::<usize>();
-            while cache.len() >= 256 || size > 4 * 1024 * 1024 {
+            while cache.len() >= MAX_CACHED_SHARDS || size > MAX_CACHE_BYTES {
                 size -= cache.pop_front().unwrap().bytes.len();
             }
             cache.push_back(Cached {

@@ -10,7 +10,7 @@ It runs on Cloudflare, never on players' machines, so it doesn't ship with the l
 | `src/pass.rs`, `src/index.rs` | Licence pass verification, allowed paths and membership format shared with the publisher |
 | `src/http.rs` | Object key and `Range` parsing |
 | `src/handler.rs` | The request flow over a `Backend` trait, tested natively with a fake |
-| `src/runtime.rs` | wasm32 only: the fetch entry point and the two bindings, declared with only `get`/`head` (R2) and `get` (KV) |
+| `src/runtime.rs` | wasm32 only: the fetch entry point and three bindings, R2 (`get` and `head`), KV (`get`) and the JSON public key map |
 | `scripts/tester-keys.py` | Create, revoke and list tester keys |
 | `tests/` | Miniflare integration tests, the CPU measurement and its two reference Workers |
 
@@ -79,15 +79,16 @@ Miniflare's R2 differs from R2's documented behaviour in one known case: a bound
 
 ## CPU time
 
-The Free plan allows 10 ms of CPU per request. `npm run cpu` measures the whole workerd process per 4 MiB download for a bare stream, a JavaScript tester-key implementation, the Rust tester-key path and the Rust licence-pass path with warm membership. The table predates licence passes and covers the first three cases, measured on 2026-12-18 on the Linux PC (8 cores, workerd 1.20261216.1), median of 5 rounds of 300 requests.
+The Free plan allows 10 ms of CPU per request. `npm run cpu` measures the whole workerd process per 4 MiB download for a bare stream, a JavaScript tester-key implementation, the Rust tester-key path and the Rust licence-pass path with warm membership. The first three cases were measured on 2026-12-18 on the Linux PC (8 cores, workerd 1.20261216.1), median of 5 rounds of 300 requests.
 
 | Worker | workerd CPU per request | Minus the bare stream |
 |---|---|---|
 | Bare stream (`tests/reference/stream-only.mjs`) | 3.90 ms | |
 | JavaScript equivalent (`tests/reference/js-equivalent.mjs`) | 4.47 ms | 0.57 ms |
-| **This Worker (Rust, wasm)** | **4.57 ms** | **0.67 ms** |
+| Rust, wasm with tester key | 4.57 ms | 0.67 ms |
+| Rust, wasm with licence pass and warm membership | Unmeasured on Linux | — |
 
-The full figure includes Miniflare's R2 and KV simulators and pushing 4 MiB through a local socket, which Cloudflare doesn't bill as the Worker's CPU, so it is an upper bound. The Worker's own work (parse, hash the key, one KV read, build the response) is about 0.7 ms. Two choices keep it there:
+The full figure includes Miniflare's R2 and KV simulators and pushing 4 MiB through a local socket, which Cloudflare doesn't bill as the Worker's CPU, so it is an upper bound. The tester-key path (parse, hash the key, one KV read, build the response) is about 0.7 ms. Two choices keep it there:
 - The R2 body goes straight into the `Response` as the runtime's own stream, so the bytes never enter wasm or JavaScript.
 - The entry point takes the raw `web_sys::Request`, because `worker::Request` converts the whole `request.cf` object on every request, which cost about 1 ms in profiling.
 
