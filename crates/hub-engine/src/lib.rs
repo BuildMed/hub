@@ -15,6 +15,8 @@ pub mod error;
 pub mod id;
 #[cfg(any(unix, windows))]
 pub mod install;
+#[cfg(windows)]
+pub mod known_folders;
 #[cfg(any(unix, windows))]
 pub mod launch;
 pub mod path;

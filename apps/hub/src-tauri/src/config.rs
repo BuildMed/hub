@@ -100,13 +100,14 @@ pub fn built_in_setup(
     embedded: &[u8],
     library: Option<PathBuf>,
     state: Option<PathBuf>,
-    trust: Option<HubTrustStore>,
+    trust: Result<HubTrustStore, String>,
 ) -> Result<Setup, String> {
     let worker = worker
         .map(str::trim)
         .filter(|w| !w.is_empty())
         .ok_or(NOT_SET_UP)?;
-    let (Some(library), Some(state), Some(trust)) = (library, state, trust) else {
+    let trust = trust?;
+    let (Some(library), Some(state)) = (library, state) else {
         return Err(NOT_SET_UP.to_owned());
     };
     // A bad origin is the build's fault; say so rather than "no key" later.
@@ -224,7 +225,7 @@ impl DevConfig {
             library,
             state,
             embedded,
-            trust: HubTrustStore::Development(self.trust),
+            trust: HubTrustStore::development(self.trust),
         })
     }
 }
@@ -288,42 +289,14 @@ pub fn default_state() -> Option<PathBuf> {
 
 #[cfg(windows)]
 mod known {
-    //! Known folders from `SHGetKnownFolderPath`, never the environment (ADR 0004).
-
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
     use std::path::PathBuf;
 
-    use windows_sys::Win32::System::Com::CoTaskMemFree;
-    use windows_sys::Win32::UI::Shell::{
-        FOLDERID_ProgramData, FOLDERID_ProgramFiles, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
-    };
-    use windows_sys::core::GUID;
-
-    fn known(id: &GUID) -> Option<PathBuf> {
-        let mut raw = std::ptr::null_mut();
-        // SAFETY: `id` is a valid folder ID; on return `raw` is a
-        // NUL-terminated wide string that must be freed with CoTaskMemFree,
-        // even on failure.
-        let path = unsafe {
-            let hr =
-                SHGetKnownFolderPath(id, KF_FLAG_DEFAULT as u32, std::ptr::null_mut(), &mut raw);
-            let path = (hr == 0 && !raw.is_null()).then(|| {
-                let len = (0..).take_while(|&i| *raw.add(i) != 0).count();
-                OsString::from_wide(std::slice::from_raw_parts(raw, len))
-            });
-            CoTaskMemFree(raw.cast());
-            path
-        };
-        path.map(PathBuf::from)
-    }
-
     pub fn program_files() -> Option<PathBuf> {
-        known(&FOLDERID_ProgramFiles)
+        hub_engine::known_folders::program_files().ok()
     }
 
     pub fn program_data() -> Option<PathBuf> {
-        known(&FOLDERID_ProgramData)
+        hub_engine::known_folders::program_data().ok()
     }
 }
 
@@ -411,7 +384,7 @@ mod tests {
             (
                 Some(dir.join("Library")),
                 Some(dir.join("state")),
-                Some(HubTrustStore::Development(dir.join("trust"))),
+                Ok(HubTrustStore::development(dir.join("trust"))),
             )
         };
         let setup = |worker| {
@@ -439,9 +412,28 @@ mod tests {
         assert!(!made.trust.checkpoint_dir().exists());
         // The Library and state\ are setup's to make, not the hub's.
         assert!(!made.library.exists() && !made.state.exists());
+        let (library, state, _) = folders();
+        assert_eq!(
+            built_in_setup(
+                Some(origin),
+                EMBEDDED,
+                library,
+                state,
+                Err("folder lookup failed".into())
+            )
+            .unwrap_err(),
+            "folder lookup failed"
+        );
         // No machine folders (another OS): installs are off.
         assert_eq!(
-            built_in_setup(Some(origin), EMBEDDED, None, None, None).unwrap_err(),
+            built_in_setup(
+                Some(origin),
+                EMBEDDED,
+                None,
+                None,
+                Err(NOT_SET_UP.to_owned())
+            )
+            .unwrap_err(),
             NOT_SET_UP
         );
     }

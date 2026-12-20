@@ -2,31 +2,26 @@
 //! machine anchor. Each user serialises trust decisions on a separate file
 //! that survives atomic replacement of the checkpoint.
 
-use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, Read, Write};
-use std::os::windows::ffi::OsStringExt;
+use std::io::{self, Write};
 use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::{LockedCheckpoint, TrustStore, state::MAX_STATE_LEN};
+use crate::install::fs::{Durability, EntryKind, FileMeta, Fs, FsError, OsFs};
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce, IsWellKnownSid,
-    OWNER_SECURITY_INFORMATION, PSID, WinBuiltinAdministratorsSid, WinLocalSystemSid,
+    ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GENERIC_MAPPING, GetAce,
+    IsWellKnownSid, MapGenericMask, OWNER_SECURITY_INFORMATION, PSID, WinBuiltinAdministratorsSid,
+    WinLocalSystemSid,
 };
-use windows_sys::Win32::Storage::FileSystem::{FILE_GENERIC_EXECUTE, FILE_GENERIC_READ};
-use windows_sys::Win32::System::Com::CoTaskMemFree;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+};
 use windows_sys::Win32::System::SystemServices::{ACCESS_ALLOWED_ACE_TYPE, ACCESS_DENIED_ACE_TYPE};
-use windows_sys::Win32::UI::Shell::{
-    FOLDERID_LocalAppData, FOLDERID_ProgramData, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
-};
-use windows_sys::core::GUID;
-
-use super::{LockedCheckpoint, TrustStore, state::MAX_STATE_LEN};
-use crate::install::fs::{Durability, Fs, FsError, OsFs};
 
 type Dir = <OsFs as Fs>::Dir;
 const APP: &str = "org.buildmed.hub";
@@ -43,35 +38,14 @@ impl WindowsTrustStore {
     /// command line, settings or the user-writable Hub index.
     pub fn new() -> io::Result<Self> {
         Ok(Self {
-            program_data: known(&FOLDERID_ProgramData)?,
-            local_app_data: known(&FOLDERID_LocalAppData)?,
+            program_data: crate::known_folders::program_data()?,
+            local_app_data: crate::known_folders::local_app_data()?,
         })
     }
 
     /// For excluding this folder from Library choices. I/O walks by handle.
     pub fn checkpoint_dir(&self) -> PathBuf {
         self.local_app_data.join(APP).join("trust")
-    }
-}
-
-fn known(id: &GUID) -> io::Result<PathBuf> {
-    let mut raw = null_mut();
-    // SAFETY: the shell returns a NUL-terminated wide string on success.
-    // Its allocation is ours to free, even when the call fails.
-    unsafe {
-        let hr = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT as u32, null_mut(), &mut raw);
-        let result = if hr < 0 || raw.is_null() {
-            Err(io::Error::other(format!(
-                "known folder unavailable ({hr:#x})"
-            )))
-        } else {
-            let len = (0..).take_while(|&i| *raw.add(i) != 0).count();
-            Ok(PathBuf::from(OsString::from_wide(
-                std::slice::from_raw_parts(raw, len),
-            )))
-        };
-        CoTaskMemFree(raw.cast());
-        result
     }
 }
 
@@ -124,6 +98,12 @@ unsafe fn check_acl(owner: PSID, acl: *const ACL, allowed: u32) -> io::Result<()
         if owner.is_null() || !admin(owner) || acl.is_null() {
             return Err(denied());
         }
+        let mapping = GENERIC_MAPPING {
+            GenericRead: FILE_GENERIC_READ,
+            GenericWrite: FILE_GENERIC_WRITE,
+            GenericExecute: FILE_GENERIC_EXECUTE,
+            GenericAll: FILE_ALL_ACCESS,
+        };
         for index in 0..u32::from((*acl).AceCount) {
             let mut ace = null_mut();
             if GetAce(acl, index, &mut ace) == 0 {
@@ -134,7 +114,9 @@ unsafe fn check_acl(owner: PSID, acl: *const ACL, allowed: u32) -> io::Result<()
                 ACCESS_ALLOWED_ACE_TYPE => {
                     let allow = ace.cast::<ACCESS_ALLOWED_ACE>();
                     let sid = std::ptr::addr_of_mut!((*allow).SidStart).cast();
-                    if (*allow).Mask & !allowed != 0 && !admin(sid) {
+                    let mut mask = (*allow).Mask;
+                    MapGenericMask(&mut mask, &mapping);
+                    if mask & !allowed != 0 && !admin(sid) {
                         return Err(denied());
                     }
                 }
@@ -153,22 +135,18 @@ fn optional<T>(result: Result<T, FsError>) -> io::Result<Option<T>> {
     }
 }
 
-fn single_file(dir: &Dir, name: &str) -> io::Result<Option<File>> {
-    match optional(OsFs.open_pinned(dir, name))? {
+fn single_file(opened: Result<(File, FileMeta), FsError>) -> io::Result<Option<File>> {
+    match optional(opened)? {
         Some((file, meta)) if meta.links == 1 => Ok(Some(file)),
         Some(_) => Err(io::Error::other(FsError::Unsafe)),
         None => Ok(None),
     }
 }
 
-fn bounded(file: File) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    file.take(MAX_STATE_LEN as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_STATE_LEN {
-        return Err(io::Error::other("trust state exceeds 4 MiB"));
-    }
-    Ok(bytes)
+// Share delete so setup can rename a replacement while we verify and
+// read this same open copy. Deny in-place writes.
+fn open_anchor(dir: &Dir) -> io::Result<Option<File>> {
+    single_file(OsFs.open_read(dir, "anchor.json"))
 }
 
 impl TrustStore for WindowsTrustStore {
@@ -177,7 +155,7 @@ impl TrustStore for WindowsTrustStore {
             .open_path(&self.program_data)
             .map_err(io::Error::other)?;
         for name in ["BuildMed", "Hub", "trust"] {
-            let Some(child) = optional(dir.trust_child(name, false))? else {
+            let Some(child) = optional(dir.open_read_dir_pinned(name, false))? else {
                 return Ok(None);
             };
             let read = if name == "trust" {
@@ -188,21 +166,25 @@ impl TrustStore for WindowsTrustStore {
             protected(&child, read)?;
             dir = child;
         }
-        let Some(file) = single_file(&dir, "anchor.json")? else {
+        let Some(file) = open_anchor(&dir)? else {
             return Ok(None);
         };
         protected(&file, FILE_GENERIC_READ)?;
-        bounded(file).map(Some)
+        super::read_bounded(file).map(Some)
     }
 
     fn lock_checkpoint(&self) -> io::Result<Box<dyn LockedCheckpoint + '_>> {
-        let root = Dir::resolved_user_folder(&self.local_app_data).map_err(io::Error::other)?;
-        let app = root.trust_child(APP, true).map_err(io::Error::other)?;
-        let dir = app.trust_child("trust", true).map_err(io::Error::other)?;
+        let root = Dir::open_resolved_pinned(&self.local_app_data).map_err(io::Error::other)?;
+        let app = root
+            .open_read_dir_pinned(APP, true)
+            .map_err(io::Error::other)?;
+        let dir = app
+            .open_read_dir_pinned("trust", true)
+            .map_err(io::Error::other)?;
         let lock = OsFs
             .open_lock_file(&dir, "checkpoint.lock")
             .map_err(io::Error::other)?;
-        lock.lock()?;
+        super::lock_checkpoint_file(&lock, super::LOCK_WAIT)?;
         Ok(Box::new(Guard {
             _lock: lock,
             dir,
@@ -221,9 +203,39 @@ struct Guard {
     _root: Dir,
 }
 
+impl Guard {
+    /// No other hub has a pending write under this lock. Discard only regular
+    /// single-link files with the exact temporary name, never a directory.
+    fn clean_orphans(&self) {
+        let Ok(entries) = OsFs.list(&self.dir) else {
+            return;
+        };
+        for entry in entries {
+            let Some((pid, number)) = entry
+                .name
+                .strip_prefix("checkpoint.json.")
+                .and_then(|s| s.strip_suffix(".tmp"))
+                .and_then(|s| s.split_once('-'))
+            else {
+                continue;
+            };
+            let (Ok(pid), Ok(number)) = (pid.parse::<u32>(), number.parse::<u64>()) else {
+                continue;
+            };
+            if entry.kind == EntryKind::File
+                && entry.name == format!("{CHECKPOINT}.{pid}-{number}.tmp")
+            {
+                let _ = self.dir.remove_single_file(&entry.name);
+            }
+        }
+    }
+}
+
 impl LockedCheckpoint for Guard {
     fn read_checkpoint(&self) -> io::Result<Option<Vec<u8>>> {
-        single_file(&self.dir, CHECKPOINT)?.map(bounded).transpose()
+        single_file(OsFs.open_pinned(&self.dir, CHECKPOINT))?
+            .map(super::read_bounded)
+            .transpose()
     }
 
     fn replace_checkpoint(&self, bytes: &[u8]) -> io::Result<()> {
@@ -231,7 +243,8 @@ impl LockedCheckpoint for Guard {
             return Err(io::Error::other("checkpoint exceeds 4 MiB"));
         }
         // Refuse a link at the destination even if the caller never read it.
-        single_file(&self.dir, CHECKPOINT)?;
+        single_file(OsFs.open_pinned(&self.dir, CHECKPOINT))?;
+        self.clean_orphans();
         static NEXT: AtomicU64 = AtomicU64::new(0);
         // Limit retries so a directory full of planted names cannot keep the
         // caller holding the checkpoint lock indefinitely.
@@ -264,8 +277,5 @@ impl LockedCheckpoint for Guard {
     }
 }
 
-#[cfg(test)]
-#[path = "../../tests/common/mod.rs"]
-mod common;
 #[cfg(test)]
 mod tests;

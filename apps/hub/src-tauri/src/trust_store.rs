@@ -2,35 +2,39 @@
 //! Built-in Windows installs always use the engine's protected machine path.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use hub_engine::trust::{LockedCheckpoint, TrustStore};
+use hub_engine::trust::{LockedCheckpoint, TrustStore, files::FileTrustStore};
 
 #[derive(Debug, Clone)]
 pub enum HubTrustStore {
     #[cfg(windows)]
     Windows(hub_engine::trust::WindowsTrustStore),
-    Development(PathBuf),
+    Development(FileTrustStore),
 }
 
 impl HubTrustStore {
     #[cfg(windows)]
-    pub fn built_in() -> Option<Self> {
+    pub fn built_in() -> Result<Self, String> {
         hub_engine::trust::WindowsTrustStore::new()
-            .ok()
             .map(Self::Windows)
+            .map_err(|e| format!("Windows couldn't locate the trust folders: {e}"))
     }
 
     #[cfg(not(windows))]
-    pub fn built_in() -> Option<Self> {
-        None
+    pub fn built_in() -> Result<Self, String> {
+        Err(crate::config::NOT_SET_UP.to_owned())
+    }
+
+    pub fn development(dir: PathBuf) -> Self {
+        Self::Development(FileTrustStore::new(dir.clone(), dir))
     }
 
     pub fn checkpoint_dir(&self) -> PathBuf {
         match self {
             #[cfg(windows)]
             Self::Windows(store) => store.checkpoint_dir(),
-            Self::Development(dir) => dir.clone(),
+            Self::Development(store) => store.checkpoint_dir().to_owned(),
         }
     }
 }
@@ -40,7 +44,7 @@ impl TrustStore for HubTrustStore {
         match self {
             #[cfg(windows)]
             Self::Windows(store) => store.read_anchor(),
-            Self::Development(dir) => read(dir, "anchor.json"),
+            Self::Development(store) => store.read_anchor(),
         }
     }
 
@@ -48,64 +52,8 @@ impl TrustStore for HubTrustStore {
         match self {
             #[cfg(windows)]
             Self::Windows(store) => store.lock_checkpoint(),
-            Self::Development(dir) => {
-                let lock = std::fs::File::options()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(dir.join("checkpoint.lock"))?;
-                lock.lock()?;
-                Ok(Box::new(DevGuard { dir, _lock: lock }))
-            }
+            Self::Development(store) => store.lock_checkpoint(),
         }
-    }
-}
-
-struct DevGuard<'a> {
-    dir: &'a Path,
-    _lock: std::fs::File,
-}
-
-const MAX_LEN: u64 = 4 * 1024 * 1024;
-
-fn read(dir: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
-    use std::io::Read;
-    let file = match std::fs::File::open(dir.join(name)) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let mut bytes = Vec::new();
-    file.take(MAX_LEN + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_LEN {
-        return Err(io::Error::other(format!("{name} is over 4 MiB")));
-    }
-    Ok(Some(bytes))
-}
-
-impl LockedCheckpoint for DevGuard<'_> {
-    fn read_checkpoint(&self) -> io::Result<Option<Vec<u8>>> {
-        read(self.dir, "checkpoint.json")
-    }
-
-    fn replace_checkpoint(&self, bytes: &[u8]) -> io::Result<()> {
-        use std::io::Write;
-        // A name of its own and `create_new`, so two writers never share a
-        // temporary file and nothing is written through an existing one.
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let temp = self
-            .dir
-            .join(format!("checkpoint.json.{}-{n}.new", std::process::id()));
-        let mut file = std::fs::File::options()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&temp, self.dir.join("checkpoint.json"))
     }
 }
 
@@ -117,7 +65,7 @@ mod tests {
     fn the_checkpoint_is_replaced_whole() {
         let dir = std::env::temp_dir().join(format!("hub-dev-trust-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let store = HubTrustStore::Development(dir.clone());
+        let store = HubTrustStore::development(dir.clone());
         assert_eq!(store.read_anchor().unwrap(), None);
         let guard = store.lock_checkpoint().unwrap();
         assert_eq!(guard.read_checkpoint().unwrap(), None);
@@ -141,7 +89,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hub-dev-anchor-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("anchor.json"), b"planted").unwrap();
-        let store = HubTrustStore::Development(dir.clone());
+        let store = HubTrustStore::development(dir.clone());
         assert_eq!(store.read_anchor().unwrap().unwrap(), b"planted");
         std::fs::remove_dir_all(&dir).unwrap();
     }

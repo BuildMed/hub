@@ -13,7 +13,6 @@
 //! verify. Neither ever lowers it.
 
 pub(crate) mod documents;
-#[cfg(not(windows))]
 pub mod files;
 pub mod sig;
 pub(crate) mod state;
@@ -24,6 +23,7 @@ pub use windows::WindowsTrustStore;
 
 use std::collections::BTreeMap;
 use std::io;
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 
@@ -55,6 +55,37 @@ pub trait LockedCheckpoint {
     fn read_checkpoint(&self) -> io::Result<Option<Vec<u8>>>;
     /// Replaces this user's checkpoint as a whole, atomically.
     fn replace_checkpoint(&self, bytes: &[u8]) -> io::Result<()>;
+}
+
+fn read_bounded(file: std::fs::File) -> io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    file.take(MAX_STATE_LEN as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_STATE_LEN {
+        return Err(io::Error::other("trust state exceeds 4 MiB"));
+    }
+    Ok(bytes)
+}
+
+const LOCK_WAIT: Duration = Duration::from_secs(10);
+
+fn lock_checkpoint_file(file: &std::fs::File, timeout: Duration) -> io::Result<()> {
+    use std::fs::TryLockError;
+    let start = Instant::now();
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(TryLockError::Error(error)) => return Err(error),
+            Err(TryLockError::WouldBlock) if start.elapsed() >= timeout => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "another BuildMed Hub is busy updating the trust checkpoint. Try again.",
+                ));
+            }
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
 }
 
 /// A document's exact bytes and its signature file's bytes.

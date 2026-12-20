@@ -95,7 +95,7 @@ impl AsRawHandle for Dir {
 impl Dir {
     /// The per-user known folder itself may be redirected (ADR 0004).
     /// Only the shell-resolved boundary is followed, never a child.
-    pub(crate) fn resolved_user_folder(path: &Path) -> Result<Self, FsError> {
+    pub(crate) fn open_resolved_pinned(path: &Path) -> Result<Self, FsError> {
         use std::os::windows::fs::OpenOptionsExt;
 
         let file = File::options()
@@ -110,18 +110,23 @@ impl Dir {
 
     /// Read the security descriptor without asking for FILE_TRAVERSE:
     /// setup grants Users only FILE_GENERIC_READ on the trust folder.
-    pub(crate) fn trust_child(&self, name: &str, create: bool) -> Result<Self, FsError> {
-        let handle = nt_open(
-            self.raw(),
-            &wide(name)?,
+    pub(crate) fn open_read_dir_pinned(&self, name: &str, create: bool) -> Result<Self, FsError> {
+        pin_dir(
+            self,
+            name,
             FILE_GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
             if create { FILE_OPEN_IF } else { FILE_OPEN },
-            FILE_DIRECTORY_FILE,
-        )?;
-        Ok(Self {
-            handle: checked(handle, true)?.0,
-        })
+        )
+    }
+
+    /// Delete only a plain, unshared file. Recheck the entry by handle in
+    /// case it changed since enumeration. Never descend into a replacement.
+    pub(crate) fn remove_single_file(&self, name: &str) -> Result<(), FsError> {
+        let (file, meta) = open_file(self, name, DELETE | FILE_READ_ATTRIBUTES, 0, FILE_OPEN)?;
+        if meta.links != 1 {
+            return Err(FsError::Unsafe);
+        }
+        dispose(file.as_raw_handle())
     }
 
     fn raw(&self) -> HANDLE {

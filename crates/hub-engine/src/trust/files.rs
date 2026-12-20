@@ -1,10 +1,9 @@
-//! A [`TrustStore`] on plain files, for macOS, Linux and tests. Windows needs
-//! ADR 0004's safe path handling (handle-relative opens, no reparse points,
-//! owner checks), so it gets its own store behind the same trait.
+//! Plain files for development configurations, macOS, Linux and tests.
+//! The built-in Windows configuration uses WindowsTrustStore.
 
 use std::fs;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -23,6 +22,10 @@ pub struct FileTrustStore {
 }
 
 impl FileTrustStore {
+    pub fn checkpoint_dir(&self) -> &Path {
+        &self.user
+    }
+
     pub fn new(machine: impl Into<PathBuf>, user: impl Into<PathBuf>) -> Self {
         Self {
             machine: machine.into(),
@@ -32,8 +35,8 @@ impl FileTrustStore {
 }
 
 fn read_if_present(path: PathBuf) -> io::Result<Option<Vec<u8>>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
+    match fs::File::open(path) {
+        Ok(file) => super::read_bounded(file).map(Some),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -52,7 +55,7 @@ impl TrustStore for FileTrustStore {
             .create(true)
             .truncate(false)
             .open(self.user.join("checkpoint.lock"))?;
-        lock.lock()?;
+        super::lock_checkpoint_file(&lock, super::LOCK_WAIT)?;
         Ok(Box::new(Guard {
             user: &self.user,
             _lock: lock,
@@ -84,11 +87,11 @@ impl LockedCheckpoint for Guard<'_> {
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)?;
         let result = (|| {
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&temp)?;
             file.write_all(bytes)?;
             file.sync_all()?;
             drop(file);
@@ -98,7 +101,9 @@ impl LockedCheckpoint for Guard<'_> {
             let _ = fs::remove_file(&temp);
         }
         result?;
-        fs::File::open(self.user)?.sync_all()
+        #[cfg(not(windows))]
+        fs::File::open(self.user)?.sync_all()?;
+        Ok(())
     }
 }
 
@@ -126,6 +131,7 @@ mod tests {
         fs::create_dir_all(root.join("machine")).unwrap();
         fs::write(root.join("machine").join(ANCHOR_FILE), b"anchor").unwrap();
         assert_eq!(store.read_anchor().unwrap().unwrap(), b"anchor");
+        drop(guard);
         fs::remove_dir_all(&root).unwrap();
     }
 }

@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::process::Command;
 use std::sync::mpsc;
@@ -10,9 +11,11 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{GetSecurityDescriptorDacl, GetSecurityDescriptorOwner};
 
-use super::common::{NOW, Publisher, temp::TempDir, test_track};
+#[path = "../../../tests/common/mod.rs"]
+mod common;
 use super::*;
 use crate::trust::{Embedded, Trust, TrustError};
+use common::{NOW, Publisher, temp::TempDir, test_track};
 
 fn fixture() -> (TempDir, WindowsTrustStore) {
     let root = TempDir::new("trust");
@@ -217,7 +220,10 @@ fn installer_acls_are_accepted_but_untrusted_owners_and_grants_are_not() {
         FILE_GENERIC_READ,
     )
     .unwrap();
+    policy("O:BAD:(A;;GR;;;BU)", FILE_GENERIC_READ).unwrap();
     for unsafe_acl in [
+        "O:BAD:(A;;GW;;;BU)",
+        "O:BAD:(A;;GA;;;BU)",
         "O:BUD:(A;;FR;;;BU)",
         "O:BAD:(A;;FW;;;BU)",
         "O:SYD:(A;;FA;;;WD)",
@@ -228,4 +234,58 @@ fn installer_acls_are_accepted_but_untrusted_owners_and_grants_are_not() {
             "{unsafe_acl}"
         );
     }
+}
+
+#[test]
+fn a_busy_checkpoint_has_a_bounded_wait() {
+    let (_root, store) = fixture();
+    let _guard = store.lock_checkpoint().unwrap();
+    let other = File::options()
+        .read(true)
+        .write(true)
+        .open(store.checkpoint_dir().join("checkpoint.lock"))
+        .unwrap();
+    let err = crate::trust::lock_checkpoint_file(&other, Duration::ZERO).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert!(err.to_string().contains("another BuildMed Hub is busy"));
+}
+
+#[test]
+fn a_save_cleans_only_abandoned_plain_checkpoint_temporaries() {
+    let (root, store) = fixture();
+    let guard = store.lock_checkpoint().unwrap();
+    let dir = store.checkpoint_dir();
+    let stale = dir.join("checkpoint.json.123-4.tmp");
+    fs::write(&stale, "abandoned").unwrap();
+    let unrelated = dir.join("checkpoint.json.keep-4.tmp");
+    fs::write(&unrelated, "other").unwrap();
+    let child = dir.join("checkpoint.json.222-3.tmp");
+    fs::create_dir(&child).unwrap();
+    let target = root.path().join("outside");
+    fs::write(&target, "untouched").unwrap();
+    let linked = dir.join("checkpoint.json.444-5.tmp");
+    fs::hard_link(&target, &linked).unwrap();
+    guard.replace_checkpoint(b"committed").unwrap();
+    assert!(!stale.exists());
+    assert!(child.is_dir());
+    assert!(linked.exists());
+    assert_eq!(fs::read(unrelated).unwrap(), b"other");
+    assert_eq!(fs::read(target).unwrap(), b"untouched");
+}
+
+#[test]
+fn setup_can_replace_an_anchor_while_the_reader_keeps_its_old_copy() {
+    let (_root, store) = fixture();
+    let dir = OsFs.open_path(&store.program_data).unwrap();
+    fs::write(store.program_data.join("anchor.json"), "first").unwrap();
+    let old = open_anchor(&dir).unwrap().unwrap();
+    let mut new = OsFs.create_new(&dir, "new", false).unwrap();
+    new.write_all(b"second").unwrap();
+    new.sync_all().unwrap();
+    OsFs.commit_file(&new, &dir, "new", &dir, "anchor.json")
+        .unwrap();
+    drop(new);
+    assert_eq!(crate::trust::read_bounded(old).unwrap(), b"first");
+    let current = open_anchor(&dir).unwrap().unwrap();
+    assert_eq!(crate::trust::read_bounded(current).unwrap(), b"second");
 }
