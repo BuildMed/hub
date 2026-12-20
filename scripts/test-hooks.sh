@@ -84,6 +84,10 @@ expect_commit refuse "password next to a binary image" app2.toml "password = \"$
 git -C "$repo" add pw16.ps1
 if git -C "$repo" commit -q -m pw16 >/dev/null 2>&1; then bad "commit should be refused: password in a UTF-16 file"; else
     ok "commit refused: password in a UTF-16 file"; git -C "$repo" reset -q --hard HEAD; git -C "$repo" clean -qfd; fi
+{ printf '\376\377'; printf 'password = "%s42ef"\n' "$(printf 'h%.0s' {1..10})" | iconv -f UTF-8 -t UTF-16BE; } > "$repo/pw16be.ps1"
+git -C "$repo" add pw16be.ps1
+if git -C "$repo" commit -q -m pw16be >/dev/null 2>&1; then bad "commit should be refused: password in a UTF-16BE BOM file"; else
+    ok "commit refused: password in a UTF-16BE BOM file"; git -C "$repo" reset -q --hard HEAD; git -C "$repo" clean -qfd; fi
 expect_commit pass "clipboard icon in an art folder" apps/hub/assets/icons/clipboard-copy.svg $'<svg/>\n'
 expect_commit pass "token read from an environment variable" ci.yml $'token: "${{ secrets.GITHUB_TOKEN }}"\n'
 expect_commit pass "Common Controls public key token in a Windows manifest" app.manifest $'  publicKeyToken="6595b64144ccf1df"\n'
@@ -233,6 +237,50 @@ if command -v cargo >/dev/null 2>&1 && cargo fmt --version >/dev/null 2>&1; then
     else
         ok "pre-commit fmt refuses unformatted worker/ staged index"
     fi
+    git -C "$fmt_repo" reset -q --hard HEAD
+
+    # Index snapshot checks out only Rust/Cargo/rustfmt files, not unrelated tracked files.
+    mkdir -p "$fmt_repo/docs"
+    printf 'unrelated doc\n' > "$fmt_repo/docs/unrelated.txt"
+    git -C "$fmt_repo" add docs/unrelated.txt
+    git -C "$fmt_repo" commit -q -m "add unrelated doc"
+    snap_bin=$work/snap-bin
+    snap_report=$work/snap-report
+    real_cargo=$(command -v cargo)
+    mkdir -p "$snap_bin"
+    cat > "$snap_bin/cargo" <<SNAP_CARGO
+#!/usr/bin/env bash
+{
+    printf 'pwd=%s\n' "\$PWD"
+    [ -f Cargo.toml ] && echo 'has_cargo_toml=1' || echo 'has_cargo_toml=0'
+    [ -f src/lib.rs ] && echo 'has_lib_rs=1' || echo 'has_lib_rs=0'
+    [ -e docs/unrelated.txt ] && echo 'has_unrelated=1' || echo 'has_unrelated=0'
+} > "$snap_report"
+exec "$real_cargo" "\$@"
+SNAP_CARGO
+    chmod +x "$snap_bin/cargo"
+    printf 'pub fn a() -> u8 {\n    4\n}\n' > "$fmt_repo/src/lib.rs"
+    git -C "$fmt_repo" add src/lib.rs
+    if PATH="$snap_bin:$PATH" git -C "$fmt_repo" commit -q -m "selective snapshot check" >/dev/null 2>&1 \
+        && grep -qx 'has_cargo_toml=1' "$snap_report" \
+        && grep -qx 'has_lib_rs=1' "$snap_report" \
+        && grep -qx 'has_unrelated=0' "$snap_report"; then
+        ok "pre-commit fmt snapshot copies Rust and Cargo files without unrelated tracked files"
+    else
+        bad "pre-commit fmt snapshot should include Rust/Cargo files and skip unrelated files"
+    fi
+
+    # Staged rustfmt.toml is included in the snapshot and governs formatting.
+    printf 'max_width = 20\n' > "$fmt_repo/rustfmt.toml"
+    printf 'pub fn long_name(a: u8, b: u8) -> u8 {\n    a + b\n}\n' > "$fmt_repo/src/lib.rs"
+    git -C "$fmt_repo" add rustfmt.toml src/lib.rs
+    printf 'max_width = 100\n' > "$fmt_repo/rustfmt.toml"
+    if git -C "$fmt_repo" commit -q -m "staged rustfmt.toml refuses long signature" >/dev/null 2>&1; then
+        bad "pre-commit fmt should include staged rustfmt.toml in the index snapshot"
+    else
+        ok "pre-commit fmt includes staged rustfmt.toml in the index snapshot"
+    fi
+    git -C "$fmt_repo" reset -q --hard HEAD
 fi
 
 printf 'apps/hub/assets/\ndocs/\n' > "$repo/.githooks/image-paths"

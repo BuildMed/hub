@@ -918,6 +918,32 @@ impl Fs for OsFs {
         remove_at(dir.raw(), &wide(name)?)
     }
 
+    fn remove_file(&self, dir: &Dir, name: &str) -> Result<(), FsError> {
+        let handle = nt_open(
+            dir.raw(),
+            &wide(name)?,
+            DELETE | FILE_READ_ATTRIBUTES,
+            SHARE_ALL,
+            FILE_OPEN,
+            FILE_NON_DIRECTORY_FILE,
+        )?;
+        let (handle, _) = checked(handle, false)?;
+        dispose(handle.as_raw_handle() as HANDLE)
+    }
+
+    fn remove_empty_dir(&self, dir: &Dir, name: &str) -> Result<(), FsError> {
+        let handle = nt_open(
+            dir.raw(),
+            &wide(name)?,
+            DELETE | FILE_READ_ATTRIBUTES,
+            SHARE_ALL,
+            FILE_OPEN,
+            FILE_DIRECTORY_FILE,
+        )?;
+        let (handle, _) = checked(handle, true)?;
+        dispose(handle.as_raw_handle() as HANDLE)
+    }
+
     fn sync_dir(&self, _dir: &Dir) -> Result<(), FsError> {
         Ok(())
     }
