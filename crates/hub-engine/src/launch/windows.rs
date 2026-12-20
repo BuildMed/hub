@@ -10,8 +10,7 @@
 //!   starts (an Unreal stub that starts the real game and exits, a crash
 //!   reporter) is counted. The job doesn't kill them when the hub exits.
 //! - **Running** means the job still has an active process. Waiting uses an
-//!   I/O completion port (`JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO`), with no
-//!   polling.
+//!   I/O completion port with a timeout in case Windows drops the notification.
 
 use std::ffi::{OsString, c_void};
 use std::io;
@@ -21,7 +20,10 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{
+    ERROR_BAD_NETPATH, ERROR_DEV_NOT_EXIST, ERROR_INVALID_DRIVE, ERROR_NOT_READY, HANDLE,
+    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::System::IO::{
     CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED,
 };
@@ -40,11 +42,18 @@ use super::{ExitCode, LaunchError, Plan, Process, command_line};
 
 /// Completion key attached to a job object's I/O completion port.
 const JOB_COMPLETION_KEY: usize = 1;
-/// `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO` (`winnt.h`), here to avoid another
-/// `windows-sys` feature.
+// TODO(#124): import this from windows-sys once Win32_System_SystemServices is enabled.
 const JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO: u32 = 4;
+const JOB_RECHECK_MS: u32 = 2_000;
 /// `MAX_PATH`, counting the terminating NUL.
 const MAX_PATH: usize = 260;
+
+pub(super) fn is_missing_drive(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error().map(|code| code as u32),
+        Some(ERROR_INVALID_DRIVE | ERROR_NOT_READY | ERROR_BAD_NETPATH | ERROR_DEV_NOT_EXIST)
+    )
+}
 
 fn wide_nul(s: &std::ffi::OsStr) -> io::Result<Vec<u16>> {
     let w: Vec<u16> = s.encode_wide().collect();
@@ -155,6 +164,16 @@ fn check(ok: i32) -> io::Result<()> {
     }
 }
 
+fn completion_port() -> io::Result<OwnedHandle> {
+    // SAFETY: INVALID_HANDLE_VALUE creates a new completion port.
+    let iocp = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1) };
+    if iocp.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: CreateIoCompletionPort succeeded, so we own the handle.
+    Ok(unsafe { OwnedHandle::from_raw_handle(iocp as _) })
+}
+
 pub(super) fn spawn(plan: &Plan) -> io::Result<Box<dyn Process>> {
     let application = wide_nul(plan.program.as_os_str())?;
     let line = command_line(&plan.program.to_string_lossy(), &plan.arguments)
@@ -171,20 +190,13 @@ pub(super) fn spawn(plan: &Plan) -> io::Result<Box<dyn Process>> {
     // SAFETY: CreateJobObjectW succeeded, so we own the handle.
     let job = unsafe { OwnedHandle::from_raw_handle(job as _) };
 
-    // SAFETY: INVALID_HANDLE_VALUE creates a new completion port.
-    let iocp = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1) };
-    if iocp.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: CreateIoCompletionPort succeeded, so we own the handle.
-    let iocp = unsafe { OwnedHandle::from_raw_handle(iocp as _) };
-
+    let iocp = completion_port()?;
     let port = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
         CompletionKey: JOB_COMPLETION_KEY as *mut c_void,
         CompletionPort: iocp.as_raw_handle() as HANDLE,
     };
     // SAFETY: both handles are valid and `port` is correctly sized. Associated
-    // before any process joins the job so ACTIVE_PROCESS_ZERO cannot be missed.
+    // before any process joins the job to cover even short-lived processes.
     check(unsafe {
         SetInformationJobObject(
             job.as_raw_handle() as HANDLE,
@@ -294,29 +306,8 @@ impl Process for JobProcess {
                 exit
             }
         };
-        if self.active()? == 0 {
-            return Ok(exit);
-        }
-        loop {
-            let mut msg = 0u32;
-            let mut key = 0usize;
-            let mut overlapped: *mut OVERLAPPED = null_mut();
-            // SAFETY: `iocp` is our open completion port and all out-pointers
-            // are valid for the call. `overlapped` carries a job event value
-            // (not a memory pointer) and is never dereferenced.
-            check(unsafe {
-                GetQueuedCompletionStatus(
-                    self.iocp.as_raw_handle() as HANDLE,
-                    &mut msg,
-                    &mut key,
-                    &mut overlapped,
-                    INFINITE,
-                )
-            })?;
-            if key == JOB_COMPLETION_KEY && msg == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO {
-                return Ok(exit);
-            }
-        }
+        wait_for_empty_job(&self.iocp, JOB_RECHECK_MS, || self.active())?;
+        Ok(exit)
     }
 
     fn is_running(&mut self) -> io::Result<bool> {
@@ -324,9 +315,57 @@ impl Process for JobProcess {
     }
 }
 
+// Windows doesn't guarantee delivery of ACTIVE_PROCESS_ZERO. Check the
+// job count before sleeping and again on either a notification or a timeout.
+fn wait_for_empty_job(
+    iocp: &OwnedHandle,
+    timeout_ms: u32,
+    mut active: impl FnMut() -> io::Result<u32>,
+) -> io::Result<()> {
+    while active()? != 0 {
+        loop {
+            let mut msg = 0u32;
+            let mut key = 0usize;
+            let mut overlapped: *mut OVERLAPPED = null_mut();
+            // SAFETY: `iocp` is our open completion port and all out-pointers
+            // are valid for the call. `overlapped` carries a job event value
+            // (not a memory pointer) and is never dereferenced.
+            let ok = unsafe {
+                GetQueuedCompletionStatus(
+                    iocp.as_raw_handle() as HANDLE,
+                    &mut msg,
+                    &mut key,
+                    &mut overlapped,
+                    timeout_ms,
+                )
+            };
+            if ok == 0 {
+                let error = io::Error::last_os_error();
+                if overlapped.is_null() && error.raw_os_error() == Some(WAIT_TIMEOUT as i32) {
+                    break;
+                }
+                return Err(error);
+            }
+            if key == JOB_COMPLETION_KEY && msg == JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wait_rechecks_the_job_when_no_exit_message_arrives() {
+        // No job is associated with this port, so every wait times out.
+        let port = completion_port().unwrap();
+        let mut counts = [1, 1, 0].into_iter();
+        wait_for_empty_job(&port, 1, || Ok(counts.next().unwrap())).unwrap();
+        assert_eq!(counts.len(), 0);
+    }
 
     #[test]
     fn verbatim_disk_paths_become_plain() {

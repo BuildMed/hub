@@ -52,7 +52,6 @@ mod windows;
 
 pub use cmdline::{CommandLineError, MAX_COMMAND_LINE, command_line};
 
-use std::any::Any;
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -244,33 +243,6 @@ fn unreachable(path: &Path) -> impl Fn(FsError) -> LaunchError + '_ {
     }
 }
 
-fn is_sharing_violation(e: &io::Error) -> bool {
-    #[cfg(windows)]
-    {
-        // ERROR_SHARING_VIOLATION (32) or ERROR_LOCK_VIOLATION (33).
-        matches!(e.raw_os_error(), Some(32 | 33))
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = e;
-        false
-    }
-}
-
-fn is_missing_drive(e: &io::Error) -> bool {
-    #[cfg(windows)]
-    {
-        // ERROR_INVALID_DRIVE (15), ERROR_NOT_READY (21),
-        // ERROR_BAD_NETPATH (53), ERROR_DEV_NOT_EXIST (55).
-        matches!(e.raw_os_error(), Some(15 | 21 | 53 | 55))
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = e;
-        false
-    }
-}
-
 /// Opens the Library root before reading the receipt so an already-missing
 /// Library or unplugged drive reports [`LaunchError::LibraryMissing`] rather
 /// than a generic install I/O error.
@@ -279,9 +251,12 @@ fn open_library<F: Fs>(fs: &F, library: &Path) -> Result<F::Dir, LaunchError> {
         FsError::NotFound => LaunchError::LibraryMissing {
             path: library.to_owned(),
         },
-        FsError::Io(ref io_err) if is_missing_drive(io_err) => LaunchError::LibraryMissing {
-            path: library.to_owned(),
-        },
+        #[cfg(windows)]
+        FsError::Io(ref io_err) if windows::is_missing_drive(io_err) => {
+            LaunchError::LibraryMissing {
+                path: library.to_owned(),
+            }
+        }
         other => LaunchError::Unreachable {
             path: library.to_owned(),
             message: other.to_string(),
@@ -297,7 +272,7 @@ fn at(path: &Path) -> impl Fn(FsError) -> LaunchError + '_ {
         FsError::NotFound => LaunchError::MissingFile {
             path: path.to_owned(),
         },
-        FsError::Io(ref io_err) if is_sharing_violation(io_err) => LaunchError::InUse {
+        FsError::InUse => LaunchError::InUse {
             path: path.to_owned(),
         },
         other => LaunchError::Io {
@@ -458,7 +433,7 @@ impl Drop for RunningGuard {
 /// once the product's exit is confirmed.
 struct ActiveRun {
     _running: RunningGuard,
-    _folder_pins: Option<Box<dyn Any + Send>>,
+    _folder_pins: Option<Box<dyn Send>>,
 }
 
 /// A product this hub started. Its build counts as running (and, on Windows,
@@ -611,6 +586,7 @@ impl<P: Spawn> Launcher<P> {
         product: &ProductId,
     ) -> Result<Launched, LaunchError>
     where
+        // The background waiter can outlive the machine that opened the folders.
         F::Dir: 'static,
     {
         match (self.elevation)() {
@@ -752,7 +728,7 @@ impl<P: Spawn> Launcher<P> {
         } else {
             drop(build_dir);
         }
-        let folder_pins: Option<Box<dyn Any + Send>> = if folder_pins.is_empty() {
+        let folder_pins: Option<Box<dyn Send>> = if folder_pins.is_empty() {
             None
         } else {
             Some(Box::new(folder_pins))
@@ -952,12 +928,8 @@ fn read_roots<F: Fs>(fs: &F, hub: &F::Dir, hub_path: &Path) -> (Vec<Signed>, Opt
     (roots, problem)
 }
 
-/// The rest of `.hub\`: exactly [`EVIDENCE_FILES`] beside `roots\`.
-fn read_signed_files<F: Fs>(
-    fs: &F,
-    hub: &F::Dir,
-    hub_path: &Path,
-) -> Result<BTreeMap<&'static str, Vec<u8>>, LaunchError> {
+/// Both listings of `.hub\` must contain exactly [`EVIDENCE_FILES`] and `roots\`.
+fn check_hub_listing<F: Fs>(fs: &F, hub: &F::Dir, hub_path: &Path) -> Result<(), LaunchError> {
     let mut seen = HashSet::new();
     for entry in fs.list_strict(hub).map_err(at(hub_path))? {
         let path = hub_path.join(&entry.name);
@@ -973,11 +945,25 @@ fn read_signed_files<F: Fs>(
         }
         seen.insert(entry.name);
     }
-    let mut files = BTreeMap::new();
-    for (name, max) in EVIDENCE_FILES {
+    for (name, _) in EVIDENCE_FILES {
         if !seen.contains(name) {
             return Err(evidence_error(hub_path.join(name), "missing"));
         }
+    }
+    if !seen.contains(ROOTS) {
+        return Err(evidence_error(hub_path.join(ROOTS), "missing"));
+    }
+    Ok(())
+}
+
+fn read_signed_files<F: Fs>(
+    fs: &F,
+    hub: &F::Dir,
+    hub_path: &Path,
+) -> Result<BTreeMap<&'static str, Vec<u8>>, LaunchError> {
+    check_hub_listing(fs, hub, hub_path)?;
+    let mut files = BTreeMap::new();
+    for (name, max) in EVIDENCE_FILES {
         files.insert(name, read_small(fs, hub, hub_path, name, max)?);
     }
     Ok(files)
@@ -1145,30 +1131,8 @@ fn check_hub_tree<F: Fs>(
         }
         other => at(&hub_path)(other),
     })?;
-    let mut seen = HashSet::new();
-    for entry in fs.list_strict(&hub).map_err(at(&hub_path))? {
-        let path = hub_path.join(&entry.name);
-        let expected = if entry.name == ROOTS {
-            EntryKind::Dir
-        } else if EVIDENCE_FILES.iter().any(|(n, _)| *n == entry.name) {
-            EntryKind::File
-        } else {
-            return Err(evidence_error(path, "only the signed evidence may be here"));
-        };
-        if entry.kind != expected {
-            return Err(LaunchError::Unsafe { path });
-        }
-        seen.insert(entry.name);
-    }
-    for (name, _) in EVIDENCE_FILES {
-        if !seen.contains(name) {
-            return Err(evidence_error(hub_path.join(name), "missing"));
-        }
-    }
+    check_hub_listing(fs, &hub, &hub_path)?;
     let roots_path = hub_path.join(ROOTS);
-    if !seen.contains(ROOTS) {
-        return Err(evidence_error(roots_path, "missing"));
-    }
     let roots_dir = fs.open_dir(&hub, ROOTS).map_err(|e| match e {
         FsError::NotFound => evidence_error(roots_path.clone(), "missing"),
         other => at(&roots_path)(other),

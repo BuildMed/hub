@@ -1026,8 +1026,8 @@ async fn a_sharing_violation_on_a_build_folder_reports_in_use() {
     launched.wait().unwrap();
 }
 
-/// On Windows, waiting for a job whose first process exited before its child
-/// wakes via the job completion port without polling.
+/// On Windows, the job wait must cover a short-lived child even if its
+/// parent exits first.
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread")]
 async fn job_completion_port_waits_for_short_lived_child() {

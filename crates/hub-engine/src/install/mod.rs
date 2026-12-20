@@ -160,8 +160,8 @@ fn io_at(path: &Path) -> impl Fn(std::io::Error) -> InstallError + '_ {
 ///
 /// Take it for [`Machine::activate`], [`Machine::collect_old_builds`] and
 /// launching, not while downloading or staging, so players can still launch
-/// the installed build during an update. Two concurrent updates of one product
-/// are kept apart by a separate staging lock instead.
+/// the installed build during an update. A separate staging lock (#20) will
+/// keep concurrent updates of one product apart.
 #[derive(Debug)]
 pub struct ProductLock {
     product: ProductId,
