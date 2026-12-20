@@ -28,7 +28,9 @@ const BACK_ID: &str = "settings-back";
 const ADD_INPUT_ID: &str = "library-add-input";
 const LIMIT_INPUT_ID: &str = "downloads-limit-input";
 
-const MB: f64 = 1024.0 * 1024.0;
+/// A megabyte in the speed field: decimal, as network speeds are counted
+/// (#106). 1 MB/s is 1,000,000 bytes a second.
+const MB: f64 = 1_000_000.0;
 
 pub struct Section {
     pub key: &'static str,
@@ -202,10 +204,6 @@ pub fn SettingsView(open: RwSignal<bool>, current: RwSignal<usize>, hub: Hub) ->
                                         }
                                         on:click=move |_| current.set(index)
                                     >
-                                        <span class=format!(
-                                            "settings__icon settings__icon--{}",
-                                            section.key,
-                                        )></span>
                                         {section.name}
                                     </button>
                                 </li>
@@ -403,7 +401,7 @@ fn LibrarySection(hub: Hub) -> impl IntoView {
         note.set(None);
         if folder.is_empty() {
             add_error.set(Some(
-                "Type the full path of a folder, such as D:\\BuildMed Library.".into(),
+                "Type the full path of a folder, such as C:\\BuildMed Library.".into(),
             ));
             request_animation_frame(|| focus_by_id(ADD_INPUT_ID));
             return;
@@ -567,7 +565,7 @@ fn LibrarySection(hub: Hub) -> impl IntoView {
                     "Add a Library"
                 </label>
                 <p id="library-add-hint" class="settings__muted">
-                    "Any folder on a local drive. BuildMed Hub creates it if it's missing."
+                    "Any folder on a local NTFS drive. BuildMed Hub creates it if it's missing."
                 </p>
                 <div class="settings__row">
                     <input
@@ -576,7 +574,7 @@ fn LibrarySection(hub: Hub) -> impl IntoView {
                         type="text"
                         spellcheck="false"
                         autocomplete="off"
-                        placeholder="D:\\BuildMed Library"
+                        placeholder="C:\\BuildMed Library"
                         aria-describedby="library-add-hint library-add-error"
                         aria-invalid=move || add_error.get().is_some().to_string()
                         prop:value=move || typed.get()
@@ -600,24 +598,33 @@ fn LibrarySection(hub: Hub) -> impl IntoView {
 
 // ---- Downloads ----
 
-/// A limit in bytes per second as the field shows it, in MB/s.
+/// The lowest and highest limits the field takes, in MB/s. Both sit inside
+/// what the hub accepts (64 KB/s to 10 GB/s, binary).
+const LIMIT_MIN: f64 = 0.1;
+const LIMIT_MAX: f64 = 10_000.0;
+/// The field's value before the player has set a limit.
+const LIMIT_DEFAULT: u64 = 10_000_000;
+
+/// A limit in bytes per second as the field shows it, in MB/s to two
+/// places. A limit saved before this range (as low as 64 KB/s) shows at
+/// the nearest end of it, so the field never holds a value it refuses; the
+/// saved limit stays in force until the player applies another.
 fn limit_text(limit: u64) -> String {
-    // Four places, so the slowest limit (0.0625) reads back exactly.
-    let mb = limit as f64 / MB;
-    let text = format!("{mb:.4}");
+    let mb = (limit as f64 / MB).clamp(LIMIT_MIN, LIMIT_MAX);
+    let text = format!("{mb:.2}");
     text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
 /// The field's MB/s as bytes per second, if it is a number in range.
 fn parse_limit(text: &str) -> Result<u64, String> {
-    let range = "Type a speed between 0.0625 and 10240 MB/s.";
+    let range = format!("Type a speed from {LIMIT_MIN} to {LIMIT_MAX} MB/s.");
     let value: f64 = text
         .trim()
         .replace(',', ".")
         .parse()
-        .map_err(|_| range.to_owned())?;
-    if !(0.0625..=10240.0).contains(&value) {
-        return Err(range.to_owned());
+        .map_err(|_| range.clone())?;
+    if !(LIMIT_MIN..=LIMIT_MAX).contains(&value) {
+        return Err(range);
     }
     Ok((value * MB).round() as u64)
 }
@@ -637,7 +644,7 @@ fn DownloadsSection(hub: Hub, prefs: RwSignal<Load<Prefs>>) -> impl IntoView {
     // The field starts at the stored limit, or 10 MB/s.
     Effect::new(move |_| {
         if let Some(d) = current() {
-            limit_typed.set(limit_text(d.limit.unwrap_or(10 * 1024 * 1024)));
+            limit_typed.set(limit_text(d.limit.unwrap_or(LIMIT_DEFAULT)));
         }
     });
 
@@ -934,23 +941,43 @@ mod tests {
 
     #[test]
     fn every_limit_reads_back_as_itself() {
-        // The slowest and fastest limits the hub accepts, and common ones.
-        for limit in [
-            64 * 1024,
-            1024 * 1024,
-            10 * 1024 * 1024,
-            10_240 * 1024 * 1024,
-        ] {
+        // The slowest and fastest limits the field takes, and common ones.
+        for limit in [100_000, 1_000_000, 2_500_000, LIMIT_DEFAULT, 10_000_000_000] {
             assert_eq!(parse_limit(&limit_text(limit)), Ok(limit), "{limit}");
         }
-        assert_eq!(limit_text(64 * 1024), "0.0625");
-        assert_eq!(limit_text(10 * 1024 * 1024), "10");
-        assert_eq!(parse_limit(" 2,5 "), Ok(5 * 512 * 1024));
+        assert_eq!(limit_text(LIMIT_DEFAULT), "10");
+        assert_eq!(parse_limit(" 2,5 "), Ok(2_500_000));
+        // Both ends sit inside what the hub accepts (folders.rs).
+        assert!(parse_limit("0.1").unwrap() >= 64 * 1024);
+        assert!(parse_limit("10000").unwrap() <= 10 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn limits_saved_before_this_range_still_show_a_valid_value() {
+        // The old binary field's floor, default and ceiling.
+        for (saved, shown) in [
+            (64 * 1024, "0.1"),
+            (10 * 1024 * 1024, "10.49"),
+            (10 * 1024 * 1024 * 1024, "10000"),
+        ] {
+            assert_eq!(limit_text(saved), shown, "{saved}");
+            assert!(parse_limit(&limit_text(saved)).is_ok(), "{saved}");
+        }
+    }
+
+    #[test]
+    fn the_range_message_names_the_range() {
+        assert_eq!(
+            parse_limit("0"),
+            Err("Type a speed from 0.1 to 10000 MB/s.".to_owned())
+        );
     }
 
     #[test]
     fn limits_out_of_range_or_not_numbers_are_refused() {
-        for text in ["", "abc", "0", "0.06", "-1", "10241", "NaN", "inf"] {
+        for text in [
+            "", "abc", "0", "0.0625", "0.09", "-1", "10001", "NaN", "inf",
+        ] {
             assert!(parse_limit(text).is_err(), "{text:?}");
         }
     }

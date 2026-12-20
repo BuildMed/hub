@@ -47,6 +47,17 @@ fn main() {
                 }),
             );
             app.manage(Arc::new(library));
+            // A Start with Windows value from before `--minimized` gains it.
+            if let Err(e) = shell::migrate_run_value() {
+                eprintln!("BuildMed Hub: couldn't update the Start with Windows value: {e}");
+            }
+            // Started by Windows at sign-in (`Run` value): to the taskbar,
+            // not the full window (#106).
+            if std::env::args().any(|arg| arg == shell::MINIMIZED_ARG)
+                && let Some(window) = app.get_webview_window("main")
+            {
+                let _ = window.minimize();
+            }
             sign_in::setup(app);
             Ok(())
         })

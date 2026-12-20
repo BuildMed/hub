@@ -218,7 +218,7 @@ impl<P: Spawn + 'static> Library<P> {
         {
             return Err(UiError::new(
                 ErrorKind::Other,
-                "Choose a speed limit between 0.0625 MB/s and 10,240 MB/s, or turn the limit off.",
+                "Choose a speed limit from 0.1 to 10000 MB/s, or turn the limit off.",
             ));
         }
         self.save_settings(|s| {
