@@ -6,7 +6,8 @@
 //! - **Downloads:** auto-update for new installs, and a speed limit.
 //! - **Launcher:** the version, updates to the hub itself (#24, a stub), and
 //!   starting with Windows (off until the player turns it on).
-//! - **Account:** sign-in arrives with #87; the tester key field (#14) is here.
+//! - **Account:** the signed-in account and Sign out (#120), and the tester
+//!   key field (#14) until #90.
 //! - **About:** version and licence; the third-party notices are #26.
 //!
 //! In the app everything comes from the hub (`bridge`); in a plain browser
@@ -16,6 +17,7 @@ use leptos::ev;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
+use crate::account::{Account, AccountSettings};
 use crate::bridge::{self, DownloadPrefs, HubError, LibraryInfo, Prefs};
 use crate::demo::{self, Data};
 use crate::focus_by_id;
@@ -57,7 +59,7 @@ pub const SECTIONS: [Section; 5] = [
     Section {
         key: "account",
         name: "Account",
-        summary: "Sign-in and tester access.",
+        summary: "Your BuildMed account on this PC, and tester access.",
     },
     Section {
         key: "about",
@@ -133,7 +135,12 @@ fn demo_data(hub: Hub) -> Option<Data> {
 /// The Settings view: a back button, the section list and the panel.
 /// Esc or Back closes it and returns focus to the gear.
 #[component]
-pub fn SettingsView(open: RwSignal<bool>, current: RwSignal<usize>, hub: Hub) -> impl IntoView {
+pub fn SettingsView(
+    open: RwSignal<bool>,
+    current: RwSignal<usize>,
+    hub: Hub,
+    account: Account,
+) -> impl IntoView {
     let close = move || {
         open.set(false);
         request_animation_frame(|| focus_by_id(GEAR_ID));
@@ -222,7 +229,7 @@ pub fn SettingsView(open: RwSignal<bool>, current: RwSignal<usize>, hub: Hub) ->
                             "launcher" => {
                                 view! { <LauncherSection hub=hub prefs=prefs /> }.into_any()
                             }
-                            "account" => view! { <AccountSection /> }.into_any(),
+                            "account" => view! { <AccountSection account=account /> }.into_any(),
                             _ => view! { <AboutSection prefs=prefs /> }.into_any(),
                         };
                         view! {
@@ -881,18 +888,10 @@ fn LauncherSection(hub: Hub, prefs: RwSignal<Load<Prefs>>) -> impl IntoView {
 // ---- Account ----
 
 #[component]
-fn AccountSection() -> impl IntoView {
+fn AccountSection(account: Account) -> impl IntoView {
     view! {
         <div class="settings__group">
-            <div class="settings__stub">
-                <span class="settings__stub-title">"BuildMed account"</span>
-                <p>
-                    "Signing in with a BuildMed account arrives in a later version. Until then, the tester key below gives you access to downloads."
-                </p>
-                <button type="button" class="settings__button" aria-disabled="true">
-                    "Sign in"
-                </button>
-            </div>
+            <AccountSettings account=account />
             <TesterKeyField />
         </div>
     }

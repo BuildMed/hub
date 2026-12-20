@@ -5,6 +5,7 @@
 //! The Hub Test App's button installs, shows progress and plays (#18,
 //! `install`); the engine does the work in the Tauri process.
 
+mod account;
 mod bridge;
 mod confirm;
 mod demo;
@@ -19,6 +20,7 @@ use leptos::ev;
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
+use account::{Account, AccountButton, SignInAnnouncer, SignInScreen};
 use install::{ActionArea, DemoSwitcher, Hub, InstallDialog};
 use products::{PRODUCTS, Product, Status};
 use settings::{SettingsGear, SettingsView};
@@ -41,6 +43,40 @@ fn App() -> impl IntoView {
         .find(|p| p.key == "test-app")
         .expect("the Hub Test App is in the catalog");
     let test_app_name = Signal::derive(move || hero_name(hub, test_app));
+    // Signed out, the whole window below the title bar is the sign-in
+    // screen (#120). A build without accounts keeps the tester flow.
+    let account = Account::new(hub);
+    let gate = Memo::new(move |_| match account.phase() {
+        account::Phase::Checking => Gate::Checking,
+        phase if phase.is_open() => Gate::Open,
+        _ => Gate::SignIn,
+    });
+    // The Library's Settings and dialog close behind the sign-in screen.
+    // When the gate changes (signed in, signed out, a session that ended),
+    // the focused control has gone with the old screen: focus moves to
+    // Sign in, or to the selected product's tile.
+    Effect::new(move |before: Option<Gate>| {
+        let now = gate.get();
+        if now == Gate::SignIn {
+            hub.dialog.set(false);
+            settings_open.set(false);
+        }
+        if before.is_some_and(|b| b != Gate::Checking && b != now) {
+            request_animation_frame(move || {
+                let lost = document()
+                    .active_element()
+                    .is_none_or(|e| e.tag_name().eq_ignore_ascii_case("body"));
+                if lost {
+                    match now {
+                        Gate::SignIn => focus_by_id(account::SIGN_IN_ID),
+                        Gate::Open => focus_tile(selected.get_untracked()),
+                        Gate::Checking => {}
+                    }
+                }
+            });
+        }
+        now
+    });
     // The demo can open Settings at a section (`?settings=library`).
     if hub.demo.get_untracked().is_some()
         && let Some(index) = demo::settings_section().and_then(|key| settings::section_index(&key))
@@ -59,27 +95,60 @@ fn App() -> impl IntoView {
         <div class="shell">
             // The title bar stays usable (minimise, close, drag) while the
             // dialog is open.
-            <TitleBar hub=hub />
-            // The rest of the window is inert while the dialog is open, so focus
-            // stays in it.
-            <div class="body" inert=move || hub.dialog.get()>
-                <Rail selected=selected settings_open=settings_open />
-                <main class="content" id="content">
-                    // The product panel stays mounted while Settings is open,
-                    // hidden, so the rail's tabs always control a real panel.
-                    <div class="product-view" hidden=move || settings_open.get()>
-                        <Hero selected=selected hub=hub />
-                        <News />
-                    </div>
-                    <Show when=move || settings_open.get()>
-                        <SettingsView open=settings_open current=settings_section hub=hub />
-                    </Show>
-                </main>
-            </div>
+            <TitleBar hub=hub account=account />
+            // Above the gate, so it outlives the screens it speaks for.
+            <SignInAnnouncer account=account />
+            {move || match gate.get() {
+                // The status is read from this PC: a moment at most.
+                Gate::Checking => view! { <div class="body body--gate"></div> }.into_any(),
+                Gate::SignIn => {
+                    view! {
+                        <div class="body body--gate">
+                            <SignInScreen account=account />
+                        </div>
+                    }
+                        .into_any()
+                }
+                Gate::Open => {
+                    view! {
+                        // The rest of the window is inert while the dialog is
+                        // open, so focus stays in it.
+                        <div class="body" inert=move || hub.dialog.get()>
+                            <Rail selected=selected settings_open=settings_open />
+                            <main class="content" id="content">
+                                // The product panel stays mounted while Settings
+                                // is open, hidden, so the rail's tabs always
+                                // control a real panel.
+                                <div class="product-view" hidden=move || settings_open.get()>
+                                    <Hero selected=selected hub=hub />
+                                    <News />
+                                </div>
+                                <Show when=move || settings_open.get()>
+                                    <SettingsView
+                                        open=settings_open
+                                        current=settings_section
+                                        hub=hub
+                                        account=account
+                                    />
+                                </Show>
+                            </main>
+                        </div>
+                    }
+                        .into_any()
+                }
+            }}
             <InstallDialog hub=hub product_name=test_app_name />
             <DemoSwitcher hub=hub />
         </div>
     }
+}
+
+/// What fills the window under the title bar.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    Checking,
+    SignIn,
+    Open,
 }
 
 /// The product's name as the hero shows it: the demo's worst case may
@@ -95,9 +164,9 @@ fn hero_name(hub: Hub, product: &Product) -> String {
     }
 }
 
-/// The custom dark title bar: brand, sign-in and window controls.
+/// The custom dark title bar: brand, the account button and window controls.
 #[component]
-fn TitleBar(hub: Hub) -> impl IntoView {
+fn TitleBar(hub: Hub, account: Account) -> impl IntoView {
     view! {
         <header class="titlebar" data-tauri-drag-region>
             <div class="titlebar__brand" data-tauri-drag-region>
@@ -106,26 +175,7 @@ fn TitleBar(hub: Hub) -> impl IntoView {
                 <span class="titlebar__app" data-tauri-drag-region>"Hub"</span>
             </div>
             <div class="titlebar__right">
-                <button
-                    class="signin"
-                    type="button"
-                    title="Signing in arrives in a later version. Your tester key is in Settings, Account."
-                    // Until sign-in arrives (#87), this opens Settings, Account,
-                    // which says so and holds the tester key (#106).
-                    on:click=move |_| {
-                        if !hub.dialog.get_untracked() {
-                            hub.open_account();
-                        }
-                    }
-                >
-                    <span class="avatar" aria-hidden="true">
-                        <svg viewBox="0 0 24 24" width="16" height="16">
-                            <circle cx="12" cy="8.5" r="4" fill="currentColor" />
-                            <path d="M4 21c0-4.4 3.6-7 8-7s8 2.6 8 7" fill="currentColor" />
-                        </svg>
-                    </span>
-                    <span>"Sign in"</span>
-                </button>
+                <AccountButton account=account hub=hub />
                 <div class="winctl" role="group" aria-label="Window">
                     <button
                         class="winctl__btn"
