@@ -10,7 +10,7 @@ set -euo pipefail
 export GH_REPO=${GH_REPO:-BuildMed/hub}
 
 # shellcheck source=scripts/review-schema.sh
-source "$(dirname "$0")/review-schema.sh"
+source "$(dirname "$0")/review-schema.sh" || { echo "review-record: missing scripts/review-schema.sh" >&2; exit 2; }
 
 usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
 [ $# -ge 3 ] || usage
