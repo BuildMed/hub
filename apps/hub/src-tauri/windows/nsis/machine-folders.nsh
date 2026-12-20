@@ -420,10 +420,11 @@ Function BuildMedOwnerOf
   Exch $0
 FunctionEnd
 
+!macro BuildMedSddlFunctions un
 ; $R2 in and out: an SDDL string. Drops the DACL's "AI" and "AR" flags, which
 ; only record how the ACEs got there, and keeps "P" (protected). Everything
 ; else must match exactly.
-Function BuildMedSddlNormalize
+Function ${un}BuildMedSddlNormalize
   Push $0
   Push $1
   Push $2
@@ -464,7 +465,7 @@ FunctionEnd
 ; DACL, 4: DACL only) on top. Out: its SDDL, normalized, "${BM_SDDL_TOO_LONG}"
 ; if the descriptor was readable but its SDDL is NSIS_MAX_STRLEN or longer,
 ; or "" if it can't be read.
-Function BuildMedSddlOf
+Function ${un}BuildMedSddlOf
   Exch $0 ; information
   Exch
   Exch $1 ; handle
@@ -482,7 +483,7 @@ Function BuildMedSddlOf
       System::Call 'kernel32::lstrlenW(p r4)i.r3'
       ${If} $3 < ${NSIS_MAX_STRLEN}
         System::Call 'kernel32::lstrcpynW(w .R2, p r4, i ${NSIS_MAX_STRLEN})'
-        Call BuildMedSddlNormalize
+        Call ${un}BuildMedSddlNormalize
       ${Else}
         StrCpy $R2 "${BM_SDDL_TOO_LONG}"
       ${EndIf}
@@ -504,7 +505,7 @@ FunctionEnd
 ; Stack in: SDDL. Out (top first): a security descriptor (free it with
 ; LocalFree), and its SDDL as Windows writes it, normalized. The descriptor is
 ; 0 if Windows rejects the SDDL or can't write it back as text.
-Function BuildMedMakeSD
+Function ${un}BuildMedMakeSD
   Exch $0
   Push $1
   Push $2
@@ -519,7 +520,7 @@ Function BuildMedMakeSD
     ${If} $2 <> 0
       System::Call 'kernel32::lstrcpynW(w .R2, p r3, i ${NSIS_MAX_STRLEN})'
       System::Call 'kernel32::LocalFree(p r3)'
-      Call BuildMedSddlNormalize
+      Call ${un}BuildMedSddlNormalize
     ${EndIf}
     ; No usable SDDL to compare with: fail, never compare with "".
     ${If} $R2 == ""
@@ -538,6 +539,29 @@ Function BuildMedMakeSD
   Exch $0
   Exch
 FunctionEnd
+
+; Stack in: SDDL (owner and DACL). Out: its canonical SDDL as Windows writes
+; it, normalized, or "" if Windows rejects it.
+Function ${un}BuildMedCanonicalSddl
+  Call ${un}BuildMedMakeSD
+  Exch $0 ; descriptor
+  Exch
+  Exch $1 ; canonical SDDL
+  ${If} $0 <> 0
+    System::Call 'kernel32::LocalFree(p r0)'
+  ${Else}
+    StrCpy $1 ""
+  ${EndIf}
+  StrCpy $0 $1
+  Pop $1
+  Exch $0
+FunctionEnd
+
+!macroend
+!insertmacro BuildMedSddlFunctions ""
+!ifndef BUILDMED_MACHINE_FOLDERS_TEST
+  !insertmacro BuildMedSddlFunctions "un."
+!endif
 
 ; Stack in: a pointer to a DACL (0 for a null DACL), the most an untrusted
 ; principal may have, then 1 to also check inherit-only ACEs (for subfolders
@@ -1167,11 +1191,10 @@ Function BuildMedCheckChildren
   Exch $0
 FunctionEnd
 
-; Recursively checks every descendant of a protected folder (trust\, or an
-; existing install folder), by handle: not a reparse point, owned by
-; Administrators or SYSTEM, hard-link count of 1, and DACL granting untrusted
-; principals at most $BMTreeAllow (including inherit-only ACEs on subfolders,
-; because new files inherit them).
+; Checks the files in trust\ or the existing install tree, by handle:
+; no reparse point, owner Administrators or SYSTEM, hard-link count of 1,
+; and a DACL granting untrusted principals at most $BMTreeAllow. On
+; subfolders, inherit-only ACEs count because new files inherit them.
 Function BuildMedCheckTreeChild
   Push $0
   Push $1
@@ -1242,7 +1265,25 @@ Function BuildMedCheckTreeChild
     StrCpy $BMLStop "$BMCPath\$R4 $4. Setup stops rather than trust it."
     Goto tree_child_close
   ${EndIf}
-  ; Recurse into subfolders by handle.
+  ; trust\ contains just the anchor and, during a write or after a
+  ; crash, its temporary sibling. No subfolders or short-name aliases.
+  ${If} $BMTreeAllow = ${BM_ALLOW_TRUST}
+    Push $R4
+    Push "anchor.json"
+    Call BuildMedExact
+    Pop $2
+    Push $R4
+    Push "anchor.tmp"
+    Call BuildMedExact
+    Pop $3
+    IntOp $2 $2 | $3
+    ${If} $2 = 0
+    ${OrIf} $1 <> 0
+      StrCpy $BMLStop "Unexpected item in $BMCPath: $R4. Setup stopped."
+    ${EndIf}
+    Goto tree_child_close
+  ${EndIf}
+  ; Recurse into install subfolders by handle.
   ${If} $1 <> 0
     ${If} $BMTreeDepth >= ${BM_MAX_TREE_DEPTH}
       StrCpy $BMLStop "$BMCPath\$R4 is nested too deeply for setup to check."
@@ -1507,6 +1548,15 @@ Function BuildMedDisablePrivileges
   Pop $0
 FunctionEnd
 
+!include "${__FILEDIR__}\stage-name.nsh"
+!include "${__FILEDIR__}\setup-staging.nsh"
+
+!ifdef BM_ANCHOR_EXE
+  !include "${TAURIDIR}\windows\nsis\anchor.nsh"
+!else ifndef BUILDMED_MACHINE_FOLDERS_TEST
+  !error "BuildMed setup requires the machine trust helper"
+!endif
+
 ; Builds or checks every machine-wide folder (see the top of this file). In:
 ; $BuildMedPF, $BuildMedPD, $BuildMedCleanState, $BuildMedAdmin and
 ; $BuildMedTestSid. Out: $R1 "" on success, or the reason setup must stop;
@@ -1584,8 +1634,13 @@ Function BuildMedSetUpMachineFolders
     Goto machine_done
   ${EndIf}
   System::Call 'kernel32::LocalFree(p r0)'
-  ; Only the DACL part: BuildMedSddlOf reads files' DACLs alone.
-  StrLen $0 "O:$BuildMedAdmin"
+  ; Only the DACL part: BuildMedSddlOf reads files' DACLs alone. Find "D:"
+  ; rather than measuring "O:$BuildMedAdmin", which Windows can shorten (e.g. LA).
+  System::Call 'kernel32::FindStringOrdinal(i 0, w "$BMWantFile", i -1, w "D:", i -1, i 0)i.r0'
+  ${If} $0 < 0
+    StrCpy $R1 "Setup can't build the folders' permissions."
+    Goto machine_done
+  ${EndIf}
   StrCpy $BMWantFile $BMWantFile "" $0
 
   StrCpy $R0 $BuildMedPF
@@ -1635,9 +1690,8 @@ Function BuildMedSetUpMachineFolders
   !insertmacro BuildMedFolder $BMHHub "trust" "$BuildMedPD\BuildMed\Hub\trust" $BMSDTrust $BMWantTrust ${BM_ALLOW_TRUST} $BMHTrust
 
   ; After setting permissions: the protected folders hold only what setup
-  ; made, and nothing in them is a link or owned by a user. trust\ is checked
-  ; recursively, including its descendants' DACLs (and inherit-only ACEs on
-  ; subfolders).
+  ; made, and nothing in them is a link or owned by a user. In trust\
+  ; only the anchor and its temporary sibling may exist.
   !macro BuildMedChildren handle path names
     Push ${handle}
     Push "${path}"
@@ -1656,6 +1710,11 @@ Function BuildMedSetUpMachineFolders
   Call BuildMedCheckTree
   Pop $R1
   ${IfThen} $R1 != "" ${|} Goto machine_done ${|}
+
+  !ifdef BM_ANCHOR_EXE
+    Call BuildMedRaiseAnchor
+    ${IfThen} $R1 != "" ${|} Goto machine_done ${|}
+  !endif
 
   ; Users' data in index\ and locks\: repaired only when no hub runs.
   ${If} $BuildMedCleanState = 1
@@ -1984,6 +2043,15 @@ Function BuildMedPrepareInstallDir
       Pop $R1
       Goto prep_done
     ${EndIf}
+  ${EndIf}
+
+  ; A failed first install can leave a stage without a main executable.
+  ; Clean it only after verifying the install folder, before testing emptiness.
+  ${If} $4 = 0
+    StrCpy $BMLHandle $3
+    Call BuildMedCleanStages
+    StrCpy $R1 $BMStageError
+    ${IfThen} $R1 != "" ${|} Goto prep_done ${|}
   ${EndIf}
 
   ; Re-list the install folder by handle: a new folder must be empty; an

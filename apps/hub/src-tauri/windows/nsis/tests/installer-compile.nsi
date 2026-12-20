@@ -25,6 +25,8 @@ Name "BuildMed Hub compile check"
 !include "nsDialogs.nsh"
 
 !define TAURIDIR "..\..\.."
+; Compile-only payload. The anchor fixture exercises the real Rust helper.
+!define BM_ANCHOR_EXE "installer-compile.nsi"
 !define PRODUCTNAME "BuildMed Hub"
 !define MAINBINARYNAME "BuildMed Hub"
 !define UNINSTKEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\BuildMed Hub"
@@ -36,6 +38,7 @@ Name "BuildMed Hub compile check"
 Var InstallerArgs
 Var PassiveMode
 Var UpdateMode
+Var WixSearchResult
 Var PreviousInstallDir
 Var CmdLineInstallDir
 Var CreateDesktopShortcut
@@ -96,6 +99,96 @@ Section Install
     Return
   ${EndIf}
 
+  ; Verify canonical SDDL normalization (e.g. numeric SID -> SDDL alias,
+  ; and invalid SDDL -> "" so checks fail closed).
+  ClearErrors
+  ${GetOptions} $R0 "/test-sddl=" $R1
+  ${IfNot} ${Errors}
+    StrCpy $BuildMedAdmin "${BM_SID_ADMINS}"
+    StrCpy $0 "O:$BuildMedAdmin"
+    Push "$0${BM_STAGE_DACL}"
+    Call BuildMedCanonicalSddl
+    Pop $1
+    Push $1
+    Push "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OIIO;FR;;;OW)"
+    Call BuildMedExact
+    Pop $2
+    Push "NOT-VALID-SDDL"
+    Call BuildMedCanonicalSddl
+    Pop $3
+    FileOpen $0 "$R1" w
+    ${If} $2 = 1
+    ${AndIf} $3 == ""
+      FileWrite $0 "ok$\r$\n"
+    ${Else}
+      FileWrite $0 "err got=<$1> bad=<$3>$\r$\n"
+    ${EndIf}
+    FileClose $0
+    Return
+  ${EndIf}
+
+  ; Simulate a crash before the first install copied its main executable.
+  ClearErrors
+  ${GetOptions} $R0 "/stage=" $BuildMedInstDir
+  ${IfNot} ${Errors}
+    ClearErrors
+    ${GetOptions} $R0 "/results=" $R3
+    ${If} ${Errors}
+      StrCpy $R3 ""
+    ${EndIf}
+    StrCpy $BuildMedAdmin "${TEST_SID}"
+    StrCpy $BuildMedTestSid "${TEST_SID}"
+    StrCpy $BuildMedMainExe "BuildMed Hub.exe"
+    Call BuildMedPrepareInstallDir
+    ${If} $R1 != ""
+      ${If} $R3 != ""
+        FileOpen $0 "$R3" w
+        FileWrite $0 "$R1$\r$\n"
+        FileClose $0
+      ${EndIf}
+      SetErrorLevel 1
+      Return
+    ${EndIf}
+    ${GetParameters} $R0
+    ClearErrors
+    ${GetOptions} $R0 "/clean" $0
+    ${IfNotThen} ${Errors} ${|} Return ${|}
+    StrCpy $R0 $BuildMedInstDir
+    Call BuildMedOpenPath
+    StrCpy $BMNtParent $BMNtHandle
+    StrCpy $BMNtName ".hub-setup-123"
+    StrCpy $BMNtAccess ${BM_DELETE_ACCESS}
+    StrCpy $BMNtShare 3
+    StrCpy $BMNtDisp ${BM_FILE_CREATE}
+    StrCpy $BMNtOpts ${BM_OPT_DIR_NOFOLLOW}
+    Push "O:${TEST_SID}${BM_STAGE_DACL}"
+    Call BuildMedMakeSD
+    Pop $BMNtSD
+    Pop $0
+    Call BuildMedNtOpen
+    System::Call 'kernel32::LocalFree(p $BMNtSD)'
+    System::Call 'ntdll::NtClose(p $BMNtParent)'
+    ${If} $BMNtStatus <> 0
+      ${If} $R3 != ""
+        IntFmt $1 "0x%08X" $BMNtStatus
+        FileOpen $0 "$R3" w
+        FileWrite $0 "create stage failed ($1)$\r$\n"
+        FileClose $0
+      ${EndIf}
+      SetErrorLevel 2
+      Return
+    ${EndIf}
+    FileOpen $0 "$BuildMedInstDir\.hub-setup-123\hub-anchor.exe" w
+    FileClose $0
+    ; A second setup must not clean a live stage.
+    Push $BMNtHandle
+    Call BuildMedPrepareInstallDir
+    Pop $0
+    System::Call 'ntdll::NtClose(p r0)'
+    ${IfThen} $R1 == "" ${|} SetErrorLevel 3 ${|}
+    Return
+  ${EndIf}
+
   ; Test BuildMedRelaunchOldHub: when $UpdateMode = 1, relaunches
   ; "$INSTDIR\BuildMed Hub.exe" forwarding /ARGS; when 0, launches nothing.
   ClearErrors
@@ -135,6 +228,38 @@ Section Uninstall
   ${EndIf}
 
   ${un.GetParameters} $R2
+  ClearErrors
+  ${GetOptions} $R2 "/test-sddl=" $R3
+  ${IfNot} ${Errors}
+    StrCpy $BuildMedAdmin "${BM_SID_ADMINS}"
+    StrCpy $0 "O:$BuildMedAdmin"
+    Push "$0D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;$BuildMedAdmin)(A;OICI;0x1200a9;;;BU)"
+    Call un.BuildMedCanonicalSddl
+    Pop $1
+    Push $1
+    Push "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)"
+    Call un.BuildMedExact
+    Pop $2
+    Push "NOT-VALID-SDDL"
+    Call un.BuildMedCanonicalSddl
+    Pop $3
+    FileOpen $0 "$R3" w
+    ${If} $2 = 1
+    ${AndIf} $3 == ""
+      FileWrite $0 "ok$\r$\n"
+    ${Else}
+      FileWrite $0 "err got=<$1> bad=<$3>$\r$\n"
+    ${EndIf}
+    FileClose $0
+    Return
+  ${EndIf}
+  ClearErrors
+  ${GetOptions} $R2 "/stage=" $BuildMedInstDir
+  ${IfNot} ${Errors}
+    StrCpy $BuildMedAdmin "${TEST_SID}"
+    Call un.BuildMedCleanInstallStages
+    Return
+  ${EndIf}
   ClearErrors
   ${GetOptions} $R2 "/pd=" $R0
   ${If} ${Errors}

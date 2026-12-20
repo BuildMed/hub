@@ -3,7 +3,7 @@ install-folder checks, the machine-wide folders, the non-test installer/uninstal
 compile and uninstall checks, starting the hub as the desktop user, and the
 tester licence page.
 
-Usage: python run_tests.py [--elevated] [--install-dir-only | --machine-folders-only | --compile-only | --run-as-user-only | --eula-only | --finish-only] [path to makensis.exe]
+Usage: python run_tests.py [--elevated] [--install-dir-only | --machine-folders-only | --anchor-only | --compile-only | --run-as-user-only | --eula-only | --finish-only] [path to makensis.exe]
 --elevated runs the machine-wide folder and run-as-user tests, from an
 elevated prompt.
 Defaults to the NSIS that tauri-cli downloads (%LOCALAPPDATA%\\tauri\\NSIS).
@@ -87,6 +87,28 @@ def run_machine_folders(makensis: Path, defines: list[str]) -> int:
         return code if code else sum(line.startswith("FAIL") for line in results.splitlines())
 
 
+def fixture_sid() -> str:
+    import csv
+    user = subprocess.check_output(["whoami", "/user", "/fo", "csv", "/nh"], encoding="mbcs")
+    return next(csv.reader(user.splitlines()))[1]
+
+
+def run_anchor(makensis: Path, elevated: bool) -> int:
+    """Run the real merge helper and the engine reader against the same files."""
+    with tempfile.TemporaryDirectory() as out:
+        exe = Path(out) / "anchor-tests.exe"
+        args = [str(makensis), "-V2", f"-DOUTFILE={exe}"]
+        if not elevated:
+            args.append(f"-DTEST_SID={fixture_sid()}")
+        subprocess.run([*args, str(HERE / "anchor.nsi")], check=True)
+        return subprocess.run(
+            ["cargo", "test", "--locked", "-p", "hub-engine", "--lib",
+             "trust::windows::tests::silent_setup_anchor", "--", "--ignored", "--exact", "--nocapture"],
+            cwd=HERE,
+            env={**os.environ, "BUILDMED_ANCHOR_FIXTURE": str(exe)},
+        ).returncode
+
+
 def own_temp_dir() -> Path:
     """A test folder in %TEMP% with %TEMP%'s inherited ACL. tempfile's
     mkdtemp gives a folder only its owner can use (0o700, Python 3.12.4 and
@@ -133,7 +155,8 @@ def run_installer_compile(makensis: Path) -> int:
     try:
         exe = out / "installer-compile-tests.exe"
         proc = subprocess.run(
-            [str(makensis), "-V2", f"-DOUTFILE={exe}", str(HERE / "installer-compile.nsi")],
+            [str(makensis), "-V2", f"-DOUTFILE={exe}", f"-DTEST_SID={fixture_sid()}",
+             str(HERE / "installer-compile.nsi")],
             capture_output=True,
             text=True,
         )
@@ -147,6 +170,54 @@ def run_installer_compile(makensis: Path) -> int:
         check(uninst.exists(), "WriteUninstaller produced uninst-test.exe")
         if not uninst.exists():
             return failures
+
+        sddl_res = out / "sddl-inst.txt"
+        subprocess.run([str(exe), f"/test-sddl={sddl_res}"], check=True)
+        sddl_out = sddl_res.read_text(encoding="mbcs", errors="replace").strip() if sddl_res.exists() else "<missing>"
+        check(sddl_out == "ok", "BuildMedCanonicalSddl canonicalizes numeric SIDs and fails closed", sddl_out)
+        un_sddl_res = out / "sddl-uninst.txt"
+        subprocess.run(f'"{uninst}" /S /test-sddl="{un_sddl_res}" _?={out}', check=True)
+        un_sddl_out = un_sddl_res.read_text(encoding="mbcs", errors="replace").strip() if un_sddl_res.exists() else "<missing>"
+        check(un_sddl_out == "ok", "un.BuildMedCanonicalSddl canonicalizes numeric SIDs and fails closed", un_sddl_out)
+
+        root = out / "stage-test"
+        stage = root / ".hub-setup-123"
+        helper = stage / "hub-anchor.exe"
+        stage_err = out / "stage-err.txt"
+
+        def run_stage(*extra: str) -> subprocess.CompletedProcess:
+            stage_err.unlink(missing_ok=True)
+            return subprocess.run([str(exe), f"/stage={root}", f"/results={stage_err}", *extra])
+
+        def stage_detail(res: subprocess.CompletedProcess) -> str:
+            msg = stage_err.read_text(encoding="mbcs", errors="replace").strip() if stage_err.exists() else ""
+            return f"code={res.returncode} {msg}".strip()
+
+        def leave_stage():
+            res = run_stage()
+            check(res.returncode == 0 and helper.is_file(),
+                  "live staging handle prevents concurrent cleanup", stage_detail(res))
+
+        leave_stage()
+        clean_res = run_stage("/clean")
+        check(clean_res.returncode == 0 and not stage.exists(),
+              "setup removes an abandoned stage before checking emptiness", stage_detail(clean_res))
+        leave_stage()
+        uninstall = f'"{uninst}" /S /stage="{root}" _?={out}'
+        link = out / "other-name"
+        os.link(helper, link)
+        subprocess.run(uninstall, check=True)
+        check(helper.exists() and link.exists(), "uninstall refuses a hard-linked helper")
+        link.unlink()
+        subprocess.run(uninstall, check=True)
+        check(not stage.exists(), "uninstall removes an abandoned stage")
+        stage.mkdir()
+        helper.write_bytes(b"other")
+        subprocess.run(uninstall, check=True)
+        check(helper.exists(), "uninstall leaves a lookalike with the wrong DACL")
+        lookalike_res = run_stage("/clean")
+        check(lookalike_res.returncode == 1 and helper.exists(),
+              "setup refuses a lookalike with the wrong DACL", stage_detail(lookalike_res))
 
         # 2. Real Section Uninstall: recursive removal of non-empty trust\ with
         #    a read-only nested file and an internal junction whose target must stay.
@@ -447,6 +518,7 @@ def main() -> int:
         "--elevated",
         "--install-dir-only",
         "--machine-folders-only",
+        "--anchor-only",
         "--compile-only",
         "--run-as-user-only",
         "--eula-only",
@@ -467,6 +539,8 @@ def main() -> int:
             return run_machine_folders(makensis, ["ELEVATED"])
         print("== machine-wide folders")
         return run_machine_folders(makensis, [])
+    if "--anchor-only" in only:
+        return run_anchor(makensis, elevated)
     if "--compile-only" in only:
         print("== non-test installer/uninstaller compile and uninstall checks")
         return run_installer_compile(makensis)
@@ -489,6 +563,7 @@ def main() -> int:
         # backup privileges, folders owned by other accounts).
         print("== machine-wide folders, elevated")
         failures = run_machine_folders(makensis, ["ELEVATED"])
+        failures += run_anchor(makensis, True)
         print("== starting the hub as the desktop user, elevated")
         return failures + run_run_as_user(makensis, ["ELEVATED"])
     print("== installer build (Program Files only)")
@@ -497,6 +572,7 @@ def main() -> int:
     failures += run(makensis, ["BUILDMED_TEST_ANY_FOLDER"])
     print("== machine-wide folders")
     failures += run_machine_folders(makensis, [])
+    failures += run_anchor(makensis, False)
     print("== non-test installer/uninstaller compile and uninstall checks")
     failures += run_installer_compile(makensis)
     print("== starting the hub as the desktop user")

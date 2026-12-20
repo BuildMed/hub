@@ -25,7 +25,7 @@ The UI build uses Trunk (MIT or Apache-2.0), the wasm-bindgen CLI (MIT or Apache
 ## Workspace rules the gate relies on
 
 - First-party crates set `publish = false`; cargo-deny and cargo-about skip them as private.
-- Shipping members live under `apps/` (the launcher, its UI and the Hub Test App). `crates/` ships only through them. `tools/` and `worker/` never ship to players.
+- Shipping members live under `apps/` (the launcher, its UI, the `hub-anchor` installer helper and the Hub Test App). `crates/` ships only through them. `tools/` and `worker/` never ship to players.
 - `Cargo.lock` is committed; CI runs with `--locked`.
 - **`worker/` is its own Cargo workspace** with its own `Cargo.lock` and npm `package-lock.json`, and a root workspace must leave it out (`exclude = ["worker"]`). It runs on Cloudflare and never ships, so `licences.py` and the notices file don't cover it, and its crates and npm packages follow the rule for developer tools. `scripts/ci-worker.sh` still runs `cargo deny` on it with the root `deny.toml`. A PR that changes its dependencies names their licences all the same (`worker/README.md`).
 
@@ -49,7 +49,7 @@ The standard library and its built-in crates ship as the Rust toolchain ships th
 
 ## Microsoft's static VC runtime
 
-On `*-pc-windows-msvc`, the launcher (through `tauri-build`'s `static_vcruntime`) and the Hub Test App (through its `build.rs`) link `libcmt` and `libvcruntime` statically, and the Universal CRT dynamically (it comes with Windows 10 and 11). The rule (owner, 2026-12-19; `AGENTS.md`, "Licences"):
+On `*-pc-windows-msvc`, the launcher (through `tauri-build`'s `static_vcruntime`), the `hub-anchor` installer helper and the Hub Test App (through their `build.rs` files) link `libcmt` and `libvcruntime` statically, and the Universal CRT dynamically (it comes with Windows 10 and 11). The rule (owner, 2026-12-19; `AGENTS.md`, "Licences"):
 
 - It ships under the Visual Studio licence terms of the edition that builds the release, Visual Studio Community, meeting its Distribution Requirements: significant primary functionality; end-user terms that protect Microsoft's code at least as much as those terms (the tester-stage EULA in setup, #73, before builds go to testers); and indemnifying Microsoft.
 - Only the linker's output ships: never a `.lib`, a debug runtime (`debug_nonredist`) or a preview toolset.

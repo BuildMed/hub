@@ -4,6 +4,7 @@ members = [
     "crates/hub-engine",
     "apps/hub",
     "apps/hub/src-tauri",
+    "apps/hub-anchor",
     "apps/hub-test-app",
     "tools/hub-keys",
     "tools/hub-publish",

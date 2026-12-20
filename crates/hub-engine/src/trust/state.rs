@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+use super::{EpochStatus, Root, sig};
 use crate::digest::Blake3Digest;
 use crate::error::{DocumentError, Problem, Versioned, invalid, parse_json};
 use crate::id::{Channel, ProductId};
@@ -57,6 +58,29 @@ impl Floors {
     pub fn raise_position(&mut self, track: &Track, position: Position) {
         let slot = self.positions.entry(track.clone()).or_insert(position);
         *slot = (*slot).max(position);
+    }
+
+    fn raw_positions(&self) -> Vec<RawPosition> {
+        self.positions
+            .iter()
+            .map(|(t, p)| RawPosition {
+                product: t.product.as_str().to_owned(),
+                channel: t.channel.as_str().to_owned(),
+                os: t.os,
+                arch: t.arch,
+                epoch: p.epoch,
+                sequence: p.sequence,
+            })
+            .collect()
+    }
+
+    fn include_revocations(&mut self, root: &Root) {
+        self.revoked.extend(
+            root.epochs()
+                .iter()
+                .filter(|e| e.status == EpochStatus::Revoked)
+                .map(|e| e.epoch),
+        );
     }
 }
 
@@ -164,6 +188,57 @@ impl Embedded {
     pub fn root_version(&self) -> u64 {
         self.history.len() as u64
     }
+
+    /// Installer only. None means the machine already has a later root.
+    /// A present but empty, corrupt or conflicting anchor is never a reset.
+    pub fn raised_anchor(&self, existing: Option<&[u8]>) -> Result<Option<Vec<u8>>, DocumentError> {
+        let mut floors = self.floors.clone();
+        floors.include_revocations(&self.root.signed_root()?);
+        if let Some(bytes) = existing {
+            let old = Anchor::parse(bytes)?;
+            let root = old.root.signed_root()?;
+            if root.version() > self.root_version() {
+                return Ok(None);
+            }
+            // Root::parse rejects zero. Older versions, including those
+            // skipped by this update, are pinned by their exact JSON bytes.
+            let digest = Blake3Digest::from(*blake3::hash(old.root.json.as_bytes()).as_bytes());
+            if self.history[root.version() as usize - 1] != digest {
+                return Err(invalid("root", Problem::Root));
+            }
+            floors.include_revocations(&root);
+            floors.raise(&old.floors);
+        }
+        let raw = RawAnchor {
+            schema: STATE_SCHEMA,
+            root: self.root.clone(),
+            revoked_epochs: floors.revoked.iter().copied().collect(),
+            positions: floors.raw_positions(),
+        };
+        let bytes = serde_json::to_vec(&raw).expect("an anchor always serialises");
+        // Two individually readable sets can exceed the byte or track limit together.
+        Anchor::parse(&bytes)?;
+        Ok(Some(bytes))
+    }
+}
+
+impl StoredRoot {
+    // History pins the document. Also check its signature file before copying
+    // it. Only the newest key is present, so check the block count and the
+    // self-signature. The full rotation chain is checked at publication.
+    fn signed_root(&self) -> Result<Root, DocumentError> {
+        let bad = || invalid("root.sig", Problem::Root);
+        let root = Root::parse(self.json.as_bytes())?;
+        let blocks = sig::blocks(self.sig.as_bytes()).map_err(|_| bad())?;
+        let own = match blocks.as_slice() {
+            [own] if root.version() == 1 => own,
+            [_, own] if root.version() > 1 => own,
+            _ => return Err(bad()),
+        };
+        sig::verify_block(root.key(), sig::Purpose::Root, self.json.as_bytes(), own)
+            .map_err(|_| bad())?;
+        Ok(root)
+    }
 }
 
 /// The machine anchor (`%ProgramData%\BuildMed\Hub\trust\anchor.json`),
@@ -174,7 +249,7 @@ pub(crate) struct Anchor {
     pub floors: Floors,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RawAnchor {
     schema: u64,
@@ -246,19 +321,7 @@ impl Checkpoint {
             root_version: self.root_version,
             roots: self.roots.clone(),
             revoked_epochs: self.floors.revoked.iter().copied().collect(),
-            positions: self
-                .floors
-                .positions
-                .iter()
-                .map(|(t, p)| RawPosition {
-                    product: t.product.as_str().to_owned(),
-                    channel: t.channel.as_str().to_owned(),
-                    os: t.os,
-                    arch: t.arch,
-                    epoch: p.epoch,
-                    sequence: p.sequence,
-                })
-                .collect(),
+            positions: self.floors.raw_positions(),
         };
         serde_json::to_vec_pretty(&raw).expect("a checkpoint always serialises")
     }
