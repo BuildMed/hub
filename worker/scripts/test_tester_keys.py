@@ -142,6 +142,25 @@ class TesterKeys(unittest.TestCase):
         self.run_script("--remote", "list")
         self.assertIn("--remote", self.calls()[-1])
 
+    def test_api_prints_the_entry_and_calls_nothing(self):
+        path = self.dir / "api.key.txt"
+        out = self.run_script("--api", "create", "--label", "Ada", "--out", str(path)).stdout
+        key = path.read_text().strip()
+        self.assertRegex(key, f"^{KEY_RE.pattern}$")
+        self.assertNotIn("bmhub_tk_", out)
+        entry = json.loads(out.strip().splitlines()[-1])
+        self.assertEqual(entry["name"], "tk:" + hashlib.sha256(key.encode()).hexdigest())
+        self.assertEqual(entry["value"], "active")
+        self.assertEqual(entry["metadata"]["label"], "Ada")
+        self.assertFalse(self.log.exists(), "wrangler must not run")
+        self.assertFalse(self.store.exists())
+        # The key file is required, and only create works this way.
+        no_out = self.run_script("--api", "create", "--label", "Bo", check=False)
+        self.assertNotEqual(no_out.returncode, 0)
+        self.assertNotIn("bmhub_tk_", no_out.stdout + no_out.stderr)
+        self.assertNotEqual(self.run_script("--api", "list", check=False).returncode, 0)
+        self.assertFalse(self.log.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

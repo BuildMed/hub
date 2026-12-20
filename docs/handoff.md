@@ -27,6 +27,8 @@ From the MedSim chief of staff, 2026-12-02, at the owner's request. You run `Bui
    - it activates the build;
    - it launches the app on Windows 11.
 
+   The runbook is `docs/tracer-bullet.md` (Worker deploy: `worker/DEPLOY.md`).
+
    After that come the RSI-style UI with the MedSim "Coming soon" tile, the mock sign-in, the self-update prompt, repair, and uninstall.
 3. **Proofs the ADRs require before testers:** a WebView2 showcase screen; the Worker's CPU and quota tests; the account-wide R2 budget check in `hub-publish`; key generation and a restore test; Smart App Control on a clean Windows 11 PC.
 4. **MedSim integration comes after milestone 1:** chunking benchmarks on real MedSim builds (ADR 0002), then an issue on medsim-unreal for its publish step (`docs/open-questions.md`).

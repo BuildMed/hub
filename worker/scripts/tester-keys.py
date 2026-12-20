@@ -4,6 +4,7 @@
     python3 -I worker/scripts/tester-keys.py (--local | --remote) create --label "Tester name" [--out FILE]
     python3 -I worker/scripts/tester-keys.py (--local | --remote) revoke (--id ID | --key-stdin)
     python3 -I worker/scripts/tester-keys.py (--local | --remote) list
+    python3 -I worker/scripts/tester-keys.py --api create --label "Tester name" --out FILE
 
 KV never holds a key: each key's entry is named "tk:" + the hex SHA-256 of the key (worker/src/access.rs), its
 value is "active" or "revoked", and its metadata holds the label and dates. A key is shown once, when it is
@@ -17,6 +18,10 @@ its metadata, which this script keeps in step with the value; don't edit entries
 real namespace on Cloudflare, which needs `wrangler login` (or CLOUDFLARE_API_TOKEN in the environment, never in
 a file in the repo) and the owner's go-ahead. One of the two is required, so nothing reaches Cloudflare by
 accident. A revocation reaches every Cloudflare location within KV's propagation time (up to about a minute).
+
+--api calls nothing: `create` writes the key to --out (required) and prints the KV entry to write (its name,
+value and metadata, never the key) as one line of JSON, for whoever holds Cloudflare access to PUT through the
+Cloudflare API (worker/DEPLOY.md, "Tester keys through the API"). Only `create` works this way.
 
 Runs wrangler from worker/node_modules with node (cd worker && npm ci), never through a .cmd shim, so a label
 can't reach cmd.exe. Set TESTER_KEYS_WRANGLER to use another command.
@@ -104,7 +109,20 @@ class Wrangler:
         sys.exit("tester-keys: couldn't read wrangler's key list")
 
 
-def create(wrangler: Wrangler, label: str, out: str | None) -> None:
+class EntryPrinter:
+    """--api: keeps the entry `create` would write, to print it, and calls nothing."""
+
+    def __init__(self) -> None:
+        self.entry: dict | None = None
+
+    def put(self, name: str, value: str, metadata: dict) -> None:
+        self.entry = {"name": name, "value": value, "metadata": metadata}
+
+    def entries(self) -> list[dict]:
+        sys.exit("tester-keys: --api works only with create")
+
+
+def create(wrangler: Wrangler | EntryPrinter, label: str, out: str | None) -> None:
     label = label.strip()
     if not label or len(label) > 200 or not label.isprintable():
         sys.exit("tester-keys: --label must be 1 to 200 printable characters")
@@ -129,6 +147,9 @@ def create(wrangler: Wrangler, label: str, out: str | None) -> None:
     else:
         print("The key is shown once below. Send it privately; it can't be shown again.")
         print(key)
+    if isinstance(wrangler, EntryPrinter):
+        print("KV entry to write through the Cloudflare API (no key in it):")
+        print(json.dumps(wrangler.entry, separators=(",", ":")))
 
 
 def revoke(wrangler: Wrangler, key_id: str | None, key_stdin: bool) -> None:
@@ -173,6 +194,8 @@ def main() -> None:
     where = parser.add_mutually_exclusive_group(required=True)
     where.add_argument("--local", action="store_true", help="the local state wrangler dev uses")
     where.add_argument("--remote", action="store_true", help="the real namespace on Cloudflare")
+    where.add_argument("--api", action="store_true",
+                       help="create only: print the KV entry for the Cloudflare API, call nothing")
     commands = parser.add_subparsers(dest="command", required=True)
     c = commands.add_parser("create", help="issue a new key")
     c.add_argument("--label", required=True, help="who the key is for, such as the tester's name")
@@ -184,6 +207,13 @@ def main() -> None:
     commands.add_parser("list", help="list keys (IDs, labels, status; never the keys)")
     args = parser.parse_args()
 
+    if args.api:
+        if args.command != "create":
+            sys.exit("tester-keys: --api works only with create")
+        if not args.out:
+            sys.exit("tester-keys: --api needs --out FILE (stdout carries the KV entry)")
+        create(EntryPrinter(), args.label, args.out)
+        return
     wrangler = Wrangler(remote=args.remote)
     if args.command == "create":
         create(wrangler, args.label, args.out)

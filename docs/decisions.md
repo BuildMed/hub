@@ -428,6 +428,21 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | SigV4 | **By hand** (`src/sigv4.rs`), with `hmac` 0.13 and `sha2` 0.11, which were already in `Cargo.lock` through minisign. It is pinned to AWS's published S3 examples. The HTTP client is reqwest with rustls and ring, configured as the engine's. |
 | Dependencies | **No new crate in `Cargo.lock`.** `hub-publish` (a developer tool) now names `hmac`, `sha2`, `reqwest`, `rustls`, `rustls-platform-verifier`, `tokio` and `url` directly, all MIT or Apache-2.0 and all already locked. |
 
+## 2026-12-19 (tracer bullet, #19; made by the tracer-bullet lane, for the chief of staff to confirm)
+
+| Topic | Decision |
+|---|---|
+| Public keys | **The ceremony's public files are committed in `keys/` unchanged** (root `A9C398DB31258AE3`, release epoch 1 `1B0A4632210D60F5`, updater `B93A72B2D0E77992`). `crates/hub-engine/tests/real_keys.rs` checks that `embedded.json` is root 1 byte for byte, that root 1 and the key authorisation verify with the root key, and that `tauri.conf.json` carries the updater key. Every other test still signs with throwaway keys made at run time. |
+| Embedded root | **`keys/embedded.json` is compiled into the hub** (`include_bytes!`, `config::EMBEDDED`), in debug and release builds alike. A debug build with a development config still uses that config's trust values instead. |
+| Worker address | **A build-time variable, `BUILDMED_HUB_WORKER_URL`** (`option_env!`), set when the installer is built, so the address the Worker gets at deploy time goes in without a code change. Not a runtime setting: the address isn't secret, but a setting would be one more thing a tester could be talked into changing, and each deploy gets its own installer anyway. A build without it says downloads aren't set up; a malformed one (not `https`, or with a path) is refused when the hub starts, with its own message. |
+| Trust store until #54 | **The built-in setup keeps this user's checkpoint in `%LOCALAPPDATA%\org.buildmed.hub\trust\` (ADR 0005's path) through the existing plain-file store, and reads no machine anchor.** The anchor's safety rests on #54's owner check (Administrators or SYSTEM), which isn't built, and a planted anchor could otherwise raise floors or name roots. Without it, rollback protection is per user rather than per machine: enough for testers, not for release. #54 stays open and P1. |
+| Updater key | **`plugins.updater.pubkey` is in `tauri.conf.json` now**, though the updater plugin comes with #24. Tauri passes plugin config only to plugins that are registered, so it is inert until then; the test above pins it to `keys/tauri-updater.pub`. |
+| Address shape | **`workers.dev` only** (`buildmed-hub-worker.<account subdomain>.workers.dev`), as ADR 0003 and `wrangler.toml` already say: no route or custom domain on buildmed.org. A custom hostname would be a public name for the owner to choose later. |
+| Deploying | **Through the Cloudflare API** (`worker/DEPLOY.md`), since the chief of staff reaches Cloudflare through Executor: the dry-run bundle uploaded as a multipart script with its R2 and KV bindings, then the `workers.dev` address turned on. No secrets or variables: KV holds only key hashes. The KV namespace is titled `buildmed-hub-tester-keys`; its ID goes into `wrangler.toml` by PR once it exists. |
+| Tester keys | **`tester-keys.py --api create`** writes the key to a new file and prints the KV entry (hash, value, metadata) for the API's bulk write; it calls nothing. Revoking writes `revoked` with the same metadata; entries are never deleted, so the hub can say "revoked" rather than "unknown". |
+| Tamper tests | **Run before the clean install, by overwriting one object in R2 directly and restoring it from the publish folder** (`docs/tracer-bullet.md`, part E): a record with one changed byte and its old signature, then a chunk with one flipped bit. `hub-publish upload` run again afterwards is the check that R2 is whole, since it reads back and compares every object. |
+| Record expiry | **`--expires-in-days 30` for the tracer bullet's record** rather than the default 7, so a re-run within the month needs no new publish. |
+
 ## 2026-12-19 (Settings, #36; made by the Settings lane, for the chief of staff to confirm)
 
 | Topic | Decision |

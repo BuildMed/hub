@@ -141,6 +141,7 @@ impl World {
             state,
             embedded: Embedded::parse(&embedded).unwrap(),
             trust,
+            anchor: true,
         };
         Self {
             root,
