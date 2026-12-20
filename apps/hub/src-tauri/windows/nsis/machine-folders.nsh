@@ -502,16 +502,10 @@ Function ${un}BuildMedSddlOf
   Exch $0
 FunctionEnd
 
-!macroend
-!insertmacro BuildMedSddlFunctions ""
-!ifndef BUILDMED_MACHINE_FOLDERS_TEST
-  !insertmacro BuildMedSddlFunctions "un."
-!endif
-
 ; Stack in: SDDL. Out (top first): a security descriptor (free it with
 ; LocalFree), and its SDDL as Windows writes it, normalized. The descriptor is
 ; 0 if Windows rejects the SDDL or can't write it back as text.
-Function BuildMedMakeSD
+Function ${un}BuildMedMakeSD
   Exch $0
   Push $1
   Push $2
@@ -526,7 +520,7 @@ Function BuildMedMakeSD
     ${If} $2 <> 0
       System::Call 'kernel32::lstrcpynW(w .R2, p r3, i ${NSIS_MAX_STRLEN})'
       System::Call 'kernel32::LocalFree(p r3)'
-      Call BuildMedSddlNormalize
+      Call ${un}BuildMedSddlNormalize
     ${EndIf}
     ; No usable SDDL to compare with: fail, never compare with "".
     ${If} $R2 == ""
@@ -545,6 +539,29 @@ Function BuildMedMakeSD
   Exch $0
   Exch
 FunctionEnd
+
+; Stack in: SDDL (owner and DACL). Out: its canonical SDDL as Windows writes
+; it, normalized, or "" if Windows rejects it.
+Function ${un}BuildMedCanonicalSddl
+  Call ${un}BuildMedMakeSD
+  Exch $0 ; descriptor
+  Exch
+  Exch $1 ; canonical SDDL
+  ${If} $0 <> 0
+    System::Call 'kernel32::LocalFree(p r0)'
+  ${Else}
+    StrCpy $1 ""
+  ${EndIf}
+  StrCpy $0 $1
+  Pop $1
+  Exch $0
+FunctionEnd
+
+!macroend
+!insertmacro BuildMedSddlFunctions ""
+!ifndef BUILDMED_MACHINE_FOLDERS_TEST
+  !insertmacro BuildMedSddlFunctions "un."
+!endif
 
 ; Stack in: a pointer to a DACL (0 for a null DACL), the most an untrusted
 ; principal may have, then 1 to also check inherit-only ACEs (for subfolders
@@ -1617,8 +1634,13 @@ Function BuildMedSetUpMachineFolders
     Goto machine_done
   ${EndIf}
   System::Call 'kernel32::LocalFree(p r0)'
-  ; Only the DACL part: BuildMedSddlOf reads files' DACLs alone.
-  StrLen $0 "O:$BuildMedAdmin"
+  ; Only the DACL part: BuildMedSddlOf reads files' DACLs alone. Find "D:"
+  ; rather than measuring "O:$BuildMedAdmin", which Windows can shorten (e.g. LA).
+  System::Call 'kernel32::FindStringOrdinal(i 0, w "$BMWantFile", i -1, w "D:", i -1, i 0)i.r0'
+  ${If} $0 < 0
+    StrCpy $R1 "Setup can't build the folders' permissions."
+    Goto machine_done
+  ${EndIf}
   StrCpy $BMWantFile $BMWantFile "" $0
 
   StrCpy $R0 $BuildMedPF

@@ -99,15 +99,53 @@ Section Install
     Return
   ${EndIf}
 
+  ; Verify canonical SDDL normalization (e.g. numeric SID -> SDDL alias,
+  ; and invalid SDDL -> "" so checks fail closed).
+  ClearErrors
+  ${GetOptions} $R0 "/test-sddl=" $R1
+  ${IfNot} ${Errors}
+    StrCpy $BuildMedAdmin "${BM_SID_ADMINS}"
+    StrCpy $0 "O:$BuildMedAdmin"
+    Push "$0${BM_STAGE_DACL}"
+    Call BuildMedCanonicalSddl
+    Pop $1
+    Push $1
+    Push "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OIIO;FR;;;OW)"
+    Call BuildMedExact
+    Pop $2
+    Push "NOT-VALID-SDDL"
+    Call BuildMedCanonicalSddl
+    Pop $3
+    FileOpen $0 "$R1" w
+    ${If} $2 = 1
+    ${AndIf} $3 == ""
+      FileWrite $0 "ok$\r$\n"
+    ${Else}
+      FileWrite $0 "err got=<$1> bad=<$3>$\r$\n"
+    ${EndIf}
+    FileClose $0
+    Return
+  ${EndIf}
+
   ; Simulate a crash before the first install copied its main executable.
   ClearErrors
   ${GetOptions} $R0 "/stage=" $BuildMedInstDir
   ${IfNot} ${Errors}
+    ClearErrors
+    ${GetOptions} $R0 "/results=" $R3
+    ${If} ${Errors}
+      StrCpy $R3 ""
+    ${EndIf}
     StrCpy $BuildMedAdmin "${TEST_SID}"
     StrCpy $BuildMedTestSid "${TEST_SID}"
     StrCpy $BuildMedMainExe "BuildMed Hub.exe"
     Call BuildMedPrepareInstallDir
     ${If} $R1 != ""
+      ${If} $R3 != ""
+        FileOpen $0 "$R3" w
+        FileWrite $0 "$R1$\r$\n"
+        FileClose $0
+      ${EndIf}
       SetErrorLevel 1
       Return
     ${EndIf}
@@ -131,6 +169,12 @@ Section Install
     System::Call 'kernel32::LocalFree(p $BMNtSD)'
     System::Call 'ntdll::NtClose(p $BMNtParent)'
     ${If} $BMNtStatus <> 0
+      ${If} $R3 != ""
+        IntFmt $1 "0x%08X" $BMNtStatus
+        FileOpen $0 "$R3" w
+        FileWrite $0 "create stage failed ($1)$\r$\n"
+        FileClose $0
+      ${EndIf}
       SetErrorLevel 2
       Return
     ${EndIf}
@@ -184,6 +228,31 @@ Section Uninstall
   ${EndIf}
 
   ${un.GetParameters} $R2
+  ClearErrors
+  ${GetOptions} $R2 "/test-sddl=" $R3
+  ${IfNot} ${Errors}
+    StrCpy $BuildMedAdmin "${BM_SID_ADMINS}"
+    StrCpy $0 "O:$BuildMedAdmin"
+    Push "$0D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;$BuildMedAdmin)(A;OICI;0x1200a9;;;BU)"
+    Call un.BuildMedCanonicalSddl
+    Pop $1
+    Push $1
+    Push "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)"
+    Call un.BuildMedExact
+    Pop $2
+    Push "NOT-VALID-SDDL"
+    Call un.BuildMedCanonicalSddl
+    Pop $3
+    FileOpen $0 "$R3" w
+    ${If} $2 = 1
+    ${AndIf} $3 == ""
+      FileWrite $0 "ok$\r$\n"
+    ${Else}
+      FileWrite $0 "err got=<$1> bad=<$3>$\r$\n"
+    ${EndIf}
+    FileClose $0
+    Return
+  ${EndIf}
   ClearErrors
   ${GetOptions} $R2 "/stage=" $BuildMedInstDir
   ${IfNot} ${Errors}

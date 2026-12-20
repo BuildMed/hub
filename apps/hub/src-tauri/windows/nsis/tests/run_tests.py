@@ -171,16 +171,37 @@ def run_installer_compile(makensis: Path) -> int:
         if not uninst.exists():
             return failures
 
+        sddl_res = out / "sddl-inst.txt"
+        subprocess.run([str(exe), f"/test-sddl={sddl_res}"], check=True)
+        sddl_out = sddl_res.read_text(encoding="mbcs", errors="replace").strip() if sddl_res.exists() else "<missing>"
+        check(sddl_out == "ok", "BuildMedCanonicalSddl canonicalizes numeric SIDs and fails closed", sddl_out)
+        un_sddl_res = out / "sddl-uninst.txt"
+        subprocess.run(f'"{uninst}" /S /test-sddl="{un_sddl_res}" _?={out}', check=True)
+        un_sddl_out = un_sddl_res.read_text(encoding="mbcs", errors="replace").strip() if un_sddl_res.exists() else "<missing>"
+        check(un_sddl_out == "ok", "un.BuildMedCanonicalSddl canonicalizes numeric SIDs and fails closed", un_sddl_out)
+
         root = out / "stage-test"
         stage = root / ".hub-setup-123"
         helper = stage / "hub-anchor.exe"
+        stage_err = out / "stage-err.txt"
+
+        def run_stage(*extra: str) -> subprocess.CompletedProcess:
+            stage_err.unlink(missing_ok=True)
+            return subprocess.run([str(exe), f"/stage={root}", f"/results={stage_err}", *extra])
+
+        def stage_detail(res: subprocess.CompletedProcess) -> str:
+            msg = stage_err.read_text(encoding="mbcs", errors="replace").strip() if stage_err.exists() else ""
+            return f"code={res.returncode} {msg}".strip()
+
         def leave_stage():
-            subprocess.run([str(exe), f"/stage={root}"], check=True)
-            check(helper.is_file(), "live staging handle prevents concurrent cleanup")
+            res = run_stage()
+            check(res.returncode == 0 and helper.is_file(),
+                  "live staging handle prevents concurrent cleanup", stage_detail(res))
 
         leave_stage()
-        subprocess.run([str(exe), f"/stage={root}", "/clean"], check=True)
-        check(not stage.exists(), "setup removes an abandoned stage before checking emptiness")
+        clean_res = run_stage("/clean")
+        check(clean_res.returncode == 0 and not stage.exists(),
+              "setup removes an abandoned stage before checking emptiness", stage_detail(clean_res))
         leave_stage()
         uninstall = f'"{uninst}" /S /stage="{root}" _?={out}'
         link = out / "other-name"
@@ -194,8 +215,9 @@ def run_installer_compile(makensis: Path) -> int:
         helper.write_bytes(b"other")
         subprocess.run(uninstall, check=True)
         check(helper.exists(), "uninstall leaves a lookalike with the wrong DACL")
-        check(subprocess.run([str(exe), f"/stage={root}", "/clean"]).returncode == 1
-              and helper.exists(), "setup refuses a lookalike with the wrong DACL")
+        lookalike_res = run_stage("/clean")
+        check(lookalike_res.returncode == 1 and helper.exists(),
+              "setup refuses a lookalike with the wrong DACL", stage_detail(lookalike_res))
 
         # 2. Real Section Uninstall: recursive removal of non-empty trust\ with
         #    a read-only nested file and an internal junction whose target must stay.

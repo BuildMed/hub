@@ -34,8 +34,15 @@ Function ${un}BuildMedCleanStageChild
   Push $0
   Push ${BM_SI_OWNER_DACL}
   Call ${un}BuildMedSddlOf
+  Pop $2
   StrCpy $1 "O:$BuildMedAdmin"
   Push "$1${BM_STAGE_DACL}"
+  Call ${un}BuildMedCanonicalSddl
+  Pop $1
+  StrLen $3 $1
+  ${IfThen} $3 = 0 ${|} Goto stage_refuse ${|}
+  Push $2
+  Push $1
   Call ${un}BuildMedExact
   Pop $1
   ${IfThen} $1 <> 1 ${|} Goto stage_refuse ${|}
@@ -102,6 +109,7 @@ Function un.BuildMedCleanInstallStages
   Push $R4
   Push $R5
   Push $0
+  Push $1
   StrCpy $R0 $BuildMedInstDir
   StrCpy $BuildMedIntent 0
   Call un.BuildMedOpenPath
@@ -109,7 +117,10 @@ Function un.BuildMedCleanInstallStages
   StrCpy $BMNtParent $BMNtHandle
   StrCpy $BMNtName ""
   StrCpy $BMNtAccess ${BM_INSPECT_ACCESS}
+  StrCpy $BMNtShare 7
+  StrCpy $BMNtDisp ${BM_FILE_OPEN}
   StrCpy $BMNtOpts ${BM_OPT_DIR_NOFOLLOW}
+  StrCpy $BMNtSD 0
   Call un.BuildMedNtOpen
   System::Call 'ntdll::NtClose(p $BMNtParent)'
   ${IfThen} $BMNtStatus <> 0 ${|} Goto un_stage_done ${|}
@@ -117,13 +128,22 @@ Function un.BuildMedCleanInstallStages
   Push $BMLHandle
   Push ${BM_SI_OWNER_DACL}
   Call un.BuildMedSddlOf
+  Pop $1
   StrCpy $0 "O:$BuildMedAdmin"
   Push "$0D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;$BuildMedAdmin)(A;OICI;0x1200a9;;;BU)"
-  Call un.BuildMedExact
+  Call un.BuildMedCanonicalSddl
   Pop $0
-  ${IfThen} $0 = 1 ${|} Call un.BuildMedCleanStages ${|}
+  StrLen $R0 $0
+  ${If} $R0 > 0
+    Push $1
+    Push $0
+    Call un.BuildMedExact
+    Pop $0
+    ${IfThen} $0 = 1 ${|} Call un.BuildMedCleanStages ${|}
+  ${EndIf}
   System::Call 'ntdll::NtClose(p $BMLHandle)'
   un_stage_done:
+  Pop $1
   Pop $0
   Pop $R5
   Pop $R4

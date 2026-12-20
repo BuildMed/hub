@@ -44,17 +44,35 @@ Function BuildMedCheckAnchorFile
   Push ${BM_SI_OWNER_DACL}
   Call BuildMedSddlOf
   Pop $5
+  Push $6
   StrCpy $4 "O:$BuildMedAdmin"
-  Push $5
   Push "$4D:(A;ID;FA;;;SY)(A;ID;FA;;;$BuildMedAdmin)(A;ID;FR;;;BU)"
-  Call BuildMedExact
-  Pop $4
-  ${If} $4 <> 1
+  Call BuildMedCanonicalSddl
+  Pop $6
+  StrLen $4 $6
+  ${If} $4 > 0
     Push $5
-    Push "O:SYD:(A;ID;FA;;;SY)(A;ID;FA;;;$BuildMedAdmin)(A;ID;FR;;;BU)"
+    Push $6
     Call BuildMedExact
     Pop $4
+  ${Else}
+    StrCpy $4 0
   ${EndIf}
+  ${If} $4 <> 1
+    Push "O:SYD:(A;ID;FA;;;SY)(A;ID;FA;;;$BuildMedAdmin)(A;ID;FR;;;BU)"
+    Call BuildMedCanonicalSddl
+    Pop $6
+    StrLen $4 $6
+    ${If} $4 > 0
+      Push $5
+      Push $6
+      Call BuildMedExact
+      Pop $4
+    ${Else}
+      StrCpy $4 0
+    ${EndIf}
+  ${EndIf}
+  Pop $6
 FunctionEnd
 
 ; $0 temporary file, $1 existing anchor (0 if absent), $2 private staging
