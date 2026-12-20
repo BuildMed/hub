@@ -467,3 +467,13 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Tester keys | **Each test PC makes its own key** (`tester-keys.py --api create` on that PC), and only its hash is written to KV, so no key crosses machines. Keys used for one test are revoked afterwards, not deleted. |
 | Building the installer | **`cargo tauri build` runs from `apps\hub`.** From the repo root, the Tauri CLI takes `worker/package.json` as the frontend folder. |
 | UAC check | **Both of the owner's Windows PCs elevate silently**, so #19 proved "elevates once, then runs unelevated" but not the visible prompt; that's #109, on a PC with default UAC settings. |
+
+## 2026-12-20 (overnight run; the owner, with the chief of staff on the details)
+
+| Topic | Decision |
+|---|---|
+| Go-ahead | **The chief of staff runs the lanes on its own until 7 a.m. Eastern** (owner: "start getting out like other milestones… you're gonna have to handle and take care of everything as the orchestrator"), on the hub and the website, which the chief of staff reads as `BuildMed/company-portal` (the account and admin sites, Milestone 2). Calls reserved for the owner still wait. |
+| Who writes what | **GPT-6.3 Astra on Codex Hub writes the work that isn't UI; Claude Opus 5.5 on Claude Hub writes the UI** (owner: "you can have Codex Hub work on the other stuff that isn't relating to the UI"). |
+| Hub look | **A calmer, cleaner launcher: less blue, no AI-template look** (owner: "a better and cleaner look and less blue everywhere and less AI generated UI design"), following the Emil Kowalski design skills the owner named (`emil-design-eng`, `animate`, `find-animation-opportunities`). The React libraries those skills pick (Sonner, Base UI, Motion) don't run in the Leptos launcher, so their behaviour is rebuilt in CSS and Leptos, with no new JavaScript. |
+| Reviews | **Back to one cross-family reviewer per PR**, now that Codex Hub has usage: Astra reviews what Opus writes; the chief of staff (Opus 5.5) reviews what Astra writes. Merge at 9/10, or after round 2 once every blocker is fixed; CI green. Antigravity stays unused. |
+| Lane decisions | **Lanes put their decisions in the PR description**, and the chief of staff copies them here after merging, so open PRs don't conflict on this file. |
