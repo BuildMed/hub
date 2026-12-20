@@ -12,7 +12,7 @@ The order matters: the tamper tests (part E) run **before** the clean install (p
 ## A. The Worker
 
 Deploy it with `worker/DEPLOY.md`, steps 1–7. At the end you have:
-- the address, `W=https://buildmed-hub-worker.<subdomain>.workers.dev`;
+- the address, `W=https://dl.buildmed.org`;
 - a tester key for this test, in a file on the Linux PC (`~/andor.key.txt`), made with `tester-keys.py --api` and written to KV.
 
 ## B. Build the Hub Test App on Andor
@@ -51,15 +51,15 @@ Copy the whole `~/tracer/v1` folder to the Linux PC (for example `scp -r`), outs
 
 ## D. Build the installer on Andor
 
-In PowerShell at `D:\src\buildmed-hub`, with the address from part A:
+In PowerShell **at `apps\hub`** (from the repo root, the Tauri CLI takes `worker/package.json` as the frontend and Trunk fails looking for `worker\index.html`), with the address from part A:
 
 ```powershell
-$env:BUILDMED_HUB_WORKER_URL = "https://buildmed-hub-worker.<subdomain>.workers.dev"
+$env:BUILDMED_HUB_WORKER_URL = "https://dl.buildmed.org"
 cargo tauri build
 Remove-Item Env:\BUILDMED_HUB_WORKER_URL
 ```
 
-The address is compiled in (`apps/hub/src-tauri/src/config.rs`): cargo rebuilds the hub when the variable changes, and a build made without it says "Product downloads aren't set up in this build of BuildMed Hub yet." Check it went in: `Select-String -Path "target\release\BuildMed Hub.exe" -Pattern "workers.dev" -SimpleMatch -Quiet` → `True`. The installer is `target\release\bundle\nsis\BuildMed Hub_0.1.0_x64-setup.exe`. The hub also embeds the real root (`keys/embedded.json`) and the updater key, whatever the variable says.
+The address is compiled in (`apps/hub/src-tauri/src/config.rs`): cargo rebuilds the hub when the variable changes, and a build made without it says "Product downloads aren't set up in this build of BuildMed Hub yet." Check it went in: `Select-String -Path "target\release\BuildMed Hub.exe" -Pattern "dl.buildmed.org" -SimpleMatch -Quiet` → `True`. The installer is `target\release\bundle\nsis\BuildMed Hub_0.1.0_x64-setup.exe`. The hub also embeds the real root (`keys/embedded.json`) and the updater key, whatever the variable says.
 
 Then send the tester key to Andor privately (its contents only; the clipboard is enough) and delete `~/andor.key.txt` on the Linux PC after the run.
 

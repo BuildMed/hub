@@ -456,3 +456,14 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Download speed limit | **Paced in the hub, not the engine**: a `Source` wrapper books each fetched object's share of time at the limit on one shared clock and returns when its slot comes. The limit is read at every object, so a change applies to a running download at once. Idle time isn't saved up. Accepted range 64 KB/s to 10 GB/s, shown in MB/s. |
 | Start with Windows | **Off by default; a `Run` value under the player's own HKCU** (`BuildMed Hub`, the running exe quoted). Per user and needs no admin. Needs the `Win32_System_Registry` feature of `windows-sys`, which already ships; no new crate. |
 | Stubs | **Check for updates** waits for #24; **sign-in** for #87 (the tester key field stays in Account); **third-party notices** for #26. Each is shown as disabled or as a dashed "arrives in a later version" box. |
+
+## 2026-12-20 (the download Worker goes live, #19; the owner and the chief of staff)
+
+| Topic | Decision |
+|---|---|
+| Address | **`https://dl.buildmed.org`, a custom domain on the owner's zone** (owner), not `buildmed-hub-worker.<subdomain>.workers.dev`, which would have put a personal name in every hub build. `workers.dev` and preview URLs are off. The address is compiled into the hub (`BUILDMED_HUB_WORKER_URL`); moving the Worker behind it needs no rebuild. |
+| Bot Fight Mode | **Off on buildmed.org** (owner). Its JavaScript challenge blocked the hub, which isn't a browser, and on the Free plan it can't be skipped per hostname. Nothing else is on the zone. Tester keys (KV) and the Worker's daily request cap remain the protection; integrity still comes from signatures. |
+| Deploy route | **Through Executor's Cloudflare API**, no wrangler token on any PC: the bundle was built with `wrangler deploy --dry-run`, staged in the bucket, uploaded as a multipart script with the R2 and KV bindings, then the staging objects were deleted. `worker/DEPLOY.md` records the steps, and `wrangler.toml` now holds the real namespace ID and the custom-domain route. |
+| Tester keys | **Each test PC makes its own key** (`tester-keys.py --api create` on that PC), and only its hash is written to KV, so no key crosses machines. Keys used for one test are revoked afterwards, not deleted. |
+| Building the installer | **`cargo tauri build` runs from `apps\hub`.** From the repo root, the Tauri CLI takes `worker/package.json` as the frontend folder. |
+| UAC check | **Both of the owner's Windows PCs elevate silently**, so #19 proved "elevates once, then runs unelevated" but not the visible prompt; that's #109, on a PC with default UAC settings. |
