@@ -46,6 +46,13 @@ fn main() {
                 }),
             );
             app.manage(Arc::new(library));
+            // Started by Windows at sign-in (`Run` value): to the taskbar,
+            // not the full window (#106).
+            if std::env::args().any(|arg| arg == shell::MINIMIZED_ARG)
+                && let Some(window) = app.get_webview_window("main")
+            {
+                let _ = window.minimize();
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

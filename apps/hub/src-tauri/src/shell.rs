@@ -6,10 +6,14 @@
 //! - **Start with Windows** is a value under the player's own
 //!   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`: per user, no admin,
 //!   off until the player turns it on. It starts the exe that is running now,
-//!   quoted, with no arguments.
+//!   quoted, with `--minimized`, so signing in to Windows doesn't open the
+//!   full window (#106), as Steam and Epic do with `-silent`.
 
 /// The `Run` value's name.
 pub const RUN_VALUE: &str = "BuildMed Hub";
+
+/// The argument the `Run` value adds: the hub starts minimised.
+pub const MINIMIZED_ARG: &str = "--minimized";
 
 #[cfg(windows)]
 mod imp {
@@ -158,10 +162,11 @@ mod imp {
 
 pub use imp::explore;
 
-/// The `Run` command for the exe running now: its path, quoted.
+/// The `Run` command for the exe running now: its path, quoted, then
+/// `--minimized`.
 fn run_command() -> std::io::Result<String> {
     let exe = std::env::current_exe()?;
-    Ok(format!("\"{}\"", exe.display()))
+    Ok(format!("\"{}\" {MINIMIZED_ARG}", exe.display()))
 }
 
 /// Whether the hub starts with Windows for this player.
@@ -196,7 +201,7 @@ mod tests {
         assert!(set_starts_with_windows_as(&name, true).unwrap());
         let stored = imp::run_value(&name).unwrap().unwrap();
         let exe = std::env::current_exe().unwrap();
-        assert_eq!(stored, format!("\"{}\"", exe.display()));
+        assert_eq!(stored, format!("\"{}\" --minimized", exe.display()));
         assert!(!set_starts_with_windows_as(&name, false).unwrap());
         // Turning it off twice is fine.
         assert!(!set_starts_with_windows_as(&name, false).unwrap());

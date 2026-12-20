@@ -202,10 +202,6 @@ pub fn SettingsView(open: RwSignal<bool>, current: RwSignal<usize>, hub: Hub) ->
                                         }
                                         on:click=move |_| current.set(index)
                                     >
-                                        <span class=format!(
-                                            "settings__icon settings__icon--{}",
-                                            section.key,
-                                        )></span>
                                         {section.name}
                                     </button>
                                 </li>
@@ -403,7 +399,7 @@ fn LibrarySection(hub: Hub) -> impl IntoView {
         note.set(None);
         if folder.is_empty() {
             add_error.set(Some(
-                "Type the full path of a folder, such as D:\\BuildMed Library.".into(),
+                "Type the full path of a folder, such as C:\\BuildMed Library.".into(),
             ));
             request_animation_frame(|| focus_by_id(ADD_INPUT_ID));
             return;
@@ -567,7 +563,7 @@ fn LibrarySection(hub: Hub) -> impl IntoView {
                     "Add a Library"
                 </label>
                 <p id="library-add-hint" class="settings__muted">
-                    "Any folder on a local drive. BuildMed Hub creates it if it's missing."
+                    "Any folder on a local NTFS drive. BuildMed Hub creates it if it's missing."
                 </p>
                 <div class="settings__row">
                     <input
@@ -576,7 +572,7 @@ fn LibrarySection(hub: Hub) -> impl IntoView {
                         type="text"
                         spellcheck="false"
                         autocomplete="off"
-                        placeholder="D:\\BuildMed Library"
+                        placeholder="C:\\BuildMed Library"
                         aria-describedby="library-add-hint library-add-error"
                         aria-invalid=move || add_error.get().is_some().to_string()
                         prop:value=move || typed.get()
@@ -600,23 +596,30 @@ fn LibrarySection(hub: Hub) -> impl IntoView {
 
 // ---- Downloads ----
 
-/// A limit in bytes per second as the field shows it, in MB/s.
+/// A limit in bytes per second as the field shows it, in MB/s. MB here is
+/// the hub's MB everywhere (`format::bytes`), as Windows counts it:
+/// 1 MB = 1,024 KB = 1,048,576 bytes (#106).
 fn limit_text(limit: u64) -> String {
-    // Four places, so the slowest limit (0.0625) reads back exactly.
+    // Four places, so any limit saved before the 0.1 floor reads back.
     let mb = limit as f64 / MB;
     let text = format!("{mb:.4}");
     text.trim_end_matches('0').trim_end_matches('.').to_owned()
 }
 
+/// The lowest and highest limits the field takes, in MB/s. The hub itself
+/// accepts down to 64 KB/s; the field keeps to tenths.
+const LIMIT_MIN: f64 = 0.1;
+const LIMIT_MAX: f64 = 10_240.0;
+
 /// The field's MB/s as bytes per second, if it is a number in range.
 fn parse_limit(text: &str) -> Result<u64, String> {
-    let range = "Type a speed between 0.0625 and 10240 MB/s.";
+    let range = "Type a speed from 0.1 to 10240 MB/s.";
     let value: f64 = text
         .trim()
         .replace(',', ".")
         .parse()
         .map_err(|_| range.to_owned())?;
-    if !(0.0625..=10240.0).contains(&value) {
+    if !(LIMIT_MIN..=LIMIT_MAX).contains(&value) {
         return Err(range.to_owned());
     }
     Ok((value * MB).round() as u64)
@@ -936,7 +939,7 @@ mod tests {
     fn every_limit_reads_back_as_itself() {
         // The slowest and fastest limits the hub accepts, and common ones.
         for limit in [
-            64 * 1024,
+            1024 * 1024 / 10 + 1,
             1024 * 1024,
             10 * 1024 * 1024,
             10_240 * 1024 * 1024,
@@ -944,13 +947,16 @@ mod tests {
             assert_eq!(parse_limit(&limit_text(limit)), Ok(limit), "{limit}");
         }
         assert_eq!(limit_text(64 * 1024), "0.0625");
+        assert_eq!(parse_limit("0.1"), Ok(104_858));
         assert_eq!(limit_text(10 * 1024 * 1024), "10");
         assert_eq!(parse_limit(" 2,5 "), Ok(5 * 512 * 1024));
     }
 
     #[test]
     fn limits_out_of_range_or_not_numbers_are_refused() {
-        for text in ["", "abc", "0", "0.06", "-1", "10241", "NaN", "inf"] {
+        for text in [
+            "", "abc", "0", "0.0625", "0.09", "-1", "10241", "NaN", "inf",
+        ] {
             assert!(parse_limit(text).is_err(), "{text:?}");
         }
     }

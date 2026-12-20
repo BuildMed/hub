@@ -20,6 +20,13 @@ const DIALOG_INSTALL_ID: &str = "install-dialog-install";
 const DIALOG_FOLDER_ID: &str = "install-dialog-folder";
 const ACTION_ID: &str = "hero-action";
 const DIALOG_ID: &str = "install-dialog";
+const CANCEL_HINT_ID: &str = "cancel-hint";
+
+/// How long an armed Cancel waits for its second press. Long enough for a
+/// screen reader user to hear the hint and press again.
+const DISARM_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
+/// A second press sooner than this after arming is a double-click, ignored.
+const DOUBLE_PRESS_MS: f64 = 400.0;
 
 /// The Hub Test App's state and the actions on it, shared by the hero, the
 /// dialog and the demo switcher.
@@ -31,8 +38,15 @@ pub struct Hub {
     pub dialog: RwSignal<bool>,
     /// A one-off message about the last action (a refused Pause, say).
     pub notice: RwSignal<Option<String>>,
-    /// Cancel asks once more before it discards a download.
+    /// Cancel asks once more before it discards a download (#108): armed
+    /// by the first press, disarmed by Escape, a phase change or
+    /// `DISARM_AFTER`, never by losing focus, so a press that doesn't move
+    /// focus (UI Automation's Invoke, a screen reader) still completes it.
     pub confirm_cancel: RwSignal<bool>,
+    /// When Cancel was armed (ms since the epoch), so a double-click can't
+    /// arm and confirm in one slip.
+    armed_at: StoredValue<f64>,
+    disarm_timer: StoredValue<Option<TimeoutHandle>>,
     /// Set in a plain browser: the fixture data and state shown.
     pub demo: RwSignal<Option<(Data, String)>>,
     pub settings_open: RwSignal<bool>,
@@ -49,6 +63,8 @@ impl Hub {
             dialog: RwSignal::new(false),
             notice: RwSignal::new(None),
             confirm_cancel: RwSignal::new(false),
+            armed_at: StoredValue::new(0.0),
+            disarm_timer: StoredValue::new(None),
             demo: RwSignal::new(None),
             settings_open,
             settings_section,
@@ -75,7 +91,7 @@ impl Hub {
                 view.status,
                 Status::Installing { .. } | Status::Paused { .. }
             ) {
-                self.confirm_cancel.set(false);
+                self.disarm();
             }
             self.auto_update.set(view.auto_update);
             self.status.set(Some(view.status));
@@ -106,7 +122,7 @@ impl Hub {
         self.status.set(Some(status));
         self.dialog.set(dialog);
         self.notice.set(None);
-        self.confirm_cancel.set(false);
+        self.disarm();
         self.demo.set(Some((data, state.to_owned())));
         demo::remember(data, state);
     }
@@ -140,6 +156,7 @@ impl Hub {
 
     pub fn pause(&self) {
         let hub = *self;
+        hub.disarm();
         if let Some(data) = hub.demo_data() {
             hub.status.set(Some(demo::status(data, "paused").0));
             return;
@@ -147,18 +164,48 @@ impl Hub {
         spawn_local(async move { hub.report(bridge::pause(PRODUCT).await) });
     }
 
+    /// The first press arms Cancel; a second, later press discards.
     pub fn cancel(&self) {
         let hub = *self;
+        let now = js_sys::Date::now();
         if !hub.confirm_cancel.get_untracked() {
-            hub.confirm_cancel.set(true);
+            hub.arm(now);
             return;
         }
-        hub.confirm_cancel.set(false);
+        if now - hub.armed_at.get_value() < DOUBLE_PRESS_MS {
+            // The second half of a double-click: one slip, not two presses.
+            return;
+        }
+        hub.disarm();
         if let Some(data) = hub.demo_data() {
             hub.status.set(Some(demo::status(data, "not-installed").0));
             return;
         }
         spawn_local(async move { hub.report(bridge::cancel(PRODUCT).await) });
+    }
+
+    fn arm(&self, now: f64) {
+        let hub = *self;
+        hub.clear_disarm_timer();
+        hub.armed_at.set_value(now);
+        hub.confirm_cancel.set(true);
+        let timer = set_timeout_with_handle(move || hub.disarm(), DISARM_AFTER);
+        hub.disarm_timer.set_value(timer.ok());
+    }
+
+    /// Puts Cancel back to its first press.
+    pub fn disarm(&self) {
+        self.clear_disarm_timer();
+        if self.confirm_cancel.get_untracked() {
+            self.confirm_cancel.set(false);
+        }
+    }
+
+    fn clear_disarm_timer(&self) {
+        if let Some(handle) = self.disarm_timer.get_value() {
+            handle.clear();
+        }
+        self.disarm_timer.set_value(None);
     }
 
     pub fn play(&self) {
@@ -190,6 +237,11 @@ fn progress_line(step: Step, done: u64, total: u64) -> String {
             format::bytes(total)
         )
     }
+}
+
+/// The bar's fill as the stylesheet scales it: a fraction from 0 to 1.
+fn fill(percent: u32) -> String {
+    format!("--p: {}", f64::from(percent.min(100)) / 100.0)
 }
 
 fn icon(path: &'static str) -> impl IntoView {
@@ -300,6 +352,19 @@ pub fn ActionArea(hub: Hub) -> impl IntoView {
         }
         now
     });
+    // Esc puts an armed Cancel back, unless a dialog or Settings is open
+    // and Esc is theirs.
+    let handle = window_event_listener(ev::keydown, move |ev| {
+        if ev.key() == "Escape"
+            && hub.confirm_cancel.get_untracked()
+            && !hub.dialog.get_untracked()
+            && !hub.settings_open.get_untracked()
+        {
+            ev.prevent_default();
+            hub.disarm();
+        }
+    });
+    on_cleanup(move || handle.remove());
     let percent = move || match hub.status.get() {
         Some(Status::Installing { done, total, .. }) | Some(Status::Paused { done, total, .. }) => {
             format::percent(done, total)
@@ -361,7 +426,7 @@ pub fn ActionArea(hub: Hub) -> impl IntoView {
                 aria-valuemax="100"
                 aria-valuenow=move || percent().to_string()
                 tabindex="-1"
-                style=move || format!("--p: {}%", percent())
+                style=move || fill(percent())
             >
                 <span class="action__fill" aria-hidden="true"></span>
                 <span class="action__label">{move || format!("{}%", percent())}</span>
@@ -373,7 +438,7 @@ pub fn ActionArea(hub: Hub) -> impl IntoView {
                 id=ACTION_ID
                 class="action action--progress action--resume"
                 type="button"
-                style=move || format!("--p: {}%", percent())
+                style=move || fill(percent())
                 on:click=move |_| hub.install(None, None)
             >
                 <span class="action__fill" aria-hidden="true"></span>
@@ -421,15 +486,18 @@ fn controls(hub: Hub, pausable: bool) -> impl IntoView {
                 })}
             <button
                 class="status__button status__button--cancel"
+                class:is-armed=move || hub.confirm_cancel.get()
                 type="button"
+                aria-describedby=CANCEL_HINT_ID
                 on:click=move |_| hub.cancel()
-                on:blur=move |_| hub.confirm_cancel.set(false)
             >
                 {move || if hub.confirm_cancel.get() { "Discard download" } else { "Cancel" }}
             </button>
         </div>
         <Show when=move || hub.confirm_cancel.get()>
-            <p class="status__hint">"Press again to stop and delete what was downloaded."</p>
+            <p id=CANCEL_HINT_ID class="status__hint" role="status">
+                "Press again to stop and delete what was downloaded. Esc keeps it."
+            </p>
         </Show>
     }
 }
