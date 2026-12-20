@@ -31,6 +31,7 @@ else
     skip shellcheck "shellcheck is not installed"
 fi
 step "hook tests" bash scripts/test-hooks.sh
+step "land and review-record tests" bash scripts/test-land.sh
 [ -n "$py" ] || { echo "check: Python 3.11 or newer is needed (python3, python or py on PATH)" >&2; exit 2; }
 step "licence script tests" "$py" -I scripts/test_licences.py
 if [ -f Cargo.toml ]; then
