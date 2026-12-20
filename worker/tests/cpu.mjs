@@ -3,13 +3,14 @@
 //   cd worker && npm run build && npm run cpu [-- --requests 300 --rounds 5 --size-mib 4]
 //
 // Linux only (reads /proc). workerd runs the Worker, Miniflare's local R2 and KV simulators and the HTTP
-// server on one thread, so this measures the CPU the whole workerd process spends per request, for three
+// server on one thread, so this measures the CPU the whole workerd process spends per request, for four
 // Workers in turn, each in a fresh Miniflare:
 //
 //   stream-only    tests/reference/stream-only.mjs: R2 get and `new Response(object.body)`, no key check.
 //                  The floor: what serving the bytes through the local simulators costs on this machine.
 //   js-equivalent  tests/reference/js-equivalent.mjs: the same key check (SHA-256, one KV read) in JavaScript.
-//   rust-worker    build/index.js: this Worker.
+//   rust-worker    build/index.js: tester key.
+//   rust-pass      build/index.js: signed licence pass and cached membership.
 //
 // "rust-worker" is an upper bound on what Cloudflare bills, because it includes the simulators and moving
 // 4 MiB through a local socket. "rust-worker minus stream-only" estimates the Worker's own cost: its key
@@ -22,6 +23,7 @@ import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { parseArgs } from "node:util";
 import { root, startWorker } from "./harness.mjs";
+import { issuer, shard, track } from "./passes.mjs";
 
 const { values } = parseArgs({
   options: {
@@ -39,6 +41,7 @@ const variants = [
   ["stream-only", `${root}/tests/reference/stream-only.mjs`],
   ["js-equivalent", `${root}/tests/reference/js-equivalent.mjs`],
   ["rust-worker", undefined],
+  ["rust-pass", undefined],
 ];
 
 /// CPU milliseconds (user + system) of every thread of a process.
@@ -59,11 +62,17 @@ function workerdPid() {
 
 const median = (xs) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
 
-async function measure(script) {
-  const worker = await startWorker({ script });
+async function measure(name, script) {
+  const licence = name === "rust-pass" ? issuer() : null;
+  const worker = await startWorker({ script, keys: licence?.keys });
   try {
-    const key = await worker.issue();
-    const object = "chunks/cp/cpu-test";
+    const key = licence ? licence.token() : await worker.issue();
+    const digest = "ab".repeat(32);
+    const object = "chunks/" + digest;
+    if (licence) {
+      const index = `membership/v1/medsim/${track}/chunks/ab`;
+      await worker.bucket.put(index, shard(index, [[digest, licence.claims.exp]]));
+    }
     await worker.bucket.put(object, randomBytes(size));
     const download = async () => {
       const response = await worker.fetch(`/${object}`, { headers: { authorization: `Bearer ${key}` } });
@@ -85,7 +94,7 @@ async function measure(script) {
 }
 
 const results = {};
-for (const [name, script] of variants) results[name] = await measure(script);
+for (const [name, script] of variants) results[name] = await measure(name, script);
 
 const floor = median(results["stream-only"]);
 console.log(`workerd CPU per authenticated ${size / 1048576} MiB GET, ms (median of ${rounds} rounds of ${requests})`);
