@@ -484,6 +484,33 @@ impl<F: Fs> Machine<F> {
         accepted: &AcceptedRelease,
         running: &[BuildId],
     ) -> Result<Activated, InstallError> {
+        self.activate_inner(lock, library, staged, accepted, running, false)
+    }
+
+    /// Like [`Machine::activate`], but allows replacing the currently active
+    /// build when it has the same build ID (used when Repair must reinstall a
+    /// build whose `.hub\` evidence or receipt was damaged). Refuses if the
+    /// build is in `running`.
+    pub fn reactivate(
+        &self,
+        lock: &ProductLock,
+        library: &Path,
+        staged: &StagedBuild,
+        accepted: &AcceptedRelease,
+        running: &[BuildId],
+    ) -> Result<Activated, InstallError> {
+        self.activate_inner(lock, library, staged, accepted, running, true)
+    }
+
+    fn activate_inner(
+        &self,
+        lock: &ProductLock,
+        library: &Path,
+        staged: &StagedBuild,
+        accepted: &AcceptedRelease,
+        running: &[BuildId],
+        replace_active: bool,
+    ) -> Result<Activated, InstallError> {
         let record = staged.record();
         let product = record.product();
         if lock.product() != product {
@@ -507,7 +534,8 @@ impl<F: Fs> Machine<F> {
             ReceiptState::Missing | ReceiptState::Bad(_) | ReceiptState::Wrong(_) => None,
         };
         let build = record.build_id();
-        if previous.as_ref() == Some(build) {
+        let replacing_same = previous.as_ref() == Some(build);
+        if replacing_same && !replace_active {
             return Err(InstallError::AlreadyActive);
         }
         if running.contains(build) {
@@ -526,28 +554,53 @@ impl<F: Fs> Machine<F> {
             },
             other => at(&target_path)(other),
         };
-        let target = self
-            .open_for_removal(&builds, build.as_str())
-            .map_err(target_error)?;
-        if target.is_some() && previous.is_some() {
-            self.fs
-                .sync_file(&product_dir, RECEIPT_FILE)
-                .map_err(|e| InstallError::Io {
-                    path: product_path.join(RECEIPT_FILE),
-                    message: format!("the receipt can't be flushed, so build {build} is kept: {e}"),
-                })?;
-        }
-        // A pending name can also be leftover trash (build ID "trash-...").
-        if let Some(dir) = self
-            .open_for_removal(&builds, &pending)
-            .map_err(at(&pending_path))?
-        {
-            self.remove_build(&builds, &pending, dir)
-                .map_err(at(&pending_path))?;
-        }
-        if let Some(dir) = target {
-            self.remove_build(&builds, build.as_str(), dir)
+        if !replacing_same {
+            let target = self
+                .open_for_removal(&builds, build.as_str())
                 .map_err(target_error)?;
+            if target.is_some() && previous.is_some() {
+                self.fs
+                    .sync_file(&product_dir, RECEIPT_FILE)
+                    .map_err(|e| InstallError::Io {
+                        path: product_path.join(RECEIPT_FILE),
+                        message: format!(
+                            "the receipt can't be flushed, so build {build} is kept: {e}"
+                        ),
+                    })?;
+            }
+            // A pending name can also be leftover trash (build ID "trash-...").
+            if let Some(dir) = self
+                .open_for_removal(&builds, &pending)
+                .map_err(at(&pending_path))?
+            {
+                self.remove_build(&builds, &pending, dir)
+                    .map_err(at(&pending_path))?;
+            }
+            if let Some(dir) = target {
+                self.remove_build(&builds, build.as_str(), dir)
+                    .map_err(target_error)?;
+            }
+        } else {
+            // Check before doing work that the active build being replaced
+            // isn't open in another user's session or surviving process (#69).
+            match self.fs.open_dir(&builds, build.as_str()) {
+                Ok(dir) => {
+                    if build_in_use(&self.fs, &dir).map_err(target_error)? {
+                        return Err(InstallError::BuildInUse {
+                            build: build.clone(),
+                        });
+                    }
+                }
+                Err(FsError::NotFound) => {}
+                Err(e) => return Err(target_error(e)),
+            }
+            if let Some(dir) = self
+                .open_for_removal(&builds, &pending)
+                .map_err(at(&pending_path))?
+            {
+                self.remove_build(&builds, &pending, dir)
+                    .map_err(at(&pending_path))?;
+            }
         }
 
         // Pinned from here until the receipt is switched: nobody else can
@@ -596,6 +649,72 @@ impl<F: Fs> Machine<F> {
                 return Err(e);
             }
         };
+        // When replacing the same build ID in place, probe it once more for
+        // open files (#69) before moving the damaged active folder aside so
+        // the new pinned folder can take its name.
+        let aside = if replacing_same {
+            let in_use = match self.fs.open_dir(&builds, build.as_str()) {
+                Ok(dir) => build_in_use(&self.fs, &dir),
+                Err(FsError::NotFound) => Ok(false),
+                Err(e) => Err(e),
+            };
+            match in_use {
+                Ok(true) | Err(FsError::InUse) => {
+                    self.discard_pending(&product_dir, new_receipt);
+                    undo(pending_dir, &pending);
+                    return Err(InstallError::BuildInUse {
+                        build: build.clone(),
+                    });
+                }
+                Err(e) => {
+                    self.discard_pending(&product_dir, new_receipt);
+                    undo(pending_dir, &pending);
+                    return Err(at(&target_path)(e));
+                }
+                Ok(false) => {}
+            }
+            static ASIDE_COUNTER: AtomicU64 = AtomicU64::new(0);
+            let backup = format!(
+                "{PENDING}old-{build}-{}-{}",
+                std::process::id(),
+                ASIDE_COUNTER.fetch_add(1, Ordering::Relaxed)
+            );
+            let mut tries = 0;
+            let moved = loop {
+                match self.fs.rename(&builds, build.as_str(), &builds, &backup) {
+                    Err(FsError::NotFound) => break Ok(None),
+                    Err(FsError::Io(_)) if tries < RENAME_RETRIES => {
+                        tries += 1;
+                        std::thread::sleep(RENAME_RETRY_WAIT);
+                    }
+                    Ok(()) => break Ok(Some(backup)),
+                    Err(e) => break Err(e),
+                }
+            };
+            match moved {
+                Ok(name) => name,
+                Err(e) => {
+                    self.discard_pending(&product_dir, new_receipt);
+                    undo(pending_dir, &pending);
+                    return Err(target_error(e));
+                }
+            }
+        } else {
+            None
+        };
+        let restore_aside = |err: InstallError| -> InstallError {
+            if let Some(backup) = &aside
+                && let Err(restore_err) = self.fs.rename(&builds, backup, &builds, build.as_str())
+            {
+                return InstallError::Io {
+                    path: builds_path.join(build.as_str()),
+                    message: format!(
+                        "{err}; restoring previous build from {backup:?} also failed: {restore_err}"
+                    ),
+                };
+            }
+            err
+        };
         // Every handle inside the new build is closed by now: Windows won't
         // rename a folder with files open in it. A scanner briefly holding a
         // file inside is waited out rather than losing the whole fill.
@@ -616,14 +735,14 @@ impl<F: Fs> Machine<F> {
         if let Err(e) = renamed {
             self.discard_pending(&product_dir, new_receipt);
             undo(pending_dir, &pending);
-            return Err(at(&builds_path.join(build.as_str()))(e));
+            return Err(restore_aside(at(&builds_path.join(build.as_str()))(e)));
         }
         // On Unix the folder's new name must be on disk before the receipt
         // names it (Windows does nothing here: NTFS journals in order).
         if let Err(e) = self.fs.sync_dir(&builds) {
             self.discard_pending(&product_dir, new_receipt);
             undo(pending_dir, build.as_str());
-            return Err(at(&builds_path)(e));
+            return Err(restore_aside(at(&builds_path)(e)));
         }
 
         // The commit: the new receipt, renamed over the old one by its handle.
@@ -632,7 +751,7 @@ impl<F: Fs> Machine<F> {
                 Ok(d) => d,
                 Err(e) => {
                     undo(pending_dir, build.as_str());
-                    return Err(e);
+                    return Err(restore_aside(e));
                 }
             };
         drop(pending_dir);
@@ -896,7 +1015,12 @@ impl<F: Fs> Machine<F> {
         Ok(good)
     }
 
-    fn check_space(&self, dir: &F::Dir, path: &Path, needed: u64) -> Result<(), InstallError> {
+    pub(crate) fn check_space(
+        &self,
+        dir: &F::Dir,
+        path: &Path,
+        needed: u64,
+    ) -> Result<(), InstallError> {
         let available = self.fs.free_space(dir).map_err(at(path))?;
         if available < needed.saturating_add(SPACE_RESERVE) {
             return Err(InstallError::NoSpace { needed, available });
@@ -1284,6 +1408,56 @@ impl<F: Fs> Machine<F> {
         let _lock = self.lock_index()?;
         let old = self.read_index()?;
         self.rebuild_locked(old.as_ref())
+    }
+
+    /// Removes `product` from the Hub index under the index lock (#22).
+    pub fn remove_product_from_index(&self, product: &ProductId) -> Result<(), InstallError> {
+        self.update_index(|index| {
+            index.remove_product(product);
+        })
+    }
+
+    /// Reads the current `index.json` without rebuilding or rewriting it.
+    pub(crate) fn read_index_only(&self) -> Result<Option<HubIndex>, InstallError> {
+        let _lock = self.lock_index()?;
+        self.read_index()
+    }
+
+    /// Removes plain regular files inside `state\index\` and `state\locks\`,
+    /// leaving both folders empty (ADR 0004, `--remove-products` once every
+    /// managed product is gone). Any subfolder, link, reparse point or file
+    /// that can't be removed (for example a lock held by another running hub)
+    /// is left alone and returned.
+    pub fn clear_state_files(&self) -> Result<Vec<(PathBuf, String)>, InstallError> {
+        let mut left = Vec::new();
+        for sub in [INDEX_DIR, LOCKS] {
+            let dir_path = self.state.join(sub);
+            let dir = match self.state_dir(sub) {
+                Ok(d) => d,
+                Err(e) => {
+                    left.push((dir_path, e.to_string()));
+                    continue;
+                }
+            };
+            let entries = match self.fs.list_strict(&dir) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    left.push((dir_path, e.to_string()));
+                    continue;
+                }
+            };
+            for entry in entries {
+                let path = dir_path.join(&entry.name);
+                if entry.kind != EntryKind::File {
+                    left.push((path, "not a regular file".into()));
+                    continue;
+                }
+                if let Err(e) = self.fs.remove_file(&dir, &entry.name) {
+                    left.push((path, e.to_string()));
+                }
+            }
+        }
+        Ok(left)
     }
 
     /// Adds a Library the player chose (Settings, #36) to the Hub index, by
@@ -1678,7 +1852,7 @@ struct Trees<'a, D> {
 }
 
 /// Whether a file's length and (on Unix) mode are the descriptor entry's.
-fn fits(meta: &FileMeta, entry: &FileEntry) -> bool {
+pub(crate) fn fits(meta: &FileMeta, entry: &FileEntry) -> bool {
     let want = if entry.executable() { 0o755 } else { 0o644 };
     meta.len == entry.length() && meta.mode.is_none_or(|m| m == want)
 }

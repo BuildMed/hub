@@ -33,8 +33,10 @@ use hub_engine::id::{Channel, ProductId};
 use hub_engine::install::fs::{Fs, FsError, OsFs};
 use hub_engine::install::{InstallError, Machine, SPACE_RESERVE};
 use hub_engine::launch::{LaunchError, Launcher, OsSpawner, Spawn, this_platform};
+use hub_engine::repair::{self, RepairError};
 use hub_engine::tester_key::{KeyStore, StoreError, TesterKeys};
 use hub_engine::trust::{AcceptedRelease, Signed, Trust, TrustError};
+use hub_engine::uninstall::{self, UninstallError};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, mpsc};
 
@@ -83,6 +85,15 @@ pub enum ProductState {
         total_bytes: u64,
         downloaded_bytes: u64,
     },
+    /// Verifying and restoring an installed product's active build (#21).
+    Repairing {
+        step: Step,
+        done_bytes: u64,
+        total_bytes: u64,
+        downloaded_bytes: u64,
+    },
+    /// Removing an installed product's managed files and updating the index (#22).
+    Uninstalling,
     /// Stopped by the player (`resume_at` is `None`) or by the daily quota
     /// until `resume_at` (Unix seconds).
     Paused {
@@ -134,6 +145,22 @@ pub struct InstallOffer {
     /// Whether the free space covers the install and the engine's reserve.
     pub enough_space: bool,
     pub auto_update: bool,
+}
+
+/// What [`Library::uninstall`] left untouched (player or unmanaged files) and
+/// any non-fatal warnings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UninstallOutcome {
+    pub folder_removed: bool,
+    pub left_behind: Vec<LeftBehindView>,
+    pub warnings: Vec<String>,
+}
+
+/// One unmanaged or locked entry uninstall left behind.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LeftBehindView {
+    pub path: String,
+    pub reason: String,
 }
 
 /// An error the webview shows: a kind it can branch on, a sentence for the
@@ -268,6 +295,9 @@ pub fn install_error(error: &InstallError) -> UiError {
     use ErrorKind as K;
     let e = match error {
         InstallError::Busy => UiError::new(K::Busy, BUSY),
+        InstallError::BuildInUse { .. } => {
+            UiError::new(K::Busy, "Close the product before continuing.")
+        }
         InstallError::NoSpace { .. } => UiError::new(K::DiskFull, DISK_FULL),
         InstallError::Io { message, .. } if is_disk_full(message) => {
             UiError::new(K::DiskFull, DISK_FULL)
@@ -319,6 +349,57 @@ pub fn launch_error(error: &LaunchError) -> UiError {
         _ => UiError::new(K::Other, OTHER),
     };
     e.with(error)
+}
+
+fn repair_error(error: &RepairError) -> Failure {
+    use ErrorKind as K;
+    match error {
+        RepairError::Download(e) => Failure::Download(e.clone()),
+        RepairError::Install(e) => Failure::Ui(install_error(e)),
+        RepairError::Trust(e) => Failure::Ui(trust_error(e)),
+        RepairError::BuildInUse { .. } => {
+            Failure::Ui(UiError::new(K::Busy, "Close the product before repairing it.").with(error))
+        }
+        RepairError::NotInstalled => {
+            Failure::Ui(UiError::new(K::Other, "This product isn't installed.").with(error))
+        }
+        RepairError::WrongPlatform { .. } => Failure::Ui(
+            UiError::new(K::Unavailable, "This build isn't for this computer.").with(error),
+        ),
+        RepairError::NeedsReinstall(_) => Failure::Ui(
+            UiError::new(
+                K::Verification,
+                "The installed build couldn't be verified and must be reinstalled.",
+            )
+            .with(error),
+        ),
+        RepairError::StagedCorrupt { .. } => {
+            Failure::Ui(UiError::new(K::Verification, VERIFICATION).with(error))
+        }
+        RepairError::Io { message, .. } if is_disk_full(message) => {
+            Failure::Ui(UiError::new(K::DiskFull, DISK_FULL).with(error))
+        }
+        RepairError::Io { .. } => Failure::Ui(UiError::new(K::Other, OTHER).with(error)),
+    }
+}
+
+pub fn uninstall_error(error: &UninstallError) -> UiError {
+    use ErrorKind as K;
+    match error {
+        UninstallError::Install(e) => install_error(e),
+        UninstallError::Trust(e) => trust_error(e),
+        UninstallError::NotInstalled => {
+            UiError::new(K::Other, "This product isn't installed.").with(error)
+        }
+        UninstallError::BuildInUse { .. } => {
+            UiError::new(K::Busy, "Close the product before uninstalling it.").with(error)
+        }
+        UninstallError::Unverified { .. } => UiError::new(
+            K::Verification,
+            "This product folder couldn't be verified as a BuildMed install, so nothing was removed.",
+        )
+        .with(error),
+    }
 }
 
 /// What can stop an install.
@@ -408,6 +489,8 @@ struct Entry {
     launching: bool,
     /// Cancel is deleting a stopped download.
     discarding: bool,
+    /// Uninstall is removing the product.
+    uninstalling: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -417,7 +500,14 @@ struct Partial {
     digests: Vec<Blake3Digest>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum JobKind {
+    Install,
+    Repair,
+}
+
 struct Job {
+    kind: JobKind,
     generation: u64,
     cancel: Cancel,
     stop: Stop,
@@ -743,6 +833,7 @@ impl<P: Spawn + 'static> Library<P> {
         entry.job.is_some()
             || entry.launching
             || entry.discarding
+            || entry.uninstalling
             || matches!(
                 entry.state,
                 Some(ProductState::Running { .. } | ProductState::Paused { .. })
@@ -863,7 +954,7 @@ impl<P: Spawn + 'static> Library<P> {
         while self
             .entries()
             .values()
-            .any(|e| e.job.is_some() || e.discarding)
+            .any(|e| e.job.is_some() || e.discarding || e.uninstalling)
         {
             self.job_finished.notified().await;
         }
@@ -885,7 +976,7 @@ impl<P: Spawn + 'static> Library<P> {
             None => None,
             Some(raw) => Some(check_library(&raw, setup, &self.libraries(setup))?),
         };
-        let claimed = self.claim(product, typed, None)?;
+        let claimed = self.claim(product, typed, JobKind::Install, None)?;
         if let Some(choice) = auto_update {
             self.save_settings(|s| {
                 s.auto_update.insert(product.to_owned(), choice);
@@ -894,13 +985,14 @@ impl<P: Spawn + 'static> Library<P> {
         Ok(claimed)
     }
 
-    /// Claims the product for an install run, all under one lock. With
-    /// `expect`, only if the product is still paused by that run (a quota
+    /// Claims the product for an install or repair run, all under one lock.
+    /// With `expect`, only if the product is still paused by that run (a quota
     /// timer's resume).
     fn claim(
         &self,
         product: &str,
         library: Option<PathBuf>,
+        kind: JobKind,
         expect: Option<u64>,
     ) -> Result<(PathBuf, u64), UiError> {
         let setup = self.setup()?;
@@ -910,6 +1002,7 @@ impl<P: Spawn + 'static> Library<P> {
             || entry.job.is_some()
             || entry.launching
             || entry.discarding
+            || entry.uninstalling
             || matches!(entry.state, Some(ProductState::Running { .. }))
         {
             return Err(UiError::new(ErrorKind::Busy, BUSY));
@@ -939,6 +1032,7 @@ impl<P: Spawn + 'static> Library<P> {
         entry.generation += 1;
         let generation = entry.generation;
         entry.job = Some(Job {
+            kind,
             generation,
             cancel: Cancel::default(),
             stop: Stop::None,
@@ -957,6 +1051,18 @@ impl<P: Spawn + 'static> Library<P> {
     /// paused, cancelled or failed.
     pub async fn run_install(self: Arc<Self>, product: String, library: PathBuf, generation: u64) {
         let result = self.install(&product, &library, generation).await;
+        self.finish_job(product, library, generation, JobKind::Install, result)
+            .await;
+    }
+
+    async fn finish_job(
+        self: Arc<Self>,
+        product: String,
+        library: PathBuf,
+        generation: u64,
+        kind: JobKind,
+        result: Result<String, Failure>,
+    ) {
         let (stop, digests, previous) = {
             let entries = self.entries();
             let entry = entries.get(&product);
@@ -1067,7 +1173,7 @@ impl<P: Spawn + 'static> Library<P> {
             self.emit(&product, &entries);
         }
         if let Some(resume_at) = quota_at {
-            self.resume_later(product, generation, resume_at);
+            self.resume_later(product, generation, kind, resume_at);
         }
     }
 
@@ -1196,17 +1302,26 @@ impl<P: Spawn + 'static> Library<P> {
                 let mut entries = self.entries();
                 let entry = entries.entry(product.to_owned()).or_default();
                 // A pause or cancel already asked for wins over late progress.
-                if entry.job.as_ref().is_none_or(|j| {
-                    j.generation != generation || j.stop != Stop::None || j.activating
-                }) {
+                let Some(job) = entry.job.as_ref().filter(|j| {
+                    j.generation == generation && j.stop == Stop::None && !j.activating
+                }) else {
                     return;
-                }
+                };
+                let kind = job.kind;
                 entry.progress = Some((done_bytes, total_bytes));
-                entry.state = Some(ProductState::Installing {
-                    step,
-                    done_bytes,
-                    total_bytes,
-                    downloaded_bytes,
+                entry.state = Some(match kind {
+                    JobKind::Install => ProductState::Installing {
+                        step,
+                        done_bytes,
+                        total_bytes,
+                        downloaded_bytes,
+                    },
+                    JobKind::Repair => ProductState::Repairing {
+                        step,
+                        done_bytes,
+                        total_bytes,
+                        downloaded_bytes,
+                    },
                 });
                 self.emit(product, &entries);
             }
@@ -1323,7 +1438,13 @@ impl<P: Spawn + 'static> Library<P> {
     /// Resumes a download the quota paused once `resume_at` passes, unless
     /// the player resumed, cancelled or restarted it first. It checks the
     /// wall clock every few minutes, so a PC that slept still resumes on time.
-    fn resume_later(self: Arc<Self>, product: String, generation: u64, resume_at: u64) {
+    fn resume_later(
+        self: Arc<Self>,
+        product: String,
+        generation: u64,
+        kind: JobKind,
+        resume_at: u64,
+    ) {
         const CHECK_EVERY: u64 = 300;
         tauri::async_runtime::spawn(async move {
             loop {
@@ -1341,10 +1462,367 @@ impl<P: Spawn + 'static> Library<P> {
                     return;
                 }
             }
-            if let Ok((library, run)) = self.claim(&product, None, Some(generation)) {
-                self.run_install(product, library, run).await;
+            if let Ok((library, run)) = self.claim(&product, None, kind, Some(generation)) {
+                match kind {
+                    JobKind::Install => self.run_install(product, library, run).await,
+                    JobKind::Repair => self.run_repair(product, library, run).await,
+                }
             }
         });
+    }
+
+    // ---- Repair (#21) ----
+
+    /// Finds the Library holding `product` even if its receipt was damaged
+    /// (for Repair, which can reinstall when `.hub\` or `receipt.json` is
+    /// broken).
+    fn locate_installed(
+        &self,
+        setup: &Setup,
+        product: &str,
+        id: &ProductId,
+    ) -> Result<PathBuf, UiError> {
+        if let Some(lib) = self
+            .entries()
+            .get(product)
+            .and_then(|e| e.installed.clone())
+        {
+            return Ok(lib);
+        }
+        let machine = self.machine(setup);
+        if let Ok(loaded) = machine.index()
+            && let Some(entry) = loaded.index.product(id)
+        {
+            return Ok(plain_text(&entry.library));
+        }
+        // Fallback: look for a product folder in any known Library.
+        for lib in self.libraries(setup) {
+            if let Ok(dir) = OsFs.open_path(&lib)
+                && OsFs.open_dir(&dir, id.as_str()).is_ok()
+            {
+                return Ok(lib);
+            }
+        }
+        Err(UiError::new(
+            ErrorKind::Other,
+            "This product isn't installed.",
+        ))
+    }
+
+    /// Checks a repair can start and claims the product. Run
+    /// [`Library::run_repair`] with what it returns.
+    pub fn start_repair(&self, product: &str) -> Result<(PathBuf, u64), UiError> {
+        let setup = self.setup()?.clone();
+        let id = self.product(product)?;
+        let library = self.locate_installed(&setup, product, &id)?;
+        let claimed = self.claim(product, Some(library.clone()), JobKind::Repair, None)?;
+        // Remember the installed folder so a cancelled or failed repair keeps
+        // pointing at the product folder.
+        if let Some(entry) = self.entries().get_mut(product) {
+            entry.installed.get_or_insert(library);
+        }
+        Ok(claimed)
+    }
+
+    /// Runs the repair claimed as `generation` to its end: installed, paused,
+    /// cancelled or failed.
+    pub async fn run_repair(self: Arc<Self>, product: String, library: PathBuf, generation: u64) {
+        let result = self.repair(&product, &library, generation).await;
+        self.finish_job(product, library, generation, JobKind::Repair, result)
+            .await;
+    }
+
+    async fn repair(
+        &self,
+        product: &str,
+        library: &Path,
+        generation: u64,
+    ) -> Result<String, Failure> {
+        let setup = self.setup()?.clone();
+        let id = self.product(product)?;
+        let cancel = {
+            let entries = self.entries();
+            let job = entries
+                .get(product)
+                .and_then(|e| e.job.as_ref())
+                .filter(|j| j.generation == generation);
+            job.map(|j| j.cancel.clone()).unwrap_or_default()
+        };
+        let options = Options {
+            cancel,
+            ..self.options.clone()
+        };
+        let machine = self.machine(&setup);
+        let lock = machine.lock(&id).map_err(|e| Failure::from(&e))?;
+        let running = self.launcher.running().builds(&lock);
+
+        let verified = {
+            let _trust = self.trust_guard();
+            repair::verify_active_build(&machine, &Self::trust(&setup), &lock, library, &running)
+        };
+
+        match verified {
+            Ok(verified) => {
+                let digest = verified.descriptor_digest();
+                {
+                    let mut entries = self.entries();
+                    if let Some(job) = entries
+                        .get_mut(product)
+                        .and_then(|e| e.job.as_mut())
+                        .filter(|j| j.generation == generation)
+                        && !job.digests.contains(&digest)
+                    {
+                        job.digests.push(digest);
+                    }
+                }
+                if options.cancel.is_cancelled() {
+                    return Err(DownloadError::Cancelled.into());
+                }
+                let source = Arc::new(Throttled::new(self.source(&setup)?, self.limit.clone()));
+                let (tx, mut rx) = mpsc::channel(16);
+                let repaired = {
+                    let forward = async {
+                        while let Some(event) = rx.recv().await {
+                            self.on_event(product, generation, event);
+                        }
+                    };
+                    let run = repair::repair_verified(
+                        &machine,
+                        source,
+                        &lock,
+                        library,
+                        &verified,
+                        &running,
+                        &options,
+                        Some(tx),
+                    );
+                    let (res, ()) = tokio::join!(run, forward);
+                    res
+                };
+                drop(lock);
+                match repaired {
+                    Ok(_) => {
+                        if let Some(job) = self
+                            .entries()
+                            .get_mut(product)
+                            .and_then(|e| e.job.as_mut())
+                            .filter(|j| j.generation == generation)
+                        {
+                            job.digests.retain(|d| *d != digest);
+                        }
+                        Ok(display(&library.join(product)))
+                    }
+                    Err(e) => Err(repair_error(&e)),
+                }
+            }
+            // Receipt or `.hub\` evidence is missing, damaged, moved or
+            // revoked: reinstall the channel's current release under the
+            // normal accepting rules (ADR 0004, "Reset permissions").
+            Err(RepairError::NeedsReinstall(_)) => {
+                drop(lock);
+                self.reinstall_for_repair(product, &id, library, generation, &setup, &options)
+                    .await
+            }
+            Err(e) => Err(repair_error(&e)),
+        }
+    }
+
+    async fn reinstall_for_repair(
+        &self,
+        product: &str,
+        id: &ProductId,
+        library: &Path,
+        generation: u64,
+        setup: &Setup,
+        options: &Options,
+    ) -> Result<String, Failure> {
+        let source = self.source(setup)?;
+        let track = Self::track(id)?;
+        let accepted = self.release(setup, &source, &track, options).await?;
+        let digest = accepted.record().descriptor().blake3();
+        {
+            let mut entries = self.entries();
+            if let Some(job) = entries
+                .get_mut(product)
+                .and_then(|e| e.job.as_mut())
+                .filter(|j| j.generation == generation)
+                && !job.digests.contains(&digest)
+            {
+                job.digests.push(digest);
+            }
+        }
+        if options.cancel.is_cancelled() {
+            return Err(DownloadError::Cancelled.into());
+        }
+        let machine = self.machine(setup);
+        let lock = machine.lock(id).map_err(|e| Failure::from(&e))?;
+        let staging = machine
+            .prepare_staging(&lock, library)
+            .map_err(|e| Failure::from(&e))?;
+
+        let (tx, mut rx) = mpsc::channel(16);
+        let staged = {
+            let forward = async {
+                while let Some(event) = rx.recv().await {
+                    self.on_event(product, generation, event);
+                }
+            };
+            let source = Arc::new(Throttled::new(source, self.limit.clone()));
+            let stage = download::stage(source, &accepted, &staging, options, Some(tx));
+            let (staged, ()) = tokio::join!(stage, forward);
+            staged?
+        };
+
+        {
+            let mut entries = self.entries();
+            let entry = entries.entry(product.to_owned()).or_default();
+            let (done, total) = entry.progress.unwrap_or((0, 0));
+            let Some(job) = entry.job.as_mut().filter(|j| j.generation == generation) else {
+                return Err(DownloadError::Cancelled.into());
+            };
+            if job.stop != Stop::None {
+                return Err(DownloadError::Cancelled.into());
+            }
+            job.activating = true;
+            entry.state = Some(ProductState::Repairing {
+                step: Step::Installing,
+                done_bytes: done.max(total),
+                total_bytes: total,
+                downloaded_bytes: 0,
+            });
+            self.emit(product, &entries);
+        }
+        let running = self.launcher.running().builds(&lock);
+        let library_owned = library.to_owned();
+        let activated = tokio::task::spawn_blocking(move || {
+            let result = machine.reactivate(&lock, &library_owned, &staged, &accepted, &running);
+            drop(lock);
+            result
+        })
+        .await
+        .map_err(|e| UiError::new(ErrorKind::Other, OTHER).with(e))?;
+        match activated {
+            Ok(_) => {
+                if let Some(job) = self
+                    .entries()
+                    .get_mut(product)
+                    .and_then(|e| e.job.as_mut())
+                    .filter(|j| j.generation == generation)
+                {
+                    job.digests.retain(|d| *d != digest);
+                }
+                Ok(display(&library.join(product)))
+            }
+            Err(e) => Err((&e).into()),
+        }
+    }
+
+    // ---- Uninstall (#22) ----
+
+    /// Uninstalls `product`: verifies its managed folder against signed
+    /// evidence, removes only verified managed files (keeping player data),
+    /// updates the Hub index, and emits `Uninstalling` -> `NotInstalled` on
+    /// `hub://product`.
+    pub async fn uninstall(self: &Arc<Self>, product: &str) -> Result<UninstallOutcome, UiError> {
+        let setup = self.setup()?.clone();
+        let id = self.product(product)?;
+        let known = {
+            let mut entries = self.entries();
+            let entry = entries.entry(product.to_owned()).or_default();
+            if self.closing.load(Ordering::Relaxed)
+                || entry.job.is_some()
+                || entry.launching
+                || entry.discarding
+                || entry.uninstalling
+                || matches!(entry.state, Some(ProductState::Running { .. }))
+            {
+                return Err(UiError::new(ErrorKind::Busy, BUSY));
+            }
+            entry.uninstalling = true;
+            entry.state = Some(ProductState::Uninstalling);
+            let known = entry.installed.clone();
+            self.emit(product, &entries);
+            known
+        };
+
+        let library = match known {
+            Some(lib) => Ok(lib),
+            None => self.locate_installed(&setup, product, &id),
+        };
+        let library = match library {
+            Ok(lib) => lib,
+            Err(err) => {
+                let mut entries = self.entries();
+                let entry = entries.entry(product.to_owned()).or_default();
+                entry.uninstalling = false;
+                entry.state = Some(ProductState::NotInstalled);
+                self.emit(product, &entries);
+                drop(entries);
+                self.job_finished.notify_one();
+                return Err(err);
+            }
+        };
+
+        let this = Arc::clone(self);
+        let id_owned = id.clone();
+        let library_owned = library.clone();
+        let setup_owned = setup.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let machine = this.machine(&setup_owned);
+            let lock = machine.lock(&id_owned).map_err(UninstallError::Install)?;
+            let running = this.launcher.running().builds(&lock);
+            let _trust = this.trust_guard();
+            uninstall::uninstall_product(
+                &machine,
+                &Self::trust(&setup_owned),
+                &lock,
+                &library_owned,
+                &running,
+            )
+        })
+        .await
+        .map_err(|e| UiError::new(ErrorKind::Other, OTHER).with(e))
+        .and_then(|r| r.map_err(|e| uninstall_error(&e)));
+
+        let outcome = {
+            let mut entries = self.entries();
+            let entry = entries.entry(product.to_owned()).or_default();
+            entry.uninstalling = false;
+            match result {
+                Ok(uninstalled) => {
+                    entry.generation += 1;
+                    entry.installed = None;
+                    entry.partial = None;
+                    entry.progress = None;
+                    entry.state = Some(ProductState::NotInstalled);
+                    self.emit(product, &entries);
+                    Ok(UninstallOutcome {
+                        folder_removed: uninstalled.folder_removed,
+                        left_behind: uninstalled
+                            .left_behind
+                            .into_iter()
+                            .map(|item| LeftBehindView {
+                                path: display(&item.path),
+                                reason: item.reason,
+                            })
+                            .collect(),
+                        warnings: uninstalled.warnings,
+                    })
+                }
+                Err(err) => {
+                    let folder = Some(display(&library.join(product)));
+                    entry.state = Some(ProductState::Failed {
+                        error: err.clone(),
+                        folder,
+                        partial: false,
+                    });
+                    self.emit(product, &entries);
+                    Err(err)
+                }
+            }
+        };
+        self.job_finished.notify_one();
+        outcome
     }
 
     // ---- Play ----
@@ -1359,6 +1837,7 @@ impl<P: Spawn + 'static> Library<P> {
             let entry = entries.entry(product.to_owned()).or_default();
             if entry.job.is_some()
                 || entry.launching
+                || entry.uninstalling
                 || matches!(entry.state, Some(ProductState::Running { .. }))
             {
                 return Err(UiError::new(ErrorKind::Busy, BUSY));

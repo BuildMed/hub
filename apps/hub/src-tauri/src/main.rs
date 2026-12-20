@@ -6,6 +6,7 @@
 mod commands;
 mod config;
 mod elevation;
+mod headless;
 mod library;
 mod manifest;
 mod shell;
@@ -18,6 +19,13 @@ use std::sync::Arc;
 use tauri::{Emitter, Manager};
 
 fn main() {
+    // ADR 0004: headless commands (`--remove-products`, etc.) are handled
+    // before Tauri or any plugin starts, with their own elevation check and
+    // exit code.
+    if let Some(code) = headless::maybe_run() {
+        std::process::exit(code);
+    }
+
     // ADR 0004's elevation check: the hub runs with the player's normal
     // rights; an elevated start is refused, except on PCs where every app
     // runs as administrator (UAC off), where it warns once and carries on.
@@ -90,6 +98,8 @@ fn main() {
             commands::install_pause,
             commands::install_cancel,
             commands::product_play,
+            commands::product_repair,
+            commands::product_uninstall,
             commands::library_folders,
             commands::library_add,
             commands::library_set_default,

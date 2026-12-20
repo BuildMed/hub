@@ -667,6 +667,12 @@ impl Fs for Faulty {
     fn remove(&self, dir: &Self::Dir, name: &str) -> Result<(), FsError> {
         OsFs.remove(dir, name)
     }
+    fn remove_file(&self, dir: &Self::Dir, name: &str) -> Result<(), FsError> {
+        OsFs.remove_file(dir, name)
+    }
+    fn remove_empty_dir(&self, dir: &Self::Dir, name: &str) -> Result<(), FsError> {
+        OsFs.remove_empty_dir(dir, name)
+    }
     fn sync_dir(&self, dir: &Self::Dir) -> Result<(), FsError> {
         let is_builds = OsFs.path_of(dir).unwrap().file_name() == Some("builds".as_ref());
         if is_builds && self.0.lock().unwrap().builds_sync_fails {

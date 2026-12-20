@@ -74,10 +74,10 @@ use crate::trust::state::MAX_ROOTS;
 use crate::trust::{Evidence, Signed, Trust, TrustError, TrustStore};
 
 const BUILDS: &str = "builds";
-const ROOTS: &str = "roots";
+pub(crate) const ROOTS: &str = "roots";
 /// The files ADR 0004 allows directly in `.hub\`, besides `roots\`, with the
 /// most each may hold.
-const EVIDENCE_FILES: [(&str, usize); 5] = [
+pub(crate) const EVIDENCE_FILES: [(&str, usize); 5] = [
     ("release.json", MAX_RECORD_LEN),
     ("release.sig", MAX_SIGNATURE_FILE_LEN),
     ("descriptor.json", MAX_DESCRIPTOR_LEN),
@@ -769,7 +769,7 @@ impl<P: Spawn> Launcher<P> {
 /// large or unexpected, they are still learnt ([`Trust::learn_roots`]) before
 /// the launch is refused, so a revocation a damaged build carries isn't lost
 /// (ADR 0004, "A newer root found at launch is kept").
-fn read_evidence<F: Fs, S: TrustStore>(
+pub(crate) fn read_evidence<F: Fs, S: TrustStore>(
     fs: &F,
     trust: &Trust<S>,
     build_dir: &F::Dir,

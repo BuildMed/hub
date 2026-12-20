@@ -25,11 +25,15 @@ pub mod launch;
 mod net;
 pub mod path;
 pub mod record;
+#[cfg(any(unix, windows))]
+pub mod repair;
 #[cfg(not(target_family = "wasm"))]
 pub mod sign_in;
 mod strict;
 pub mod tester_key;
 pub mod trust;
+#[cfg(any(unix, windows))]
+pub mod uninstall;
 
 /// The engine's crate version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
