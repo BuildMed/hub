@@ -15,6 +15,8 @@ pub mod install;
 pub mod launch;
 pub mod path;
 pub mod record;
+#[cfg(not(target_family = "wasm"))]
+pub mod sign_in;
 mod strict;
 pub mod tester_key;
 pub mod trust;

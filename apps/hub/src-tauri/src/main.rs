@@ -9,6 +9,7 @@ mod elevation;
 mod library;
 mod manifest;
 mod shell;
+mod sign_in;
 mod tester_key;
 mod trust_store;
 
@@ -46,6 +47,7 @@ fn main() {
                 }),
             );
             app.manage(Arc::new(library));
+            sign_in::setup(app);
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -64,6 +66,10 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            sign_in::sign_in_status,
+            sign_in::sign_in,
+            sign_in::sign_in_cancel,
+            sign_in::sign_out,
             tester_key::tester_key_status,
             tester_key::tester_key_set,
             tester_key::tester_key_remove,

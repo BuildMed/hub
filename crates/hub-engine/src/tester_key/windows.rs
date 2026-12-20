@@ -60,6 +60,23 @@ fn last_error(op: StoreOp) -> StoreError {
 
 impl KeyStore for CredentialManager {
     fn load(&self) -> Result<Option<TesterKey>, StoreError> {
+        self.read_text()?
+            .map(|text| TesterKey::parse(text).map_err(|_| StoreError::Corrupt))
+            .transpose()
+    }
+
+    fn save(&self, key: &TesterKey) -> Result<(), StoreError> {
+        self.write_text(key.expose(), USER_NAME, COMMENT)
+    }
+
+    fn delete(&self) -> Result<(), StoreError> {
+        self.remove()
+    }
+}
+
+// The account session uses its own target and labels in the same per-user vault.
+impl CredentialManager {
+    pub(crate) fn read_text(&self) -> Result<Option<String>, StoreError> {
         let mut credential: *mut CREDENTIALW = ptr::null_mut();
         // SAFETY: `target` is NUL-terminated UTF-16 and outlives the call;
         // `credential` receives a buffer we free with `CredFree` below.
@@ -95,22 +112,30 @@ impl KeyStore for CredentialManager {
             CredFree(credential.cast());
             bytes
         };
-        let text = String::from_utf8(bytes).map_err(|_| StoreError::Corrupt)?;
-        TesterKey::parse(text)
+        String::from_utf8(bytes)
             .map(Some)
             .map_err(|_| StoreError::Corrupt)
     }
 
-    fn save(&self, key: &TesterKey) -> Result<(), StoreError> {
-        let blob = key.expose().as_bytes();
-        let mut user = wide(USER_NAME);
-        let mut comment = wide(COMMENT);
+    pub(crate) fn write_text(
+        &self,
+        text: &str,
+        user: &str,
+        comment: &str,
+    ) -> Result<(), StoreError> {
+        let blob = text.as_bytes();
+        if blob.len()
+            > windows_sys::Win32::Security::Credentials::CRED_MAX_CREDENTIAL_BLOB_SIZE as usize
+        {
+            return Err(StoreError::Corrupt);
+        }
+        let mut user = wide(user);
+        let mut comment = wide(comment);
         let mut target = self.target.clone();
         let credential = CREDENTIALW {
             Type: CRED_TYPE_GENERIC,
             TargetName: target.as_mut_ptr(),
             Comment: comment.as_mut_ptr(),
-            // A key is 52 ASCII bytes, far under CRED_MAX_CREDENTIAL_BLOB_SIZE.
             CredentialBlobSize: blob.len() as u32,
             // CredWriteW only reads the blob; the field is `*mut` in the API.
             CredentialBlob: blob.as_ptr().cast_mut(),
@@ -126,7 +151,7 @@ impl KeyStore for CredentialManager {
         Ok(())
     }
 
-    fn delete(&self) -> Result<(), StoreError> {
+    pub(crate) fn remove(&self) -> Result<(), StoreError> {
         // SAFETY: `target` is NUL-terminated UTF-16 and outlives the call.
         if unsafe { CredDeleteW(self.target.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
             return match last_error(StoreOp::Remove) {
