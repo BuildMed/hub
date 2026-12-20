@@ -3,20 +3,38 @@ set -u
 root=$(git rev-parse --show-toplevel) || exit 1
 bash "$root/scripts/guard.sh" --staged || exit 1
 
-rust_staged=$(git diff --cached --name-only --diff-filter=ACMR -- '*.rs' | head -n 1)
-if [ -n "$rust_staged" ] && [ -f "$root/Cargo.toml" ]; then
+root_rust_staged=$(git diff --cached --name-only --diff-filter=ACMR -- '*.rs' | grep -v '^worker/' | head -n 1)
+worker_staged=$(git diff --cached --name-only --diff-filter=ACMR -- 'worker/*.rs' | head -n 1)
+check_root=0
+check_worker=0
+if [ -n "$root_rust_staged" ] && git -C "$root" cat-file -e :Cargo.toml 2>/dev/null; then
+    check_root=1
+fi
+if [ -n "$worker_staged" ] && git -C "$root" cat-file -e :worker/Cargo.toml 2>/dev/null; then
+    check_worker=1
+fi
+if [ "$check_root" -eq 1 ] || [ "$check_worker" -eq 1 ]; then
     if ! command -v cargo >/dev/null 2>&1; then
         printf 'pre-commit: cargo is not on PATH, so formatting is not checked here; CI checks it.\n' >&2
-    elif ! (cd "$root" && cargo fmt --all -- --check >/dev/null 2>&1); then
-        printf 'pre-commit: Rust code is not formatted. Run "cargo fmt --all", stage the result, and commit again.\n' >&2
+        exit 0
+    fi
+    snap=$(mktemp -d) || exit 1
+    trap 'rm -rf "$snap"' EXIT
+    if ! (cd "$root" && git checkout-index -a --prefix="$snap/"); then
+        printf 'pre-commit: could not snapshot the index to check Rust formatting.\n' >&2
         exit 1
     fi
-fi
-worker_staged=$(git diff --cached --name-only --diff-filter=ACMR -- 'worker/*.rs' | head -n 1)
-if [ -n "$worker_staged" ] && command -v cargo >/dev/null 2>&1; then
-    if ! cargo fmt --manifest-path "$root/worker/Cargo.toml" -- --check >/dev/null 2>&1; then
-        printf 'pre-commit: worker/ is not formatted. Run "cargo fmt --manifest-path worker/Cargo.toml", stage the result, and commit again.\n' >&2
-        exit 1
+    if [ "$check_root" -eq 1 ]; then
+        if ! (cd "$snap" && cargo fmt --all -- --check >/dev/null 2>&1); then
+            printf 'pre-commit: staged Rust code is not formatted. Run "cargo fmt --all", stage the result, and commit again.\n' >&2
+            exit 1
+        fi
+    fi
+    if [ "$check_worker" -eq 1 ]; then
+        if ! (cd "$snap/worker" && cargo fmt -- --check >/dev/null 2>&1); then
+            printf 'pre-commit: staged worker/ Rust code is not formatted. Run "cargo fmt --manifest-path worker/Cargo.toml", stage the result, and commit again.\n' >&2
+            exit 1
+        fi
     fi
 fi
 exit 0
