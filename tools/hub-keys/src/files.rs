@@ -24,11 +24,13 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
     move |e| Error::Io(path.to_owned(), e)
 }
 
-/// Creates the new folder `out` and its private folder. `out` must not exist,
-/// its parent must, and neither may be inside a Git working tree.
-pub fn create_out(out: &Path) -> Result<Lockdown, Error> {
-    if std::fs::symlink_metadata(out).is_ok() {
-        return Err(Error::OutExists(out.to_owned()));
+/// Checks the destination without creating it. Its parent must exist
+/// outside any Git working tree, and even a dangling link counts as taken.
+pub fn check_out(out: &Path) -> Result<(), Error> {
+    match std::fs::symlink_metadata(out) {
+        Ok(_) => return Err(Error::OutExists(out.to_owned())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io(out)(e)),
     }
     let parent = match out.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -38,6 +40,12 @@ pub fn create_out(out: &Path) -> Result<Lockdown, Error> {
     if in_git_tree(&parent).map_err(io(&parent))? {
         return Err(Error::InRepo(out.to_owned()));
     }
+    Ok(())
+}
+
+/// Check again here: the destination may have changed during the prompt.
+pub fn create_out(out: &Path) -> Result<Lockdown, Error> {
+    check_out(out)?;
     create_dir(out, false)?;
     let private = out.join(PRIVATE_DIR);
     create_dir(&private, true)?;
