@@ -128,6 +128,9 @@ case "$1 ${2:-}" in
                 exit 0 ;;
             *"/git/ref/heads/"*)
                 ref_name=${endpoint#*/git/ref/heads/}
+                if [ -f "$state_dir/ref_stderr_warning" ]; then
+                    echo "warning: gh notice on stderr" >&2
+                fi
                 if [ -f "$state_dir/race_delete_after_first_check" ]; then
                     rm -f "$state_dir/race_delete_after_first_check"
                     git -C "$remote_repo" update-ref -d "refs/heads/$branch" 2>/dev/null || true
@@ -176,7 +179,8 @@ git -C "$repo" push -q origin main || { echo "could not push main" >&2; exit 2; 
 setup_pr_branch() { # branch_name
     local b=$1
     rm -f "$state_dir/merged" "$state_dir/auto_delete_on_merge" \
-        "$state_dir/race_delete_after_first_check" "$state_dir/prefix_match_array"
+        "$state_dir/race_delete_after_first_check" "$state_dir/prefix_match_array" \
+        "$state_dir/ref_stderr_warning"
     git -C "$repo" checkout -q -B "$b" main
     printf '%s\n' "$b" > "$repo/work-$b.txt"
     git -C "$repo" add "work-$b.txt"
@@ -281,6 +285,45 @@ else
 fi
 git -C "$remote" update-ref -d refs/heads/prefix-gone 2>/dev/null || true
 
+# 7b. gh stderr warning on ref lookup does not corrupt the SHA -------------------------------------------------------
+
+setup_pr_branch "stderr-warning"
+: > "$state_dir/ref_stderr_warning"
+out=$(run_land 2>"$err_file")
+rc=$?
+err=$(cat "$err_file")
+if [ "$rc" -eq 0 ] && [ -z "$err" ] \
+    && ! git -C "$remote" rev-parse -q --verify refs/heads/stderr-warning >/dev/null \
+    && ! git -C "$repo" rev-parse -q --verify refs/heads/stderr-warning >/dev/null \
+    && [[ $out == *"Deleted stderr-warning on GitHub"* ]]; then
+    ok "land.sh ignores gh stderr warnings when reading the remote branch SHA"
+else
+    bad "land.sh failed when gh emitted a stderr warning (rc=$rc err=$err out=$out)"
+fi
+
+# 7c. Failed remote delete keeps git push stderr for the 'delete by hand' message ------------------------------------
+
+setup_pr_branch "delete-refused"
+cat > "$remote/hooks/pre-receive" <<'HOOK'
+#!/usr/bin/env bash
+echo "protected branch: delete refused" >&2
+exit 1
+HOOK
+chmod +x "$remote/hooks/pre-receive"
+out=$(run_land 2>"$err_file")
+rc=$?
+err=$(cat "$err_file")
+rm -f "$remote/hooks/pre-receive"
+if [ "$rc" -eq 0 ] \
+    && git -C "$remote" rev-parse -q --verify refs/heads/delete-refused >/dev/null \
+    && [[ $err == *"could not delete delete-refused on GitHub"* ]] \
+    && [[ $err == *"protected branch: delete refused"* ]]; then
+    ok "land.sh preserves git push stderr when remote branch deletion fails"
+else
+    bad "land.sh should preserve git push stderr on failed remote delete (rc=$rc err=$err out=$out)"
+fi
+git -C "$remote" update-ref -d refs/heads/delete-refused 2>/dev/null || true
+
 # 8. Local symbolic ref is kept --------------------------------------------------------------------------------------
 
 setup_pr_branch "sym-target"
@@ -301,7 +344,7 @@ git -C "$repo" update-ref --no-deref -d refs/heads/sym-alias
 git -C "$repo" branch -q -D sym-target
 git -C "$remote" update-ref -d refs/heads/sym-target 2>/dev/null || true
 
-# 9. Bisect in a linked worktree keeps the branch and prints git branch -d -------------------------------------------
+# 9. Bisect in a linked worktree keeps the branch and prints git update-ref ------------------------------------------
 
 wt_bisect=$work/wt-bisect
 git -C "$repo" worktree add -q -b wt-bisect-branch "$wt_bisect" main
@@ -310,25 +353,34 @@ git -C "$wt_bisect" add b1.txt
 git -C "$wt_bisect" commit -q -m b1
 git -C "$wt_bisect" bisect start HEAD main >/dev/null 2>&1 || true
 setup_pr_branch "bisect-victim"
+sha_bisect=$(cat "$state_dir/sha")
 : > "$state_dir/auto_delete_on_merge"
 out=$(run_land 2>"$err_file")
 rc=$?
 if [ "$rc" -eq 0 ] \
     && git -C "$repo" rev-parse -q --verify refs/heads/bisect-victim >/dev/null \
     && [[ $out == *"bisect or rebase in progress"* ]] \
-    && [[ $out == *'git branch -d "bisect-victim"'* ]] \
-    && [[ $out != *"update-ref"* ]]; then
-    ok "land.sh detects bisect in linked worktree and suggests git branch -d"
+    && [[ $out == *"git update-ref --no-deref -d \"refs/heads/bisect-victim\" $sha_bisect"* ]] \
+    && [[ $out != *"git branch -d"* ]]; then
+    ok "land.sh detects bisect in linked worktree and suggests git update-ref"
 else
     bad "land.sh bisect check failed (rc=$rc out=$out)"
 fi
 git -C "$wt_bisect" bisect reset >/dev/null 2>&1 || true
 git -C "$repo" worktree remove --force "$wt_bisect"
-git -C "$repo" branch -q -D wt-bisect-branch bisect-victim
+if ! git -C "$repo" branch -d bisect-victim >/dev/null 2>&1 \
+    && git -C "$repo" update-ref --no-deref -d "refs/heads/bisect-victim" "$sha_bisect" \
+    && ! git -C "$repo" rev-parse -q --verify refs/heads/bisect-victim >/dev/null; then
+    ok "update-ref hint deletes the branch even when local main has not fetched the merge"
+else
+    bad "update-ref hint should delete bisect-victim while git branch -d refuses"
+fi
+git -C "$repo" branch -q -D wt-bisect-branch
 
-# 10. Branch checked out in a linked worktree prints git worktree remove && git branch -d ----------------------------
+# 10. Branch checked out in a linked worktree prints git worktree remove && git update-ref ---------------------------
 
 setup_pr_branch "checked-out-wt"
+sha_wt=$(cat "$state_dir/sha")
 wt_live=$work/wt-live
 git -C "$repo" worktree add -q "$wt_live" checked-out-wt
 : > "$state_dir/auto_delete_on_merge"
@@ -337,9 +389,9 @@ rc=$?
 if [ "$rc" -eq 0 ] \
     && git -C "$repo" rev-parse -q --verify refs/heads/checked-out-wt >/dev/null \
     && [[ $out == *"git worktree remove"* ]] \
-    && [[ $out == *'git branch -d "checked-out-wt"'* ]] \
-    && [[ $out != *"update-ref"* ]]; then
-    ok "land.sh keeps branch checked out in linked worktree and suggests git branch -d"
+    && [[ $out == *"git update-ref --no-deref -d \"refs/heads/checked-out-wt\" $sha_wt"* ]] \
+    && [[ $out != *"git branch -d"* ]]; then
+    ok "land.sh keeps branch checked out in linked worktree and suggests git update-ref"
 else
     bad "land.sh checked-out worktree check failed (rc=$rc out=$out)"
 fi
@@ -386,6 +438,48 @@ else
     bad "land.sh moved local branch check failed (rc=$rc out=$out)"
 fi
 git -C "$repo" branch -q -D local-moved
+
+# 13. Symlinked invocation of review-record.sh and land.sh resolves review-schema.sh and repo root -------------------
+
+make_symlink() { # target link
+    ln -s "$1" "$2" 2>/dev/null || true
+    if [ ! -L "$2" ]; then
+        rm -f "$2"
+        MSYS=winsymlinks:lnk ln -s "$1" "$2"
+    fi
+}
+
+link_dir=$work/symlinks
+mkdir -p "$link_dir"
+make_symlink "../repo/scripts/review-record.sh" "$link_dir/rr-link"
+make_symlink "rr-link" "$link_dir/rr-chain"
+make_symlink "../repo/scripts/land.sh" "$link_dir/land-link"
+
+setup_pr_branch "symlink-branch"
+sha_sym=$(cat "$state_dir/sha")
+rm -f "$state_dir/last_comment"
+if PATH="$mock_bin:$PATH" MOCK_GH_STATE="$state_dir" MOCK_GH_REMOTE="$remote" \
+        bash "$link_dir/rr-chain" 42 pass "$sha_sym" --model gpt-6.3-astra --account codex-hub --effort high --round 1 >/dev/null 2>&1 \
+    && [ -s "$state_dir/last_comment" ]; then
+    ok "review-record.sh works when invoked through chained relative symlinks"
+else
+    bad "review-record.sh failed when invoked through symlinks"
+fi
+
+jq -n --arg body "$(cat "$state_dir/last_comment")" \
+    '[{created_at:"2026-12-20T01:00:00Z", id:101, author_association:"OWNER", body:$body}]' > "$state_dir/comment_json"
+out=$(PATH="$mock_bin:$PATH" MOCK_GH_STATE="$state_dir" MOCK_GH_REMOTE="$remote" \
+    bash "$link_dir/land-link" 42 2>"$err_file")
+rc=$?
+err=$(cat "$err_file")
+if [ "$rc" -eq 0 ] && [ -z "$err" ] \
+    && ! git -C "$remote" rev-parse -q --verify refs/heads/symlink-branch >/dev/null \
+    && ! git -C "$repo" rev-parse -q --verify refs/heads/symlink-branch >/dev/null \
+    && [[ $out == *"Deleted the local symlink-branch"* ]]; then
+    ok "land.sh works when invoked through a relative symlink"
+else
+    bad "land.sh failed when invoked through a symlink (rc=$rc err=$err out=$out)"
+fi
 
 printf '\n%d passed, %d failed\n' "$passed" "$failed"
 [ "$failed" -eq 0 ]
