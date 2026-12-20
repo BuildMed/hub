@@ -479,6 +479,62 @@ fn bad_folders_are_refused_before_anything_starts() {
 }
 
 #[test]
+fn shutdown_exits_once_when_idle() {
+    let world = World::new("shutdown-idle");
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    rt().block_on(async {
+        assert!(lib.shutdown().await);
+        assert!(!lib.shutdown().await);
+    });
+}
+
+#[test]
+fn shutdown_waits_for_jobs_and_preserves_their_stop_policy() {
+    for phase in ["downloading", "activating", "cancelling"] {
+        let world = World::new(phase);
+        let (lib, _, _) = library(&world, MemoryStore::new());
+        let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+        rt().block_on(async {
+            match phase {
+                "activating" => {
+                    let mut entries = lib.entries();
+                    let entry = entries.get_mut(PRODUCT).unwrap();
+                    entry.job.as_mut().unwrap().activating = true;
+                }
+                "cancelling" => lib.cancel(PRODUCT).await.unwrap(),
+                _ => {}
+            }
+            let mut close = std::pin::pin!(lib.shutdown());
+            // Poll close first, before allowing the claimed job to finish.
+            tokio::select! {
+                biased;
+                _ = &mut close => panic!("exited while {phase}"),
+                () = std::future::ready(()) => {}
+            }
+            assert!(
+                !lib.shutdown().await,
+                "a second close must not bypass the wait"
+            );
+            lib.clone().run_install(PRODUCT.into(), target, run).await;
+            assert!(
+                tokio::time::timeout(Duration::from_secs(2), close)
+                    .await
+                    .unwrap()
+            );
+            match phase {
+                "activating" => assert!(matches!(state(&lib), ProductState::Installed { .. })),
+                "cancelling" => assert_eq!(state(&lib), ProductState::NotInstalled),
+                _ => assert!(matches!(state(&lib), ProductState::Paused { .. })),
+            }
+            assert_eq!(
+                lib.start_install(PRODUCT, None, None).unwrap_err().kind,
+                ErrorKind::Busy
+            );
+        });
+    }
+}
+
+#[test]
 fn pause_then_resume() {
     let world = World::new("pause");
     let (lib, _, _) = library(&world, MemoryStore::new());
