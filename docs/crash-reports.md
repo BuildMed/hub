@@ -15,20 +15,34 @@ To build an installer that reports, set the DSN in the same shell as `BUILDMED_H
 
 ## What it sends
 
-- **Panics** in the Tauri process, with a stack trace (the `panic` integration). Release builds use `panic = "abort"`; the hook still runs and sends the report, waiting up to two seconds, before the process stops.
-- **`log` records:** `error!` becomes an event and a Sentry log; `warn!` a breadcrumb and a Sentry log; `info!` a breadcrumb only. The hub doesn't use `tracing`, so there is no tracing integration.
-- **Release** `buildmed-hub@<crate version>`, the **environment**, the OS name and version, the CPU architecture and the Rust version.
-- **Traces:** the sample rate is 1.0 in debug builds and 0.1 in release builds. The hub starts no transactions yet, so nothing is traced today.
+**No text made at run time is sent.** The hub builds each report itself, field by field, from compile-time facts and a few numbers. A panic's message, and a log message with run-time arguments, are withheld, not cleaned up and sent: two rounds of redacting free text each left gaps.
 
-It doesn't send release-health sessions or metrics (those crate features are off), and it starts only after the headless commands and the elevation check, which must open no network connection (ADR 0004). Reports go through the engine's rustls client (`hub_engine::report_client`): HTTPS only, the platform's certificate verifier, no redirects, so the launcher keeps one TLS stack.
+| Report | What it holds |
+|---|---|
+| **Panic** (event) | Source file and line; never the message; the thread (`main`, `tokio-rt-worker` or `other`); stack frames: address, function name, source file, line |
+| **`log::error!`** (event and Sentry log) | Module, source file and line; the message only if it has no run-time arguments, otherwise "(message withheld: it has run-time text)" |
+| **`log::warn!`** (breadcrumb and Sentry log), **`log::info!`** (breadcrumb) | The same |
+| **Every report** | Release `buildmed-hub@<crate version>`, environment, OS name and numeric version, CPU architecture, a random ID for the run, and (events) the last 50 breadcrumbs |
+| **Panics, for symbols** | The hub's own executable as `buildmed-hub`: its load address, size and debug ID. No other loaded module |
+
+- **Source files** are cut to the repo path for our crates (`crates/hub-engine/src/net.rs`) and to the bare file name for others.
+- **Write log messages so they are useful:** a literal message is sent, one with `{}` isn't.
+- **Build inputs must hold no personal data:** a literal can take in build-time values (`env!`, `concat!`), and those are sent.
+- **Only the hub's own crates** (`buildmed_hub`, `hub_engine`) are logged. `reqwest`, `hyper`, `rustls` and `sentry`, which carry the reports, are ignored, so a failed report can't cause another.
+- **No traces, sessions or metrics.** The hub has no transactions; adding them needs its own review, since they would need the SDK's client.
+
+**How it is built:** `crash_reports.rs` uses the SDK's protocol types and HTTP transport only. It binds no client to the SDK's hub, so scopes, tags, extra data, users and `sentry::capture_*` calls lead nowhere, and the panic hook needs none of the hub's locks. Reporting starts only after the headless commands and the elevation check, which must open no network connection (ADR 0004). Reports go through the engine's rustls client (`hub_engine::report_client`): HTTPS only, the platform's certificate verifier, no redirects. A DSN that isn't `https` turns reports off at start.
+
+**Deadlines:** the panicking thread reads the location and walks its own stack for raw frame addresses, without the backtrace crate's global lock. A helper thread looks up names, builds the report, queues it and flushes, and the panicking thread waits for it at most two seconds. Then the previous hook runs, and release builds abort (`panic = "abort"`). The limit covers the reporting, not the operating system's own unwinder or the previous hook. If the helper can't finish in time (a stalled connection, or another thread holding the backtrace lock), the report may be lost. The flush on exit has the same limit.
+
+**What is lost** compared with sending redacted text: every panic message (`unwrap()`, `expect()` and `panic!` show only their location), the detail in formatted log messages (which file, product or error code), a log error's key-value data, runtime log targets, the names of other threads and loaded modules, the kernel's build string and Rust version, and the SDK's trace sampling. The location and stack trace say where a failure happened, not always why.
 
 ## Privacy
 
-- `send_default_pii` is off: no IP address, user or request data from the SDK.
-- The machine's hostname is never sent: `server_name` is fixed to `buildmed-hub`, and `before_send` clears it, along with `user` and `request`. Logs lose `server.address` and any `user.*` attribute.
-- **Paths are scrubbed** in every string of an event or log (messages, exception values, frame paths, the loaded-module list, breadcrumbs, extra data): the user's home folder (`USERPROFILE` or `HOME`) becomes `~`, and the name in any `/home/<name>`, `/Users/<name>`, `\Users\<name>` or `/root` path becomes `<user>`, which also covers the build machine's paths in frames. An event that can't be scrubbed is dropped, not sent.
-- **One setting on Sentry's side:** Sentry derives a rough location (country and city) from the connection's IP address even with `send_default_pii` off. Turning on "Prevent Storing of IP Addresses" in the project's Security & Privacy settings stops that; it is the owner's call, since it is an account setting.
-- **The tester licence (`docs/legal/tester-eula.md`, `tester-1`) says nothing about diagnostic data.** Before installers that report go to testers, the owner should approve wording that says the hub sends crash and error reports (what is in them, and that they hold no name, user folder or machine name), as a new licence version. Until then, build tester installers without the DSN, or accept the gap explicitly.
+- User names, folders, machine names, credentials and product names can only reach a report through run-time text, and none is sent. `log!` key-value pairs aren't read, a `log` target is replaced by the static module path, and other modules' names aren't sent because they show what is installed.
+- Tests check whole outgoing envelopes: planted values in panic text, thread names, `log` arguments, targets and attributes, tags, extra data, users and breadcrumbs must never appear.
+- **One setting on Sentry's side:** Sentry derives a rough location (country and city) from the connection's IP address although no report holds one. Turning on "Prevent Storing of IP Addresses" in the project's Security & Privacy settings stops that; it is the owner's call, since it is an account setting.
+- **The tester licence (`docs/legal/tester-eula.md`, `tester-1`) says nothing about diagnostic data.** Before installers that report go to testers, the owner should approve wording that says the hub sends crash and error reports (what is in them, and that they hold no name, user folder or machine name), as a new licence version. Until then, build tester installers without the DSN.
 
 ## Readable stack traces
 
@@ -44,8 +58,40 @@ This isn't wired in yet: there is no release workflow in CI, releases are built 
 
 ## The webview
 
-The Leptos UI (WebAssembly) isn't covered. Its panics go to the webview's console (`console_error_panic_hook`). A clean follow-up is a small Tauri command the UI's panic hook calls with the message, which the Tauri process reports through this same client and scrubbing; the Sentry browser SDK would need JavaScript, a wider CSP and a second set of privacy rules. `tauri-plugin-sentry` was looked at and not used: it calls itself experimental, injects the browser SDK into the webview, and its default features add a native minidump reporter.
+The Leptos UI (WebAssembly) isn't covered. Its panics go to the webview's console (`console_error_panic_hook`). A clean follow-up is a small Tauri command the UI's panic hook calls with the message, which the Tauri process reports the same way (so without run-time text); the Sentry browser SDK would need JavaScript, a wider CSP and a second set of privacy rules. `tauri-plugin-sentry` was looked at and not used: it calls itself experimental, injects the browser SDK into the webview, and its default features add a native minidump reporter.
+
+## Dependencies
+
+`sentry` 0.49.6 with default features off and `backtrace`, `contexts`, `debug-images`, `reqwest`, `rustls-no-provider` and `logs` on, and `backtrace` directly. Compared with the launcher before Sentry, these crates now ship (every release target, normal dependencies only; from `cargo tree -e normal,no-proc-macro`). Each one's licence text is in `licenses/THIRD-PARTY-NOTICES.txt`, generated by `python3 -I scripts/licences.py notices`; none needs more than that notice.
+
+| Crate | Version | Licence | Pulled in by |
+|---|---|---|---|
+| sentry | 0.49.6 | MIT | the launcher |
+| sentry-core | 0.49.6 | MIT | sentry |
+| sentry-types | 0.49.6 | MIT | sentry-core |
+| sentry-backtrace | 0.49.6 | MIT | sentry |
+| sentry-contexts | 0.49.6 | MIT | sentry |
+| sentry-debug-images | 0.49.6 | MIT | sentry |
+| addr2line | 0.27.1 | Apache-2.0 OR MIT | backtrace |
+| backtrace | 0.3.77 | MIT OR Apache-2.0 | the launcher, sentry-backtrace |
+| chacha20 | 0.10.2 | MIT OR Apache-2.0 | rand |
+| debugid | 0.8.0 | Apache-2.0 | sentry-types |
+| findshlibs | 0.10.2 | MIT OR Apache-2.0 | sentry-debug-images |
+| futures-sink | 0.3.34 | MIT OR Apache-2.0 | sentry's reqwest transport |
+| getrandom | 0.4.4 | MIT OR Apache-2.0 | rand |
+| gimli | 0.34.1 | MIT OR Apache-2.0 | addr2line |
+| hex | 0.4.3 | MIT OR Apache-2.0 | sentry-types |
+| hostname | 0.4.2 | MIT | sentry-contexts (never called) |
+| httpdate | 1.0.4 | MIT OR Apache-2.0 | sentry |
+| lazy_static | 1.5.1 | MIT OR Apache-2.0 | findshlibs |
+| object | 0.40.0 | Apache-2.0 OR MIT | backtrace |
+| os_info | 3.15.0 | MIT | sentry-contexts |
+| rand | 0.10.5 | MIT OR Apache-2.0 | sentry-core |
+| rand_core | 0.10.1 | MIT OR Apache-2.0 | rand |
+| rustc-demangle | 0.1.28 | MIT OR Apache-2.0 | backtrace |
+| uname | 0.1.1 | MIT OR Apache-2.0 | sentry-contexts (Linux, macOS) |
+| winapi | 0.3.9 | MIT OR Apache-2.0 | findshlibs (Windows) |
 
 ## Checking it end to end
 
-Verified on 2026-12-20 with a debug build on Linux (no display, so under `xvfb-run`, with `trunk serve` for the UI): a temporary debug-only trigger panicked a thread with "Sentry test error <timestamp>" through `crash_reports::init`'s real panic hook. Sentry received it as `HUB-1` ("panic: Sentry test error 1797813850"), with readable frames, `~` paths, release `buildmed-hub@0.1.0`, environment `development`, and no hostname or user. The trigger was then removed and the issue resolved. To repeat it, add a similar trigger locally, build with the DSN set, and run `sentry issue list buildmed/hub --query "Sentry test error" --period 1h`.
+Verified on 2026-12-20 with a debug build on Linux (no display, so under `xvfb-run`, with `trunk serve` for the UI): a temporary debug-only trigger panicked a thread with "Sentry test error <timestamp>" through `crash_reports::init`'s real panic hook. Sentry received it as `HUB-1` ("panic: Sentry test error 1797813850"), with readable frames, `~` paths, release `buildmed-hub@0.1.0`, environment `development`, and no hostname or user. The trigger was then removed and the issue resolved. After the redaction rework (2026-12-21), the same check through the hub's own panic hook gave `HUB-2`, with the payload's `/home/<user>/…` and `C:\Users\<user>\…` paths sent as `<path>`, readable in-app frames and no user name anywhere in the event; it was resolved too. Both predate the current design, which sends no payload text. To repeat it, add a similar trigger locally, build with the DSN set, and run `sentry issue list buildmed/hub --period 1h`.

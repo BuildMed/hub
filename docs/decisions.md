@@ -504,6 +504,16 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 |---|---|
 | Crash reports | **The official `sentry` crate (MIT) in the Tauri process**, not `tauri-plugin-sentry` (experimental, injects the browser SDK, native minidump reporter by default). Default features off: no native-tls, no release-health sessions, no metrics. Reports go through the engine's rustls client. `docs/crash-reports.md` has the details. |
 | Off by default | **Only builds with `BUILDMED_HUB_SENTRY_DSN` report** (`option_env!`), so development builds, CI and forks send nothing. Release `buildmed-hub@<version>`, environment `production` or `development` (or `BUILDMED_HUB_SENTRY_ENVIRONMENT`); trace sample rate 1.0 in debug and 0.1 in release. |
-| Privacy | **No default PII, no hostname, no user, and every path scrubbed** of the user's home folder and any user name before sending; an event that can't be scrubbed is dropped. Waiting for the owner: Sentry's "Prevent Storing of IP Addresses" setting (it derives country and city from the IP), and a line in the tester licence about crash reports before reporting installers go to testers. |
+| Privacy | **No default PII, no hostname, no user, and every path scrubbed** of the user's home folder and any user name before sending; an event that can't be scrubbed is dropped. Waiting for the owner: Sentry's "Prevent Storing of IP Addresses" setting (it derives country and city from the IP), and a line in the tester licence about crash reports before reporting installers go to testers. **Update 2026-12-21:** scrubbing is replaced by sending no run-time text; see below. |
 | Debug symbols | **Not wired yet.** Release builds need `debug = "line-tables-only"` with `split-debuginfo = "packed"` and a `sentry debug-files upload` after the build; to be checked on the Windows build machine first. |
 | The webview | **Not covered yet**; the follow-up is a Tauri command the UI's panic hook calls, reported through the same client. |
+
+## 2026-12-21 (crash reports without free text, after the reviews of PRs #137 and #138; the captain's direction, details by the Sentry lane)
+
+| Topic | Decision |
+|---|---|
+| No free text | **Reports hold no text made at run time.** The hub builds each one from typed compile-time facts (source file and line, function names, the version), never sends a panic's message, and withholds any log message with run-time arguments. Redacting free text was tried first; two reviews in a row found paths and credentials it missed, and it could damage protocol fields. The cost is context: `docs/crash-reports.md` says what is lost. |
+| No SDK client | **Only the `sentry` crate's protocol types and transport are used**, with no client bound to its hub. Scopes and integrations can't add data, and the panic hook can't wait on the hub's lock. This also means no traces for now; the hub had none. |
+| Log targets | **Only `buildmed_hub` and `hub_engine` records are reported**, so the crates that carry reports can't report their own failures in a loop. |
+| Deadlines | **Reporting a panic waits at most two seconds**: a helper thread does everything but the stack walk, which takes no lock of ours or the SDK's, and the previous hook runs either way. |
+| DSN | **Only `https` DSNs** turn reports on; the report client is HTTPS-only. |

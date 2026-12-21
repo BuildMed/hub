@@ -68,3 +68,7 @@ Notices for what isn't a Cargo dependency live as text files in `licenses/extra/
 Check this list against the plug-ins the built installer really contains whenever the Tauri version or the NSIS template changes. Fonts, art and sounds follow `AGENTS.md`'s font and art rules; each third-party one gets a credit file here.
 
 The WebView2 runtime isn't bundled: the installer downloads Microsoft's bootstrapper (ADR 0001), so it needs no notice in this file.
+
+## Crates added for crash reports
+
+[`docs/crash-reports.md`](crash-reports.md#dependencies) lists every crate Sentry reporting adds to what ships, with its version, licence and what pulls it in. Update that table when `sentry` or `backtrace` changes.
