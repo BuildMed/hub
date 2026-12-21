@@ -329,8 +329,8 @@ mod tests {
         let key = tester_key();
         sentry::Hub::run(hub, || {
             sentry::add_breadcrumb(Breadcrumb {
-                message: Some(r"opened C:\Users\Bob Smith\Desktop".into()),
-                data: [("user.email".to_owned(), "bob@example.com".into())]
+                message: Some(r"opened C:\Users\Quvbert Zyxnor\Desktop".into()),
+                data: [("user.email".to_owned(), "quvbert@example.com".into())]
                     .into_iter()
                     .collect(),
                 ..Default::default()
@@ -339,22 +339,22 @@ mod tests {
                 "hub_engine::sign_in",
                 log::Level::Warn,
                 format_args!("signing in with Bearer {key}"),
-                &[("user.id", "u-12345"), ("user.username", "bobsmith")],
+                &[("user.id", "u-12345"), ("user.username", "quvbertzyxnor")],
             );
             sentry::configure_scope(|scope| {
                 scope.set_user(Some(sentry::User {
                     id: Some("u-12345".into()),
-                    email: Some("bob@example.com".into()),
+                    email: Some("quvbert@example.com".into()),
                     ..Default::default()
                 }));
                 scope.set_extra(
                     "args",
-                    r"--tester-key secretvalue C:\Users\Bob Smith".into(),
+                    r"--tester-key secretvalue C:\Users\Quvbert Zyxnor".into(),
                 );
-                scope.set_tag("host", "BOBS-PC");
+                scope.set_tag("host", "QUVBERTS-PC");
             });
             let panic_text = format!(
-                r#"called `Result::unwrap()` on an `Err` value: open "C:\\Users\\bob.smith\\AppData\\Local\\org.buildmed.hub\\settings.json" with access_token=tok123456 and key {key} from \\BOBS-PC\share\x"#
+                r#"called `Result::unwrap()` on an `Err` value: open "C:\\Users\\quvbert.zyxnor\\AppData\\Local\\org.buildmed.hub\\settings.json" with access_token=tok123456 and key {key} from \\QUVBERTS-PC\share\x"#
             );
             sentry::capture_event(Event {
                 level: Level::Fatal,
@@ -372,8 +372,8 @@ mod tests {
                     stacktrace: Some(Stacktrace {
                         frames: vec![Frame {
                             function: Some("buildmed_hub::library::load".into()),
-                            filename: Some(r"D:\Games\BuildMed\src\library.rs".into()),
-                            abs_path: Some(r"D:\Games\BuildMed\src\library.rs".into()),
+                            filename: Some(r"D:\Qjvgames\BuildMed\src\library.rs".into()),
+                            abs_path: Some(r"D:\Qjvgames\BuildMed\src\library.rs".into()),
                             lineno: Some(42),
                             context_line: Some("let password = \"hunter2\";".into()),
                             ..Default::default()
@@ -385,14 +385,16 @@ mod tests {
                 .into(),
                 debug_meta: std::borrow::Cow::Owned(DebugMeta {
                     images: vec![DebugImage::Symbolic(SymbolicDebugImage {
-                        name: r"\\BOBS-PC\Games\Bob Smith\BuildMed Hub\buildmed-hub.exe".into(),
+                        name:
+                            r"\\QUVBERTS-PC\Qjvgames\Quvbert Zyxnor\BuildMed Hub\buildmed-hub.exe"
+                                .into(),
                         arch: None,
                         image_addr: 0.into(),
                         image_size: 0,
                         image_vmaddr: 0.into(),
                         id: Default::default(),
                         code_id: None,
-                        debug_file: Some("/Users/bob smith/hub.pdb".into()),
+                        debug_file: Some("/Users/quvbert zyxnor/hub.pdb".into()),
                     })],
                     ..Default::default()
                 }),
@@ -402,9 +404,9 @@ mod tests {
                 "hub_engine::download",
                 log::Level::Error,
                 format_args!(
-                    "GET https://bob:pw@dl.buildmed.org/v1/x?sig=abc failed for bob@example.com"
+                    "GET https://quvbert:zyxpass9@dl.buildmed.org/v1/x?sig=abc failed for quvbert@example.com"
                 ),
-                &[("user.email", "bob@example.com")],
+                &[("user.email", "quvbert@example.com")],
             );
         });
         client.flush(Some(Duration::from_secs(1)));
@@ -421,28 +423,35 @@ mod tests {
             "{out}"
         );
 
+        // The envelope lists the libraries this test really loaded, so the
+        // planted values are ones no library or symbol name contains (macOS
+        // loads `libobjc`, which has "bob" in it). Any letter case counts.
+        let lower = out.to_ascii_lowercase();
         for leak in [
-            "Bob",
-            "bob",
-            "Smith",
-            "BOBS-PC",
+            "Quvbert",
+            "Zyxnor",
+            "QUVBERTS-PC",
             "u-12345",
             "example.com",
             "AppData",
             "org.buildmed.hub",
-            "Games",
+            "Qjvgames",
             "hunter2",
             "tok123456",
             "secretvalue",
-            "_tk_",
+            "mhub_tk_",
+            "Zq3vX9kLm2",
             "user.username",
             "user.email",
             "user.id",
             "server_name",
             "abs_path",
-            "\"pw",
+            "zyxpass9",
         ] {
-            assert!(!out.contains(leak), "{leak:?} leaked:\n{out}");
+            assert!(
+                !lower.contains(&leak.to_ascii_lowercase()),
+                "{leak:?} leaked:\n{out}"
+            );
         }
         for var in ["HOME", "USERPROFILE", "USER", "USERNAME"] {
             if let Ok(value) = std::env::var(var)
