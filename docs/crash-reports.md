@@ -41,8 +41,8 @@ To build an installer that reports, set the DSN in the same shell as `BUILDMED_H
 
 - User names, folders, machine names, credentials and product names can only reach a report through run-time text, and none is sent. `log!` key-value pairs aren't read, a `log` target is replaced by the static module path, and other modules' names aren't sent because they show what is installed.
 - Tests check whole outgoing envelopes: planted values in panic text, thread names, `log` arguments, targets and attributes, tags, extra data, users and breadcrumbs must never appear.
-- **One setting on Sentry's side:** Sentry derives a rough location (country and city) from the connection's IP address although no report holds one. Turning on "Prevent Storing of IP Addresses" in the project's Security & Privacy settings stops that; it is the owner's call, since it is an account setting.
-- **The tester licence (`docs/legal/tester-eula.md`, `tester-1`) says nothing about diagnostic data.** Before installers that report go to testers, the owner should approve wording that says the hub sends crash and error reports (what is in them, and that they hold no name, user folder or machine name), as a new licence version. Until then, build tester installers without the DSN.
+- **IP addresses:** "Prevent Storing of IP Addresses" (`scrubIPAddresses`) is on for the `hub` project, read back on 2026-12-21. Sentry still works out a rough location (country, region and city) from the connection's address and stores that: a test report sent that day with the setting on had no IP address but did have a city.
+- **The tester licence** covers crash reports from version `tester-2` (`docs/legal/tester-eula.md`, section 12). A change to what a report holds, or to who receives it, means checking that section first. `BUILDMED_HUB_SENTRY_DSN` stays unset in tester builds until turning it on is decided separately.
 
 ## Readable stack traces
 

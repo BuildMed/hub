@@ -66,7 +66,7 @@ Then send the tester key to Andor privately (its contents only; the clipboard is
 ## E. Install the hub, then the tamper tests
 
 1. **A clean start.** On Andor, if a hub was installed before, uninstall it from Settings → Apps, then delete `%ProgramFiles%\BuildMed\Library\hub-test-app` (admin), `%ProgramData%\BuildMed\Hub\state\index\*` (admin) and `%LOCALAPPDATA%\org.buildmed.hub\trust`. Restart Andor's session if a hub process is still listed.
-2. **Install the hub.** Run the setup exe as a standard user. **Exactly one UAC prompt** appears; accept it. Accept the tester licence (`tester-1`), keep the default folder, finish with "Run BuildMed Hub" ticked. Check:
+2. **Install the hub.** Run the setup exe as a standard user. **Exactly one UAC prompt** appears; accept it. Accept the tester licence (`tester-2`), keep the default folder, finish with "Run BuildMed Hub" ticked. Check:
    - The hub opens. In Task Manager → Details (add the **Elevated** column with right-click → Select columns), `BuildMed Hub.exe` shows **No**.
    - `%ProgramFiles%\BuildMed\Library\` and `%ProgramData%\BuildMed\Hub\state\` exist.
 3. **The tester key.** In the hub, Settings → Account, paste the key and save. Go back to the library.

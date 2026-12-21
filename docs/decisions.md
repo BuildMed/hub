@@ -517,3 +517,11 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Log targets | **Only `buildmed_hub` and `hub_engine` records are reported**, so the crates that carry reports can't report their own failures in a loop. |
 | Deadlines | **Reporting a panic waits at most two seconds**: a helper thread does everything but the stack walk, which takes no lock of ours or the SDK's, and the previous hook runs either way. |
 | DSN | **Only `https` DSNs** turn reports on; the report client is HTTPS-only. |
+
+## 2026-12-21 (tester licence `tester-2`, crash reports; the owner, with the captain on the wording)
+
+| Topic | Decision |
+|---|---|
+| Crash-report clause | **The owner approved adding a crash-report clause to the tester licence.** The BuildMed captain wrote its wording, and it was shown to the owner that day. It is section 12 of version `tester-2`; GENERAL is now section 13, and section 10's list follows. Setup shows the licence again to anyone who accepted `tester-1`. |
+| IP addresses | **"Prevent Storing of IP Addresses" is on for the `hub` project** (read back that day). Sentry still stores a rough location worked out from the address (`docs/crash-reports.md`, "Privacy"). |
+| Turning reports on | **Separate, and not done.** `BUILDMED_HUB_SENTRY_DSN` stays unset in every build until it is decided. |
