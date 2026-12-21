@@ -5,9 +5,9 @@
 //! panics in the Tauri process and the hub's own `log` warnings and errors.
 //!
 //! **No text made at run time is sent.** Each report is built here, field by
-//! field, from compile-time facts (source file and line, function names,
-//! string literals of ours, the version) and a few numbers. A message with
-//! run-time arguments is withheld, never cleaned up and sent. The SDK's hub,
+//! field, from compile-time facts (source file and line, function names, the
+//! version) and a few numbers. A panic's message is never sent; a log
+//! message only when it has no run-time arguments. The SDK's hub,
 //! scopes, client and integrations aren't used, only its protocol types and
 //! HTTP transport: nothing set on a scope can reach a report, and the panic
 //! hook waits on none of the hub's locks.
@@ -18,7 +18,7 @@ use std::panic::PanicHookInfo;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, SystemTime};
 
-use backtrace::Backtrace;
+use backtrace::{Backtrace, BacktraceFrame};
 use sentry::integrations::{backtrace as frames, contexts, debug_images};
 use sentry::protocol::{
     Breadcrumb, Context, DebugImage, DebugMeta, DeviceContext, EnvelopeItem, Event, Exception,
@@ -59,6 +59,8 @@ const WITHHELD: &str = "(message withheld: it has run-time text)";
 
 const MAX_BREADCRUMBS: usize = 50;
 
+const MAX_FRAMES: usize = 256;
+
 static REPORTER: OnceLock<&'static Reporter> = OnceLock::new();
 
 thread_local! {
@@ -87,7 +89,7 @@ pub fn init() -> Guard {
                 if log::set_logger(reporter).is_ok() {
                     log::set_max_level(log::LevelFilter::Info);
                 }
-                reporter.install_hook();
+                reporter.install_hook(DEADLINE);
             }
             Err(e) => eprintln!("BuildMed Hub: crash reports are off ({e})"),
         }
@@ -140,7 +142,6 @@ struct Reporter {
 struct PanicFacts {
     /// The file, reduced by [`source_file`], and the line.
     at: Option<(String, u32)>,
-    literal: Option<&'static str>,
     thread: &'static str,
     /// Addresses only; the helper thread looks up the names.
     backtrace: Backtrace,
@@ -151,22 +152,14 @@ impl PanicFacts {
         let at = info
             .location()
             .and_then(|l| Some((source_file(l.file())?, l.line())));
-        // std hands over a `&'static str` payload only for a message without
-        // run-time arguments; anything formatted is a `String`.
-        let literal = info
-            .payload()
-            .downcast_ref::<&'static str>()
-            .copied()
-            .filter(|_| at.as_ref().is_some_and(|(file, _)| is_our_source(file)));
         Self {
             at,
-            literal,
             thread: match std::thread::current().name() {
                 Some("main") => "main",
                 Some("tokio-rt-worker") => "tokio-rt-worker",
                 _ => "other",
             },
-            backtrace: Backtrace::new_unresolved(),
+            backtrace: walk_stack(),
         }
     }
 }
@@ -188,15 +181,15 @@ impl Reporter {
     }
 
     /// Reports each panic, then runs the hook that was there before. The
-    /// panicking thread waits at most [`DEADLINE`], whatever locks it holds.
-    fn install_hook(&'static self) {
+    /// panicking thread waits at most `deadline`, whatever locks it holds.
+    fn install_hook(&'static self, deadline: Duration) {
         let next = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             if !HELPER.try_with(Cell::get).unwrap_or(true) {
                 let facts = PanicFacts::read(info);
-                within(DEADLINE, move || {
+                within(deadline, move || {
                     self.transport.send_envelope(self.panic_event(facts).into());
-                    self.transport.flush(DEADLINE)
+                    self.transport.flush(deadline)
                 });
             }
             next(info);
@@ -218,7 +211,9 @@ impl Reporter {
             fingerprint: vec!["panic".into(), at.clone().into()].into(),
             exception: vec![Exception {
                 ty: "panic".into(),
-                value: Some(format!("{at}: {}", facts.literal.unwrap_or(WITHHELD))),
+                // Never the payload: even a `&'static str` one can be made
+                // at run time (`panic_any` with a value from a `OnceLock`).
+                value: Some(at),
                 mechanism: Some(Mechanism {
                     ty: "panic".into(),
                     handled: Some(false),
@@ -409,10 +404,6 @@ fn source_file(path: &str) -> Option<String> {
     (!file.is_empty() && file.chars().all(plain)).then(|| file.to_owned())
 }
 
-fn is_our_source(file: &str) -> bool {
-    SOURCES.iter().any(|root| file.starts_with(root))
-}
-
 /// The leading digits and dots: a custom kernel's version can name anyone.
 fn numeric_version(version: &str) -> Option<String> {
     let end = version
@@ -420,6 +411,23 @@ fn numeric_version(version: &str) -> Option<String> {
         .unwrap_or(version.len());
     let version = version[..end].trim_matches('.');
     (!version.is_empty()).then(|| version.to_owned())
+}
+
+/// This thread's frame addresses, without the backtrace crate's global lock:
+/// another thread can hold that, and this runs before the deadline starts.
+fn walk_stack() -> Backtrace {
+    let mut frames: Vec<BacktraceFrame> = Vec::new();
+    // SAFETY: the crate's lock guards state that symbol lookup and 32-bit
+    // Windows walks share. On the targets we ship, a walk is only
+    // `_Unwind_Backtrace` or `RtlVirtualUnwind` over this thread's own stack.
+    // The closure doesn't panic.
+    unsafe {
+        backtrace::trace_unsynchronized(|frame| {
+            frames.push(frame.clone().into());
+            frames.len() < MAX_FRAMES
+        });
+    }
+    frames.into()
 }
 
 /// The frames up to the panic, each rebuilt from its address, function name
@@ -632,11 +640,16 @@ mod tests {
             stall: (case == "stall").then_some(Duration::from_secs(120)),
             ..Default::default()
         });
-        if matches!(case.as_str(), "stall" | "under_lock") {
+        if matches!(case.as_str(), "stall" | "under_lock" | "backtrace_lock") {
             // As in release builds, where the panic then aborts.
             std::panic::set_hook(Box::new(|_| std::process::abort()));
         }
-        reporter.install_hook();
+        // Looking up a debug build's symbols takes a second or more, so only
+        // the cases about the deadline use the real one.
+        reporter.install_hook(match case.as_str() {
+            "stall" | "backtrace_lock" => DEADLINE,
+            _ => Duration::from_secs(20),
+        });
         match case.as_str() {
             "texts" => {
                 for (text, _) in TEXTS {
@@ -649,12 +662,31 @@ mod tests {
                 }
                 let error = black_box(Err::<(), _>(CANARY.to_owned()));
                 let _ = std::thread::spawn(move || error.unwrap()).join();
+                // A `&'static str` payload made at run time.
+                static CONFIG: OnceLock<String> = OnceLock::new();
+                let value = CONFIG
+                    .get_or_init(|| std::env::var("PROBE").unwrap())
+                    .as_str();
+                let _ = std::thread::spawn(move || std::panic::panic_any(value)).join();
                 let expected = black_box(CANARY).to_owned();
                 let nothing = black_box(None::<u8>);
                 let _ = std::thread::spawn(move || nothing.expect(&expected)).join();
             }
-            "literal" => {
-                let _ = std::thread::spawn(|| panic!("our own literal")).join();
+            "plain" => {
+                let _ = std::thread::spawn(|| panic!("Qzvcanary7 literal")).join();
+            }
+            "backtrace_lock" => {
+                let (held, wait) = mpsc::channel();
+                std::thread::spawn(move || {
+                    // The crate holds its lock while this closure runs.
+                    backtrace::trace(|_| {
+                        let _ = held.send(());
+                        std::thread::sleep(Duration::from_secs(120));
+                        false
+                    });
+                });
+                wait.recv().unwrap();
+                panic!("held");
             }
             "stall" => panic!("stalled"),
             "under_lock" => {
@@ -671,24 +703,23 @@ mod tests {
 
     #[test]
     fn panics_send_no_run_time_text() {
-        let (sent, ok) = run_child("texts", &[]);
+        let (sent, ok) = run_child("texts", &[("PROBE", CANARY)]);
         assert!(ok);
         assert_eq!(
             sent.matches(r#""type":"event""#).count(),
-            TEXTS.len() + 2,
+            TEXTS.len() + 3,
             "{sent}"
         );
-        assert_eq!(sent.matches(WITHHELD).count(), TEXTS.len() + 2, "{sent}");
         assert_clean(&sent);
     }
 
     #[test]
-    fn panics_send_our_literals_and_where_they_happened() {
-        let (sent, ok) = run_child("literal", &[]);
+    fn panics_send_where_they_happened_and_no_message() {
+        let (sent, ok) = run_child("plain", &[]);
         assert!(ok);
         for kept in [
             "apps/hub/src-tauri/src/crash_reports.rs:",
-            ": our own literal",
+            r#""type":"panic","value":"apps/hub/src-tauri/src/crash_reports.rs:"#,
             r#""function":"buildmed_hub::crash_reports::tests::child"#,
             r#""filename":"apps/hub/src-tauri/src/crash_reports.rs""#,
             r#""in_app":true"#,
@@ -698,15 +729,16 @@ mod tests {
         ] {
             assert!(sent.contains(kept), "{kept:?} is missing:\n{sent}");
         }
+        assert_clean(&sent);
     }
 
     #[test]
     fn names_that_match_protocol_words_lose_nothing() {
         for name in ["fatal", "error", "panic", "native"] {
-            let (sent, ok) = run_child("literal", &[("USER", name), ("USERNAME", name)]);
+            let (sent, ok) = run_child("plain", &[("USER", name), ("USERNAME", name)]);
             assert!(ok);
             assert!(sent.contains(r#""level":"fatal""#), "{name}:\n{sent}");
-            assert!(sent.contains("our own literal"), "{name}:\n{sent}");
+            assert!(sent.contains(r#""type":"panic""#), "{name}:\n{sent}");
         }
     }
 
@@ -714,15 +746,20 @@ mod tests {
     fn a_panic_under_the_sdks_lock_is_sent_and_ends() {
         let (sent, ok) = run_child("under_lock", &[]);
         assert!(!ok, "the previous hook aborts");
-        assert!(sent.contains(": held"), "{sent}");
+        assert!(sent.contains(r#""type":"panic""#), "{sent}");
     }
 
     #[test]
-    fn a_stalled_transport_cannot_hold_a_panic() {
-        let start = Instant::now();
-        let (_, ok) = run_child("stall", &[]);
-        assert!(!ok, "the previous hook aborts");
-        assert!(start.elapsed() < DEADLINE + Duration::from_secs(10));
+    fn a_stall_or_a_held_lock_cannot_hold_a_panic() {
+        for case in ["stall", "backtrace_lock"] {
+            let start = Instant::now();
+            let (_, ok) = run_child(case, &[]);
+            assert!(!ok, "{case}: the previous hook aborts");
+            assert!(
+                start.elapsed() < DEADLINE + Duration::from_secs(10),
+                "{case}"
+            );
+        }
     }
 
     #[test]

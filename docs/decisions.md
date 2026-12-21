@@ -512,8 +512,8 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 
 | Topic | Decision |
 |---|---|
-| No free text | **Reports hold no text made at run time.** The hub builds each one from typed compile-time facts (source file and line, function names, literals of ours, the version) and withholds any message with run-time arguments. Redacting free text was tried first; two reviews in a row found paths and credentials it missed, and it could damage protocol fields. The cost is context: `docs/crash-reports.md` says what is lost. |
+| No free text | **Reports hold no text made at run time.** The hub builds each one from typed compile-time facts (source file and line, function names, the version), never sends a panic's message, and withholds any log message with run-time arguments. Redacting free text was tried first; two reviews in a row found paths and credentials it missed, and it could damage protocol fields. The cost is context: `docs/crash-reports.md` says what is lost. |
 | No SDK client | **Only the `sentry` crate's protocol types and transport are used**, with no client bound to its hub. Scopes and integrations can't add data, and the panic hook can't wait on the hub's lock. This also means no traces for now; the hub had none. |
 | Log targets | **Only `buildmed_hub` and `hub_engine` records are reported**, so the crates that carry reports can't report their own failures in a loop. |
-| Deadlines | **A panic holds the app for two seconds at most**: a helper thread does the work, and the previous hook runs either way. |
+| Deadlines | **Reporting a panic waits at most two seconds**: a helper thread does everything but the stack walk, which takes no lock of ours or the SDK's, and the previous hook runs either way. |
 | DSN | **Only `https` DSNs** turn reports on; the report client is HTTPS-only. |

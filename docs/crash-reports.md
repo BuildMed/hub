@@ -15,26 +15,27 @@ To build an installer that reports, set the DSN in the same shell as `BUILDMED_H
 
 ## What it sends
 
-**No text made at run time is sent.** The hub builds each report itself, field by field, from compile-time facts and a few numbers. A message with run-time arguments is withheld, not cleaned up and sent: two rounds of redacting free text each left gaps.
+**No text made at run time is sent.** The hub builds each report itself, field by field, from compile-time facts and a few numbers. A panic's message, and a log message with run-time arguments, are withheld, not cleaned up and sent: two rounds of redacting free text each left gaps.
 
 | Report | What it holds |
 |---|---|
-| **Panic** (event) | Source file and line; the message only if it is a string literal in our own crates, otherwise "(message withheld: it has run-time text)"; the thread (`main`, `tokio-rt-worker` or `other`); stack frames: address, function name, source file, line |
-| **`log::error!`** (event and Sentry log) | Module, source file and line; the message only if it has no run-time arguments |
+| **Panic** (event) | Source file and line; never the message; the thread (`main`, `tokio-rt-worker` or `other`); stack frames: address, function name, source file, line |
+| **`log::error!`** (event and Sentry log) | Module, source file and line; the message only if it has no run-time arguments, otherwise "(message withheld: it has run-time text)" |
 | **`log::warn!`** (breadcrumb and Sentry log), **`log::info!`** (breadcrumb) | The same |
 | **Every report** | Release `buildmed-hub@<crate version>`, environment, OS name and numeric version, CPU architecture, a random ID for the run, and (events) the last 50 breadcrumbs |
 | **Panics, for symbols** | The hub's own executable as `buildmed-hub`: its load address, size and debug ID. No other loaded module |
 
 - **Source files** are cut to the repo path for our crates (`crates/hub-engine/src/net.rs`) and to the bare file name for others.
-- **Write messages so they are useful:** a literal message is sent, one with `{}` isn't.
+- **Write log messages so they are useful:** a literal message is sent, one with `{}` isn't.
+- **Build inputs must hold no personal data:** a literal can take in build-time values (`env!`, `concat!`), and those are sent.
 - **Only the hub's own crates** (`buildmed_hub`, `hub_engine`) are logged. `reqwest`, `hyper`, `rustls` and `sentry`, which carry the reports, are ignored, so a failed report can't cause another.
 - **No traces, sessions or metrics.** The hub has no transactions; adding them needs its own review, since they would need the SDK's client.
 
 **How it is built:** `crash_reports.rs` uses the SDK's protocol types and HTTP transport only. It binds no client to the SDK's hub, so scopes, tags, extra data, users and `sentry::capture_*` calls lead nowhere, and the panic hook needs none of the hub's locks. Reporting starts only after the headless commands and the elevation check, which must open no network connection (ADR 0004). Reports go through the engine's rustls client (`hub_engine::report_client`): HTTPS only, the platform's certificate verifier, no redirects. A DSN that isn't `https` turns reports off at start.
 
-**Deadlines:** the panic hook reads the location, the literal and the raw frame addresses on the panicking thread. A helper thread looks up names, builds the report, queues it and flushes. The panicking thread waits at most two seconds, then runs the previous hook, and release builds abort (`panic = "abort"`). The flush on exit works the same way.
+**Deadlines:** the panicking thread reads the location and walks its own stack for raw frame addresses, without the backtrace crate's global lock. A helper thread looks up names, builds the report, queues it and flushes, and the panicking thread waits for it at most two seconds. Then the previous hook runs, and release builds abort (`panic = "abort"`). The limit covers the reporting, not the operating system's own unwinder or the previous hook. If the helper can't finish in time (a stalled connection, or another thread holding the backtrace lock), the report may be lost. The flush on exit has the same limit.
 
-**What is lost** compared with sending redacted text: the detail in formatted messages (which file, product or error code; `unwrap()` and `expect()` on an `Err` show only their location), a log error's key-value data, runtime log targets, the names of other threads and loaded modules, the kernel's build string and Rust version, and the SDK's trace sampling. The location and stack trace say where a failure happened, not always why.
+**What is lost** compared with sending redacted text: every panic message (`unwrap()`, `expect()` and `panic!` show only their location), the detail in formatted log messages (which file, product or error code), a log error's key-value data, runtime log targets, the names of other threads and loaded modules, the kernel's build string and Rust version, and the SDK's trace sampling. The location and stack trace say where a failure happened, not always why.
 
 ## Privacy
 
