@@ -28,23 +28,25 @@ serde_json = "1.0.157"
 tauri = { version = "2.13.1", features = [] }
 tokio = { version = "1.54.2", features = ["rt", "sync", "time", "macros"] }
 # Crash and error reports (`src/crash_reports.rs`). Off unless the build sets
-# `BUILDMED_HUB_SENTRY_DSN`. No default features: no native-tls (the engine's
-# rustls client carries the reports), no release-health sessions, no metrics.
+# `BUILDMED_HUB_SENTRY_DSN`. Only the SDK's protocol types, transport and
+# system lookups are used; the hub builds its own reports. No native-tls (the
+# engine's rustls client carries them).
 sentry = { version = "0.49.6", default-features = false, features = [
     "backtrace",
     "contexts",
     "debug-images",
-    "panic",
     "reqwest",
     "rustls-no-provider",
-    "log",
     "logs",
 ] }
+backtrace = "0.3.77"
 log = "0.4.35"
 
 # Tests publish a build with throwaway keys; hub-publish is a developer tool and never ships.
 [dev-dependencies]
 hub-publish = { path = "../../../tools/hub-publish" }
+# Key-value pairs on records, to check crash reports ignore them.
+log = { version = "0.4.35", features = ["kv"] }
 # Paused time for the download speed limit's tests.
 tokio = { version = "1.54.2", features = ["test-util"] }
 

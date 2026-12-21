@@ -4443,8 +4443,6 @@ Used by:
   sentry-contexts 0.49.6
   sentry-core 0.49.6
   sentry-debug-images 0.49.6
-  sentry-log 0.49.6
-  sentry-panic 0.49.6
   sentry-types 0.49.6
 ----------------------------------------------------------------------------------------------------
 MIT License

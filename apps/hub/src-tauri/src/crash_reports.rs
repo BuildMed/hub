@@ -1,17 +1,32 @@
 //! Crash and error reports to Sentry (`docs/crash-reports.md`).
 //!
 //! Off unless the build sets `BUILDMED_HUB_SENTRY_DSN` to an `https` DSN: a
-//! build without one starts no client and sends nothing. When on, it reports
-//! panics in the Tauri process and the hub's own `log` errors, with the hub's
-//! version and environment. Everything sent goes through [`redact`] first.
+//! build without one starts nothing and sends nothing. When on, it reports
+//! panics in the Tauri process and the hub's own `log` warnings and errors.
+//!
+//! **No text made at run time is sent.** Each report is built here, field by
+//! field, from compile-time facts (source file and line, function names,
+//! string literals of ours, the version) and a few numbers. A message with
+//! run-time arguments is withheld, never cleaned up and sent. The SDK's hub,
+//! scopes, client and integrations aren't used, only its protocol types and
+//! HTTP transport: nothing set on a scope can reach a report, and the panic
+//! hook waits on none of the hub's locks.
 
-mod redact;
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::panic::PanicHookInfo;
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::{Duration, SystemTime};
 
-use std::sync::{Arc, mpsc};
-use std::time::Duration;
-
-use sentry::integrations::log::LogFilter;
+use backtrace::Backtrace;
+use sentry::integrations::{backtrace as frames, contexts, debug_images};
+use sentry::protocol::{
+    Breadcrumb, Context, DebugImage, DebugMeta, DeviceContext, EnvelopeItem, Event, Exception,
+    Frame, Level, Log, LogAttribute, LogLevel, Map, Mechanism, OsContext, Stacktrace, TraceContext,
+    TraceId,
+};
 use sentry::types::{Dsn, Scheme};
+use sentry::{Envelope, Transport};
 
 /// The project's client key, set when the installer is built. It isn't a
 /// secret (Sentry calls it a public key), but a build without it sends
@@ -20,71 +35,71 @@ const DSN: Option<&str> = option_env!("BUILDMED_HUB_SENTRY_DSN");
 
 /// `production` for release builds and `development` for debug ones, unless
 /// the build names another (for example `beta`).
-const ENVIRONMENT: Option<&str> = option_env!("BUILDMED_HUB_SENTRY_ENVIRONMENT");
+const ENVIRONMENT: &str = match option_env!("BUILDMED_HUB_SENTRY_ENVIRONMENT") {
+    Some(name) => name,
+    None if cfg!(debug_assertions) => "development",
+    None => "production",
+};
 
-/// The longest the hub waits for reports to go, on exit or after a panic.
-/// The wait runs on its own thread, so a full queue or a stalled connection
-/// can't stretch it.
-const FLUSH_DEADLINE: Duration = Duration::from_secs(2);
+const RELEASE: &str = concat!(env!("CARGO_PKG_NAME"), "@", env!("CARGO_PKG_VERSION"));
 
-/// The only `log` targets reported: the hub's own crates. Everything else,
-/// in particular the HTTP and TLS crates that carry the reports (`reqwest`,
-/// `hyper`, `rustls`) and `sentry` itself, is ignored, so a failed report
-/// can't cause another.
-const LOG_TARGETS: &[&str] = &["buildmed_hub", "hub_engine"];
+/// The longest the hub waits for a report, on exit or after a panic. The
+/// work runs on a helper thread, so nothing it waits for can stretch this.
+const DEADLINE: Duration = Duration::from_secs(2);
 
-/// Keeps the client; dropping it flushes the queue within the deadline.
-pub struct Guard(Option<Arc<sentry::Client>>);
+/// The hub's own crates: the only `log` targets reported, and the frames
+/// marked as the app's. The HTTP and TLS crates that carry the reports
+/// aren't here, so a failed report can't cause another.
+const CRATES: &[&str] = &["buildmed_hub", "hub_engine"];
+
+/// Where those crates' sources live in the repo.
+const SOURCES: &[&str] = &["apps/hub/src-tauri/src/", "crates/hub-engine/src/"];
+
+const WITHHELD: &str = "(message withheld: it has run-time text)";
+
+const MAX_BREADCRUMBS: usize = 50;
+
+static REPORTER: OnceLock<&'static Reporter> = OnceLock::new();
+
+thread_local! {
+    /// Set on helper threads: a panic there isn't reported.
+    static HELPER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Flushes the queue, within the deadline, when dropped.
+pub struct Guard(());
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        if let Some(client) = self.0.take() {
-            flush_within(client, FLUSH_DEADLINE);
-        }
+        flush();
     }
 }
 
-/// Starts the client if this build has a DSN. Call it once, after the
+/// Starts reporting if this build has a DSN. Call it once, after the
 /// headless commands and the elevation check (which must open no network
 /// connection), before Tauri starts.
 pub fn init() -> Guard {
-    let Some(dsn) = DSN.map(str::trim).filter(|d| !d.is_empty()) else {
-        return Guard(None);
-    };
-    let dsn = match parse_dsn(dsn) {
-        Ok(dsn) => dsn,
-        Err(e) => {
-            eprintln!("BuildMed Hub: crash reports are off ({e})");
-            return Guard(None);
+    if let Some(dsn) = DSN.map(str::trim).filter(|d| !d.is_empty()) {
+        match transport(dsn) {
+            Ok(transport) => {
+                let reporter = Reporter::leak(transport);
+                let _ = REPORTER.set(reporter);
+                if log::set_logger(reporter).is_ok() {
+                    log::set_max_level(log::LevelFilter::Info);
+                }
+                reporter.install_hook();
+            }
+            Err(e) => eprintln!("BuildMed Hub: crash reports are off ({e})"),
         }
-    };
-    let http = match hub_engine::report_client() {
-        Ok(http) => http,
-        Err(e) => {
-            eprintln!("BuildMed Hub: crash reports are off ({e})");
-            return Guard(None);
-        }
-    };
-    let options = client_options(dsn, Arc::new(EngineTransport(http)));
-    let client = Arc::new(sentry::Client::from(options));
-    sentry::Hub::main().bind_client(Some(Arc::clone(&client)));
-
-    if log::set_boxed_logger(Box::new(logger())).is_ok() {
-        log::set_max_level(log::LevelFilter::Info);
     }
-    let next = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        report_panic(info);
-        next(info);
-    }));
-    Guard(Some(client))
+    Guard(())
 }
 
-/// Sends what is queued, waiting at most [`FLUSH_DEADLINE`]. Called before
-/// the hub exits, since Tauri's exit doesn't drop [`Guard`].
+/// Sends what is queued, waiting at most [`DEADLINE`]. Called before the hub
+/// exits, since Tauri's exit doesn't drop [`Guard`].
 pub fn flush() {
-    if let Some(client) = sentry::Hub::main().client() {
-        flush_within(client, FLUSH_DEADLINE);
+    if let Some(reporter) = REPORTER.get() {
+        reporter.flush(DEADLINE);
     }
 }
 
@@ -97,186 +112,700 @@ fn parse_dsn(dsn: &str) -> Result<Dsn, String> {
     Ok(dsn)
 }
 
-fn client_options(dsn: Dsn, transport: Arc<dyn sentry::TransportFactory>) -> sentry::ClientOptions {
-    use sentry::integrations::{backtrace, contexts, debug_images};
+/// Sentry's HTTP transport on the engine's client: one TLS stack, the
+/// platform's certificate verifier, HTTPS only.
+fn transport(dsn: &str) -> Result<Arc<dyn Transport>, String> {
+    let mut options = sentry::ClientOptions::new();
+    options.dsn = Some(parse_dsn(dsn)?);
+    let options =
+        sentry::TransportOptions::try_from_client_options(&options).ok_or("the DSN is missing")?;
+    Ok(Arc::new(
+        sentry::transports::ReqwestHttpTransportOptions::from(options)
+            .with_client(hub_engine::report_client()?)
+            .build(),
+    ))
+}
 
-    let environment = ENVIRONMENT.unwrap_or(if cfg!(debug_assertions) {
-        "development"
-    } else {
-        "production"
-    });
-    let mut options = sentry::ClientOptions::new()
-        .maybe_release(sentry::release_name!())
-        .environment(environment)
-        // No IP address, user or request data.
-        .send_default_pii(false)
-        // Set so the contexts integration doesn't fill in the machine's
-        // hostname; `redact::event` drops it from events too.
-        .server_name("buildmed-hub")
-        .traces_sample_rate(if cfg!(debug_assertions) { 1.0 } else { 0.1 })
-        .attach_stacktrace(true)
-        .in_app_include(["buildmed_hub", "hub_engine"])
-        // The defaults, minus the panic integration: `report_panic` replaces
-        // it, because its flush can block past any deadline.
-        .default_integrations(false)
-        .add_integration(backtrace::AttachStacktraceIntegration)
-        .add_integration(debug_images::DebugImagesIntegration::default())
-        .add_integration(contexts::ContextIntegration::default())
-        .add_integration(backtrace::ProcessStacktraceIntegration)
-        .before_send(redact::event)
-        .before_send_log(redact::log)
-        .shutdown_timeout(FLUSH_DEADLINE);
-    options.dsn = Some(dsn);
-    options.transport = Some(transport);
-    options
+struct Reporter {
+    transport: Arc<dyn Transport>,
+    /// Digits and dots only.
+    os_version: Option<String>,
+    /// Links this run's reports to each other; random, never stored.
+    trace: TraceId,
+    breadcrumbs: Mutex<VecDeque<Breadcrumb>>,
+}
+
+/// What the panic hook reads on the panicking thread. Nothing here holds
+/// run-time text.
+struct PanicFacts {
+    /// The file, reduced by [`source_file`], and the line.
+    at: Option<(String, u32)>,
+    literal: Option<&'static str>,
+    thread: &'static str,
+    /// Addresses only; the helper thread looks up the names.
+    backtrace: Backtrace,
+}
+
+impl PanicFacts {
+    fn read(info: &PanicHookInfo<'_>) -> Self {
+        let at = info
+            .location()
+            .and_then(|l| Some((source_file(l.file())?, l.line())));
+        // std hands over a `&'static str` payload only for a message without
+        // run-time arguments; anything formatted is a `String`.
+        let literal = info
+            .payload()
+            .downcast_ref::<&'static str>()
+            .copied()
+            .filter(|_| at.as_ref().is_some_and(|(file, _)| is_our_source(file)));
+        Self {
+            at,
+            literal,
+            thread: match std::thread::current().name() {
+                Some("main") => "main",
+                Some("tokio-rt-worker") => "tokio-rt-worker",
+                _ => "other",
+            },
+            backtrace: Backtrace::new_unresolved(),
+        }
+    }
+}
+
+impl Reporter {
+    /// Leaked on purpose: the hook and the logger live as long as the
+    /// process, and dropping the SDK's transport can block.
+    fn leak(transport: Arc<dyn Transport>) -> &'static Self {
+        let os_version = match contexts::utils::os_context() {
+            Some(Context::Os(os)) => os.version.as_deref().and_then(numeric_version),
+            _ => None,
+        };
+        Box::leak(Box::new(Self {
+            transport,
+            os_version,
+            trace: TraceId::default(),
+            breadcrumbs: Mutex::default(),
+        }))
+    }
+
+    /// Reports each panic, then runs the hook that was there before. The
+    /// panicking thread waits at most [`DEADLINE`], whatever locks it holds.
+    fn install_hook(&'static self) {
+        let next = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if !HELPER.try_with(Cell::get).unwrap_or(true) {
+                let facts = PanicFacts::read(info);
+                within(DEADLINE, move || {
+                    self.transport.send_envelope(self.panic_event(facts).into());
+                    self.transport.flush(DEADLINE)
+                });
+            }
+            next(info);
+        }));
+    }
+
+    fn flush(&'static self, deadline: Duration) -> bool {
+        within(deadline, move || self.transport.flush(deadline))
+    }
+
+    fn panic_event(&self, mut facts: PanicFacts) -> Event<'static> {
+        facts.backtrace.resolve();
+        let at = facts.at.map_or_else(
+            || "unknown".to_owned(),
+            |(file, line)| format!("{file}:{line}"),
+        );
+        Event {
+            level: Level::Fatal,
+            fingerprint: vec!["panic".into(), at.clone().into()].into(),
+            exception: vec![Exception {
+                ty: "panic".into(),
+                value: Some(format!("{at}: {}", facts.literal.unwrap_or(WITHHELD))),
+                mechanism: Some(Mechanism {
+                    ty: "panic".into(),
+                    handled: Some(false),
+                    ..Default::default()
+                }),
+                stacktrace: stacktrace(&facts.backtrace),
+                ..Default::default()
+            }]
+            .into(),
+            tags: [("thread".to_owned(), facts.thread.to_owned())].into(),
+            debug_meta: std::borrow::Cow::Owned(DebugMeta {
+                images: own_image().into_iter().collect(),
+                ..Default::default()
+            }),
+            ..self.event()
+        }
+    }
+
+    /// What every event carries.
+    fn event(&self) -> Event<'static> {
+        let contexts: Map<String, Context> = [
+            (
+                "os".to_owned(),
+                Context::from(OsContext {
+                    name: Some(std::env::consts::OS.into()),
+                    version: self.os_version.clone(),
+                    ..Default::default()
+                }),
+            ),
+            (
+                "device".to_owned(),
+                DeviceContext {
+                    arch: Some(std::env::consts::ARCH.into()),
+                    ..Default::default()
+                }
+                .into(),
+            ),
+            (
+                "trace".to_owned(),
+                TraceContext {
+                    trace_id: self.trace,
+                    ..Default::default()
+                }
+                .into(),
+            ),
+        ]
+        .into();
+        Event {
+            platform: "native".into(),
+            release: Some(RELEASE.into()),
+            environment: Some(ENVIRONMENT.into()),
+            contexts,
+            // Never waits: a panic can interrupt a thread that holds this.
+            breadcrumbs: self
+                .breadcrumbs
+                .try_lock()
+                .map(|b| b.iter().cloned().collect::<Vec<_>>())
+                .unwrap_or_default()
+                .into(),
+            ..Default::default()
+        }
+    }
 }
 
 /// `log` records from the hub's own crates: errors become events and Sentry
-/// logs, warnings breadcrumbs and Sentry logs, info breadcrumbs only.
-fn log_filter(md: &log::Metadata<'_>) -> LogFilter {
-    let ours = LOG_TARGETS.iter().any(|t| {
-        md.target()
-            .strip_prefix(t)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
-    });
-    if !ours {
-        return LogFilter::Ignore;
+/// logs, warnings breadcrumbs and Sentry logs, info breadcrumbs only. A
+/// record's text is sent only when it has no run-time arguments; its
+/// key-value pairs are never read.
+impl log::Log for Reporter {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::Level::Info && our_crate(metadata.target()).is_some()
     }
-    match md.level() {
-        log::Level::Error => LogFilter::Event | LogFilter::Log,
-        log::Level::Warn => LogFilter::Breadcrumb | LogFilter::Log,
-        log::Level::Info => LogFilter::Breadcrumb,
-        _ => LogFilter::Ignore,
-    }
-}
 
-fn logger() -> impl log::Log {
-    sentry::integrations::log::SentryLogger::new().filter(log_filter)
-}
+    fn log(&self, record: &log::Record<'_>) {
+        let Some(krate) = our_crate(record.target()).filter(|_| self.enabled(record.metadata()))
+        else {
+            return;
+        };
+        // A target can be made at run time; the module path can't.
+        let module = record
+            .module_path_static()
+            .filter(|m| our_crate(m).is_some())
+            .unwrap_or(krate);
+        let at = record
+            .file_static()
+            .and_then(source_file)
+            .zip(record.line());
+        let body = record.args().as_str().unwrap_or(WITHHELD);
+        let (level, log_level) = match record.level() {
+            log::Level::Error => (Level::Error, LogLevel::Error),
+            log::Level::Warn => (Level::Warning, LogLevel::Warn),
+            _ => (Level::Info, LogLevel::Info),
+        };
 
-/// The panic hook: reports the panic, then waits for it to go, at most
-/// [`FLUSH_DEADLINE`], before the previous hook runs (and, in release
-/// builds, the process aborts).
-fn report_panic(info: &std::panic::PanicHookInfo<'_>) {
-    let event = sentry::integrations::panic::PanicIntegration::new().event_from_panic_info(info);
-    sentry::Hub::with_active(|hub| {
-        hub.capture_event(event);
-        if let Some(client) = hub.client() {
-            flush_within(client, FLUSH_DEADLINE);
+        if record.level() == log::Level::Error {
+            let place = at.as_ref().map_or_else(
+                || module.to_owned(),
+                |(file, line)| format!("{file}:{line}"),
+            );
+            self.transport.send_envelope(
+                Event {
+                    level,
+                    logger: Some(module.into()),
+                    message: Some(format!("{place}: {body}")),
+                    fingerprint: vec!["log".into(), place.into()].into(),
+                    ..self.event()
+                }
+                .into(),
+            );
+        } else if let Ok(mut breadcrumbs) = self.breadcrumbs.try_lock() {
+            if breadcrumbs.len() == MAX_BREADCRUMBS {
+                breadcrumbs.pop_front();
+            }
+            breadcrumbs.push_back(Breadcrumb {
+                ty: "log".into(),
+                level,
+                category: Some(module.into()),
+                message: Some(body.into()),
+                ..Default::default()
+            });
         }
-    });
+
+        if record.level() <= log::Level::Warn {
+            let mut attributes: Map<String, LogAttribute> = [
+                ("sentry.release", RELEASE),
+                ("sentry.environment", ENVIRONMENT),
+                ("os.name", std::env::consts::OS),
+                ("logger.target", module),
+            ]
+            .map(|(k, v)| (k.to_owned(), v.into()))
+            .into();
+            if let Some(version) = &self.os_version {
+                attributes.insert("os.version".into(), version.clone().into());
+            }
+            if let Some((file, line)) = at {
+                attributes.insert("logger.file".into(), file.into());
+                attributes.insert("logger.line".into(), line.into());
+            }
+            let mut envelope = Envelope::new();
+            envelope.add_item(EnvelopeItem::from(vec![Log {
+                level: log_level,
+                body: body.into(),
+                trace_id: Some(self.trace),
+                timestamp: SystemTime::now(),
+                severity_number: None,
+                attributes,
+            }]));
+            self.transport.send_envelope(envelope);
+        }
+    }
+
+    fn flush(&self) {}
 }
 
-/// Flushes on a helper thread and waits at most `deadline` for it. The
+/// Runs `work` on a helper thread and waits at most `deadline` for it. The
 /// SDK's own flush queues its request with a blocking send before its
 /// timeout starts, so it can't be trusted to return in time.
-fn flush_within(client: Arc<sentry::Client>, deadline: Duration) -> bool {
+fn within(deadline: Duration, work: impl FnOnce() -> bool + Send + 'static) -> bool {
     let (done, wait) = mpsc::sync_channel(1);
     let spawned = std::thread::Builder::new()
-        .name("crash-report-flush".into())
+        .name("crash-reports".into())
         .spawn(move || {
-            let _ = done.send(client.flush(Some(deadline)));
+            HELPER.set(true);
+            let _ = done.send(work());
         });
     spawned.is_ok() && wait.recv_timeout(deadline).unwrap_or(false)
 }
 
-/// Sentry's reqwest transport on the engine's client.
-struct EngineTransport(hub_engine::ReportClient);
+/// Which of [`CRATES`] a module path or `log` target belongs to.
+fn our_crate(path: &str) -> Option<&'static str> {
+    CRATES.iter().copied().find(|name| {
+        path.strip_prefix(name)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+    })
+}
 
-impl sentry::TransportFactory for EngineTransport {
-    fn create_transport_with_options(
-        &self,
-        options: sentry::TransportOptions,
-    ) -> Arc<dyn sentry::Transport> {
-        Arc::new(
-            sentry::transports::ReqwestHttpTransportOptions::from(options)
-                .with_client(self.0.clone())
-                .build(),
-        )
+/// A compiler-recorded source path as it may be sent: from the repo's root
+/// for our crates, otherwise the bare file name, since the folders name the
+/// build machine's.
+fn source_file(path: &str) -> Option<String> {
+    let path = path.replace('\\', "/");
+    let ours = SOURCES.iter().find_map(|root| {
+        let at = path.rfind(root)?;
+        (at == 0 || path[..at].ends_with('/')).then(|| &path[at..])
+    });
+    let file = ours.or_else(|| path.rsplit('/').next())?;
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/_-.+".contains(c);
+    (!file.is_empty() && file.chars().all(plain)).then(|| file.to_owned())
+}
+
+fn is_our_source(file: &str) -> bool {
+    SOURCES.iter().any(|root| file.starts_with(root))
+}
+
+/// The leading digits and dots: a custom kernel's version can name anyone.
+fn numeric_version(version: &str) -> Option<String> {
+    let end = version
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(version.len());
+    let version = version[..end].trim_matches('.');
+    (!version.is_empty()).then(|| version.to_owned())
+}
+
+/// The frames up to the panic, each rebuilt from its address, function name
+/// and reduced source file.
+fn stacktrace(backtrace: &Backtrace) -> Option<Stacktrace> {
+    let mut trace: Vec<Frame> = frames::backtrace_to_stacktrace(backtrace)?
+        .frames
+        .into_iter()
+        .map(|frame| {
+            // A symbol never needs a slash; one that has it may hold a path.
+            let function = frame
+                .function
+                .filter(|f| f.len() <= 512 && !f.contains(['/', '\\']));
+            let in_app = function
+                .as_deref()
+                .is_some_and(|f| our_crate(f.trim_start_matches(['<', '&'])).is_some());
+            Frame {
+                filename: frame.abs_path.as_deref().and_then(source_file),
+                function,
+                lineno: frame.lineno,
+                instruction_addr: frame.instruction_addr,
+                in_app: Some(in_app),
+                ..Default::default()
+            }
+        })
+        .collect();
+    // Oldest first: drop the panic machinery and this module's hook.
+    if let Some(panic) = trace.iter().position(|f| {
+        f.function.as_deref().is_some_and(|f| {
+            f.contains("rust_begin_unwind") || f.contains("panicking::begin_panic")
+        })
+    }) {
+        trace.truncate(panic);
     }
+    Some(Stacktrace {
+        frames: trace,
+        ..Default::default()
+    })
+}
+
+/// The hub's own executable, which is what the release's debug symbols are
+/// for, under a fixed name: a player can rename or move the file. Other
+/// loaded modules aren't sent, since they show what is installed.
+fn own_image() -> Option<DebugImage> {
+    let here = own_image as *const () as u64;
+    debug_images::debug_images()
+        .into_iter()
+        .find_map(|image| match image {
+            DebugImage::Symbolic(mut image)
+                if (image.image_addr.0..image.image_addr.0.saturating_add(image.image_size))
+                    .contains(&here) =>
+            {
+                image.name = "buildmed-hub".into();
+                image.debug_file = None;
+                Some(DebugImage::Symbolic(image))
+            }
+            _ => None,
+        })
 }
 
 #[cfg(test)]
 mod tests {
-    //! These run the real client options against a transport that keeps
-    //! each envelope as the bytes that would go over the wire.
+    //! These check whole envelopes, as the bytes that would go over the
+    //! wire. A panic hook is process-wide, so its tests run this test binary
+    //! again as a child ([`child`]), which prints its envelopes.
 
-    use std::sync::Mutex;
+    use std::hint::black_box;
+    use std::io::Read;
+    use std::process::{Command, Stdio};
     use std::time::Instant;
-
-    use sentry::protocol::{
-        Breadcrumb, DebugImage, DebugMeta, Event, Exception, Frame, Level, Mechanism, Stacktrace,
-        SymbolicDebugImage,
-    };
 
     use super::*;
 
-    type OnSend = Box<dyn Fn() + Send + Sync>;
+    const CASE: &str = "BUILDMED_HUB_CRASH_REPORT_CASE";
+    const WIRE: &str = "WIRE ";
+    const CANARY: &str = "Qzvcanary7";
+
+    /// Run-time texts, and the parts of them that must never be sent: every
+    /// form that got through the redaction this design replaced.
+    const TEXTS: &[(&str, &[&str])] = &[
+        (r"open D:\Games\Clinic West", &["Clinic", "West"]),
+        (
+            "open /Users/O'Connor/PrivateCase/app",
+            &["Connor", "PrivateCase"],
+        ),
+        (
+            "open /Applications/BuildMed PatientAlpha",
+            &["PatientAlpha"],
+        ),
+        (r#"run --password "Zebra77""#, &["Zebra77"]),
+        ("Bearer  Mango42", &["Mango42"]),
+        ("Authorization: Basic YTpi", &["YTpi"]),
+        (r#"password="crow river""#, &["crow", "river"]),
+        (r"C:\Users\Quvbert Zyxnor\Desktop", &["Quvbert", "Zyxnor"]),
+        (r"C:\\Users\\quvbert.zyxnor\\AppData", &["AppData"]),
+        (r"\\QUVBERTS-PC\share\x", &["QUVBERTS-PC"]),
+        (
+            "https://quvbert:zyxpass9@example.com/x?sig=qjvsig",
+            &["zyxpass9", "example.com", "qjvsig"],
+        ),
+        ("key Zq3vX9kLm2Np8Rt5Wy7Bc4Df6Gh1Jk0Ls", &["Zq3vX9kLm2"]),
+        ("plain Qzvcanary7 words", &[CANARY]),
+    ];
 
     #[derive(Default)]
     struct Wire {
         sent: Mutex<Vec<String>>,
-        on_send: Option<OnSend>,
-        stall: Duration,
+        /// Print each envelope, for the parent process.
+        print: bool,
+        stall: Option<Duration>,
+        on_send: OnceLock<Box<dyn Fn() + Send + Sync>>,
     }
 
-    impl sentry::Transport for Wire {
-        fn send_envelope(&self, envelope: sentry::Envelope) {
+    impl Transport for Wire {
+        fn send_envelope(&self, envelope: Envelope) {
+            if let Some(stall) = self.stall {
+                std::thread::sleep(stall);
+            }
             let mut bytes = Vec::new();
             envelope.to_writer(&mut bytes).expect("envelope serialises");
-            self.sent
-                .lock()
-                .unwrap()
-                .push(String::from_utf8_lossy(&bytes).into_owned());
-            if let Some(on_send) = &self.on_send {
+            let text = String::from_utf8(bytes).expect("UTF-8");
+            if self.print {
+                let lines: String = text.lines().map(|l| format!("\n{WIRE}{l}")).collect();
+                println!("{lines}");
+            }
+            self.sent.lock().unwrap().push(text);
+            if let Some(on_send) = self.on_send.get() {
                 on_send();
             }
         }
 
         fn flush(&self, _timeout: Duration) -> bool {
             // A stalled endpoint that ignores the timeout.
-            std::thread::sleep(self.stall);
+            if let Some(stall) = self.stall {
+                std::thread::sleep(stall);
+            }
             true
         }
     }
 
-    fn dsn() -> Dsn {
-        "https://public@o1.ingest.example.com/1".parse().unwrap()
+    fn reporter(wire: Wire) -> (&'static Reporter, Arc<Wire>) {
+        log::set_max_level(log::LevelFilter::Info);
+        let wire = Arc::new(wire);
+        (Reporter::leak(wire.clone()), wire)
     }
 
-    fn client(wire: Arc<Wire>) -> Arc<sentry::Client> {
-        Arc::new(sentry::Client::from(client_options(dsn(), Arc::new(wire))))
+    #[track_caller]
+    fn assert_clean(sent: &str) {
+        let lower = sent.to_ascii_lowercase();
+        let parts = TEXTS.iter().flat_map(|(_, parts)| *parts);
+        for part in parts.chain(&["user.", "server_name", "abs_path", "extra"]) {
+            assert!(
+                !lower.contains(&part.to_ascii_lowercase()),
+                "{part:?} leaked:\n{sent}"
+            );
+        }
     }
 
-    fn sent(wire: &Wire) -> String {
-        wire.sent.lock().unwrap().join("\n")
+    /// Runs `case` in a child process and returns what it sent. Fails if the
+    /// child is still running after 30 seconds.
+    fn run_child(case: &str, envs: &[(&str, &str)]) -> (String, bool) {
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "crash_reports::tests::child",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(CASE, case)
+            .envs(envs.iter().copied())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let _ = stdout.read_to_end(&mut out);
+            String::from_utf8_lossy(&out).into_owned()
+        });
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if start.elapsed() > Duration::from_secs(30) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the {case:?} child hung");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let sent = reader
+            .join()
+            .unwrap()
+            .lines()
+            .filter_map(|l| l.trim_end().strip_prefix(WIRE).map(|l| format!("{l}\n")))
+            .collect();
+        (sent, status.success())
     }
 
-    fn record(
-        target: &str,
-        level: log::Level,
-        message: std::fmt::Arguments<'_>,
-        kv: &[(&str, &str)],
-    ) {
-        let logger = logger();
-        let kvs: Vec<(&str, &str)> = kv.to_vec();
-        log::Log::log(
-            &logger,
-            &log::Record::builder()
-                .target(target)
-                .level(level)
-                .args(message)
-                .key_values(&kvs)
-                .build(),
+    #[test]
+    #[ignore = "run by the other tests as a child process"]
+    fn child() {
+        let Ok(case) = std::env::var(CASE) else {
+            return;
+        };
+        let (reporter, _) = reporter(Wire {
+            print: true,
+            stall: (case == "stall").then_some(Duration::from_secs(120)),
+            ..Default::default()
+        });
+        if matches!(case.as_str(), "stall" | "under_lock") {
+            // As in release builds, where the panic then aborts.
+            std::panic::set_hook(Box::new(|_| std::process::abort()));
+        }
+        reporter.install_hook();
+        match case.as_str() {
+            "texts" => {
+                for (text, _) in TEXTS {
+                    let text = black_box(*text).to_owned();
+                    let _ = std::thread::Builder::new()
+                        .name(text.clone())
+                        .spawn(move || panic!("{text}"))
+                        .unwrap()
+                        .join();
+                }
+                let error = black_box(Err::<(), _>(CANARY.to_owned()));
+                let _ = std::thread::spawn(move || error.unwrap()).join();
+                let expected = black_box(CANARY).to_owned();
+                let nothing = black_box(None::<u8>);
+                let _ = std::thread::spawn(move || nothing.expect(&expected)).join();
+            }
+            "literal" => {
+                let _ = std::thread::spawn(|| panic!("our own literal")).join();
+            }
+            "stall" => panic!("stalled"),
+            "under_lock" => {
+                let options = sentry::ClientOptions::new()
+                    .dsn("https://public@o1.ingest.example.com/1")
+                    .transport(Arc::new(Arc::new(Wire::default())));
+                sentry::Hub::current().bind_client(Some(Arc::new(options.into())));
+                // The SDK holds its hub's write lock while this runs.
+                sentry::add_breadcrumb(|| -> Breadcrumb { panic!("held") });
+            }
+            other => unreachable!("{other}"),
+        }
+    }
+
+    #[test]
+    fn panics_send_no_run_time_text() {
+        let (sent, ok) = run_child("texts", &[]);
+        assert!(ok);
+        assert_eq!(
+            sent.matches(r#""type":"event""#).count(),
+            TEXTS.len() + 2,
+            "{sent}"
         );
+        assert_eq!(sent.matches(WITHHELD).count(), TEXTS.len() + 2, "{sent}");
+        assert_clean(&sent);
     }
 
-    /// A tester key, assembled so no file holds a whole one.
-    fn tester_key() -> String {
-        format!(
-            "{}{}{}",
-            "bmhub", "_tk_", "Zq3vX9kLm2Np8Rt5Wy7Bc4Df6Gh1Jk0Ls-_Qe2Ua9Io"
-        )
+    #[test]
+    fn panics_send_our_literals_and_where_they_happened() {
+        let (sent, ok) = run_child("literal", &[]);
+        assert!(ok);
+        for kept in [
+            "apps/hub/src-tauri/src/crash_reports.rs:",
+            ": our own literal",
+            r#""function":"buildmed_hub::crash_reports::tests::child"#,
+            r#""filename":"apps/hub/src-tauri/src/crash_reports.rs""#,
+            r#""in_app":true"#,
+            r#""name":"buildmed-hub""#,
+            r#""tags":{"thread":"other"}"#,
+            RELEASE,
+        ] {
+            assert!(sent.contains(kept), "{kept:?} is missing:\n{sent}");
+        }
+    }
+
+    #[test]
+    fn names_that_match_protocol_words_lose_nothing() {
+        for name in ["fatal", "error", "panic", "native"] {
+            let (sent, ok) = run_child("literal", &[("USER", name), ("USERNAME", name)]);
+            assert!(ok);
+            assert!(sent.contains(r#""level":"fatal""#), "{name}:\n{sent}");
+            assert!(sent.contains("our own literal"), "{name}:\n{sent}");
+        }
+    }
+
+    #[test]
+    fn a_panic_under_the_sdks_lock_is_sent_and_ends() {
+        let (sent, ok) = run_child("under_lock", &[]);
+        assert!(!ok, "the previous hook aborts");
+        assert!(sent.contains(": held"), "{sent}");
+    }
+
+    #[test]
+    fn a_stalled_transport_cannot_hold_a_panic() {
+        let start = Instant::now();
+        let (_, ok) = run_child("stall", &[]);
+        assert!(!ok, "the previous hook aborts");
+        assert!(start.elapsed() < DEADLINE + Duration::from_secs(10));
+    }
+
+    #[test]
+    fn flushing_keeps_its_deadline_when_the_endpoint_stalls() {
+        let (reporter, _) = reporter(Wire {
+            stall: Some(Duration::from_secs(10)),
+            ..Default::default()
+        });
+        let start = Instant::now();
+        assert!(!reporter.flush(Duration::from_millis(200)));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn logs_and_scopes_send_no_run_time_text() {
+        let (reporter, wire) = reporter(Wire::default());
+        sentry::configure_scope(|scope| {
+            scope.set_tag("tag", CANARY);
+            scope.set_extra("extra", CANARY.into());
+            scope.set_user(Some(sentry::User {
+                username: Some(CANARY.into()),
+                email: Some("quvbert@example.com".into()),
+                ..Default::default()
+            }));
+        });
+        sentry::add_breadcrumb(Breadcrumb {
+            message: Some(CANARY.into()),
+            data: [("user.email".to_owned(), CANARY.into())].into(),
+            ..Default::default()
+        });
+        for (text, _) in TEXTS {
+            let text = black_box(*text);
+            let target = format!("hub_engine::{text}");
+            log::info!(logger: reporter, "{text}");
+            log::warn!(logger: reporter, target: &target, "{text}");
+            log::error!(logger: reporter, "user.id" = text, "user.username" = text; "{text}");
+        }
+        log::warn!(logger: reporter, "a plain warning");
+        log::error!(logger: reporter, "a plain error");
+        let sent = wire.sent.lock().unwrap().join("\n");
+
+        // Per text: an event for the error, and a log each for the two.
+        let (events, logs) = (TEXTS.len() + 1, 2 * TEXTS.len() + 2);
+        assert_eq!(sent.matches(r#""type":"event""#).count(), events, "{sent}");
+        assert_eq!(
+            sent.matches(r#""type":"log","item_count""#).count(),
+            logs,
+            "{sent}"
+        );
+        for kept in [
+            WITHHELD,
+            r#""message":"a plain warning""#,
+            ": a plain error",
+            r#""body":"a plain error""#,
+            r#""logger":"buildmed_hub::crash_reports::tests""#,
+            r#""value":"apps/hub/src-tauri/src/crash_reports.rs""#,
+        ] {
+            assert!(sent.contains(kept), "{kept:?} is missing:\n{sent}");
+        }
+        assert_clean(&sent);
+    }
+
+    #[test]
+    fn a_failed_report_causes_no_more_reports() {
+        // The transport's failure logs through the HTTP and TLS crates, as a
+        // certificate error does.
+        let (reporter, wire) = reporter(Wire::default());
+        let _ = wire.on_send.set(Box::new(move || {
+            for target in [
+                "rustls::conn",
+                "reqwest::connect",
+                "hyper_util::client",
+                "sentry",
+                "hub_engine_extra",
+            ] {
+                log::error!(logger: reporter, target: target, "invalid peer certificate");
+            }
+        }));
+        log::error!(logger: reporter, target: "hub_engine::download", "download failed");
+        let sent = wire.sent.lock().unwrap();
+        // One event and one Sentry log, and nothing about TLS.
+        assert_eq!(sent.len(), 2, "{sent:#?}");
+        assert!(!sent.iter().any(|e| e.contains("certificate")), "{sent:#?}");
     }
 
     #[test]
@@ -287,241 +816,27 @@ mod tests {
     }
 
     #[test]
-    fn only_the_hubs_own_log_targets_count() {
-        fn md(target: &str) -> log::Metadata<'_> {
-            log::Metadata::builder()
-                .target(target)
-                .level(log::Level::Error)
-                .build()
-        }
-        for theirs in [
-            "rustls::conn",
-            "reqwest::connect",
-            "hyper_util::client::legacy",
-            "sentry",
-            "sentry_core::client",
-            "hub_engine_extra",
-            "tao",
-        ] {
-            assert_eq!(log_filter(&md(theirs)), LogFilter::Ignore, "{theirs}");
-        }
-        for ours in [
-            "hub_engine",
-            "hub_engine::tester_key",
-            "buildmed_hub::library",
-        ] {
-            assert_eq!(
-                log_filter(&md(ours)),
-                LogFilter::Event | LogFilter::Log,
-                "{ours}"
-            );
-        }
+    fn source_files_lose_the_build_machines_folders() {
+        let file = |path| source_file(path);
+        assert_eq!(
+            file(r"D:\Quvbert Zyxnor\hub\crates\hub-engine\src\net.rs").as_deref(),
+            Some("crates/hub-engine/src/net.rs")
+        );
+        assert_eq!(
+            file("/home/x/.cargo/a-1.0/src/lib.rs").as_deref(),
+            Some("lib.rs")
+        );
+        assert_eq!(file("/x/Quvbert Zyxnor").as_deref(), None);
+        assert_eq!(file("").as_deref(), None);
     }
 
     #[test]
-    fn outgoing_envelopes_carry_no_personal_data_or_credentials() {
-        let wire = Arc::new(Wire::default());
-        let client = client(Arc::clone(&wire));
-        let hub = Arc::new(sentry::Hub::new(
-            Some(Arc::clone(&client)),
-            Default::default(),
-        ));
-        let key = tester_key();
-        sentry::Hub::run(hub, || {
-            sentry::add_breadcrumb(Breadcrumb {
-                message: Some(r"opened C:\Users\Quvbert Zyxnor\Desktop".into()),
-                data: [("user.email".to_owned(), "quvbert@example.com".into())]
-                    .into_iter()
-                    .collect(),
-                ..Default::default()
-            });
-            record(
-                "hub_engine::sign_in",
-                log::Level::Warn,
-                format_args!("signing in with Bearer {key}"),
-                &[("user.id", "u-12345"), ("user.username", "quvbertzyxnor")],
-            );
-            sentry::configure_scope(|scope| {
-                scope.set_user(Some(sentry::User {
-                    id: Some("u-12345".into()),
-                    email: Some("quvbert@example.com".into()),
-                    ..Default::default()
-                }));
-                scope.set_extra(
-                    "args",
-                    r"--tester-key secretvalue C:\Users\Quvbert Zyxnor".into(),
-                );
-                scope.set_tag("host", "QUVBERTS-PC");
-            });
-            let panic_text = format!(
-                r#"called `Result::unwrap()` on an `Err` value: open "C:\\Users\\quvbert.zyxnor\\AppData\\Local\\org.buildmed.hub\\settings.json" with access_token=tok123456 and key {key} from \\QUVBERTS-PC\share\x"#
-            );
-            sentry::capture_event(Event {
-                level: Level::Fatal,
-                exception: vec![Exception {
-                    ty: "panic".into(),
-                    value: Some(panic_text),
-                    mechanism: Some(Mechanism {
-                        ty: "panic".into(),
-                        handled: Some(false),
-                        data: [("argv".to_owned(), "--password hunter2".into())]
-                            .into_iter()
-                            .collect(),
-                        ..Default::default()
-                    }),
-                    stacktrace: Some(Stacktrace {
-                        frames: vec![Frame {
-                            function: Some("buildmed_hub::library::load".into()),
-                            filename: Some(r"D:\Qjvgames\BuildMed\src\library.rs".into()),
-                            abs_path: Some(r"D:\Qjvgames\BuildMed\src\library.rs".into()),
-                            lineno: Some(42),
-                            context_line: Some("let password = \"hunter2\";".into()),
-                            ..Default::default()
-                        }],
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }]
-                .into(),
-                debug_meta: std::borrow::Cow::Owned(DebugMeta {
-                    images: vec![DebugImage::Symbolic(SymbolicDebugImage {
-                        name:
-                            r"\\QUVBERTS-PC\Qjvgames\Quvbert Zyxnor\BuildMed Hub\buildmed-hub.exe"
-                                .into(),
-                        arch: None,
-                        image_addr: 0.into(),
-                        image_size: 0,
-                        image_vmaddr: 0.into(),
-                        id: Default::default(),
-                        code_id: None,
-                        debug_file: Some("/Users/quvbert zyxnor/hub.pdb".into()),
-                    })],
-                    ..Default::default()
-                }),
-                ..Default::default()
-            });
-            record(
-                "hub_engine::download",
-                log::Level::Error,
-                format_args!(
-                    "GET https://quvbert:zyxpass9@dl.buildmed.org/v1/x?sig=abc failed for quvbert@example.com"
-                ),
-                &[("user.email", "quvbert@example.com")],
-            );
-        });
-        client.flush(Some(Duration::from_secs(1)));
-        let out = sent(&wire);
-
-        // Something was sent: the panic, the log error, the Sentry logs.
-        assert!(out.contains("\"type\":\"panic\""), "{out}");
-        assert!(out.contains("buildmed_hub::library::load"), "{out}");
-        assert!(out.contains("\"filename\":\"library.rs\""), "{out}");
-        assert!(out.contains("buildmed-hub.exe"), "{out}");
-        assert!(out.contains("\"type\":\"log\""), "{out}");
-        assert!(
-            out.contains("https://<redacted>@dl.buildmed.org/v1/x?<redacted>"),
-            "{out}"
+    fn os_versions_are_numbers() {
+        assert_eq!(
+            numeric_version("7.0.0-48-quvbert").as_deref(),
+            Some("7.0.0")
         );
-
-        // The envelope lists the libraries this test really loaded, so the
-        // planted values are ones no library or symbol name contains (macOS
-        // loads `libobjc`, which has "bob" in it). Any letter case counts.
-        let lower = out.to_ascii_lowercase();
-        for leak in [
-            "Quvbert",
-            "Zyxnor",
-            "QUVBERTS-PC",
-            "u-12345",
-            "example.com",
-            "AppData",
-            "org.buildmed.hub",
-            "Qjvgames",
-            "hunter2",
-            "tok123456",
-            "secretvalue",
-            "mhub_tk_",
-            "Zq3vX9kLm2",
-            "user.username",
-            "user.email",
-            "user.id",
-            "server_name",
-            "abs_path",
-            "zyxpass9",
-        ] {
-            assert!(
-                !lower.contains(&leak.to_ascii_lowercase()),
-                "{leak:?} leaked:\n{out}"
-            );
-        }
-        for var in ["HOME", "USERPROFILE", "USER", "USERNAME"] {
-            if let Ok(value) = std::env::var(var)
-                && value.len() >= 3
-            {
-                assert!(!out.contains(&value), "${var} leaked:\n{out}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_failed_report_causes_no_more_reports() {
-        // The transport's failure logs through the HTTP and TLS crates, as a
-        // certificate error does, while the hub's logger is in place.
-        let wire = Arc::new(Wire {
-            on_send: Some(Box::new(|| {
-                for target in [
-                    "rustls::conn",
-                    "reqwest::connect",
-                    "hyper_util::client",
-                    "sentry",
-                ] {
-                    record(
-                        target,
-                        log::Level::Error,
-                        format_args!("invalid peer certificate: UnknownIssuer"),
-                        &[],
-                    );
-                }
-            })),
-            ..Default::default()
-        });
-        let client = client(Arc::clone(&wire));
-        let hub = Arc::new(sentry::Hub::new(
-            Some(Arc::clone(&client)),
-            Default::default(),
-        ));
-        sentry::Hub::run(hub, || {
-            record(
-                "hub_engine::download",
-                log::Level::Error,
-                format_args!("download failed"),
-                &[],
-            );
-        });
-        client.flush(Some(Duration::from_secs(1)));
-        std::thread::sleep(Duration::from_millis(100));
-        client.flush(Some(Duration::from_secs(1)));
-        let sent = wire.sent.lock().unwrap();
-        // One event and one batch of Sentry logs, and nothing about TLS.
-        assert_eq!(sent.len(), 2, "{sent:#?}");
-        assert!(
-            !sent.iter().any(|e| e.contains("UnknownIssuer")),
-            "{sent:#?}"
-        );
-    }
-
-    #[test]
-    fn flushing_keeps_its_deadline_when_the_endpoint_stalls() {
-        let wire = Arc::new(Wire {
-            stall: Duration::from_secs(10),
-            ..Default::default()
-        });
-        let client = client(wire);
-        let start = Instant::now();
-        assert!(!flush_within(client, Duration::from_millis(200)));
-        assert!(
-            start.elapsed() < Duration::from_secs(1),
-            "{:?}",
-            start.elapsed()
-        );
+        assert_eq!(numeric_version("10.0.26200").as_deref(), Some("10.0.26200"));
+        assert_eq!(numeric_version("quvbert"), None);
     }
 }
