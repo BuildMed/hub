@@ -522,8 +522,8 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 
 | Topic | Decision |
 |---|---|
-| Crash-report clause | **The owner approved adding a crash-report clause to the tester licence.** The BuildMed captain wrote its wording, and it was shown to the owner that day. It is section 12 of version `tester-2`; GENERAL is now section 13, and section 10's list follows. Setup shows the licence again to anyone who accepted `tester-1`. |
-| IP addresses | **"Prevent Storing of IP Addresses" is on for the `hub` project** (read back that day). Sentry still stores a rough location worked out from the address (`docs/crash-reports.md`, "Privacy"). |
+| Crash-report clause | **The owner approved adding a crash-report clause to the tester licence.** The BuildMed captain wrote its wording. A first draft was shown to the owner that day; the captain then revised it, after a check against the code and Sentry, to add when a problem happened, technical details of the running program, warnings, the fixed notes, the tester key and the location. It is section 12 of version `tester-2`; GENERAL is now section 13, and section 10's list follows. Setup shows the licence again to anyone who accepted `tester-1`. |
+| IP address and location | **Sentry stores neither for the `hub` project.** "Prevent Storing of IP Addresses" was already on, but Sentry still stored a country and city worked out from the address, so a data-scrubbing rule now removes `$user.geo`, as company-portal's project does. Checked with a test report. |
 | Turning reports on | **Separate, and not done.** `BUILDMED_HUB_SENTRY_DSN` stays unset in every build until it is decided. |
 
 ## 2026-12-21 (review effort and models; the owner)

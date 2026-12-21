@@ -1,6 +1,6 @@
 # Tester end-user licence (#73)
 
-**Status: `tester-2`. The owner approved the text of `tester-1` on 2026-12-19, and on 2026-12-21 approved adding a crash-report clause (section 12). The BuildMed captain wrote that clause's wording, and it was shown to the owner that day (`docs/decisions.md`). Any change to the text between the markers needs the owner's approval and a new version.**
+**Status: `tester-2`. The owner approved the text of `tester-1` on 2026-12-19, and on 2026-12-21 approved adding a crash-report clause (section 12). The BuildMed captain wrote that clause's wording. A first draft was shown to the owner that day; the captain then revised it to match what reports really hold (`docs/decisions.md`). Any change to the text between the markers needs the owner's approval and a new version.**
 
 - **Version:** `tester-2` (`tester-1` plus section 12, with GENERAL renumbered to 13 and section 10 updated to match). Setup stores the version a user accepted and shows the licence again only when this changes. Any change to the text between the markers below needs a new version and the owner's approval.
 - **Covers:** BuildMed Hub and the pre-release builds testers install through it (the Hub Test App now, MedSim later). The full commercial terms wait for the owner's sales-model decision.
@@ -66,7 +66,7 @@ You may have rights as a consumer under the laws of where you live that this agr
 
 12. CRASH REPORTS
 
-When BuildMed Hub crashes or hits an error, it may automatically send us a report through our error-tracking provider, Sentry. A report says where in our code the problem happened, with the version of BuildMed Hub, your operating system and its version, your processor type, and a random ID that changes each time BuildMed Hub starts. Reports don't include your name, your user name, your computer's name, your files or where they are stored, or anything you type. We use them only to find and fix problems. Sending a report shows Sentry your IP address, as any internet connection does. We have set Sentry not to store it.
+When BuildMed Hub crashes or runs into a problem, it may automatically send us a report through our error-tracking provider, Sentry. A report says when the problem happened and where in our code, with technical details of the running program, the version of BuildMed Hub, your operating system and its version, your processor type, a random ID that changes each time BuildMed Hub starts, and short fixed notes about what BuildMed Hub was doing just before, such as "tester key saved". Reports don't include your name, your user name, your computer's name, your tester key, your files or where they are stored, or anything you type. We use them only to find and fix problems. Sending a report shows Sentry your IP address, as any internet connection does. We have set Sentry not to store it or a location worked out from it.
 
 13. GENERAL
 
