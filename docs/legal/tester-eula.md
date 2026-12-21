@@ -1,6 +1,6 @@
 # Tester end-user licence (#73)
 
-**Status: `tester-2`. The owner approved the text of `tester-1` on 2026-12-19, and on 2026-12-21 approved adding a crash-report clause (section 12). The BuildMed captain wrote that clause's wording. A first draft was shown to the owner that day; the captain then revised it to match what reports really hold (`docs/decisions.md`). Any change to the text between the markers needs the owner's approval and a new version.**
+**Status: `tester-2`. The owner approved the text of `tester-1` on 2026-12-19, and on 2026-12-21 approved adding a crash-report clause (section 12) and left its wording to the BuildMed captain, who wrote it. The first draft and the final text were both shown to the owner that day (`docs/decisions.md`). Any change to the text between the markers needs the owner's approval and a new version.**
 
 - **Version:** `tester-2` (`tester-1` plus section 12, with GENERAL renumbered to 13 and section 10 updated to match). Setup stores the version a user accepted and shows the licence again only when this changes. Any change to the text between the markers below needs a new version and the owner's approval.
 - **Covers:** BuildMed Hub and the pre-release builds testers install through it (the Hub Test App now, MedSim later). The full commercial terms wait for the owner's sales-model decision.
