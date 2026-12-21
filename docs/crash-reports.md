@@ -22,7 +22,8 @@ To build an installer that reports, set the DSN in the same shell as `BUILDMED_H
 | **Panic** (event) | Source file and line; never the message; the thread (`main`, `tokio-rt-worker` or `other`); stack frames: address, function name, source file, line |
 | **`log::error!`** (event and Sentry log) | Module, source file and line; the message only if it has no run-time arguments, otherwise "(message withheld: it has run-time text)" |
 | **`log::warn!`** (breadcrumb and Sentry log), **`log::info!`** (breadcrumb) | The same |
-| **Every report** | The time, release `buildmed-hub@<crate version>`, environment, OS name and numeric version, CPU architecture, a random ID for the run, and (events) the last 50 breadcrumbs |
+| **Every event and Sentry log** | The time, release `buildmed-hub@<crate version>`, environment, OS name, OS version (numbers only, and only if the system gives one), and a random ID for the run |
+| **Events only** (panics and `log::error!`) | CPU architecture, and up to the last 50 breadcrumbs, if there are any and they can be read without waiting |
 | **Panics, for symbols** | The hub's own executable as `buildmed-hub`: its load address, size and debug ID. No other loaded module |
 
 - **Source files** are cut to the repo path for our crates (`crates/hub-engine/src/net.rs`) and to the bare file name for others.
