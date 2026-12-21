@@ -23,6 +23,8 @@ pub mod known_folders;
 pub mod launch;
 #[cfg(not(target_family = "wasm"))]
 mod net;
+#[cfg(not(target_family = "wasm"))]
+pub use net::{ReportClient, report_client};
 pub mod path;
 pub mod record;
 #[cfg(any(unix, windows))]
