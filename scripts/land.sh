@@ -124,7 +124,7 @@ records=$(gh api --paginate "repos/$GH_REPO/issues/$pr/comments?per_page=100" --
     { echo "land: could not read #$pr's comments" >&2; exit 2; }
 record=$(sort <<< "$records" | tail -n 1)
 if [ -z "$record" ]; then
-    refuse "no review record; after the cross-family review, post one with: bash scripts/review-record.sh $pr pass $sha --model gpt-6.3-astra --account codex-hub --effort high --round 1"
+    refuse "no review record; after the cross-family review, post one with: bash scripts/review-record.sh $pr pass $sha --model gpt-6.3-astra --account codex-hub --effort <effort> --round 1"
 else
     IFS=$US read -r _ _ verdict reviewed <<< "$record"
     if [ "$verdict" = fail ]; then

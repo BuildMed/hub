@@ -4,8 +4,8 @@
 #   bash scripts/review-record.sh <pr> pass|fail <sha> --model <m> --account <a> --effort <e> --round <n>
 #   bash scripts/review-record.sh <pr> trivial <sha>     a trivial change, no separate reviewer (land.sh checks it)
 # <sha> is the full 40-character commit the reviewer read. Models: council (the three-seat council, with
-# --account council), gpt-6.3-astra, opus-5.5, sonnet-5.5, fable-5.2, gemini-4-neon, gemini-4-hydrogen,
-# gemini-4-argon. GPT-6.2 Sol never reviews here (owner, 2026-12-18).
+# --account council), gpt-6.3-astra, opus-5.6, opus-5.5, sonnet-5.5, fable-5.2, gemini-4-neon,
+# gemini-helium, gemini-4-hydrogen, gemini-4-argon. GPT-6.2 Sol never reviews here (owner, 2026-12-18).
 set -euo pipefail
 export GH_REPO=${GH_REPO:-BuildMed/hub}
 

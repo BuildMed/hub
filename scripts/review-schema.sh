@@ -2,13 +2,16 @@
 # Shared schema for pull request review records. Sourced by scripts/review-record.sh and scripts/land.sh so the
 # marker format, model list and effort list live in one place.
 
+# Replaced models stay listed, so past records still read.
 HUB_REVIEW_MODELS=(
     council
     gpt-6.3-astra
+    opus-5.6
     opus-5.5
     sonnet-5.5
     fable-5.2
     gemini-4-neon
+    gemini-helium
     gemini-4-hydrogen
     gemini-4-argon
 )

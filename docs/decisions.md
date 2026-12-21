@@ -525,3 +525,10 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Crash-report clause | **The owner approved adding a crash-report clause to the tester licence.** The BuildMed captain wrote its wording, and it was shown to the owner that day. It is section 12 of version `tester-2`; GENERAL is now section 13, and section 10's list follows. Setup shows the licence again to anyone who accepted `tester-1`. |
 | IP addresses | **"Prevent Storing of IP Addresses" is on for the `hub` project** (read back that day). Sentry still stores a rough location worked out from the address (`docs/crash-reports.md`, "Privacy"). |
 | Turning reports on | **Separate, and not done.** `BUILDMED_HUB_SENTRY_DSN` stays unset in every build until it is decided. |
+
+## 2026-12-21 (review effort and models; the owner)
+
+| Topic | Decision |
+|---|---|
+| Review effort | **The orchestrator picks it by how hard the change is, not its size.** None for trivial changes (one-line fixes, typos, config values, renames, docs); low by default; medium for hard but well-understood work (new subsystems, concurrency, migrations, the update and patch format); high only for extremely hard work, such as the real-time deterministic XPBD solver or extensive engine work. Security and privacy changes always get at least a low review. This replaces "at high effort"; the reviewer still comes from a different model family, and the bar stays 9/10. |
+| Models | **Claude Opus 5.6 replaces Opus 5.5 on Claude Hub, and Gemini Helium (`gemini-helium`) replaces Gemini 4 Hydrogen on Antigravity Blue.** Review records accept the new names, and still read the old ones. |

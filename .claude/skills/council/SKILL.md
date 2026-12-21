@@ -11,13 +11,13 @@ Before the council, address outstanding PR comments, fix known issues, and run `
 
 ## Seats
 
-Three read-only delegates, run in parallel, each on a different model family at high effort:
+Three read-only delegates, run in parallel, each on a different model family, all at the effort the orchestrator picks for the change (`AGENTS.md`, "Review effort"):
 
 | Seat | Where | Model |
 |---|---|---|
-| 1 | Codex Hub (`codex_codex_hub`) | `gpt-6.3-astra`, `reasoningEffort` high. Never GPT-6.2 Sol. |
-| 2 | OpenCode on **Jedi**: `delegate_task` with `target.environmentId` and `projectId` set to Jedi's T3 environment and its hub project (`t3_environment_links` and `orchestrator_capabilities` list them) | `console-anthropic/claude-opus-5-5`, variant high |
-| 3 | Antigravity main (`antigravity`); Antigravity Alt (`antigravity_alt`) when main is out of usage; Antigravity Blue (`antigravity-blue`, `gemini-4-hydrogen`, `thought_level` high) when both are | `gemini-4-neon`, `thought_level` high |
+| 1 | Codex Hub (`codex_codex_hub`) | `gpt-6.3-astra`, `reasoningEffort` at that effort. Never GPT-6.2 Sol. |
+| 2 | OpenCode on **Jedi**: `delegate_task` with `target.environmentId` and `projectId` set to Jedi's T3 environment and its hub project (`t3_environment_links` and `orchestrator_capabilities` list them) | `console-anthropic/claude-opus-5-5`, variant at that effort |
+| 3 | Antigravity main (`antigravity`); Antigravity Alt (`antigravity_alt`) when main is out of usage; Antigravity Blue (`antigravity-blue`, `gemini-helium`, `thought_level` at that effort) when both are | `gemini-4-neon`, `thought_level` at that effort |
 
 - Every seat is **read-only**: no edits, commits, pushes, comments or issues. Each reports back in its final message.
 - Seat 2 works in a checkout another lane uses: tell it to read the PR **through `gh` only** (`gh pr view`, `gh pr diff`, `gh api`), never the working tree.
@@ -49,4 +49,4 @@ Rounds: 2
 | Gemini 4 Neon (Antigravity) | 7/10 | 9/10 |
 ```
 
-Write `no score` if a seat omits one; never invent a score. When the last round passes, record it at the head with `bash scripts/review-record.sh <pr> pass <full-sha> --model council --account council --effort high --round <n>`, then land with `bash scripts/land.sh <pr>`.
+Write `no score` if a seat omits one; never invent a score. When the last round passes, record it at the head with `bash scripts/review-record.sh <pr> pass <full-sha> --model council --account council --effort <effort> --round <n>`, then land with `bash scripts/land.sh <pr>`.
