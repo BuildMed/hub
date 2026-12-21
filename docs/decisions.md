@@ -507,3 +507,12 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Privacy | **No default PII, no hostname, no user, and every path scrubbed** of the user's home folder and any user name before sending; an event that can't be scrubbed is dropped. Waiting for the owner: Sentry's "Prevent Storing of IP Addresses" setting (it derives country and city from the IP), and a line in the tester licence about crash reports before reporting installers go to testers. |
 | Debug symbols | **Not wired yet.** Release builds need `debug = "line-tables-only"` with `split-debuginfo = "packed"` and a `sentry debug-files upload` after the build; to be checked on the Windows build machine first. |
 | The webview | **Not covered yet**; the follow-up is a Tauri command the UI's panic hook calls, reported through the same client. |
+
+## 2026-12-21 (crash-report redaction, after PR #137's review; the Sentry lane)
+
+| Topic | Decision |
+|---|---|
+| Redaction | **Drop by default, then redact what is left.** Events lose user, request, extra data, tags, modules, every `data` map, frame variables, source lines and absolute frame paths, and unknown contexts; logs keep only allowlisted attributes. Every remaining string loses whole absolute paths (Windows, UNC, escaped, Unix, `file:`), URL user info and queries, email addresses and this machine's names; free text also loses credentials and long tokens. Tested on the bytes of whole outgoing envelopes. `docs/crash-reports.md`, "Privacy". |
+| Log targets | **Only `buildmed_hub` and `hub_engine` records are reported**, so the HTTP, TLS and Sentry crates that carry reports can't report their own failures in a loop. |
+| Deadlines | **The hub's own panic hook and a two-second flush on a helper thread** replace the SDK's panic integration and flush, whose blocking enqueue can outlast any timeout. |
+| DSN | **Only `https` DSNs** turn reports on; the report client is HTTPS-only. |
