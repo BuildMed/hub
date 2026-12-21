@@ -5,6 +5,7 @@
 
 mod commands;
 mod config;
+mod crash_reports;
 mod elevation;
 mod headless;
 mod library;
@@ -32,6 +33,11 @@ fn main() {
     if !elevation::may_start() {
         std::process::exit(1);
     }
+
+    // Crash reports start only now: the headless commands and the elevation
+    // check open no network connection (ADR 0004). A build without a DSN
+    // starts nothing.
+    let _reports = crash_reports::init();
 
     tauri::Builder::default()
         .manage(tester_key::KeyState::from_os())
@@ -79,6 +85,7 @@ fn main() {
                 let app = window.app_handle().clone();
                 tauri::async_runtime::spawn(async move {
                     if app.state::<commands::Lib>().shutdown().await {
+                        crash_reports::flush();
                         app.exit(0);
                     }
                 });
