@@ -539,3 +539,11 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 |---|---|
 | Building it | **The owner approved building a tester installer with crash reporting on** ("do it on a Windows PC whenever you're ready"). It sets `BUILDMED_HUB_SENTRY_DSN` for that build only, with `BUILDMED_HUB_SENTRY_ENVIRONMENT=tester`; other builds stay without a DSN. |
 | Sending it to testers | **Separate, and not decided.** The installer isn't published or sent to anyone until the owner says so. |
+
+## 2026-12-21 (UI panic reports, #139; the owner asked for the leftovers, details by the Sentry lane)
+
+| Topic | Decision |
+|---|---|
+| What the webview may send | **Two small numbers or nothing**: a file's position in a fixed list of the UI's sources, and a line. The Tauri process accepts them only if this build has that line. No text crosses, so a hostile page can only claim a panic at a real line of ours. |
+| Limit | **Each place once and five places at most in one run of the hub**, instead of a rate over time: a UI that panics is already broken, and later panics mostly repeat the first. |
+| No stack trace | **UI reports hold the place only.** WebAssembly frames would be text from the webview, or offsets nothing can name yet. |

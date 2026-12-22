@@ -2,7 +2,8 @@
 //!
 //! Off unless the build sets `BUILDMED_HUB_SENTRY_DSN` to an `https` DSN: a
 //! build without one starts nothing and sends nothing. When on, it reports
-//! panics in the Tauri process and the hub's own `log` warnings and errors.
+//! panics in the Tauri process, where the UI panicked ([`ui_panicked`]) and
+//! the hub's own `log` warnings and errors.
 //!
 //! **No text made at run time is sent.** Each report is built here, field by
 //! field, from compile-time facts (source file and line, function names, the
@@ -27,6 +28,8 @@ use sentry::protocol::{
 };
 use sentry::types::{Dsn, Scheme};
 use sentry::{Envelope, Transport};
+
+use crate::panic_place;
 
 /// The project's client key, set when the installer is built. It isn't a
 /// secret (Sentry calls it a public key), but a build without it sends
@@ -61,6 +64,10 @@ const MAX_BREADCRUMBS: usize = 50;
 
 const MAX_FRAMES: usize = 256;
 
+/// The most UI panics reported in one run of the hub, each from a new place.
+/// Reloading the page doesn't start the count again.
+const MAX_UI_PANICS: usize = 5;
+
 static REPORTER: OnceLock<&'static Reporter> = OnceLock::new();
 
 thread_local! {
@@ -81,20 +88,34 @@ impl Drop for Guard {
 /// headless commands and the elevation check (which must open no network
 /// connection), before Tauri starts.
 pub fn init() -> Guard {
-    if let Some(dsn) = DSN.map(str::trim).filter(|d| !d.is_empty()) {
-        match transport(dsn) {
-            Ok(transport) => {
-                let reporter = Reporter::leak(transport);
-                let _ = REPORTER.set(reporter);
-                if log::set_logger(reporter).is_ok() {
-                    log::set_max_level(log::LevelFilter::Info);
-                }
-                reporter.install_hook(DEADLINE);
-            }
-            Err(e) => eprintln!("BuildMed Hub: crash reports are off ({e})"),
+    if let Some(transport) = transport_for(DSN) {
+        let reporter = Reporter::leak(transport);
+        let _ = REPORTER.set(reporter);
+        if log::set_logger(reporter).is_ok() {
+            log::set_max_level(log::LevelFilter::Info);
         }
+        reporter.install_hook(DEADLINE);
     }
     Guard(())
+}
+
+/// `None`, so nothing is ever sent, without a usable DSN.
+fn transport_for(dsn: Option<&str>) -> Option<Arc<dyn Transport>> {
+    let dsn = dsn.map(str::trim).filter(|d| !d.is_empty())?;
+    transport(dsn)
+        .inspect_err(|e| eprintln!("BuildMed Hub: crash reports are off ({e})"))
+        .ok()
+}
+
+/// The UI's panic hook calls this with where it panicked: a file number and
+/// a line (`panic_place`), or nothing for a place outside the UI's sources.
+/// The webview isn't trusted: no text crosses, and numbers that aren't a
+/// line of this build's UI are ignored.
+#[tauri::command(async)]
+pub fn ui_panicked(place: Option<(u8, u16)>) {
+    if let Some(reporter) = REPORTER.get() {
+        reporter.ui_panicked(place);
+    }
 }
 
 /// Sends what is queued, waiting at most [`DEADLINE`]. Called before the hub
@@ -135,6 +156,8 @@ struct Reporter {
     /// Links this run's reports to each other; random, never stored.
     trace: TraceId,
     breadcrumbs: Mutex<VecDeque<Breadcrumb>>,
+    /// The places of the UI panics reported so far.
+    ui_panics: Mutex<Vec<String>>,
 }
 
 /// What the panic hook reads on the panicking thread. Nothing here holds
@@ -177,6 +200,7 @@ impl Reporter {
             os_version,
             trace: TraceId::default(),
             breadcrumbs: Mutex::default(),
+            ui_panics: Mutex::default(),
         }))
     }
 
@@ -230,6 +254,47 @@ impl Reporter {
             }),
             ..self.event()
         }
+    }
+
+    /// Reports a UI panic, unless its place isn't one of ours, was reported
+    /// before, or [`MAX_UI_PANICS`] is reached.
+    fn ui_panicked(&self, place: Option<(u8, u16)>) {
+        let at = match place {
+            Some(place) => match panic_place::name(place) {
+                Some(at) => at,
+                None => return,
+            },
+            None => "outside the UI's sources".to_owned(),
+        };
+        {
+            let Ok(mut reported) = self.ui_panics.lock() else {
+                return;
+            };
+            if reported.len() >= MAX_UI_PANICS || reported.contains(&at) {
+                return;
+            }
+            reported.push(at.clone());
+        }
+        self.transport.send_envelope(
+            Event {
+                level: Level::Fatal,
+                fingerprint: vec!["ui-panic".into(), at.clone().into()].into(),
+                exception: vec![Exception {
+                    ty: "UI panic".into(),
+                    value: Some(at),
+                    mechanism: Some(Mechanism {
+                        ty: "panic".into(),
+                        handled: Some(false),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }]
+                .into(),
+                tags: [("thread".to_owned(), "ui".to_owned())].into(),
+                ..self.event()
+            }
+            .into(),
+        );
     }
 
     /// What every event carries.
@@ -877,6 +942,153 @@ mod tests {
         // One event and one Sentry log, and nothing about TLS.
         assert_eq!(sent.len(), 2, "{sent:#?}");
         assert!(!sent.iter().any(|e| e.contains("certificate")), "{sent:#?}");
+    }
+
+    /// The number of `file` in the UI's sources, as the webview sends it.
+    fn ui_place(file: &str, line: u32) -> Option<(u8, u16)> {
+        let place = panic_place::find(&format!("apps/hub/src/{file}"), line);
+        assert!(place.is_some(), "{file}:{line}");
+        place
+    }
+
+    #[test]
+    fn a_ui_panic_sends_exactly_these_fields() {
+        let (reporter, wire) = reporter(Wire::default());
+        log::info!(logger: reporter, "tester key saved");
+        reporter.ui_panicked(ui_place("main.rs", 30));
+        let sent = wire.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1, "{sent:#?}");
+        let mut event: serde_json::Value =
+            serde_json::from_str(sent[0].lines().nth(2).unwrap()).unwrap();
+
+        // The fields that differ from run to run, checked by shape.
+        let mut take = |path: &str| event.pointer_mut(path).map(serde_json::Value::take);
+        assert!(take("/event_id").is_some_and(|v| v.is_string()));
+        assert!(take("/timestamp").is_some_and(|v| v.is_number()));
+        assert!(take("/breadcrumbs/values/0/timestamp").is_some_and(|v| v.is_number()));
+        assert!(take("/contexts/trace/trace_id").is_some_and(|v| v.is_string()));
+        assert!(take("/contexts/trace/span_id").is_some_and(|v| v.is_string()));
+        if let Some(version) = take("/contexts/os/version") {
+            let version = version.as_str().unwrap().to_owned();
+            assert_eq!(numeric_version(&version), Some(version));
+        }
+        let mut os = serde_json::json!({"type": "os", "name": std::env::consts::OS});
+        if reporter.os_version.is_some() {
+            os["version"] = serde_json::Value::Null;
+        }
+        let at = "apps/hub/src/main.rs:30";
+        assert_eq!(
+            event,
+            serde_json::json!({
+                "event_id": null,
+                "timestamp": null,
+                "level": "fatal",
+                "platform": "native",
+                "release": RELEASE,
+                "environment": ENVIRONMENT,
+                "fingerprint": ["ui-panic", at],
+                "exception": {"values": [{
+                    "type": "UI panic",
+                    "value": at,
+                    "mechanism": {"type": "panic", "handled": false},
+                }]},
+                "tags": {"thread": "ui"},
+                "contexts": {
+                    "os": os,
+                    "device": {"type": "device", "arch": std::env::consts::ARCH},
+                    "trace": {"type": "trace", "trace_id": null, "span_id": null},
+                },
+                "breadcrumbs": {"values": [{
+                    "timestamp": null,
+                    "type": "log",
+                    "category": "buildmed_hub::crash_reports::tests",
+                    "message": "tester key saved",
+                }]},
+            })
+        );
+    }
+
+    #[test]
+    fn a_looping_or_hostile_ui_cannot_flood() {
+        let (reporter, wire) = reporter(Wire::default());
+        // Numbers that are no line of the UI send nothing, and don't count.
+        for place in [(0, 0), (0, u16::MAX), (u8::MAX, 1), (u8::MAX, u16::MAX)] {
+            reporter.ui_panicked(Some(place));
+        }
+        assert_eq!(wire.sent.lock().unwrap().len(), 0);
+        for _ in 0..1000 {
+            reporter.ui_panicked(ui_place("main.rs", 30));
+            reporter.ui_panicked(None);
+        }
+        assert_eq!(wire.sent.lock().unwrap().len(), 2);
+        for file in 0..=u8::MAX {
+            for line in 0..200 {
+                reporter.ui_panicked(Some((file, line)));
+            }
+        }
+        assert_eq!(wire.sent.lock().unwrap().len(), MAX_UI_PANICS);
+    }
+
+    /// Calls the command as the webview does, through Tauri's own parsing.
+    #[test]
+    fn the_command_takes_two_small_numbers_or_nothing() {
+        use tauri::test::{INVOKE_KEY, get_ipc_response, mock_builder, mock_context, noop_assets};
+        let app = mock_builder()
+            .invoke_handler(tauri::generate_handler![ui_panicked])
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let call = |args: serde_json::Value| {
+            get_ipc_response(
+                &webview,
+                tauri::webview::InvokeRequest {
+                    cmd: "ui_panicked".into(),
+                    callback: tauri::ipc::CallbackFn(0),
+                    error: tauri::ipc::CallbackFn(1),
+                    url: webview.url().unwrap(),
+                    body: args.into(),
+                    headers: Default::default(),
+                    invoke_key: INVOKE_KEY.to_string(),
+                },
+            )
+            .is_ok()
+        };
+        use serde_json::json;
+        for good in [json!({"place": [6, 30]}), json!({"place": null})] {
+            assert!(call(good.clone()), "{good}");
+        }
+        for bad in [
+            json!({"place": CANARY}),
+            json!({"place": [CANARY, 1]}),
+            json!({"place": [1, CANARY]}),
+            json!({"place": ["6", "30"]}),
+            json!({"place": [-1, 1]}),
+            json!({"place": [256, 1]}),
+            json!({"place": [1, 65536]}),
+            json!({"place": [1.5, 1]}),
+            json!({"place": [1]}),
+            json!({"place": [1, 2, 3]}),
+            json!({"place": {"file": "main.rs"}}),
+            json!({"place": true}),
+        ] {
+            assert!(!call(bad.clone()), "{bad}");
+        }
+    }
+
+    #[test]
+    fn nothing_starts_or_is_sent_without_a_dsn() {
+        for dsn in [None, Some(""), Some("  "), Some("not a dsn")] {
+            assert!(transport_for(dsn).is_none(), "{dsn:?}");
+        }
+        assert!(transport_for(Some("http://k@o1.ingest.example.com/1")).is_none());
+        // Without a transport there is no reporter, and the command does
+        // nothing.
+        assert!(REPORTER.get().is_none());
+        ui_panicked(Some((6, 30)));
+        ui_panicked(None);
+        assert!(REPORTER.get().is_none());
     }
 
     #[test]

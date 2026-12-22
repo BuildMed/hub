@@ -10,6 +10,8 @@ mod elevation;
 mod headless;
 mod library;
 mod manifest;
+#[path = "../../src/panic_place.rs"]
+mod panic_place;
 mod shell;
 mod sign_in;
 mod tester_key;
@@ -114,6 +116,7 @@ fn main() {
             commands::settings_get,
             commands::downloads_set,
             commands::startup_set,
+            crash_reports::ui_panicked,
         ])
         .run(tauri::generate_context!())
         .expect("BuildMed Hub failed to start");
