@@ -26,6 +26,10 @@ PAGE = NSIS / "tester-eula.nsh"
 # needs a new version, the owner's approval, and a new line here.
 APPROVED = {
     "tester-1": "dfad0a9cd25be79c5f371c9c4c596a634f76f03438bd09a21139d732ac8895eb",  # owner, 2026-12-19
+    # The owner approved adding section 12 (crash reports) on 2026-12-21 and left its wording to the captain, who wrote it.
+    # A first draft and a revised text were both shown to the owner that day; one sentence changed after that,
+    # and the owner then approved the final text (docs/decisions.md).
+    "tester-2": "5c462358850b387d5ce65a783839782d8087b6afbe6a1cf92a77d2dfbe621adb",  # owner, 2026-12-21
 }
 # A line that defines or undefines the version's symbol, with any flags (!define /ifndef, /redef...).
 DEFINES_VERSION = re.compile(r"^\s*!(?:define|undef)\s+(?:/\S+\s+)*BUILDMED_EULA_VERSION\b", re.IGNORECASE)

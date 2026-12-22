@@ -1,8 +1,8 @@
 # Tester end-user licence (#73)
 
-**Status: approved by the owner on 2026-12-19 (`docs/decisions.md`). Any change to the text between the markers needs the owner's approval and a new version.**
+**Status: `tester-2`, approved by the owner on 2026-12-21. The owner approved the text of `tester-1` on 2026-12-19, and on 2026-12-21 approved adding a crash-report clause (section 12) and left its wording to the BuildMed captain, who wrote it. A first draft and a revised text were both shown to the owner that day; one sentence changed after that, in review, and the owner then approved the final text (`docs/decisions.md`). Any change to the text between the markers needs the owner's approval and a new version.**
 
-- **Version:** `tester-1`. Setup stores the version a user accepted and shows the licence again only when this changes. Any change to the text between the markers below needs a new version and the owner's approval.
+- **Version:** `tester-2` (`tester-1` plus section 12, with GENERAL renumbered to 13 and section 10 updated to match). Setup stores the version a user accepted and shows the licence again only when this changes. Any change to the text between the markers below needs a new version and the owner's approval.
 - **Covers:** BuildMed Hub and the pre-release builds testers install through it (the Hub Test App now, MedSim later). The full commercial terms wait for the owner's sales-model decision.
 - **Why it exists:** every Windows build links Microsoft's static VC runtime under the Visual Studio Community 2026 licence. Its Distribution Requirements say we must "require distributors and external end users to agree to terms that protect the Distributable Code at least as much as these license terms" (`AGENTS.md`, "Licences"; `docs/decisions.md`, 2026-12-19). Section 5 does that; the table at the end maps it to Microsoft's terms.
 - **In setup:** the NSIS setup shows it with an "I accept" button and stores the accepted version (`apps/hub/src-tauri/windows/nsis/README.md`, change 10).
@@ -10,7 +10,7 @@
 
 <!-- eula:start -->
 BUILDMED TESTER LICENCE AGREEMENT
-Version tester-1
+Version tester-2
 
 Please read this agreement before you install the software. By selecting "I accept", or by installing or using the software, you agree to it. If you don't agree, don't install or use the software.
 
@@ -58,13 +58,17 @@ TO THE FULLEST EXTENT THE LAW ALLOWS, NEITHER BUILDMED NOR ITS SUPPLIERS (INCLUD
 
 10. ENDING THIS AGREEMENT
 
-This licence ends automatically if you break this agreement. We may also end it at any time by telling you, for example by email, in BuildMed Hub or on our website. You may end it at any time by uninstalling the software. When it ends, you must stop using the software and uninstall it. Sections 3, 5 to 9, 11 and 12 continue after it ends.
+This licence ends automatically if you break this agreement. We may also end it at any time by telling you, for example by email, in BuildMed Hub or on our website. You may end it at any time by uninstalling the software. When it ends, you must stop using the software and uninstall it. Sections 3, 5 to 9, 11 and 13 continue after it ends.
 
 11. YOUR RIGHTS UNDER THE LAW
 
 You may have rights as a consumer under the laws of where you live that this agreement can't change. It doesn't change them.
 
-12. GENERAL
+12. CRASH REPORTS
+
+When BuildMed Hub crashes or runs into a problem, it may automatically send us a report through our error-tracking provider, Sentry. A report may include when the problem happened and where in our code, technical details of the running program, the version of BuildMed Hub, your operating system and its version, your processor type, a random ID that changes each time BuildMed Hub starts, and short fixed notes about what BuildMed Hub was doing just before, such as "tester key saved". Reports don't include your name, your user name, your computer's name, your tester key, your files or where they are stored, or anything you type. We use them only to find and fix problems. Sending a report shows Sentry your IP address, as any internet connection does. We have set Sentry not to store it or a location worked out from it.
+
+13. GENERAL
 
 If any part of it can't be enforced, the rest still applies. This is the whole agreement between you and us about the software, and it replaces any earlier one. We may offer a new version of it with an update; the update asks you to accept it before installing.
 

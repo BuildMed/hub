@@ -47,5 +47,5 @@ Writer: <!-- model, account, effort -->
 
 <!-- The reviewer is from a different model family than the writer. On Codex Hub only GPT-6.3 Astra reviews; never
      GPT-6.2 Sol. After the last round, post the verdict at the head with:
-       bash scripts/review-record.sh <pr> pass <full-sha> --model gpt-6.3-astra --account codex-hub --effort high --round <n>
+       bash scripts/review-record.sh <pr> pass <full-sha> --model gpt-6.3-astra --account codex-hub --effort <effort> --round <n>
      then land with: bash scripts/land.sh <pr> -->

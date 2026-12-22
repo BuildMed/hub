@@ -1,5 +1,5 @@
 BUILDMED TESTER LICENCE AGREEMENT
-Version tester-1
+Version tester-2
 
 Please read this agreement before you install the software. By selecting "I accept", or by installing or using the software, you agree to it. If you don't agree, don't install or use the software.
 
@@ -47,13 +47,17 @@ TO THE FULLEST EXTENT THE LAW ALLOWS, NEITHER BUILDMED NOR ITS SUPPLIERS (INCLUD
 
 10. ENDING THIS AGREEMENT
 
-This licence ends automatically if you break this agreement. We may also end it at any time by telling you, for example by email, in BuildMed Hub or on our website. You may end it at any time by uninstalling the software. When it ends, you must stop using the software and uninstall it. Sections 3, 5 to 9, 11 and 12 continue after it ends.
+This licence ends automatically if you break this agreement. We may also end it at any time by telling you, for example by email, in BuildMed Hub or on our website. You may end it at any time by uninstalling the software. When it ends, you must stop using the software and uninstall it. Sections 3, 5 to 9, 11 and 13 continue after it ends.
 
 11. YOUR RIGHTS UNDER THE LAW
 
 You may have rights as a consumer under the laws of where you live that this agreement can't change. It doesn't change them.
 
-12. GENERAL
+12. CRASH REPORTS
+
+When BuildMed Hub crashes or runs into a problem, it may automatically send us a report through our error-tracking provider, Sentry. A report may include when the problem happened and where in our code, technical details of the running program, the version of BuildMed Hub, your operating system and its version, your processor type, a random ID that changes each time BuildMed Hub starts, and short fixed notes about what BuildMed Hub was doing just before, such as "tester key saved". Reports don't include your name, your user name, your computer's name, your tester key, your files or where they are stored, or anything you type. We use them only to find and fix problems. Sending a report shows Sentry your IP address, as any internet connection does. We have set Sentry not to store it or a location worked out from it.
+
+13. GENERAL
 
 If any part of it can't be enforced, the rest still applies. This is the whole agreement between you and us about the software, and it replaces any earlier one. We may offer a new version of it with an update; the update asks you to accept it before installing.
 

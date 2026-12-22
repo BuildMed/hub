@@ -517,3 +517,18 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Log targets | **Only `buildmed_hub` and `hub_engine` records are reported**, so the crates that carry reports can't report their own failures in a loop. |
 | Deadlines | **Reporting a panic waits at most two seconds**: a helper thread does everything but the stack walk, which takes no lock of ours or the SDK's, and the previous hook runs either way. |
 | DSN | **Only `https` DSNs** turn reports on; the report client is HTTPS-only. |
+
+## 2026-12-21 (tester licence `tester-2`, crash reports; the owner, with the captain on the wording)
+
+| Topic | Decision |
+|---|---|
+| Crash-report clause | **The owner approved the final text of `tester-2` on 2026-12-21**, shown the full clause as it stands. How it got there: **the owner approved adding a crash-report clause to the tester licence and left the wording to the BuildMed captain**, who wrote it. A first draft and a revised text were both shown to the owner that day; after that, review changed "A report says" to "A report may include", since not every report holds every item. The captain had revised the draft, after a check against the code and Sentry, to add when a problem happened, technical details of the running program, warnings, the fixed notes, the tester key and the location. It is section 12 of version `tester-2`; GENERAL is now section 13, and section 10's list follows. Setup shows the licence again to anyone who accepted `tester-1`. |
+| IP address and location | **Sentry stores neither for the `hub` project.** "Prevent Storing of IP Addresses" was already on, but Sentry still stored a country and city worked out from the address, so a data-scrubbing rule now removes `$user.geo`, as company-portal's project does. Checked with a test report. |
+| Turning reports on | **Separate, and not done.** `BUILDMED_HUB_SENTRY_DSN` stays unset in every build until it is decided. |
+
+## 2026-12-21 (review effort and models; the owner)
+
+| Topic | Decision |
+|---|---|
+| Review effort | **The orchestrator picks it by how hard the change is, not its size.** None for trivial changes (one-line fixes, typos, config values, renames, docs); low by default; medium for hard but well-understood work (new subsystems, concurrency, migrations, the update and patch format); high only for extremely hard work, such as the real-time deterministic XPBD solver or extensive engine work. Security and privacy changes always get at least a low review. This replaces "at high effort"; the reviewer still comes from a different model family, and the bar stays 9/10. |
+| Models | **Claude Opus 5.6 replaces Opus 5.5 on Claude Hub, and Gemini Helium (`gemini-helium`) replaces Gemini 4 Hydrogen on Antigravity Blue.** Review records accept the new names, and still read the old ones. |

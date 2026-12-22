@@ -22,7 +22,8 @@ To build an installer that reports, set the DSN in the same shell as `BUILDMED_H
 | **Panic** (event) | Source file and line; never the message; the thread (`main`, `tokio-rt-worker` or `other`); stack frames: address, function name, source file, line |
 | **`log::error!`** (event and Sentry log) | Module, source file and line; the message only if it has no run-time arguments, otherwise "(message withheld: it has run-time text)" |
 | **`log::warn!`** (breadcrumb and Sentry log), **`log::info!`** (breadcrumb) | The same |
-| **Every report** | Release `buildmed-hub@<crate version>`, environment, OS name and numeric version, CPU architecture, a random ID for the run, and (events) the last 50 breadcrumbs |
+| **Every event and Sentry log** | The time, release `buildmed-hub@<crate version>`, environment, OS name, OS version (numbers only, and only if the system gives one), and a random ID for the run |
+| **Events only** (panics and `log::error!`) | CPU architecture, and up to the last 50 breadcrumbs, if there are any and they can be read without waiting |
 | **Panics, for symbols** | The hub's own executable as `buildmed-hub`: its load address, size and debug ID. No other loaded module |
 
 - **Source files** are cut to the repo path for our crates (`crates/hub-engine/src/net.rs`) and to the bare file name for others.
@@ -41,8 +42,8 @@ To build an installer that reports, set the DSN in the same shell as `BUILDMED_H
 
 - User names, folders, machine names, credentials and product names can only reach a report through run-time text, and none is sent. `log!` key-value pairs aren't read, a `log` target is replaced by the static module path, and other modules' names aren't sent because they show what is installed.
 - Tests check whole outgoing envelopes: planted values in panic text, thread names, `log` arguments, targets and attributes, tags, extra data, users and breadcrumbs must never appear.
-- **One setting on Sentry's side:** Sentry derives a rough location (country and city) from the connection's IP address although no report holds one. Turning on "Prevent Storing of IP Addresses" in the project's Security & Privacy settings stops that; it is the owner's call, since it is an account setting.
-- **The tester licence (`docs/legal/tester-eula.md`, `tester-1`) says nothing about diagnostic data.** Before installers that report go to testers, the owner should approve wording that says the hub sends crash and error reports (what is in them, and that they hold no name, user folder or machine name), as a new licence version. Until then, build tester installers without the DSN.
+- **IP address and location:** two settings on Sentry's `hub` project, both read back on 2026-12-21, keep them out. "Prevent Storing of IP Addresses" (`scrubIPAddresses`) drops the address. That alone still left a country, region and city worked out from it, so a data-scrubbing rule also removes `$user.geo` and everything under it. A test report sent afterwards had no address and no location, and neither had its log record. The tester licence promises this, so keep both settings on, and check a fresh report after changing the project's scrubbing rules.
+- **The tester licence** covers crash reports from version `tester-2` (`docs/legal/tester-eula.md`, section 12). A change to what a report holds, or to who receives it, means checking that section first. Its "technical details of the running program" are the thread label, build ID and memory addresses; its "short fixed notes" are the breadcrumbs and log messages. `BUILDMED_HUB_SENTRY_DSN` stays unset in tester builds until turning it on is decided separately.
 
 ## Readable stack traces
 
