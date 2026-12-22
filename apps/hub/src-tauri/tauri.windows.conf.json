@@ -1,0 +1,9 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "build": {
+    "beforeBundleCommand": {
+      "script": "python -I scripts/build_installer.py --check",
+      "cwd": "../../.."
+    }
+  }
+}

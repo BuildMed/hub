@@ -390,6 +390,31 @@ fn our_crate(path: &str) -> Option<&'static str> {
     })
 }
 
+/// A function name without the crate hashes that Rust's v0 symbol names carry:
+/// `buildmed_hub[1f2e3d]::run` becomes `buildmed_hub::run`. A type such as
+/// `[u8]` stays, since no name comes right before its bracket.
+fn without_crate_hashes(function: &str) -> String {
+    let mut name = String::with_capacity(function.len());
+    let mut rest = function;
+    while let Some(open) = rest.find('[') {
+        let (before, from_open) = rest.split_at(open);
+        name.push_str(before);
+        let hash = from_open[1..].split_once(']').filter(|(hash, _)| {
+            before.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                && (1..=16).contains(&hash.len())
+                && hash.chars().all(|c| c.is_ascii_hexdigit())
+        });
+        rest = hash.map_or_else(
+            || {
+                name.push('[');
+                &from_open[1..]
+            },
+            |(_, after)| after,
+        );
+    }
+    name + rest
+}
+
 /// A compiler-recorded source path as it may be sent: from the repo's root
 /// for our crates, otherwise the bare file name, since the folders name the
 /// build machine's.
@@ -412,6 +437,14 @@ fn numeric_version(version: &str) -> Option<String> {
     let version = version[..end].trim_matches('.');
     (!version.is_empty()).then(|| version.to_owned())
 }
+
+// `walk_stack` was reviewed for these targets only. On 32-bit Windows the
+// backtrace crate walks with DbgHelp, which needs the lock `walk_stack` skips.
+#[cfg(not(all(
+    any(windows, target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+)))]
+compile_error!("crash_reports::walk_stack hasn't been reviewed for this target");
 
 /// This thread's frame addresses, without the backtrace crate's global lock:
 /// another thread can hold that, and this runs before the deadline starts.
@@ -440,6 +473,7 @@ fn stacktrace(backtrace: &Backtrace) -> Option<Stacktrace> {
             // A symbol never needs a slash; one that has it may hold a path.
             let function = frame
                 .function
+                .map(|f| without_crate_hashes(&f))
                 .filter(|f| f.len() <= 512 && !f.contains(['/', '\\']));
             let in_app = function
                 .as_deref()
@@ -850,6 +884,32 @@ mod tests {
         assert!(parse_dsn("https://k@o1.ingest.example.com/1").is_ok());
         assert!(parse_dsn("http://k@o1.ingest.example.com/1").is_err());
         assert!(parse_dsn("not a dsn").is_err());
+    }
+
+    #[test]
+    fn function_names_lose_crate_hashes_only() {
+        for (name, plain) in [
+            (
+                "buildmed_hub[8c29dc3bdd76396d]::crash_reports::walk_stack",
+                "buildmed_hub::crash_reports::walk_stack",
+            ),
+            (
+                "<hub_engine[1f]::net::Client as core[a0b1]::fmt::Debug>::fmt",
+                "<hub_engine::net::Client as core::fmt::Debug>::fmt",
+            ),
+            ("buildmed_hub::run", "buildmed_hub::run"),
+            (
+                "<[u8] as a::B>::c::<[u8; 4]>",
+                "<[u8] as a::B>::c::<[u8; 4]>",
+            ),
+            ("a[not_hex]::b[", "a[not_hex]::b["),
+        ] {
+            assert_eq!(without_crate_hashes(name), plain);
+        }
+        assert_eq!(
+            our_crate(&without_crate_hashes("buildmed_hub[8c29]::run")),
+            Some("buildmed_hub")
+        );
     }
 
     #[test]

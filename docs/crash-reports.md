@@ -11,7 +11,7 @@ Reports are **off unless the build sets `BUILDMED_HUB_SENTRY_DSN`** (read with `
 | `BUILDMED_HUB_SENTRY_DSN` | The project's client key (`https://<key>@o….ingest.us.sentry.io/<project>`). Sentry calls it a public key: it can only send events, but it still stays out of the repo so builds don't report by default. A malformed value turns reports off, with a message on stderr. |
 | `BUILDMED_HUB_SENTRY_ENVIRONMENT` | Optional. Defaults to `production` in release builds and `development` in debug builds. |
 
-To build an installer that reports, set the DSN in the same shell as `BUILDMED_HUB_WORKER_URL` before `cargo tauri build` ([`docs/tracer-bullet.md`](tracer-bullet.md)).
+To build an installer that reports, set the DSN in the same shell as `BUILDMED_HUB_WORKER_URL` before `python -I scripts/build_installer.py` ([`docs/tracer-bullet.md`](tracer-bullet.md)).
 
 ## What it sends
 
@@ -49,13 +49,23 @@ To build an installer that reports, set the DSN in the same shell as `BUILDMED_H
 
 Debug builds carry their debug info, so the SDK symbolicates frames on the machine: the test event (`HUB-1`, below) showed `buildmed_hub::crash_reports::test_panic` with its file and line, in-app frames marked.
 
-Release builds are built with `strip = true` and `debug = 0` (the workspace's `[profile.release]`), so their frames arrive as bare addresses. To make them readable without growing the shipped `.exe`:
+Release builds put their line tables in a separate file (`debug = "line-tables-only"` in the workspace's `[profile.release]`). On Windows that's `target/release/buildmed_hub.pdb`, which the installer doesn't ship, so a tester's report arrives with bare addresses and Sentry names them from the uploaded `.pdb`. `strip = true` stays: with MSVC it leaves the `.pdb` in place.
 
-1. Build releases with line tables in a separate file: `[profile.release] debug = "line-tables-only"` and `split-debuginfo = "packed"`. On Windows (MSVC) the debug info goes into a `.pdb` beside the `.exe`, which the NSIS installer doesn't ship. Check that `strip = true` still leaves the `.pdb` on the toolchain that builds releases before relying on it.
-2. After the build, upload the debug files from the build machine: `sentry debug-files upload --org buildmed --project hub --include-sources target/release/` (or `target/<triple>/release/`), with `SENTRY_AUTH_TOKEN` in that shell only. Sentry matches them to reports by debug ID.
-3. Keep the `.pdb` with the release's build output (it is in `.gitignore`), so a later upload is possible.
+1. **Build** on Windows, from the repo root: `python -I scripts/build_installer.py`. It runs `cargo tauri build` with rustc's `--remap-path-prefix`, so the home, Cargo, Rust and repo folders become `home`, `cargo`, `rust` and `hub`. Without that, the executables name Cargo's folder in every dependency's panic location.
+2. **The check** then searches the hub, the installer's `hub-anchor.exe`, the UI files and the setup executable for those folders, for any absolute path to a source or build file, and for a `.pdb` named by its path. rustc has MSVC embed the bare `buildmed_hub.pdb`. The setup executable is compressed, so its contents are checked as the separate files. `tauri.windows.conf.json` runs the same check before bundling, so a plain `cargo tauri build` fails rather than making an installer that names the build machine's folders.
+3. **Keep** the installer, `BuildMed Hub.exe` and `buildmed_hub.pdb` together, outside every clone. The three belong to one build: a rebuild gets a new debug ID, and its `.pdb` can't name an older build's addresses.
+4. **Upload** the `.pdb`, with `SENTRY_AUTH_TOKEN` in that shell only: `sentry debug-files upload --org buildmed --project hub <folder>/buildmed_hub.pdb`. Sentry matches it to reports by debug ID. Leave out `--include-sources`: the paths in the `.pdb` are the replaced ones, so there are no files to find. The `.pdb` itself still names the build machine's folders (the linker records its inputs), so it goes to Sentry's private project and nowhere public.
 
-This isn't wired in yet: there is no release workflow in CI, releases are built by hand, and the profile change needs checking on the Windows build machine first.
+Checked on 2026-12-21 on the Windows build machine (Rust 1.100.1, x64, tauri-cli 2.13.1, no DSN set):
+
+| | Before | After |
+|---|---|---|
+| `BuildMed Hub.exe` | 5,839,872 bytes | 5,831,168 bytes |
+| `buildmed_hub.pdb` (not shipped) | 3,379,200 bytes, no line tables | 21,393,408 bytes |
+| Setup executable | 3,249,370 bytes | 3,247,819 bytes |
+| Build paths in the `.exe` | Cargo's folder, in 267 source paths | none |
+
+The unpacked installer holds no `.pdb`, the `.exe` and `.pdb` have the same debug ID, and Windows' DbgHelp turned addresses in the release `.exe` into function names, `hub\crates\hub-engine\src\…` files and lines. The upload (step 4) hasn't been run yet, nor has a release report been read in Sentry.
 
 ## The webview
 

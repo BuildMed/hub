@@ -82,7 +82,7 @@ Still to run by hand, with **two standard accounts** on one PC (#34): each insta
 
 ## Building
 
-From `apps/hub` on Windows: `cargo tauri build` (tauri-cli 2.13.1, which bundles tauri-bundler 2.11.1, plus Trunk 0.22). Compression is zlib, because NSIS's LZMA is CPL-1.0 (ADR 0004).
+From the repo root on Windows: `python -I scripts/build_installer.py`, which runs `cargo tauri build` in `apps/hub` and keeps build paths out of what ships (tauri-cli 2.13.1, which bundles tauri-bundler 2.11.1, plus Trunk 0.22). Compression is zlib, because NSIS's LZMA is CPL-1.0 (ADR 0004).
 
 ## Upgrading Tauri
 

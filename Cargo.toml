@@ -20,6 +20,9 @@ repository = "https://github.com/BuildMed/hub"
 
 [profile.release]
 codegen-units = 1
+# File and line for crash reports. On Windows they go into a `.pdb` beside the executable, which doesn't ship
+# (docs/crash-reports.md).
+debug = "line-tables-only"
 lto = true
 opt-level = "s"
 panic = "abort"
