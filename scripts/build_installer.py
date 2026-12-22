@@ -30,7 +30,8 @@ import subprocess
 import sys
 import tempfile
 import traceback
-from pathlib import Path
+import unicodedata
+from pathlib import Path, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parent.parent
 HUB = "BuildMed Hub.exe"
@@ -150,12 +151,22 @@ def looks_compressed(data: bytes, start: int, end: int) -> bool:
     return len(around) >= 64 and len(set(around)) > 0.78 * by_chance
 
 
+def continues_word(c: str) -> bool:
+    """Whether `c` beside a name makes it part of a longer word: a digit, a letter of the alphabets that put spaces
+    between words, or an accent. Two stray bytes read as a letter of some other script too easily, and 0xff is filler
+    far more often than a "\u00ff"."""
+    if c == "\u00ff":
+        return False
+    if c.isalnum() and c < "\u0250":
+        return True
+    return len(c) == 1 and unicodedata.name(c, "").startswith(("LATIN ", "GREEK ", "CYRILLIC ", "COMBINING "))
+
+
 def next_to(data: bytes, start: int, end: int, encoding: str) -> list[str]:
     """The letters or digits that touch a match and continue its word."""
     if encoding.startswith("utf-16"):
         sides = [side.decode(encoding, "replace") for side in (data[max(0, start - 2) : start], data[end : end + 2])]
-        # Past the Latin letters, two stray bytes read as a letter of some script too easily.
-        return [c for c in sides if c.isalnum() and c < "\u0250"]
+        return [c for c in sides if continues_word(c)]
     out = []
     # Control characters mean binary data, where a byte that could be an accented letter is just a byte.
     text = not re.search(rb"[\x01-\x08\x0b\x0c\x0e-\x1f\x7f]", data[max(0, start - 16) : start] + data[end : end + 16])
@@ -167,9 +178,8 @@ def next_to(data: bytes, start: int, end: int, encoding: str) -> list[str]:
                 c = side.decode("utf-8")
                 break
         else:
-            # 0xff is filler far more often than a "\u00ff".
-            c = "" if sides[0] == b"\xff" else sides[0].decode("cp1252", "replace")
-        if c.isalnum() and (c.isascii() or text):
+            c = sides[0].decode("cp1252", "replace")
+        if continues_word(c) and (c.isascii() or text):
             out.append(c)
     return out
 
@@ -182,6 +192,43 @@ def names_machine(data: bytes, name: str, start: int, end: int, encoding: str) -
     if len(name) < 5 and not encoding.startswith("utf-16") and looks_compressed(data, start, end):
         return False
     return not next_to(data, start, end, encoding)
+
+
+def sense(data: bytes, at: int, step: int, encoding: str) -> int:
+    """How far the two UTF-16 characters going out from a match read as ordinary text, 0 to 2: from `at`, `step`
+    bytes on for the second."""
+    score = 0
+    for number in (0, 1):
+        unit = data[max(0, at + number * step) : max(0, at + number * step + 2)]
+        c = unit.decode(encoding, "replace")
+        plain = unit in (b"", b"\0") or c in "\0\t\n\r" or (len(unit) == 2 and c <= "\xff" and c.isprintable())
+        score += plain or (number == 0 and continues_word(c))
+    return score
+
+
+def outvoted(data: bytes, match: tuple[int, int, str], other: tuple[int, int, str]) -> bool:
+    """Whether `other`, the same name read in the other UTF-16 byte order one byte along, is part of a longer word
+    and reads better there than `match` does. A tie leaves `match` standing."""
+    start, end, encoding = match
+    other_start, other_end, other_encoding = other
+    for at, other_at, step in ((start - 2, other_start - 2, -2), (end, other_end, 2)):
+        beside = data[max(0, other_at) : max(0, other_at + 2)].decode(other_encoding, "replace")
+        if continues_word(beside) and sense(data, other_at, step, other_encoding) > sense(data, at, step, encoding):
+            return True
+    return False
+
+
+def name_starts(data: bytes, name: str) -> list[int]:
+    """Where `data` really names `name`. Latin text in UTF-16 matches in both byte orders, one byte apart."""
+    matches = occurrences(data, name)
+    wide = {match[0]: match for match in matches if match[2].startswith("utf-16")}
+    starts = []
+    for match in matches:
+        beside = (match[0] - 1, match[0] + 1) if match[2].startswith("utf-16") and len(name) < 8 else ()
+        others = [wide[at] for at in beside if at in wide]
+        if names_machine(data, name, *match) and not any(outvoted(data, match, other) for other in others):
+            starts.append(match[0])
+    return starts
 
 
 def seen(what: str, starts: list[int]) -> str:
@@ -218,8 +265,7 @@ def find_paths(data: bytes, folders: dict[str, Path], names: dict[str, str]) -> 
         if starts:
             found.append(seen(f"the {what} folder's path", starts))
     for name, what in names.items():
-        starts = [match[0] for match in occurrences(data, name) if names_machine(data, name, *match)]
-        if starts:
+        if starts := name_starts(data, name):
             found.append(seen(what, starts))
     if starts := path_starts(data):
         found.append(seen("a path to a source or build file", starts))
@@ -254,9 +300,11 @@ def problems(path: Path, folders: dict[str, Path], names: dict[str, str]) -> lis
 
 
 def label(path: Path, number: int) -> str:
-    """What to call a file in the output: its name only if this repo chose it, else its place in the list."""
-    if path.name in (HUB, "hub-anchor.exe", "uninstall.exe") or path.match(SETUP):
+    """What to call a file in the output: its name only if this repo chose all of it, else its place in the list."""
+    if path.name in (HUB, "hub-anchor.exe", "uninstall.exe"):
         return path.name
+    if path.match(SETUP):
+        return "the setup"
     kind = path.suffix if path.suffix in (".bmp", ".css", ".dll", ".html", ".js", ".svg", ".wasm") else ""
     return f"file {number}{kind and f' ({kind})'}"
 
@@ -372,7 +420,7 @@ def run(args: list[str]) -> int:
     except Exception as error:
         what = type(error).__name__
         if isinstance(error, subprocess.CalledProcessError):
-            what = f"{Path(error.cmd[0]).stem} failed with exit code {error.returncode}"
+            what = f"{PureWindowsPath(error.cmd[0]).stem} failed with exit code {error.returncode}"
         trace = traceback.walk_tb(error.__traceback__)
         lines = [line for frame, line in trace if frame.f_code.co_filename == __file__]
         print(f"build_installer: {what}, at line {lines[-1]} of this script", file=sys.stderr)

@@ -174,6 +174,17 @@ class Problems(unittest.TestCase):
                 for encoding in ENCODINGS:
                     text = f"a word like {word} among others".encode(encoding)
                     self.assertEqual(self.names_in(name, text), [], (word, encoding))
+        # At the very start and end too, where one of UTF-16's two byte orders has no whole neighbour to read.
+        for word in ("\u00e9ann", "ann\u00e9", "\u1ebfann", "ann\u1ebf", "e\u0301ann", "\u0436ann", "ann\u03c9", "ann\u017e", "\u0119ann"):
+            for encoding in ("utf-8", "utf-16-le", "utf-16-be"):
+                for around in ("", " ", "\0", "\0\0 text \0"):
+                    data = (around + word + around).encode(encoding)
+                    self.assertEqual(self.names_in("ann", data), [], (word, encoding, around))
+                    self.assertEqual(self.names_in("ann", b"\0" + data + b"\0"), [], (word, encoding, around))
+        for text in ("_ann_", "\u00a9ann\u00ae", "\u00abann\u00bb", "-ann."):
+            for encoding in ("utf-16-le", "utf-16-be"):
+                for after in (b"\1\2\3", b"\x90\x91\xff", b"\0\0"):
+                    self.assertTrue(self.names_in("ann", text.encode(encoding) + after), (text, encoding, after))
         for text in ("\u00abann\u00bb", "\u00a9ann", "ann\u2019s", "\u00e9 ann"):
             for encoding in ENCODINGS:
                 self.assertTrue(self.names_in("ann", f"words {text} words".encode(encoding)), (text, encoding))
@@ -241,6 +252,7 @@ class Problems(unittest.TestCase):
         output = io.StringIO()
         with tempfile.TemporaryDirectory() as folder:
             files = [Path(folder) / "quvb.txt", Path(folder) / "app-quvb.js", Path(folder) / "BuildMed Hub.exe"]
+            files.append(Path(folder) / "BuildMed Hub_quvb-setup.exe")
             for path in files:
                 path.write_bytes(HEADER)
             with (
@@ -250,7 +262,7 @@ class Problems(unittest.TestCase):
             ):
                 self.assertFalse(b.check([*files, Path(folder) / "quvb.css"], FOLDERS))
         self.assertNotIn("quvb", output.getvalue())
-        for said in ("file 1 has a file name", "file 2 (.js) has a", "BuildMed Hub.exe: no", "file 4 (.css) is missing"):
+        for said in ("file 1 has a file name", "file 2 (.js) has a", "BuildMed Hub.exe: no", "the setup has a file name", "file 5 (.css) is"):
             self.assertIn(said, output.getvalue())
 
     def test_the_installed_7_zip_comes_before_path(self):
