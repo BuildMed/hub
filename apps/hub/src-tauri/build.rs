@@ -2,7 +2,8 @@ fn main() {
     // App commands are declared here (ADR 0001), so no window can reach
     // them unless a capability allows it: the tester key commands (#14,
     // `src/tester_key.rs`), the product commands (#18, `src/commands.rs`),
-    // the Settings commands (#36, the same file) and sign-in (#87).
+    // the Settings commands (#36, the same file), sign-in (#87) and the UI's
+    // panic report (#139, `src/crash_reports.rs`).
     //
     // The Windows manifest asks for `asInvoker` (ADR 0004, "The hub runs
     // unelevated"); `src/manifest.rs` tests what ends up in the exe.
@@ -32,6 +33,7 @@ fn main() {
         "settings_get",
         "downloads_set",
         "startup_set",
+        "ui_panicked",
     ]);
     tauri_build::try_build(
         tauri_build::Attributes::new()

@@ -12,6 +12,7 @@ mod demo;
 mod format;
 mod install;
 mod manage;
+mod panic_place;
 mod products;
 mod settings;
 mod tester_key;
@@ -27,7 +28,15 @@ use products::{PRODUCTS, Product, Status};
 use settings::{SettingsGear, SettingsView};
 
 fn main() {
-    console_error_panic_hook::set_once();
+    // The hub reports where the UI panicked, never the message
+    // (`docs/crash-reports.md`); the console gets the whole panic.
+    std::panic::set_hook(Box::new(|info| {
+        bridge::report_panic(
+            info.location()
+                .and_then(|at| panic_place::find(at.file(), at.line())),
+        );
+        console_error_panic_hook::hook(info);
+    }));
     leptos::mount::mount_to_body(App);
 }
 
