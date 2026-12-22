@@ -100,6 +100,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libgtk-3-dev build-essential curl \
             wget file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+      # On our own machine, use a throwaway Rust in the job's temporary folder, which the runner empties. Otherwise the
+      # steps below would change the owner's toolchain, and cargo could clean out their cache.
+      - name: Throwaway Rust on our own machine
+        if: runner.environment == 'self-hosted'
+        run: |
+          export CARGO_HOME="$RUNNER_TEMP/cargo" RUSTUP_HOME="$RUNNER_TEMP/rustup" RUSTUP_TOOLCHAIN=stable
+          mkdir -p "$CARGO_HOME" "$RUSTUP_HOME"
+          rustup toolchain install stable --profile minimal --no-self-update
+          printf '%s\n' "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$RUSTUP_HOME" "RUSTUP_TOOLCHAIN=stable" >> "$GITHUB_ENV"
       - name: Rust toolchain
         run: |
           if [ -f rust-toolchain.toml ] || [ -f rust-toolchain ]; then rustup toolchain install; fi

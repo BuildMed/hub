@@ -18,10 +18,12 @@ This repository is public, and a runner executes whatever a workflow tells it to
 ## Using it
 
 1. Check the approval policy: `gh api repos/BuildMed/hub/actions/permissions/fork-pr-contributor-approval` must say `all_external_contributors`.
-2. Put Rust on the runner's `PATH`, and set `RUSTUP_TOOLCHAIN` if the Mac has no default toolchain.
+2. Put `rustup` on the runner's `PATH`. The job installs its own Rust, so the Mac needs no default toolchain.
 3. Register the runner with `--ephemeral --labels buildmed-hub-ci` and start it.
 4. Set the variable: `gh variable set CI_MAC_SELF_HOSTED --body true`.
 5. Open the pull request, or push to it. Re-running a run from before the switch existed doesn't help, because a re-run uses its old workflow file.
 6. When the job is done, unset it with `gh variable delete CI_MAC_SELF_HOSTED`. Then check that `gh api repos/BuildMed/hub/actions/runners --jq .total_count` says 0.
 
-The Rust cache step is skipped on our machine. Its cleanup deletes the `cargo` and `rustc` that were in `~/.cargo/bin` before the job, and `credentials.toml`.
+## What the job leaves alone
+
+The job doesn't touch the Mac's own Rust. It installs the current stable toolchain into the runner's temporary folder (`CARGO_HOME` and `RUSTUP_HOME`), which the runner empties for each job. It also skips the Rust cache step, whose cleanup deletes the `cargo` and `rustc` that were there before the job, and `credentials.toml`. The checkout and build output stay in the runner's own folder until you delete it.
