@@ -6,18 +6,26 @@
 A plain `cargo tauri build` leaves absolute paths in the executables: every panic location in a dependency names
 Cargo's home folder, which is often inside the user's own. This passes rustc `--remap-path-prefix` for those folders.
 Cargo's `trim-paths` would do it from Cargo.toml, but isn't stable. Remapping can't reach what a C compiler or a build
-script writes, so the check afterwards is what the promise rests on.
+script writes, so the check afterwards is what the promise rests on. It has two layers: this machine's own names and
+folders, whatever text they're in, then anything shaped like an absolute path to a source or build file.
 
 `tauri.windows.conf.json` runs `--before-bundle`, which refuses any build this script didn't start: Tauri doesn't say
 which executable it bundles, and a target folder, triple or profile set elsewhere would move it. This script deletes the
-old outputs first, so a file it finds afterwards is the one just built, and a build that went elsewhere fails.
+old outputs first, so a file it finds afterwards is the one just built, and a build that went elsewhere fails. The
+marker it sets for that is a workflow guard, not a security control: anyone can set it by hand.
+
+Needs 7-Zip (`7z`), a developer tool, to unpack the setup executable and check what's really in it.
 """
 
+import getpass
 import os
+import platform
 import re
+import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -27,13 +35,24 @@ SETUP = "BuildMed Hub_*-setup.exe"
 # Set for the build this script starts; `--before-bundle` refuses without it.
 STARTED = "BUILDMED_HUB_INSTALLER_BUILD"
 
-# An absolute Windows path (a drive or a network share) to something a build reads or writes, wherever it was built.
-# Strings can touch in an executable, so nothing is asked of the character before. `(?!/)` leaves URLs out.
+# Every text the search reads the bytes as. UTF-16 can start at an odd offset.
+VIEWS = ((0, "utf-8"), (0, "cp1252"), (0, "utf-16-le"), (1, "utf-16-le"), (0, "utf-16-be"), (1, "utf-16-be"))
+
+# An absolute Windows path (a drive or a network share) to something a build reads or writes, wherever it was built,
+# in text whose backslashes were made slashes. Strings can touch in an executable, so a path may follow a letter and
+# another path may follow it; `://` is left out as a URL's.
 BUILD_FILE = re.compile(
-    r"(?:[a-z]:(?:\\|/(?!/))|\\{2,4}(?:\?\\{1,2}unc\\{1,2})?[\w.$-]{1,255}\\{1,2}[\w.$ -]{1,80}\\)"
-    r"[^\x00-\x1f\"<>|*?:]{1,250}?"
-    r"\.(?:rs|pdb|cpp|cxx|rlib|rmeta|(?:obj|lib|cc|c|hpp|h|asm|s|toml)(?![a-z0-9]))",
+    r"(?:[a-z]:/(?!/)|(?<![a-z])[a-z]://|(?<![:/])/{2,4}(?:\?/{1,2}unc/{1,2})?[\w.$-]+/{1,2}[\w.$ -]+/)"
+    r"[^\x00-\x1f\"<>|*?:]{1,32767}?"
+    r"\.(?:rs|pdb|cpp|cxx|cc|c|hpp|h|asm|s|obj|lib|rlib|rmeta|toml)(?:(?![a-z0-9])|(?=[a-z]:/))",
     re.IGNORECASE,
+)
+
+# Folder and account names that say nothing about whose machine it is.
+GENERIC = frozenset(
+    """admin administrator appdata build buildmed buildmed-hub builds cache cargo code default desktop dev documents git
+    github home hub local packages private program programs projects public repo repos root runner runneradmin rust
+    rustup source src stable target temp tmp toolchains user users usr var work workspace worktree worktrees""".split()
 )
 
 
@@ -52,15 +71,35 @@ def build_folders() -> list[tuple[Path, str]]:
     ]
 
 
-def find_paths(data: bytes, folders: list[str]) -> list[str]:
-    """The build paths in `data`, as UTF-8, Windows-1252 or UTF-16 text at either alignment."""
+def machine_names(folders: list[Path]) -> list[str]:
+    """This machine's identifying names: the account, the computer and each folder on the way to `folders`."""
+    names = {getpass.getuser(), platform.node(), os.environ.get("USERNAME", ""), os.environ.get("COMPUTERNAME", "")}
+    for folder in (*folders, Path(tempfile.gettempdir())):
+        names.update(folder.parts[1:] if folder.anchor else folder.parts)
+    names = {name.lower() for name in names if name.lower().strip(".") not in GENERIC | {""}}
+    for name in sorted(name for name in names if len(name) < 3):
+        print(f"build_installer: {name!r} is too short to search for by name", file=sys.stderr)
+    return sorted(name for name in names if len(name) >= 3)
+
+
+def name_pattern(name: str) -> re.Pattern[str]:
+    """A short name counts only as a whole word: "ann" is in "channel". A long one counts anywhere."""
+    text = re.escape(name.lower())
+    return re.compile(text if len(name) >= 8 else rf"(?<![^\W_]){text}(?![^\W_])")
+
+
+def find_paths(data: bytes, folders: list[str], names: list[str]) -> list[str]:
+    """What `data` says about the build machine, in any of the `VIEWS`."""
     found = set()
     wanted = {re.sub(r"[\\/]+", "/", folder).rstrip("/").lower(): folder for folder in folders}
-    for start, encoding in ((0, "utf-8"), (0, "cp1252"), (0, "utf-16-le"), (1, "utf-16-le")):
-        text = data[start:].decode(encoding, "replace")
-        slashes = re.sub(r"[\\/]+", "/", text).lower()
-        found.update(folder for spelling, folder in wanted.items() if spelling in slashes)
-        found.update(match.group() for match in BUILD_FILE.finditer(text))
+    patterns = {name: name_pattern(name) for name in names}
+    for start, encoding in VIEWS:
+        text = data[start:].decode(encoding, "replace").replace("\\", "/")
+        lower = text.lower()
+        single = re.sub("/+", "/", lower)
+        found.update(f"the build folder {folder}" for spelling, folder in wanted.items() if spelling in single)
+        found.update(f"this machine's name {name}" for name, pattern in patterns.items() if pattern.search(lower))
+        found.update(f"the build path {match.group()}" for match in BUILD_FILE.finditer(text))
     return sorted(found)
 
 
@@ -79,9 +118,9 @@ def is_executable(data: bytes) -> bool:
     return data[at : at + 4] == b"PE\0\0"
 
 
-def problems(path: Path, folders: list[str]) -> list[str]:
+def problems(path: Path, folders: list[str], names: list[str]) -> list[str]:
     data = path.read_bytes()
-    out = [f"holds the build path {found}" for found in find_paths(data, folders)]
+    out = [f"holds {found}" for found in find_paths(data, folders, names)]
     if path.suffix == ".exe":
         if not is_executable(data):
             out.append("isn't a Windows executable")
@@ -89,14 +128,16 @@ def problems(path: Path, folders: list[str]) -> list[str]:
     return out
 
 
-def check(files: list[Path], folders: list[str]) -> bool:
+def check(files: list[Path], folders: list[Path]) -> bool:
+    names = machine_names(folders)
+    spellings = [str(folder) for folder in folders]
     ok = True
     for path in files:
         if not path.is_file():
             print(f"build_installer: {path.name} is missing", file=sys.stderr)
             ok = False
             continue
-        found = problems(path, folders)
+        found = problems(path, spellings, names)
         for problem in found:
             print(f"build_installer: {path.name} {problem}", file=sys.stderr)
         if not found:
@@ -115,8 +156,33 @@ def before_bundle() -> int:
         print("build_installer: not started by scripts/build_installer.py, so what gets bundled can't be checked. "
               "Run `python -I scripts/build_installer.py`.", file=sys.stderr)
         return 1
-    folders = [str(path) for path, _ in build_folders()]
+    folders = [path for path, _ in build_folders()]
     return 0 if check([ROOT / "target/release" / HUB, *ui_files()], folders) else 1
+
+
+def seven_zip() -> str | None:
+    installed = Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "7-Zip/7z.exe"
+    return shutil.which("7z") or (str(installed) if installed.is_file() else None)
+
+
+def unpack(tool: str, setup: Path, into: Path) -> list[Path]:
+    """Every file in the setup executable, the uninstaller included."""
+    subprocess.run([tool, "x", "-y", f"-o{into}", str(setup)], check=True, stdout=subprocess.DEVNULL)
+    return sorted(p for p in into.rglob("*") if p.is_file())
+
+
+def check_setup(tool: str, setup: Path, folders: list[Path]) -> bool:
+    with tempfile.TemporaryDirectory() as into:
+        files = unpack(tool, setup, Path(into))
+        names = [path.name for path in files]
+        for name in (HUB, "hub-anchor.exe", "uninstall.exe"):
+            if names.count(name) != 1:
+                print(f"build_installer: the setup holds {names.count(name)} of {name}, not one", file=sys.stderr)
+                return False
+        if any(name.lower().endswith(".pdb") for name in names):
+            print("build_installer: the setup holds a .pdb", file=sys.stderr)
+            return False
+        return check(files, folders)
 
 
 def outputs() -> tuple[list[Path], list[Path], list[Path]]:
@@ -134,6 +200,10 @@ def build() -> int:
         if os.environ.get(name):
             print(f"build_installer: unset {name} first", file=sys.stderr)
             return 2
+    tool = seven_zip()
+    if not tool:
+        print("build_installer: 7-Zip (7z) is needed to check the setup executable", file=sys.stderr)
+        return 2
     for files in outputs():
         for path in files:
             path.unlink()
@@ -148,7 +218,8 @@ def build() -> int:
         print("build_installer: expected one hub, one hub-anchor.exe and one setup under target", file=sys.stderr)
         return 1
     files = [path for group in built for path in group]
-    return 0 if check([*files, *ui_files()], [str(path) for path, _ in folders]) else 1
+    paths = [path for path, _ in folders]
+    return 0 if check([*files, *ui_files()], paths) and check_setup(tool, built[2][0], paths) else 1
 
 
 def main(args: list[str]) -> int:
