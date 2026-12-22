@@ -949,6 +949,10 @@ Section
     IntOp $Failures $Failures + 1
     FileWrite $Results "FAIL  instdir: matching descriptor reason=<$R1> rewritten=$BuildMedInstDirRewritten$\r$\n"
   ${EndIf}
+  CreateDirectory "$PF\BuildMed Hub\THIRD-PARTY-NOTICES.txt"
+  !insertmacro RunPrepInstDir "$PF\BuildMed Hub"
+  !insertmacro ExpectStop "instdir: notices path is a directory" "THIRD-PARTY-NOTICES.txt isn't a regular file"
+  RMDir "$PF\BuildMed Hub\THIRD-PARTY-NOTICES.txt"
   CreateDirectory "$PF\BuildMed Hub\uninstall.exe"
   !insertmacro RunPrepInstDir "$PF\BuildMed Hub"
   !insertmacro ExpectStop "instdir: uninstaller is a directory" "uninstall.exe isn't a regular file"
@@ -1016,6 +1020,8 @@ Section
   FileOpen $0 "$PF\BuildMed Hub\BuildMed Hub.exe" w
   FileClose $0
   FileOpen $0 "$PF\BuildMed Hub\uninstall.exe" w
+  FileClose $0
+  FileOpen $0 "$PF\BuildMed Hub\THIRD-PARTY-NOTICES.txt" w
   FileClose $0
   CreateDirectory "$PF\BuildMed Hub\resources"
   FileOpen $0 "$PF\BuildMed Hub\resources\ok.txt" w

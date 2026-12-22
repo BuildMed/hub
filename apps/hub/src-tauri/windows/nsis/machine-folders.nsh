@@ -1770,8 +1770,8 @@ Function BuildMedHasAnyChild
   StrCpy $BMLStop "has_child"
 FunctionEnd
 
-; Check one executable relative to $BMNtParent. A missing $BMNtName is
-; reported in $BMNtStatus so the caller can allow a missing uninstaller.
+; Check one file relative to $BMNtParent. A missing $BMNtName is
+; reported in $BMNtStatus so the caller can allow a missing uninstaller or notices.
 ; All other failures set $R1. Close the child before returning.
 Function BuildMedCheckInstallFile
   Push $0
@@ -1812,7 +1812,7 @@ FunctionEnd
 ;   BuildMedSetUpMachineFolders;
 ; - re-lists the folder by handle: a newly created folder must be empty; an
 ;   existing folder must be empty or hold a valid BuildMed Hub install whose
-;   main exe and optional uninstall.exe are regular files and whose whole tree
+;   main exe, optional uninstaller and optional notices are regular files and whose whole tree
 ;   passes BuildMedCheckTree (owner, no reparse, link count 1, DACL <= RX,
 ;   including inherit-only ACEs on subfolders).
 ;
@@ -2079,7 +2079,7 @@ Function BuildMedPrepareInstallDir
     ${EndIf}
   ${ElseIf} $BMChildCount <> 0
     ; Existing non-empty folder: must hold the main exe as a regular file,
-    ; uninstall.exe (if present) as a regular file, and pass BuildMedCheckTree.
+    ; regular files for any existing uninstaller and notices, and pass BuildMedCheckTree.
     StrCpy $BMNtParent $3
     StrCpy $BMNtName $BuildMedMainExe
     Call BuildMedCheckInstallFile
@@ -2089,6 +2089,10 @@ Function BuildMedPrepareInstallDir
     ${IfThen} $R1 != "" ${|} Goto prep_done ${|}
 
     StrCpy $BMNtName "uninstall.exe"
+    Call BuildMedCheckInstallFile
+    ${IfThen} $R1 != "" ${|} Goto prep_done ${|}
+
+    StrCpy $BMNtName "THIRD-PARTY-NOTICES.txt"
     Call BuildMedCheckInstallFile
     ${IfThen} $R1 != "" ${|} Goto prep_done ${|}
 

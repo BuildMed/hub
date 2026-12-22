@@ -2,6 +2,7 @@
 """Unit tests for scripts/licences.py: python3 -I scripts/test_licences.py"""
 
 import importlib.util
+import json
 import os
 import subprocess
 import contextlib
@@ -136,6 +137,26 @@ class NoticeFilesTest(unittest.TestCase):
                     package("app", "apps/nonexistent", bad, features={"release-only": []}),
                     deny_targets,
                 )
+
+    def test_windows_bundle_uses_the_checked_file_and_zlib(self):
+        with tempfile.TemporaryDirectory(dir=licences.ROOT) as folder:
+            root = Path(folder)
+            config = root / "tauri.windows.conf.json"
+            base = {"bundle": {"windows": {"nsis": {"compression": "zlib"}}}}
+            resources = {"../licenses/THIRD-PARTY-NOTICES.txt": "THIRD-PARTY-NOTICES.txt"}
+            bundle = {"resources": resources}
+            config.write_text(json.dumps({"bundle": bundle}), encoding="utf-8")
+            licences.check_windows_bundle(root, base)
+            with self.assertRaisesRegex(licences.GateError, "zlib"):
+                licences.check_windows_bundle(root, {})
+            bundle["windows"] = {"nsis": {"compression": "lzma"}}
+            config.write_text(json.dumps({"bundle": bundle}), encoding="utf-8")
+            with self.assertRaisesRegex(licences.GateError, "zlib"):
+                licences.check_windows_bundle(root, base)
+            for wrong in ({"copy.txt": licences.NOTICES.name}, {next(iter(resources)): "subdir/notices.txt"}):
+                config.write_text(json.dumps({"bundle": {"resources": wrong}}), encoding="utf-8")
+                with self.assertRaisesRegex(licences.GateError, "must bundle"):
+                    licences.check_windows_bundle(root, base)
 
     def test_packaging_config_features_must_be_covered_by_metadata(self):
         deny_targets = licences.load_deny()[1]

@@ -39,6 +39,8 @@ cargo-about falls back to a licence's template text when it can't match a crate'
 
 The third case keeps CI usable, but `licences.py check --release` refuses it: before a release, every such crate gets an override (#26). Overrides are per version, so a version bump asks for the licence to be checked again.
 
+When upstream declares the licence without publishing its terms, link the declaration and include the standard terms. Set `authors = true` when upstream names no holder. This labels the packaged authors separately, including when none are listed. For objc2, `terms` appends the MIT text its upstream licensing document links to.
+
 ## The Rust standard library
 
 The standard library and its built-in crates ship as the Rust toolchain ships them, including LLVM compiler-rt under Apache-2.0 WITH LLVM-exception in `compiler_builtins`; their notices come from `licenses/rust-std.txt` (owner, 2026-12-19; `AGENTS.md`, "Licences"). Every Rust executable contains the standard library and the crates built into it: `core`, `alloc` and `std` (MIT or Apache-2.0), `compiler_builtins` with LLVM's compiler-rt (MIT and Apache-2.0 with the LLVM exception), and third-party crates such as `hashbrown`, `rustc-demangle`, `addr2line`, `gimli`, `miniz_oxide`, `adler2`, `memchr`, `object` and `libc`. They aren't in `Cargo.lock`, so cargo-about doesn't see them. `licenses/rust-std.txt` holds their notices, and `licences.py notices` puts it into every notices file.
@@ -64,8 +66,9 @@ Notices for what isn't a Cargo dependency live as text files in `licenses/extra/
 
 - **NSIS** (zlib licence): the installer stub, the zlib compression module and the NSISdl, StartMenu, System and nsDialogs plug-ins. The installer uses `compression: zlib`; NSIS's LZMA module is CPL-1.0 and stays out (ADR 0004).
 - **nsis_tauri_utils** (MIT): the plug-in Tauri's NSIS template calls.
+- **WebView2LoaderStatic** (BSD 3-Clause): `webview2-com-sys` links the loader on MSVC. On upgrade, compare both the x64 and arm64 static libraries against `build/native/<arch>/WebView2LoaderStatic.lib` in [Microsoft.Web.WebView2](https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.3800.47). Keep the package's `LICENSE.txt` and `NOTICE.txt` in `licenses/extra/webview2-loader.txt`.
 
-Check this list against the plug-ins the built installer really contains whenever the Tauri version or the NSIS template changes. Fonts, art and sounds follow `AGENTS.md`'s font and art rules; each third-party one gets a credit file here.
+The Windows resource map installs the generated file beside the launcher. The NSIS template deletes mapped resources on uninstall. `scripts/build_installer.py` unpacks setup and checks the file byte for byte and the plug-in DLLs against the `NSIS plug-ins:` lines in `licenses/extra/nsis*.txt`. Fonts, art and sounds follow `AGENTS.md`'s font and art rules; each third-party one gets a credit file here.
 
 The WebView2 runtime isn't bundled: the installer downloads Microsoft's bootstrapper (ADR 0001), so it needs no notice in this file.
 

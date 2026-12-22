@@ -359,14 +359,33 @@ def unpack(tool: str, setup: Path, into: Path) -> list[Path]:
     return sorted(p for p in into.rglob("*") if p.is_file())
 
 
+def noticed_plugins() -> set[str]:
+    return {
+        name.lower()
+        for notice in (ROOT / "licenses/extra").glob("nsis*.txt")
+        for line in notice.read_text(encoding="utf-8").splitlines()
+        if line.startswith("NSIS plug-ins:")
+        for name in line.removeprefix("NSIS plug-ins:").split()
+    }
+
+
 def check_setup(tool: str, setup: Path, folders: dict[str, Path]) -> bool:
     with tempfile.TemporaryDirectory() as into:
         files = unpack(tool, setup, Path(into))
         names = [path.name for path in files]
-        for name in (HUB, "hub-anchor.exe", "uninstall.exe"):
+        notices = ROOT / "licenses/THIRD-PARTY-NOTICES.txt"
+        for name in (HUB, "hub-anchor.exe", "uninstall.exe", notices.name):
             if names.count(name) != 1:
                 print(f"build_installer: the setup holds {names.count(name)} of {name}, not one", file=sys.stderr)
                 return False
+        bundled = files[names.index(notices.name)]
+        if bundled.parent != files[names.index(HUB)].parent or bundled.read_bytes() != notices.read_bytes():
+            print("build_installer: expected the checked notices beside the launcher", file=sys.stderr)
+            return False
+        plugins = {p.name.lower() for p in files if p.parent.name.upper() == "$PLUGINSDIR" and p.suffix.lower() == ".dll"}
+        if not plugins or plugins != noticed_plugins():
+            print("build_installer: NSIS plug-ins differ from licenses/extra/nsis*.txt", file=sys.stderr)
+            return False
         if any(name.lower().endswith(".pdb") for name in names):
             print("build_installer: the setup holds a .pdb", file=sys.stderr)
             return False

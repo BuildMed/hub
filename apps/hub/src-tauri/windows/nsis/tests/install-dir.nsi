@@ -249,6 +249,9 @@ Section
   CreateDirectory "$Fixtures\badhub\${PRODUCTNAME}\uninstall.exe"
   FileOpen $0 "$Fixtures\badhub\${PRODUCTNAME}\${MAINBINARYNAME}.exe" w
   FileClose $0
+  CreateDirectory "$Fixtures\badnotices\${PRODUCTNAME}\THIRD-PARTY-NOTICES.txt"
+  FileOpen $0 "$Fixtures\badnotices\${PRODUCTNAME}\${MAINBINARYNAME}.exe" w
+  FileClose $0
 
   !insertmacro ProductFolder "D:\" "D:\${PRODUCTNAME}"
   !insertmacro ProductFolder "D:\Apps" "D:\Apps\${PRODUCTNAME}"
@@ -384,6 +387,7 @@ Section
   !insertmacro CheckDir "$Fixtures\junction" 0 ""
   !insertmacro CheckDir "$Fixtures\junction\${PRODUCTNAME}" 0 ""
   !insertmacro CheckDir "$Fixtures\badhub\${PRODUCTNAME}" 0 ""
+  !insertmacro CheckDir "$Fixtures\badnotices\${PRODUCTNAME}" 0 ""
   !insertmacro CheckDir "$PROGRAMFILES64\BuildMedX\${PRODUCTNAME}" 1 "$PROGRAMFILES64\BuildMedX\${PRODUCTNAME}"
   ; A look-alike of $WINDIR is not inside $WINDIR under ordinal comparison.
   !insertmacro CheckDir "C:\WINDOWS$TestShy\${PRODUCTNAME}" 1 "C:\WINDOWS$TestShy\${PRODUCTNAME}"

@@ -1,5 +1,10 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "resources": {
+      "../../../licenses/THIRD-PARTY-NOTICES.txt": "THIRD-PARTY-NOTICES.txt"
+    }
+  },
   "build": {
     "beforeBundleCommand": {
       "script": "python -I scripts/build_installer.py --before-bundle",
