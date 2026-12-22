@@ -4,10 +4,14 @@
     python -I scripts/test_build_installer.py
 """
 
+import contextlib
+import io
 import os
+import random
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -16,7 +20,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_installer as b
 
 FOLDER = "D:\\Quvbert Zyxnor\\cargo"
-NAMES = ["quvb", "ZYXNOR-PC"]
+FOLDERS = {"cargo": Path(FOLDER)}
+NAMES = {"quvb": "the user name", "zyxnor-pc": "the computer name"}
 ENCODINGS = ("utf-8", "cp1252", "utf-16-le", "utf-16-be")
 HEADER = b"MZ" + bytes(0x3A) + (0x40).to_bytes(4, "little") + b"PE\0\0"
 
@@ -30,7 +35,7 @@ class Problems(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "hub.exe"
             path.write_bytes(HEADER + data)
-            return b.problems(path, [FOLDER], NAMES)
+            return b.problems(path, FOLDERS, NAMES)
 
     def test_a_clean_executable_passes(self):
         clean = rb"cargo\registry\src\a-1.0\src\lib.rs /rustc/ab12/library/core/src/fmt.rs C:\Program Files\BuildMed"
@@ -64,8 +69,9 @@ class Problems(unittest.TestCase):
     def test_a_folder_with_an_accent_is_found_in_every_encoding(self):
         for encoding in ENCODINGS:
             for before in (b"", b"x"):
-                found = b.find_paths(before + r"C:\USERS\RENÉE\x".encode(encoding), [r"C:\Users\Renée"], [])
-                self.assertEqual(found, [r"the build folder C:\Users\Renée"], (encoding, before))
+                data = before + r"C:\USERS\RENÉE\x".encode(encoding)
+                found = b.find_paths(data, {"home": Path(r"C:\Users\Renée")}, {})
+                self.assertRegex(found[0], "^the home folder's path: 1 found, the first at byte 0x[01]$")
 
     def test_urls_and_other_text_pass(self):
         for text in ("https://example.com/a/src/lib.rs", r"C:\Program Files\BuildMed\Library", r"\\.\pipe\buildmed", r"C:\data\config.rss"):
@@ -86,8 +92,203 @@ class Problems(unittest.TestCase):
             mock.patch.object(b.tempfile, "gettempdir", lambda: "/tmp/quvtemp"),
             mock.patch.dict(os.environ, {"USERNAME": "Admin", "COMPUTERNAME": "QUV-PC"}),
         ):
-            names = b.machine_names([Path("/home/zyx/.cargo"), Path("/src/clinic/buildmed-hub")])
-        self.assertEqual(names, ["clinic", "quv-pc", "quvtemp", "zyx"])
+            names = b.machine_names({"cargo": Path("/home/zyx/.cargo"), "hub": Path("/src/clinic/buildmed-hub")})
+        way = "a folder name on the way to the {} folder".format
+        expected = {"zyx": "the user name", "QUV-PC": "the computer name", "clinic": way("hub"), "quvtemp": way("temp")}
+        self.assertEqual(names, expected)
+
+    def names_in(self, name: str, data: bytes) -> list[str]:
+        return b.find_paths(data, {}, {name: "the user name"})
+
+    def test_a_short_name_doesnt_count_inside_compressed_data(self):
+        noise = random.Random(7).randbytes(4000)
+        for name in ("zyx", "quvb"):
+            self.assertEqual(self.names_in(name, noise + b"\0" + name.encode() + b"\0" + noise), [], name)
+
+    def test_a_short_name_counts_everywhere_else(self):
+        code = bytes.fromhex("488b014c8b51084c8b024c8b4a084889c14c89d2e947b5ffff") * 3
+        for name in ("zyx", "zÿx", "quvb"):
+            for encoding in ENCODINGS:
+                text = name.upper().encode(encoding)
+                for before, after in (
+                    (b"", b""),
+                    (b"\0\0", b"\0\0"),
+                    ("built by ".encode(encoding), " today".encode(encoding)),
+                    ("by \u4f60\u597d ".encode("utf-8" if encoding == "cp1252" else encoding), b"\0\0"),
+                    (bytes(40) + b"\x01\x02\x80\xff", b"\0\0\x90\x91" + bytes(40)),
+                    (bytes(40) + b"\xff\xff", b"\0\0"),
+                    (code + b"\0\0", b"\0\0" + code),
+                ):
+                    self.assertTrue(self.names_in(name, before + text + after), (name, encoding, before))
+        # From five letters on, chance no longer spells a name, so it counts among any bytes.
+        for data in (random.Random(7).randbytes(400), code):
+            self.assertTrue(self.names_in("quvbe", data + b"\0quvbe\0" + data))
+            self.assertTrue(self.names_in("quvbe", data + b"\xe9quvbe\0" + data), "a stray byte is no letter")
+
+    def test_short_text_in_any_language_isnt_taken_for_compressed_data(self):
+        russian = "Это обычный текст, который собрал "
+        for data in (
+            b"\x93Ann\x94",
+            b"\xabann\xbb",
+            (russian + "Ann. " + russian).encode("cp1251"),
+            (russian * 3 + "Ann. " + russian * 3).encode("cp1251"),
+            ("\u4f60\u597d\u4e16\u754c" * 9 + " ann " + "\u4f60\u597d\u4e16\u754c" * 9).encode("gbk"),
+            ("\u4f60\u597d\u4e16\u754c" * 9 + " ann " + "\u4f60\u597d\u4e16\u754c" * 9).encode(),
+        ):
+            self.assertTrue(self.names_in("ann", data), data)
+
+    def test_a_name_between_words_of_any_language_is_found(self):
+        words = ("Имя", "όνομα", "imię", "tên", "nom", "名前", "이름", "שם", "اسم", "x1", "žluť", "ếch", "")
+        breaks = [" ", "\t", "\r\n", "\0", *"\"'()[]{}<>.,;:!?/\\|@#$%&*+-=_~^`"]
+        breaks += [*"\u00a0\u00ad\u00ab\u00bb\u00a1\u00bf\u00b7\u00a9\u00ae\u00a7\u2013\u2014\u2018\u2019\u201c\u201d\u201e\u2026\u2022\u202f\u2009\u20ac\u2030\u2032\u2122\u3000\u3001\u300c\uff08"]
+        for encoding in ENCODINGS:
+            for word in words:
+                for gap in breaks:
+                    for text in (f"{word}{gap}Ann{gap}{word}", f"{word}{gap}Ann ", f" Ann{gap}{word}"):
+                        with contextlib.suppress(UnicodeEncodeError):
+                            data = text.encode(encoding)
+                            self.assertTrue(self.names_in("ann", data), (text, encoding))
+                            self.assertTrue(self.names_in("ann", b"\0" + data + b"\0\0"), (text, encoding))
+
+    def test_every_case_of_a_name_is_found(self):
+        for name, texts in (
+            ("\u0130pek", ("\u0130pek", "\u0130PEK", "i\u0307pek")),
+            ("i\u0307pek", ("\u0130PEK",)),
+            ("Lab\u00b5m", ("Lab\u00b5m", "LAB\u00b5M")),
+            ("Stra\u00dfe", ("Stra\u00dfe", "STRA\u1e9eE")),
+            ("\u039d\u03af\u03ba\u03bf\u03c2", ("\u039d\u038a\u039a\u039f\u03a3", "\u03bd\u03af\u03ba\u03bf\u03c2")),
+        ):
+            for text in texts:
+                for encoding in ENCODINGS:
+                    for before in (b"\0\0", b"\0\0\0"):
+                        try:
+                            data = before + text.encode(encoding) + b"\0\0"
+                        except UnicodeEncodeError:
+                            continue
+                        self.assertTrue(self.names_in(name, data), (name, text, encoding))
+        folder = {"hub": Path("D:/Lab\u00b5m/foo")}
+        for encoding in ENCODINGS:
+            self.assertTrue(b.find_paths("D:/\\Lab\u00b5m//foo".encode(encoding), folder, {}), encoding)
+
+    def test_many_findings_stay_quick(self):
+        data = b"quvb E:\\a\\x.rs\0" * 5000
+        started = time.monotonic()
+        found = b.find_paths(data, {}, NAMES)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual([text.split(",")[0] for text in found], [
+            "the user name: 5000 found", "a path to a source or build file: 5000 found"
+        ])
+
+    def test_an_accented_neighbour_continues_a_word(self):
+        for data in (b"caf\xe9ann", b"\xe9ann is a longer word", b"ann\xe9\0more letters", "\u00e9ann".encode()):
+            self.assertEqual(self.names_in("ann", data), [], data)
+        for name in ("ann", "quvbe"):
+            for word in (f"é{name}", f"{name}é", f"Jo\u00e9{name}", f"{name}\u00fcx", f"caf\u00e0{name}\u00f1o"):
+                for encoding in ENCODINGS:
+                    text = f"a word like {word} among others".encode(encoding)
+                    self.assertEqual(self.names_in(name, text), [], (word, encoding))
+        for encoding in ("utf-8", "utf-16-le", "utf-16-be"):
+            self.assertEqual(self.names_in("ysa", "Eug\u00e8ne Ysa\u00ffe".encode(encoding)), [], encoding)
+        # At the very start and end too, where one of UTF-16's two byte orders has no whole neighbour to read.
+        for word in ("\u00e9ann", "ann\u00e9", "\u1ebfann", "ann\u1ebf", "e\u0301ann", "\u0436ann", "ann\u03c9", "\u0119ann"):
+            for encoding in ("utf-8", "utf-16-le", "utf-16-be"):
+                for around in ("", " ", "\0", "\0\0 text \0"):
+                    data = (around + word + around).encode(encoding)
+                    self.assertEqual(self.names_in("ann", data), [], (word, encoding, around))
+                    self.assertEqual(self.names_in("ann", b"\0" + data + b"\0"), [], (word, encoding, around))
+        for text in ("_ann_", "\u00a9ann\u00ae", "\u00abann\u00bb", "-ann."):
+            for encoding in ("utf-16-le", "utf-16-be"):
+                for after in (b"\1\2\3", b"\x90\x91\xff", b"\0\0"):
+                    self.assertTrue(self.names_in("ann", text.encode(encoding) + after), (text, encoding, after))
+        for text in ("\u00abann\u00bb", "\u00a9ann", "ann\u2019s", "\u00e9 ann"):
+            for encoding in ENCODINGS:
+                self.assertTrue(self.names_in("ann", f"words {text} words".encode(encoding)), (text, encoding))
+
+    def test_findings_say_where_but_never_what(self):
+        secrets = FOLDER, "E:\\Quvsecret\\x.rs", "quvb", "zyxnor-pc"
+        for encoding in ENCODINGS:
+            data = b"\0\0".join(text.encode(encoding) for text in secrets) + b"\0\0" + rsds(b"E:\\Quvsecret\\hub.pdb")
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "hub.exe"
+                path.write_bytes(HEADER + data)
+                output = io.StringIO()
+                with (
+                    contextlib.redirect_stdout(output),
+                    contextlib.redirect_stderr(output),
+                    mock.patch.object(b, "machine_names", lambda folders: NAMES),
+                ):
+                    self.assertFalse(b.check([path], FOLDERS))
+            text = output.getvalue()
+            for said in (
+                "the cargo folder's path: 1 found",
+                "the user name: 1 found",
+                "the computer name: 1 found",
+                "a path to a source or build file: 2 found",
+                "its .pdb named by path: 1 found",
+            ):
+                self.assertIn(said, text, encoding)
+            for word in ("quv", "zyx", "e:\\", "e:/"):
+                self.assertNotIn(word, text.lower().replace("hub.exe", ""), encoding)
+
+    def test_the_offset_leads_to_the_finding(self):
+        data = b"\xc3\xa9\xff\x81" * 9 + b" at E:\\a\\x.rs"
+        self.assertEqual(b.find_paths(data, {}, {}), ["a path to a source or build file: 1 found, the first at byte 0x28"])
+        data = b"by quvb, by quvb"
+        self.assertEqual(self.names_in("quvb", data), ["the user name: 2 found, the first at byte 0x3"])
+
+    def test_a_name_too_short_to_search_for_isnt_printed(self):
+        output = io.StringIO()
+        with (
+            contextlib.redirect_stderr(output),
+            mock.patch.object(b.getpass, "getuser", lambda: "qz"),
+            mock.patch.dict(os.environ, {"USERNAME": "qz"}),
+        ):
+            self.assertNotIn("qz", b.machine_names({}))
+        self.assertIn("the user name is too short", output.getvalue())
+        self.assertNotIn("qz", output.getvalue())
+
+    def test_a_failure_names_no_folder(self):
+        for error, said in (
+            (subprocess.CalledProcessError(2, [FOLDER + "\\7z.exe", "x", FOLDER]), "7z failed with exit code 2"),
+            (PermissionError(13, "Permission denied", FOLDER), "PermissionError"),
+            (FileNotFoundError(2, f"No usable temporary directory found in {[FOLDER]}"), "FileNotFoundError"),
+            (ValueError(FOLDER), "ValueError"),
+        ):
+            # Raised as `rustc` or 7-Zip would, so the script's own line is in the traceback.
+            output = io.StringIO()
+            with contextlib.redirect_stderr(output), mock.patch.object(b.subprocess, "run", side_effect=error):
+                with mock.patch.object(b, "seven_zip", lambda: "7z"), mock.patch.object(b, "outputs", lambda: ()):
+                    with mock.patch.dict(os.environ, {"RUSTFLAGS": "", "CARGO_TARGET_DIR": ""}):
+                        self.assertEqual(b.run([]), 1)
+            self.assertNotIn("Quv", output.getvalue())
+            self.assertRegex(output.getvalue(), f"^build_installer: {said}, at line [0-9]+ of this script\n$")
+
+    def test_a_file_name_is_checked_but_not_printed(self):
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as folder:
+            files = [Path(folder) / "quvb.txt", Path(folder) / "app-quvb.js", Path(folder) / "BuildMed Hub.exe"]
+            files.append(Path(folder) / "BuildMed Hub_quvb-setup.exe")
+            for path in files:
+                path.write_bytes(HEADER)
+            with (
+                contextlib.redirect_stdout(output),
+                contextlib.redirect_stderr(output),
+                mock.patch.object(b, "machine_names", lambda folders: NAMES),
+            ):
+                self.assertFalse(b.check([*files, Path(folder) / "quvb.css"], FOLDERS))
+        self.assertNotIn("quvb", output.getvalue())
+        for said in ("file 1 has a file name", "file 2 (.js) has a", "BuildMed Hub.exe: no", "the setup has a file name", "file 5 (.css) is"):
+            self.assertIn(said, output.getvalue())
+
+    def test_the_installed_7_zip_comes_before_path(self):
+        with tempfile.TemporaryDirectory() as folder:
+            env = mock.patch.dict(os.environ, {"ProgramFiles": folder})
+            with env, mock.patch.object(b.shutil, "which", lambda name: "from-path"):
+                self.assertEqual(b.seven_zip(), "from-path")
+                installed = Path(folder) / "7-Zip/7z.exe"
+                installed.parent.mkdir()
+                installed.touch()
+                self.assertEqual(b.seven_zip(), str(installed))
 
     def test_a_pdb_path_is_found(self):
         for name in (b"E:\\x\\buildmed_hub.pdb", b"target\\release\\buildmed_hub.pdb", b"/x/buildmed_hub.pdb"):
@@ -97,8 +298,8 @@ class Problems(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "hub.exe"
             path.write_bytes(b"")
-            self.assertTrue(b.problems(path, [FOLDER], NAMES))
-            self.assertFalse(b.check([Path(folder) / "none.exe"], [Path(FOLDER)]))
+            self.assertTrue(b.problems(path, FOLDERS, NAMES))
+            self.assertFalse(b.check([Path(folder) / "none.exe"], FOLDERS))
 
 
 class Bundling(unittest.TestCase):

@@ -54,8 +54,10 @@ Release builds put their line tables in a separate file (`debug = "line-tables-o
 
 1. **Build** on Windows, from the repo root: `python -I scripts/build_installer.py` (it needs 7-Zip). It runs `cargo tauri build` with rustc's `--remap-path-prefix`, so the home, Cargo, Rust and repo folders become `home`, `cargo`, `rust` and `hub`. Without that, the executables name Cargo's folder in every dependency's panic location.
 2. **The check** then searches the hub, `hub-anchor.exe`, the UI files, the setup executable, and every file 7-Zip unpacks from that setup, the uninstaller included. Remapping only covers paths rustc writes, not those from a C compiler or a build script, so this check is the real guarantee. It reads each file as UTF-8, Windows-1252, and UTF-16 in both byte orders and at both alignments, in two layers:
-   - **This machine's own values, whatever text they're in:** the home, Cargo, Rust and repo folders, the user name, the computer name, and each folder name on the way to those folders and the temp folder. This is what keeps the build machine out of what ships. Its limits: generic names (`GENERIC` in the script, such as `src`) are skipped, names under 8 characters count only as whole words, names under 3 are skipped with a message, and text that is compressed or encoded inside a file isn't seen.
+   - **This machine's own values, whatever text they're in:** the home, Cargo, Rust and repo folders, the user name, the computer name, and each folder name on the way to those folders and the temp folder. This is what keeps the build machine out of what ships. Its limits: generic names (`GENERIC` in the script, such as `src`) are skipped, names under 8 characters count only as whole words (an accented letter continues a word, so one that touches a stray byte that reads as such a letter, with no sign of binary data near it, can be missed), names under 5 don't count among bytes that look compressed (chance alone spells most three-letter names there), names under 3 are skipped with a message, and text that is compressed or encoded inside a file isn't seen.
    - **The shape of a path, from any machine:** an absolute path (a drive or a network share, with either slash) to a source or build file. This is a second net for paths from elsewhere, such as a prebuilt library's; it knows a fixed list of file extensions, so it can miss some.
+
+   **What it prints:** which value or pattern was found, how often, and the byte where the first one starts, never the text itself or a file name this repo didn't choose (those files are numbered in the order they're checked), since a build's output may be public. Look at that byte in the file to see it. Cargo's and Tauri's own output still names folders, so a public build log needs its own care.
 
    It also fails if the setup holds a `.pdb` or an executable names its `.pdb` by path (rustc has MSVC embed the bare `buildmed_hub.pdb`).
 
@@ -72,7 +74,9 @@ Checked on 2026-12-21 on the Windows build machine (Rust 1.100.1, x64, tauri-cli
 | Setup executable | 3,249,370 bytes | 3,247,819 bytes |
 | Build paths in the `.exe` | Cargo's folder, in over 260 source paths | none |
 
-The unpacked installer holds no `.pdb`, the `.exe` and `.pdb` have the same debug ID, and Windows' DbgHelp turned addresses in the release `.exe` into function names, `hub\crates\hub-engine\src\…` files and lines. The upload (step 4) hasn't been run yet, nor has a release report been read in Sentry. When the first one arrives, check how its frames are classified: with only addresses to go on, the hub sends `in_app: false`, and Sentry may keep that after naming them.
+The unpacked installer holds no `.pdb`, the `.exe` and `.pdb` have the same debug ID, and Windows' DbgHelp turned addresses in the release `.exe` into function names, `hub\crates\hub-engine\src\…` files and lines. On 2026-12-22 a throwaway build that panicked on purpose, run without its `.pdb` nearby, arrived in Sentry with every frame named from the uploaded `.pdb`.
+
+**In-app frames:** the hub marks a frame as its own or not only if it has the function's name. A release build away from its `.pdb`, as on a tester's PC, has no names, so the hub leaves the mark out and Sentry decides after naming the frame (it keeps a `false` it is sent). A stack trace rule on Sentry's `hub` project (`stack.function:buildmed_hub::* +app`, `stack.function:hub_engine::* +app`) marks ours too; keep it until a release report shows it isn't needed.
 
 ## The webview
 
