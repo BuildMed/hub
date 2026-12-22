@@ -48,7 +48,7 @@ const fn lines(text: &str) -> u16 {
 
 /// The numbers for a panic location in the UI's own sources; `None` for one
 /// in a dependency or the standard library.
-#[cfg(any(test, target_family = "wasm"))]
+#[allow(dead_code)] // Only the UI calls it.
 pub fn find(file: &str, line: u32) -> Option<(u8, u16)> {
     let file = file.replace('\\', "/");
     let (before, name) = file.rsplit_once(ROOT)?;
@@ -61,7 +61,7 @@ pub fn find(file: &str, line: u32) -> Option<(u8, u16)> {
 
 /// The place those numbers stand for, as `apps/hub/src/<file>:<line>`, or
 /// `None` if this build has no such line.
-#[cfg(not(target_family = "wasm"))]
+#[allow(dead_code)] // Only the Tauri process calls it.
 pub fn name((file, line): (u8, u16)) -> Option<String> {
     let (source, lines) = SOURCES.get(usize::from(file))?;
     (1..=*lines)

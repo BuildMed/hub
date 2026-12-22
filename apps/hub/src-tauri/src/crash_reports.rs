@@ -734,6 +734,15 @@ mod tests {
         let Ok(case) = std::env::var(CASE) else {
             return;
         };
+        if case == "no_dsn" {
+            // What `main` does, in a process where nothing else has run.
+            assert!(DSN.is_none(), "run the tests without a DSN");
+            let _reports = init();
+            ui_panicked(Some((6, 30)));
+            assert!(REPORTER.get().is_none());
+            assert_eq!(log::max_level(), log::LevelFilter::Off);
+            return;
+        }
         let (reporter, _) = reporter(Wire {
             print: true,
             stall: (case == "stall").then_some(Duration::from_secs(120)),
@@ -1083,12 +1092,9 @@ mod tests {
             assert!(transport_for(dsn).is_none(), "{dsn:?}");
         }
         assert!(transport_for(Some("http://k@o1.ingest.example.com/1")).is_none());
-        // Without a transport there is no reporter, and the command does
-        // nothing.
-        assert!(REPORTER.get().is_none());
-        ui_panicked(Some((6, 30)));
-        ui_panicked(None);
-        assert!(REPORTER.get().is_none());
+        let (sent, ok) = run_child("no_dsn", &[]);
+        assert!(ok, "starting without a DSN set up reporting");
+        assert_eq!(sent, "");
     }
 
     #[test]
