@@ -1,8 +1,7 @@
 NSIS (Nullsoft Scriptable Install System), used for the Windows installer and uninstaller
 Source: https://nsis.sourceforge.io/License
-Components in BuildMed Hub's installer: the NSIS installer stub with the zlib compression module, and the NSIS
-plug-ins NSISdl, StartMenu, System and nsDialogs. The installer uses zlib compression; the LZMA module (CPL-1.0)
-and the bzip2 module are not used.
+NSIS plug-ins: NSISdl.dll StartMenu.dll System.dll nsDialogs.dll
+The installer stub uses zlib compression. The LZMA module (CPL-1.0) and the bzip2 module are not used.
 --------------------------------------------------------------------------------
 Copyright (C) 1999-2026 Contributors
 

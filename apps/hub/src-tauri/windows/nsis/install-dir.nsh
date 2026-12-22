@@ -279,6 +279,22 @@ Function BuildMedCheckNames
   Pop $0
 FunctionEnd
 
+; Files setup overwrites on upgrade must be regular files or missing.
+!macro BuildMedCheckOptionalFile name
+  System::Call 'kernel32::GetFileAttributesW(w "$R0\${name}") i .R3 ?e'
+  Pop $R2 ; GetLastError
+  ${If} $R3 = -1
+    ${If} $R2 <> 2
+      StrCpy $R1 "Setup can't check $R0\${name} (error $R2). Choose another folder."
+    ${EndIf}
+  ${Else}
+    IntOp $R3 $R3 & 0x410
+    ${If} $R3 <> 0
+      StrCpy $R1 "$R0\${name} isn't a regular file. Choose another folder."
+    ${EndIf}
+  ${EndIf}
+!macroend
+
 ; $R0: the folder to install in. On return $R0 is its canonical form, and $R1
 ; is empty when the folder is acceptable, or else the reason it isn't.
 ;
@@ -514,20 +530,9 @@ Function BuildMedCheckInstallDir
     ${If} $R3 <> -1
       IntOp $R3 $R3 & 0x410
       ${If} $R3 = 0
-        ; An existing BuildMed Hub install: the exe is a regular file. Setup
-        ; rewrites uninstall.exe, so that must be a regular file or missing.
-        System::Call 'kernel32::GetFileAttributesW(w "$R0\uninstall.exe") i .R3 ?e'
-        Pop $R2 ; GetLastError
-        ${If} $R3 = -1
-          ${If} $R2 <> 2
-            StrCpy $R1 "Setup can't check $R0\uninstall.exe (error $R2). Choose another folder."
-          ${EndIf}
-        ${Else}
-          IntOp $R3 $R3 & 0x410
-          ${If} $R3 <> 0
-            StrCpy $R1 "$R0\uninstall.exe isn't a regular file. Choose another folder."
-          ${EndIf}
-        ${EndIf}
+        !insertmacro BuildMedCheckOptionalFile "uninstall.exe"
+        ${IfThen} $R1 != "" ${|} Goto done ${|}
+        !insertmacro BuildMedCheckOptionalFile "THIRD-PARTY-NOTICES.txt"
         Goto done
       ${EndIf}
     ${EndIf}

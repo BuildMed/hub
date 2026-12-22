@@ -1,4 +1,5 @@
 nsis_tauri_utils (Tauri NSIS plug-in), used by the Windows installer and uninstaller
+NSIS plug-ins: nsis_tauri_utils.dll
 Source: https://github.com/tauri-apps/nsis-tauri-utils (MIT OR Apache-2.0; used here under MIT)
 --------------------------------------------------------------------------------
 MIT License

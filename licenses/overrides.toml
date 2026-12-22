@@ -1,9 +1,252 @@
-# Upstream licence texts for shipped crates whose package carries no licence file, so cargo-about can offer only a
-# template that names nobody. Each entry is for one crate version: when the version changes, check the upstream
-# licence again and add a new entry. `licences.py check --release` refuses a shipped crate that needs one and has none.
-#
-# [[override]]
-# crate = "webview2-com"
-# version = "0.39.1"
-# file = "overrides/webview2-com-0.39.1.txt"   # relative to this folder; the upstream LICENSE, verbatim
-# source = "https://github.com/wravery/webview2-rs/blob/<commit>/LICENSE"
+# Version-specific upstream texts. Identical files share a path. "authors" adds Cargo metadata
+# separately when the upstream text names no holder. "terms" supplies the MIT text linked by objc2.
+# erased and drain_filter_polyfill declare licences only in Cargo.toml. Standard terms from
+# https://github.com/spdx/license-list-data/blob/v3.26.0/text/MIT.txt (without placeholder)
+# and https://www.apache.org/licenses/LICENSE-2.0.txt respectively.
+
+[[override]]
+crate = "alloc-stdlib"
+version = "0.3.0"
+file = "overrides/rust-alloc-no-stdlib.txt"
+source = "https://github.com/dropbox/rust-alloc-no-stdlib/blob/0a81fd6928ea3b33c8cd484aa4575d50ffb98012/LICENSE"
+
+[[override]]
+crate = "any_spawner"
+version = "0.3.0"
+file = "overrides/leptos.txt"
+source = "https://github.com/leptos-rs/leptos/blob/9b2e313d20c89603ddc0deb7b1133e60c877faed/LICENSE"
+
+[[override]]
+crate = "block2"
+version = "0.6.2"
+file = "overrides/objc2.txt"
+source = "https://github.com/madsmtm/objc2/blob/b4167b582b2f75f9a1be75495c41b765344fd03c/LICENSE.md"
+authors = true
+terms = "overrides/MIT.txt"
+
+[[override]]
+crate = "const_str_slice_concat"
+version = "0.1.0"
+file = "overrides/leptos.txt"
+source = "https://github.com/leptos-rs/leptos/blob/4e23d2b6f1cb74ef7eb08b40ef7f14baa85a7285/LICENSE"
+
+[[override]]
+crate = "dispatch2"
+version = "0.3.1"
+file = "overrides/objc2.txt"
+source = "https://github.com/madsmtm/objc2/blob/8852b424193ca41602281b3d7540d7c8ed51e49a/LICENSE.md"
+authors = true
+terms = "overrides/MIT.txt"
+
+[[override]]
+crate = "dlopen2"
+version = "0.8.2"
+file = "overrides/dlopen2.txt"
+source = "https://github.com/OpenByteDev/dlopen2/blob/cc80e4a0a90d499b677fdf7743699b4b3a43a989/LICENSE"
+
+[[override]]
+crate = "drain_filter_polyfill"
+version = "0.1.3"
+file = "overrides/Apache-2.0.txt"
+source = "https://github.com/whentze/drain_filter_polyfill/blob/9dc585f3eec048bfc3faf8656e07c4a19273c38f/Cargo.toml"
+authors = true
+
+[[override]]
+crate = "either_of"
+version = "0.1.9"
+file = "overrides/leptos.txt"
+source = "https://github.com/leptos-rs/leptos/blob/fbc9ed631ff8c19c5eed02a1d4459e202cff7043/LICENSE"
+
+[[override]]
+crate = "erased"
+version = "0.1.2"
+file = "overrides/MIT.txt"
+source = "https://github.com/JonathanBrouwer/erased/blob/60eebad28ab2578a6322199099b8a07035438008/Cargo.toml"
+authors = true
+
+[[override]]
+crate = "gloo-net"
+version = "0.6.0"
+file = "overrides/gloo.txt"
+source = "https://github.com/rustwasm/gloo/blob/40c6daa612a90a138ba3e3d70804fcbc5ad4911e/LICENSE-MIT"
+
+[[override]]
+crate = "gloo-utils"
+version = "0.2.0"
+file = "overrides/gloo.txt"
+source = "https://github.com/rustwasm/gloo/blob/f3bb1d1a1c33dbcccaf26446aca7d0cea8e9d574/LICENSE-MIT"
+
+[[override]]
+crate = "hydration_context"
+version = "0.3.2"
+file = "overrides/leptos.txt"
+source = "https://github.com/leptos-rs/leptos/blob/5bd412582399f8ca1ef7e62b7d40ed802c0c4995/LICENSE"
+# Packaged commit 95f574434a11ba607d58bc0018d3ab5a17e7ac8b unavailable. Same Cargo.toml.orig at this release commit.
+
+[[override]]
+crate = "leptos"
+version = "0.8.23"
+file = "overrides/leptos.txt"
+source = "https://github.com/leptos-rs/leptos/blob/8298e2bce93183cb698adfd42fba06848817b80e/LICENSE"
+
+[[override]]
+crate = "leptos_config"
+version = "0.8.10"
+file = "overrides/leptos.txt"
+source = "https://github.com/leptos-rs/leptos/blob/fbc9ed631ff8c19c5eed02a1d4459e202cff7043/LICENSE"
+
+[[override]]
+crate = "leptos_dom"
+version = "0.8.8"
+file = "overrides/leptos.txt"
+source = "https://github.com/leptos-rs/leptos/blob/da62c0cb9a1d814cf480c2f1dae5f67f4ea4773f/LICENSE"
+
+[[override]]
+crate = "leptos_hot_reload"
+version = "0.8.7"
+file = "overrides/leptos.txt"
+source = "https://github.com/leptos-rs/leptos/blob/5bd412582399f8ca1ef7e62b7d40ed802c0c4995/LICENSE"
+# Packaged commit 58fe6c1ad0cd175e9c8ec204895a9739d52fda16 unavailable. Same Cargo.toml.orig at this release commit.
+
+[[override]]
+crate = "leptos_server"
+version = "0.8.8"
+file = "overrides/leptos.txt"
+source = "https://github.com/leptos-rs/leptos/blob/584c3a2d884b0e4dba9e3f822a9b6982cff072c7/LICENSE"
+
+[[override]]
+crate = "next_tuple"
+version = "0.1.0"
+file = "overrides/leptos.txt"
+source = "https://github.com/leptos-rs/leptos/blob/d665dd4b89151e5d797df3db5cd2260cbe1e8fae/LICENSE"
+
+[[override]]
+crate = "objc2"
+version = "0.6.5"
+file = "overrides/objc2.txt"
+source = "https://github.com/madsmtm/objc2/blob/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md"
+authors = true
+terms = "overrides/MIT.txt"
+
+[[override]]
+crate = "objc2-app-kit"
+version = "0.3.2"
+file = "overrides/objc2.txt"
+source = "https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+authors = true
+terms = "overrides/MIT.txt"
+
+[[override]]
+crate = "objc2-core-foundation"
+version = "0.3.2"
+file = "overrides/objc2.txt"
+source = "https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+authors = true
+terms = "overrides/MIT.txt"
+
+[[override]]
+crate = "objc2-encode"
+version = "4.1.0"
+file = "overrides/objc2.txt"
+source = "https://github.com/madsmtm/objc2/blob/8d214f5477365ffcbcbb7de058c86ed9a518efb7/LICENSE.md"
+authors = true
+terms = "overrides/MIT.txt"
+
+[[override]]
+crate = "objc2-exception-helper"
+version = "0.1.1"
+file = "overrides/objc2.txt"
+source = "https://github.com/madsmtm/objc2/blob/8d214f5477365ffcbcbb7de058c86ed9a518efb7/LICENSE.md"
+authors = true
+terms = "overrides/MIT.txt"
+
+[[override]]
+crate = "objc2-foundation"
+version = "0.3.2"
+file = "overrides/objc2.txt"
+source = "https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+authors = true
+terms = "overrides/MIT.txt"
+
+[[override]]
+crate = "objc2-quartz-core"
+version = "0.3.2"
+file = "overrides/objc2.txt"
+source = "https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+authors = true
+terms = "overrides/MIT.txt"
+
+[[override]]
+crate = "objc2-web-kit"
+version = "0.3.2"
+file = "overrides/objc2.txt"
+source = "https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md"
+authors = true
+terms = "overrides/MIT.txt"
+
+[[override]]
+crate = "oco_ref"
+version = "0.2.1"
+file = "overrides/leptos.txt"
+source = "https://github.com/leptos-rs/leptos/blob/5f2d5115537d08043bba0293c406c4f9b97a4dae/LICENSE"
+
+[[override]]
+crate = "or_poisoned"
+version = "0.1.0"
+file = "overrides/leptos.txt"
+source = "https://github.com/leptos-rs/leptos/blob/6865c1f951bfa0bc5b107aa69286a110cd6f45ca/LICENSE"
+
+[[override]]
+crate = "reactive_graph"
+version = "0.2.16"
+file = "overrides/leptos.txt"
+source = "https://github.com/leptos-rs/leptos/blob/fa7f7bd30bf3b835c00bf4878339d8672a94490a/LICENSE"
+
+[[override]]
+crate = "reactive_stores"
+version = "0.4.4"
+file = "overrides/leptos.txt"
+source = "https://github.com/leptos-rs/leptos/blob/584c3a2d884b0e4dba9e3f822a9b6982cff072c7/LICENSE"
+
+[[override]]
+crate = "rstml"
+version = "0.13.1"
+file = "overrides/rstml.txt"
+source = "https://github.com/rs-tml/rstml/blob/9fe0f4616a8224d37d64a53fa91722a08d736952/LICENSE"
+
+[[override]]
+crate = "server_fn"
+version = "0.8.13"
+file = "overrides/leptos.txt"
+source = "https://github.com/leptos-rs/leptos/blob/30fa4e039455bea69c9467e8ec45cad7fce0722f/LICENSE"
+
+[[override]]
+crate = "tachys"
+version = "0.2.19"
+file = "overrides/leptos.txt"
+source = "https://github.com/leptos-rs/leptos/blob/584c3a2d884b0e4dba9e3f822a9b6982cff072c7/LICENSE"
+
+[[override]]
+crate = "throw_error"
+version = "0.3.1"
+file = "overrides/leptos.txt"
+source = "https://github.com/leptos-rs/leptos/blob/43359694b6596f88d911b9c8d8d92a121c27d0ce/LICENSE"
+
+[[override]]
+crate = "wasm_split_helpers"
+version = "0.2.3"
+file = "overrides/wasm-split-prototype.txt"
+source = "https://github.com/WorldSEnder/wasm-split-prototype/blob/d8263b20578e8c49b02851009ae3bc7d43c567bd/LICENSE"
+authors = true
+
+[[override]]
+crate = "webview2-com"
+version = "0.39.1"
+file = "overrides/webview2-rs.txt"
+source = "https://github.com/wravery/webview2-rs/blob/edc2caf886175ccaebe86078c9cfe1ae2a187328/LICENSE"
+
+[[override]]
+crate = "webview2-com-sys"
+version = "0.39.1"
+file = "overrides/webview2-rs.txt"
+source = "https://github.com/wravery/webview2-rs/blob/edc2caf886175ccaebe86078c9cfe1ae2a187328/LICENSE"

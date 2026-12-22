@@ -173,6 +173,22 @@ class TrunkLinkParser(HTMLParser):
             self.rust_links.append(attr_map)
 
 
+def check_windows_bundle(folder, cfg):
+    windows = folder / "tauri.windows.conf.json"
+    try:
+        bundle = json.loads(windows.read_text(encoding="utf-8")).get("bundle", {})
+    except (OSError, ValueError) as error:
+        raise GateError(f"can't read {windows}: {error}") from error
+    resources = bundle.get("resources", {})
+    source = os.path.relpath(NOTICES, folder).replace(os.sep, "/")
+    if not isinstance(resources, dict) or resources.get(source) != NOTICES.name:
+        raise GateError(f"{windows} must bundle {source} as {NOTICES.name}")
+    base = cfg.get("bundle", {}).get("windows", {}).get("nsis", {})
+    overrides = bundle.get("windows", {}).get("nsis", {})
+    if overrides.get("compression", base.get("compression")) != "zlib":
+        raise GateError("NSIS compression must be explicitly zlib")
+
+
 def check_packaging_config(package, targets, features, no_default, where):
     """Cross-check `[package.metadata.buildmed]` against Tauri/Trunk packaging configs next to Cargo.toml, so a
     release-only feature in packaging config can't bypass the licence gate."""
@@ -187,6 +203,8 @@ def check_packaging_config(package, targets, features, no_default, where):
             cfg = json.loads(tauri_conf.read_text(encoding="utf-8"))
         except (OSError, ValueError) as error:
             raise GateError(f"can't read {tauri_conf}: {error}") from error
+        if package["name"] == LAUNCHER_EXE:
+            check_windows_bundle(folder, cfg)
         build_features = (cfg.get("build") or {}).get("features") or []
         if not isinstance(build_features, list) or any(not isinstance(f, str) for f in build_features):
             raise GateError(f"{tauri_conf}: build.features must be a list of strings")
@@ -518,7 +536,13 @@ def own_notice(name, version, licence_name, licence_id, template, package, overr
         if not override_file.is_file():
             raise GateError(f"licenses/overrides.toml names {override['file']} for {name} {version}, but it doesn't exist")
         text = normalise(override_file.read_text(encoding="utf-8"))
-        title = f"{name} {version} (licence text from upstream: {override['source']})"
+        if override.get("terms"):
+            terms = OVERRIDES.parent / override["terms"]
+            text += "\n\n" + normalise(terms.read_text(encoding="utf-8"))
+        if override.get("authors"):
+            authors = ", ".join(package.get("authors") or []) or "none listed"
+            text = f"Upstream names no copyright holder. Cargo.toml authors: {authors}\n\n{text}"
+        title = f"{name} {version} (upstream licence source: {override['source']})"
         return (name, version, ""), (title, [f"{name} {version}"], text), True
     folder = Path(package["manifest_path"]).parent
     files = {p for p in folder.iterdir() if p.is_file() and LICENCE_FILE.match(p.name)}

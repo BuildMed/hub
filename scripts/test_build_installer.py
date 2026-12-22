@@ -310,8 +310,14 @@ class Bundling(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
         self.hub = self.write("target/release/BuildMed Hub.exe")
+        self.write("licenses/THIRD-PARTY-NOTICES.txt", b"checked")
         self.calls = []
         self.packed = {"BuildMed Hub.exe": b"", "hub-anchor.exe": b"", "uninstall.exe": b""}
+        self.packed["THIRD-PARTY-NOTICES.txt"] = b"checked"
+        for notice in (b.ROOT / "licenses/extra").glob("nsis*.txt"):
+            self.write("licenses/extra/" + notice.name).write_bytes(notice.read_bytes())
+        for plugin in ("NSISdl", "StartMenu", "System", "nsDialogs", "nsis_tauri_utils"):
+            self.packed[f"$PLUGINSDIR/{plugin}.dll"] = b""
         clean = {k: v for k, v in os.environ.items() if not k.startswith(("CARGO_", "RUSTFLAGS", b.STARTED))}
         for patch in (
             mock.patch.object(b, "ROOT", self.root),
@@ -362,10 +368,17 @@ class Bundling(unittest.TestCase):
             ("BuildMed Hub.exe", FOLDER.encode()),
             ("uninstall.exe", "quvb".encode("utf-16-le")),
             ("buildmed_hub.pdb", b""),
+            ("THIRD-PARTY-NOTICES.txt", b"stale"),
+            ("other/THIRD-PARTY-NOTICES.txt", b"checked"),
+            ("$PLUGINSDIR/unknown.dll", b""),
         ):
             with mock.patch.dict(self.packed, {name: data}):
                 self.assertEqual(self.build(("target/release/BuildMed Hub.exe", b""), *self.REST), 1, name)
-        del self.packed["uninstall.exe"]
+        for name in ("uninstall.exe", "THIRD-PARTY-NOTICES.txt", "$PLUGINSDIR/System.dll"):
+            with mock.patch.dict(self.packed):
+                del self.packed[name]
+                self.assertEqual(self.build(("target/release/BuildMed Hub.exe", b""), *self.REST), 1, name)
+        self.packed["other/THIRD-PARTY-NOTICES.txt"] = self.packed.pop("THIRD-PARTY-NOTICES.txt")
         self.assertEqual(self.build(("target/release/BuildMed Hub.exe", b""), *self.REST), 1)
 
     def test_no_7_zip_stops_the_build(self):
