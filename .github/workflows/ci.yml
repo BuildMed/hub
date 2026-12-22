@@ -80,7 +80,13 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest, macos-latest, ubuntu-latest]
-    runs-on: ${{ matrix.os }}
+    # Normally GitHub's own machines. When GitHub has no macOS machine free, the repository variable CI_MAC_SELF_HOSTED
+    # set to 'true' sends the macOS job to our temporary runner instead, but never for a fork's pull request.
+    # Read docs/ci-mac-runner.md before you set it.
+    runs-on: >-
+      ${{ matrix.os == 'macos-latest' && vars.CI_MAC_SELF_HOSTED == 'true'
+      && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      && fromJSON('["self-hosted", "macOS", "ARM64", "buildmed-hub-ci"]') || matrix.os }}
     defaults:
       run:
         shell: bash
@@ -100,7 +106,9 @@ jobs:
           rustup component add rustfmt clippy
           rustup target add wasm32-unknown-unknown
           rustc --version
+      # Not on our own machine: its cleanup deletes the cargo and rustc that were there before, and cargo's saved login.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: runner.environment == 'github-hosted'
         with:
           cache-directories: ${{ runner.os == 'Linux' && '~/.cache/hub-ui' || '' }}
       - name: Placeholder frontend for the Tauri build
