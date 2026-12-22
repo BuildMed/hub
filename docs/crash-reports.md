@@ -52,7 +52,7 @@ Debug builds carry their debug info, so the SDK symbolicates frames on the machi
 Release builds put their line tables in a separate file (`debug = "line-tables-only"` in the workspace's `[profile.release]`). On Windows that's `target/release/buildmed_hub.pdb`, which the installer doesn't ship, so a tester's report arrives with bare addresses and Sentry names them from the uploaded `.pdb`. `strip = true` stays: with MSVC it leaves the `.pdb` in place.
 
 1. **Build** on Windows, from the repo root: `python -I scripts/build_installer.py`. It runs `cargo tauri build` with rustc's `--remap-path-prefix`, so the home, Cargo, Rust and repo folders become `home`, `cargo`, `rust` and `hub`. Without that, the executables name Cargo's folder in every dependency's panic location.
-2. **The check** then searches the hub, the installer's `hub-anchor.exe`, the UI files and the setup executable for those folders, for any absolute path to a source or build file, and for a `.pdb` named by its path. rustc has MSVC embed the bare `buildmed_hub.pdb`. The setup executable is compressed, so its contents are checked as the separate files. `tauri.windows.conf.json` runs the same check before bundling, so a plain `cargo tauri build` fails rather than making an installer that names the build machine's folders.
+2. **The check** then searches the hub, the installer's `hub-anchor.exe`, the UI files and the setup executable for those folders, for any absolute path (drive or network share, in UTF-8, Windows-1252 or UTF-16) to a source or build file, and for a `.pdb` named by its path. rustc has MSVC embed the bare `buildmed_hub.pdb`. The setup executable is compressed, so its contents are checked as the separate files. Remapping only covers paths rustc writes, not those from a C compiler or a build script, so this check is the real guarantee. It also runs before bundling (`tauri.windows.conf.json`), and there it refuses any build the script didn't start: Tauri doesn't say which executable it bundles, so a plain `cargo tauri build` always stops before making an installer. The script deletes the old outputs first, so an earlier build can't pass for this one.
 3. **Keep** the installer, `BuildMed Hub.exe` and `buildmed_hub.pdb` together, outside every clone. The three belong to one build: a rebuild gets a new debug ID, and its `.pdb` can't name an older build's addresses.
 4. **Upload** the `.pdb`, with `SENTRY_AUTH_TOKEN` in that shell only: `sentry debug-files upload --org buildmed --project hub <folder>/buildmed_hub.pdb`. Sentry matches it to reports by debug ID. Leave out `--include-sources`: the paths in the `.pdb` are the replaced ones, so there are no files to find. The `.pdb` itself still names the build machine's folders (the linker records its inputs), so it goes to Sentry's private project and nowhere public.
 
@@ -63,9 +63,9 @@ Checked on 2026-12-21 on the Windows build machine (Rust 1.100.1, x64, tauri-cli
 | `BuildMed Hub.exe` | 5,839,872 bytes | 5,831,168 bytes |
 | `buildmed_hub.pdb` (not shipped) | 3,379,200 bytes, no line tables | 21,393,408 bytes |
 | Setup executable | 3,249,370 bytes | 3,247,819 bytes |
-| Build paths in the `.exe` | Cargo's folder, in 267 source paths | none |
+| Build paths in the `.exe` | Cargo's folder, in over 260 source paths | none |
 
-The unpacked installer holds no `.pdb`, the `.exe` and `.pdb` have the same debug ID, and Windows' DbgHelp turned addresses in the release `.exe` into function names, `hub\crates\hub-engine\src\…` files and lines. The upload (step 4) hasn't been run yet, nor has a release report been read in Sentry.
+The unpacked installer holds no `.pdb`, the `.exe` and `.pdb` have the same debug ID, and Windows' DbgHelp turned addresses in the release `.exe` into function names, `hub\crates\hub-engine\src\…` files and lines. The upload (step 4) hasn't been run yet, nor has a release report been read in Sentry. When the first one arrives, check how its frames are classified: with only addresses to go on, the hub sends `in_app: false`, and Sentry may keep that after naming them.
 
 ## The webview
 

@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Builds the Windows installer without the build machine's folder names in what ships.
 
-    python -I scripts/build_installer.py            build it, then check it
-    python -I scripts/build_installer.py --check    only check the last build's files
+    python -I scripts/build_installer.py
 
 A plain `cargo tauri build` leaves absolute paths in the executables: every panic location in a dependency names
 Cargo's home folder, which is often inside the user's own. This passes rustc `--remap-path-prefix` for those folders.
-Cargo's `trim-paths` would do it from Cargo.toml, but isn't stable. `tauri.windows.conf.json` runs `--check` before
-bundling, so a plain `cargo tauri build` with paths left in fails instead of making an installer.
+Cargo's `trim-paths` would do it from Cargo.toml, but isn't stable. Remapping can't reach what a C compiler or a build
+script writes, so the check afterwards is what the promise rests on.
+
+`tauri.windows.conf.json` runs `--before-bundle`, which refuses any build this script didn't start: Tauri doesn't say
+which executable it bundles, and a target folder, triple or profile set elsewhere would move it. This script deletes the
+old outputs first, so a file it finds afterwards is the one just built, and a build that went elsewhere fails.
 """
 
 import os
@@ -21,9 +24,15 @@ ROOT = Path(__file__).resolve().parent.parent
 HUB = "BuildMed Hub.exe"
 SETUP = "BuildMed Hub_*-setup.exe"
 
-# An absolute Windows path to something a build reads or writes, wherever it was built.
+# Set for the build this script starts; `--before-bundle` refuses without it.
+STARTED = "BUILDMED_HUB_INSTALLER_BUILD"
+
+# An absolute Windows path (a drive or a network share) to something a build reads or writes, wherever it was built.
+# Strings can touch in an executable, so nothing is asked of the character before. `(?!/)` leaves URLs out.
 BUILD_FILE = re.compile(
-    rb"(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\x00-\x1f\"<>|*?:]{1,250}?\.(?:rs|pdb|rlib|rmeta|obj|lib|cpp|cc|c|h|toml)(?![A-Za-z0-9])",
+    r"(?:[a-z]:(?:\\|/(?!/))|\\{2,4}(?:\?\\{1,2}unc\\{1,2})?[\w.$-]{1,255}\\{1,2}[\w.$ -]{1,80}\\)"
+    r"[^\x00-\x1f\"<>|*?:]{1,250}?"
+    r"\.(?:rs|pdb|cpp|cxx|rlib|rmeta|(?:obj|lib|cc|c|hpp|h|asm|s|toml)(?![a-z0-9]))",
     re.IGNORECASE,
 )
 
@@ -44,16 +53,14 @@ def build_folders() -> list[tuple[Path, str]]:
 
 
 def find_paths(data: bytes, folders: list[str]) -> list[str]:
-    """The build paths in `data`, as UTF-8 or UTF-16 text."""
+    """The build paths in `data`, as UTF-8, Windows-1252 or UTF-16 text at either alignment."""
     found = set()
-    # Dropping the zero bytes turns UTF-16 ASCII text into plain text, at either alignment.
-    for text in (data, data.replace(b"\0", b"")):
-        slashes = re.sub(rb"[\\/]+", b"/", text).lower()
-        for folder in folders:
-            if re.sub(r"[\\/]+", "/", folder).rstrip("/").lower().encode() in slashes:
-                found.add(folder)
-    for match in BUILD_FILE.finditer(data):
-        found.add(match.group().decode("utf-8", "replace"))
+    wanted = {re.sub(r"[\\/]+", "/", folder).rstrip("/").lower(): folder for folder in folders}
+    for start, encoding in ((0, "utf-8"), (0, "cp1252"), (0, "utf-16-le"), (1, "utf-16-le")):
+        text = data[start:].decode(encoding, "replace")
+        slashes = re.sub(r"[\\/]+", "/", text).lower()
+        found.update(folder for spelling, folder in wanted.items() if spelling in slashes)
+        found.update(match.group() for match in BUILD_FILE.finditer(text))
     return sorted(found)
 
 
@@ -103,35 +110,54 @@ def ui_files() -> list[Path]:
     return sorted(p for p in (ROOT / "apps/hub/dist").rglob("*") if p.is_file())
 
 
-def main(args: list[str]) -> int:
-    if args not in ([], ["--check"]):
-        print(__doc__, file=sys.stderr)
-        return 2
-    folders = build_folders()
-    names = [str(path) for path, _ in folders]
-    release = ROOT / "target/release"
-    if args:
-        if not check([release / HUB, *ui_files()], names):
-            print("build_installer: build with `python -I scripts/build_installer.py`", file=sys.stderr)
-            return 1
-        return 0
+def before_bundle() -> int:
+    if os.environ.get(STARTED) != "1":
+        print("build_installer: not started by scripts/build_installer.py, so what gets bundled can't be checked. "
+              "Run `python -I scripts/build_installer.py`.", file=sys.stderr)
+        return 1
+    folders = [str(path) for path, _ in build_folders()]
+    return 0 if check([ROOT / "target/release" / HUB, *ui_files()], folders) else 1
 
-    for name in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"):
+
+def outputs() -> tuple[list[Path], list[Path], list[Path]]:
+    """The hub, the installer's helper (which makensis builds) and the setup executable, as far as they exist."""
+    target = ROOT / "target"
+    return (
+        sorted(target.glob(f"release/{HUB}")),
+        sorted(target.glob("*-pc-windows-msvc/release/hub-anchor.exe")),
+        sorted(target.glob(f"release/bundle/nsis/{SETUP}")),
+    )
+
+
+def build() -> int:
+    for name in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_TARGET"):
         if os.environ.get(name):
             print(f"build_installer: unset {name} first", file=sys.stderr)
             return 2
+    for files in outputs():
+        for path in files:
+            path.unlink()
+    folders = build_folders()
     flags = [f"--remap-path-prefix={path}={name}" for path, name in folders]
-    env = os.environ | {"CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags)}
+    env = os.environ | {"CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags), STARTED: "1"}
     # From apps/hub: at the repo root, the Tauri CLI takes worker/package.json as the frontend.
     if subprocess.run(["cargo", "tauri", "build"], cwd=ROOT / "apps/hub", env=env).returncode != 0:
         return 1
-    # The installer builds this helper itself, after Tauri's check of the hub.
-    anchors = sorted((ROOT / "target").glob("*-pc-windows-msvc/release/hub-anchor.exe"))
-    setups = sorted((release / "bundle/nsis").glob(SETUP))
-    if not anchors or not setups:
-        print("build_installer: the installer or its hub-anchor.exe is missing", file=sys.stderr)
+    built = outputs()
+    if not all(len(files) == 1 for files in built):
+        print("build_installer: expected one hub, one hub-anchor.exe and one setup under target", file=sys.stderr)
         return 1
-    return 0 if check([release / HUB, *anchors, *setups, *ui_files()], names) else 1
+    files = [path for group in built for path in group]
+    return 0 if check([*files, *ui_files()], [str(path) for path, _ in folders]) else 1
+
+
+def main(args: list[str]) -> int:
+    if args == ["--before-bundle"]:
+        return before_bundle()
+    if not args:
+        return build()
+    print(__doc__, file=sys.stderr)
+    return 2
 
 
 if __name__ == "__main__":
