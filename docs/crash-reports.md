@@ -76,7 +76,14 @@ Checked on 2026-12-21 on the Windows build machine (Rust 1.100.1, x64, tauri-cli
 
 The unpacked installer holds no `.pdb`, the `.exe` and `.pdb` have the same debug ID, and Windows' DbgHelp turned addresses in the release `.exe` into function names, `hub\crates\hub-engine\src\…` files and lines. On 2026-12-22 a throwaway build that panicked on purpose, run without its `.pdb` nearby, arrived in Sentry with every frame named from the uploaded `.pdb`.
 
-**In-app frames:** the hub marks a frame as its own or not only if it has the function's name. A release build away from its `.pdb`, as on a tester's PC, has no names, so the hub leaves the mark out and Sentry decides after naming the frame (it keeps a `false` it is sent). A stack trace rule on Sentry's `hub` project (`stack.function:buildmed_hub::* +app`, `stack.function:hub_engine::* +app`) marks ours too; keep it until a release report shows it isn't needed.
+**In-app frames in release builds need two rules in Sentry.** The hub marks a frame as its own or not only if it has the function's name. A release build away from its `.pdb`, as on a tester's PC, has no names, so it leaves the mark out, and Sentry doesn't mark our frames by itself after naming them. These stack trace rules on Sentry's `hub` project do, for new events only:
+
+```
+stack.function:buildmed_hub::* +app
+stack.function:hub_engine::* +app
+```
+
+Checked on 2026-12-22 with throwaway builds that panicked on purpose: 0 of 26 frames were in-app with the rules off, and 6 with them on (an earlier build). Keep both rules. A new crate of ours needs its own line there, as well as in `CRATES` in `crash_reports.rs`.
 
 ## The webview
 
