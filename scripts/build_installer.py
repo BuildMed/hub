@@ -153,10 +153,7 @@ def looks_compressed(data: bytes, start: int, end: int) -> bool:
 
 def continues_word(c: str) -> bool:
     """Whether `c` beside a name makes it part of a longer word: a digit, a letter of the alphabets that put spaces
-    between words, or an accent. Two stray bytes read as a letter of some other script too easily, and 0xff is filler
-    far more often than a "\u00ff"."""
-    if c == "\u00ff":
-        return False
+    between words, or an accent. Two stray bytes read as a letter of some other script too easily."""
     if c.isalnum() and c < "\u0250":
         return True
     return len(c) == 1 and unicodedata.name(c, "").startswith(("LATIN ", "GREEK ", "CYRILLIC ", "COMBINING "))
@@ -178,7 +175,8 @@ def next_to(data: bytes, start: int, end: int, encoding: str) -> list[str]:
                 c = side.decode("utf-8")
                 break
         else:
-            c = sides[0].decode("cp1252", "replace")
+            # 0xff is filler far more often than a "\u00ff".
+            c = "" if sides[0] == b"\xff" else sides[0].decode("cp1252", "replace")
         if continues_word(c) and (c.isascii() or text):
             out.append(c)
     return out
@@ -194,26 +192,34 @@ def names_machine(data: bytes, name: str, start: int, end: int, encoding: str) -
     return not next_to(data, start, end, encoding)
 
 
-def sense(data: bytes, at: int, step: int, encoding: str) -> int:
-    """How far the two UTF-16 characters going out from a match read as ordinary text, 0 to 2: from `at`, `step`
-    bytes on for the second."""
-    score = 0
-    for number in (0, 1):
-        unit = data[max(0, at + number * step) : max(0, at + number * step + 2)]
-        c = unit.decode(encoding, "replace")
-        plain = unit in (b"", b"\0") or c in "\0\t\n\r" or (len(unit) == 2 and c <= "\xff" and c.isprintable())
-        score += plain or (number == 0 and continues_word(c))
-    return score
+def separates(c: str) -> bool:
+    """Whether `c`, no part of a word, is something text puts beside one: an end, ASCII, a no-break space, a soft
+    hyphen, or punctuation, a space or a sign past U+00FF."""
+    return c in "\t\n\r\0\xa0\xad" or " " <= c <= "~" or (c > "\xff" and unicodedata.category(c[0])[0] in "PSZ")
 
 
 def outvoted(data: bytes, match: tuple[int, int, str], other: tuple[int, int, str]) -> bool:
-    """Whether `other`, the same name read in the other UTF-16 byte order one byte along, is part of a longer word
-    and reads better there than `match` does. A tie leaves `match` standing."""
-    start, end, encoding = match
-    other_start, other_end, other_encoding = other
+    """Whether `other`, the same name read in the other UTF-16 byte order one byte along, shows that `match` is part
+    of a longer word. Beside the name, one reading then has a U+00xx and the other a character with the same low byte.
+    A separator settles it for `match`, so a real name is never lost to the wrong reading. What's left is the start or
+    end of the data, a character that makes no sense there, or a Vietnamese letter that reads as a Latin-1 sign."""
+    (start, end, encoding), (other_start, other_end, other_encoding) = match, other
+
+    def read(at: int, order: str) -> str:
+        # A lone last byte reads as U+FFFD.
+        return data[max(0, at) : max(0, at + 2)].decode(order, "replace")
+
     for at, other_at, step in ((start - 2, other_start - 2, -2), (end, other_end, 2)):
-        beside = data[max(0, other_at) : max(0, other_at + 2)].decode(other_encoding, "replace")
-        if continues_word(beside) and sense(data, other_at, step, other_encoding) > sense(data, at, step, encoding):
+        mine, theirs, beyond = read(at, encoding), read(other_at, other_encoding), read(other_at + step, other_encoding)
+        if beyond == "\ufffd":
+            beyond = ""
+        # A "\u00ff" may be a 0xff that belongs to other data.
+        if not continues_word(theirs) or theirs == "\u00ff" or (mine != "\ufffd" and separates(mine)):
+            continue
+        if "\xa1" <= mine <= "\xff":
+            if "\u1ea0" <= theirs <= "\u1eff" and beyond <= "~":
+                return True
+        elif beyond <= "\xff" or continues_word(beyond):
             return True
     return False
 

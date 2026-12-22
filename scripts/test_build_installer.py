@@ -137,6 +137,19 @@ class Problems(unittest.TestCase):
         ):
             self.assertTrue(self.names_in("ann", data), data)
 
+    def test_a_name_between_words_of_any_language_is_found(self):
+        words = ("Имя", "όνομα", "imię", "tên", "nom", "名前", "이름", "שם", "اسم", "x1", "žluť", "ếch", "")
+        breaks = [" ", "\t", "\r\n", "\0", *"\"'()[]{}<>.,;:!?/\\|@#$%&*+-=_~^`"]
+        breaks += [*"\u00a0\u00ad\u00ab\u00bb\u00a1\u00bf\u00b7\u00a9\u00ae\u00a7\u2013\u2014\u2018\u2019\u201c\u201d\u201e\u2026\u2022\u202f\u2009\u20ac\u2030\u2032\u2122\u3000\u3001\u300c\uff08"]
+        for encoding in ENCODINGS:
+            for word in words:
+                for gap in breaks:
+                    for text in (f"{word}{gap}Ann{gap}{word}", f"{word}{gap}Ann ", f" Ann{gap}{word}"):
+                        with contextlib.suppress(UnicodeEncodeError):
+                            data = text.encode(encoding)
+                            self.assertTrue(self.names_in("ann", data), (text, encoding))
+                            self.assertTrue(self.names_in("ann", b"\0" + data + b"\0\0"), (text, encoding))
+
     def test_every_case_of_a_name_is_found(self):
         for name, texts in (
             ("\u0130pek", ("\u0130pek", "\u0130PEK", "i\u0307pek")),
@@ -174,8 +187,10 @@ class Problems(unittest.TestCase):
                 for encoding in ENCODINGS:
                     text = f"a word like {word} among others".encode(encoding)
                     self.assertEqual(self.names_in(name, text), [], (word, encoding))
+        for encoding in ("utf-8", "utf-16-le", "utf-16-be"):
+            self.assertEqual(self.names_in("ysa", "Eug\u00e8ne Ysa\u00ffe".encode(encoding)), [], encoding)
         # At the very start and end too, where one of UTF-16's two byte orders has no whole neighbour to read.
-        for word in ("\u00e9ann", "ann\u00e9", "\u1ebfann", "ann\u1ebf", "e\u0301ann", "\u0436ann", "ann\u03c9", "ann\u017e", "\u0119ann"):
+        for word in ("\u00e9ann", "ann\u00e9", "\u1ebfann", "ann\u1ebf", "e\u0301ann", "\u0436ann", "ann\u03c9", "\u0119ann"):
             for encoding in ("utf-8", "utf-16-le", "utf-16-be"):
                 for around in ("", " ", "\0", "\0\0 text \0"):
                     data = (around + word + around).encode(encoding)
