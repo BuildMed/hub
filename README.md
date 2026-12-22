@@ -21,7 +21,7 @@ Needs the Rust stable MSVC toolchain with the `wasm32-unknown-unknown` target, t
 
 - `cargo test --workspace`: the engine and app tests.
 - `cargo tauri dev`: run the hub with live reload.
-- `cargo tauri build`: build `target/release/bundle/nsis/BuildMed Hub_<version>_x64-setup.exe`. The installer is described in `apps/hub/src-tauri/windows/nsis/README.md`.
+- `python -I scripts/build_installer.py`: build `target/release/bundle/nsis/BuildMed Hub_<version>_x64-setup.exe` on Windows, without this machine's folder names in it (a plain `cargo tauri build` stops before bundling). The installer is described in `apps/hub/src-tauri/windows/nsis/README.md`.
 
 Public and source-available: you may read the code, but all rights are reserved (see `LICENSE`). Nothing here is open source. Product builds stay private to testers.
 

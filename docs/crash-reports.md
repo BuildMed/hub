@@ -11,7 +11,7 @@ Reports are **off unless the build sets `BUILDMED_HUB_SENTRY_DSN`** (read with `
 | `BUILDMED_HUB_SENTRY_DSN` | The project's client key (`https://<key>@o….ingest.us.sentry.io/<project>`). Sentry calls it a public key: it can only send events, but it still stays out of the repo so builds don't report by default. A malformed value turns reports off, with a message on stderr. |
 | `BUILDMED_HUB_SENTRY_ENVIRONMENT` | Optional. Defaults to `production` in release builds and `development` in debug builds. |
 
-To build an installer that reports, set the DSN in the same shell as `BUILDMED_HUB_WORKER_URL` before `cargo tauri build` ([`docs/tracer-bullet.md`](tracer-bullet.md)).
+To build an installer that reports, set the DSN in the same shell as `BUILDMED_HUB_WORKER_URL` before `python -I scripts/build_installer.py` ([`docs/tracer-bullet.md`](tracer-bullet.md)).
 
 ## What it sends
 
@@ -43,19 +43,35 @@ To build an installer that reports, set the DSN in the same shell as `BUILDMED_H
 - User names, folders, machine names, credentials and product names can only reach a report through run-time text, and none is sent. `log!` key-value pairs aren't read, a `log` target is replaced by the static module path, and other modules' names aren't sent because they show what is installed.
 - Tests check whole outgoing envelopes: planted values in panic text, thread names, `log` arguments, targets and attributes, tags, extra data, users and breadcrumbs must never appear.
 - **IP address and location:** two settings on Sentry's `hub` project, both read back on 2026-12-21, keep them out. "Prevent Storing of IP Addresses" (`scrubIPAddresses`) drops the address. That alone still left a country, region and city worked out from it, so a data-scrubbing rule also removes `$user.geo` and everything under it. A test report sent afterwards had no address and no location, and neither had its log record. The tester licence promises this, so keep both settings on, and check a fresh report after changing the project's scrubbing rules.
-- **The tester licence** covers crash reports from version `tester-2` (`docs/legal/tester-eula.md`, section 12). A change to what a report holds, or to who receives it, means checking that section first. Its "technical details of the running program" are the thread label, build ID and memory addresses; its "short fixed notes" are the breadcrumbs and log messages. `BUILDMED_HUB_SENTRY_DSN` stays unset in tester builds until turning it on is decided separately.
+- **The tester licence** covers crash reports from version `tester-2` (`docs/legal/tester-eula.md`, section 12). A change to what a report holds, or to who receives it, means checking that section first. Its "technical details of the running program" are the thread label, build ID and memory addresses; its "short fixed notes" are the breadcrumbs and log messages. The owner approved building a tester installer with reports on (2026-12-21, `docs/decisions.md`); sending it to testers is a separate decision, not made yet.
 
 ## Readable stack traces
 
 Debug builds carry their debug info, so the SDK symbolicates frames on the machine: the test event (`HUB-1`, below) showed `buildmed_hub::crash_reports::test_panic` with its file and line, in-app frames marked.
 
-Release builds are built with `strip = true` and `debug = 0` (the workspace's `[profile.release]`), so their frames arrive as bare addresses. To make them readable without growing the shipped `.exe`:
+Release builds put their line tables in a separate file (`debug = "line-tables-only"` in the workspace's `[profile.release]`). On Windows that's `target/release/buildmed_hub.pdb`, which the installer doesn't ship, so a tester's report arrives with bare addresses and Sentry names them from the uploaded `.pdb`. `strip = true` stays: with MSVC it leaves the `.pdb` in place.
 
-1. Build releases with line tables in a separate file: `[profile.release] debug = "line-tables-only"` and `split-debuginfo = "packed"`. On Windows (MSVC) the debug info goes into a `.pdb` beside the `.exe`, which the NSIS installer doesn't ship. Check that `strip = true` still leaves the `.pdb` on the toolchain that builds releases before relying on it.
-2. After the build, upload the debug files from the build machine: `sentry debug-files upload --org buildmed --project hub --include-sources target/release/` (or `target/<triple>/release/`), with `SENTRY_AUTH_TOKEN` in that shell only. Sentry matches them to reports by debug ID.
-3. Keep the `.pdb` with the release's build output (it is in `.gitignore`), so a later upload is possible.
+1. **Build** on Windows, from the repo root: `python -I scripts/build_installer.py` (it needs 7-Zip). It runs `cargo tauri build` with rustc's `--remap-path-prefix`, so the home, Cargo, Rust and repo folders become `home`, `cargo`, `rust` and `hub`. Without that, the executables name Cargo's folder in every dependency's panic location.
+2. **The check** then searches the hub, `hub-anchor.exe`, the UI files, the setup executable, and every file 7-Zip unpacks from that setup, the uninstaller included. Remapping only covers paths rustc writes, not those from a C compiler or a build script, so this check is the real guarantee. It reads each file as UTF-8, Windows-1252, and UTF-16 in both byte orders and at both alignments, in two layers:
+   - **This machine's own values, whatever text they're in:** the home, Cargo, Rust and repo folders, the user name, the computer name, and each folder name on the way to those folders and the temp folder. This is what keeps the build machine out of what ships. Its limits: generic names (`GENERIC` in the script, such as `src`) are skipped, names under 8 characters count only as whole words, names under 3 are skipped with a message, and text that is compressed or encoded inside a file isn't seen.
+   - **The shape of a path, from any machine:** an absolute path (a drive or a network share, with either slash) to a source or build file. This is a second net for paths from elsewhere, such as a prebuilt library's; it knows a fixed list of file extensions, so it can miss some.
 
-This isn't wired in yet: there is no release workflow in CI, releases are built by hand, and the profile change needs checking on the Windows build machine first.
+   It also fails if the setup holds a `.pdb` or an executable names its `.pdb` by path (rustc has MSVC embed the bare `buildmed_hub.pdb`).
+
+   **Before bundling**, `tauri.windows.conf.json` runs the check on the hub and the UI files, and refuses any build the script didn't start: Tauri doesn't say which executable it bundles, so a plain `cargo tauri build` always stops before making an installer. The script deletes the old outputs first, so an earlier build can't pass for this one. The marker it sets (`BUILDMED_HUB_INSTALLER_BUILD`) is a workflow guard against mistakes, not a security control: anyone can set it by hand.
+3. **Keep** the installer, `BuildMed Hub.exe` and `buildmed_hub.pdb` together, outside every clone. The three belong to one build: a rebuild gets a new debug ID, and its `.pdb` can't name an older build's addresses.
+4. **Upload** the `.pdb`, with `SENTRY_AUTH_TOKEN` in that shell only: `sentry debug-files upload --org buildmed --project hub <folder>/buildmed_hub.pdb`. Sentry matches it to reports by debug ID. Leave out `--include-sources`: the paths in the `.pdb` are the replaced ones, so there are no files to find. The `.pdb` itself still names the build machine's folders (the linker records its inputs), so it goes to Sentry's private project and nowhere public.
+
+Checked on 2026-12-21 on the Windows build machine (Rust 1.100.1, x64, tauri-cli 2.13.1, no DSN set):
+
+| | Before | After |
+|---|---|---|
+| `BuildMed Hub.exe` | 5,839,872 bytes | 5,831,168 bytes |
+| `buildmed_hub.pdb` (not shipped) | 3,379,200 bytes, no line tables | 21,393,408 bytes |
+| Setup executable | 3,249,370 bytes | 3,247,819 bytes |
+| Build paths in the `.exe` | Cargo's folder, in over 260 source paths | none |
+
+The unpacked installer holds no `.pdb`, the `.exe` and `.pdb` have the same debug ID, and Windows' DbgHelp turned addresses in the release `.exe` into function names, `hub\crates\hub-engine\src\…` files and lines. The upload (step 4) hasn't been run yet, nor has a release report been read in Sentry. When the first one arrives, check how its frames are classified: with only addresses to go on, the hub sends `in_app: false`, and Sentry may keep that after naming them.
 
 ## The webview
 
