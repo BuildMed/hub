@@ -463,6 +463,9 @@ fn walk_stack() -> Backtrace {
     frames.into()
 }
 
+/// What the SDK calls a frame it found no symbol for.
+const UNNAMED: &str = "<unknown>";
+
 /// The frames up to the panic, each rebuilt from its address, function name
 /// and reduced source file.
 fn stacktrace(backtrace: &Backtrace) -> Option<Stacktrace> {
@@ -474,16 +477,18 @@ fn stacktrace(backtrace: &Backtrace) -> Option<Stacktrace> {
             let function = frame
                 .function
                 .map(|f| without_crate_hashes(&f))
-                .filter(|f| f.len() <= 512 && !f.contains(['/', '\\']));
+                .filter(|f| f != UNNAMED && f.len() <= 512 && !f.contains(['/', '\\']));
+            // Unset without a name, as in a release build: Sentry decides
+            // once it has named the frame, and would keep a `false`.
             let in_app = function
                 .as_deref()
-                .is_some_and(|f| our_crate(f.trim_start_matches(['<', '&'])).is_some());
+                .map(|f| our_crate(f.trim_start_matches(['<', '&'])).is_some());
             Frame {
                 filename: frame.abs_path.as_deref().and_then(source_file),
                 function,
                 lineno: frame.lineno,
                 instruction_addr: frame.instruction_addr,
-                in_app: Some(in_app),
+                in_app,
                 ..Default::default()
             }
         })
@@ -764,6 +769,35 @@ mod tests {
             assert!(sent.contains(kept), "{kept:?} is missing:\n{sent}");
         }
         assert_clean(&sent);
+    }
+
+    #[test]
+    fn only_named_frames_say_whether_they_are_ours() {
+        // Without its symbols, a release build's frames are addresses only.
+        let mut backtrace = walk_stack();
+        let unnamed = stacktrace(&backtrace).unwrap().frames;
+        assert!(!unnamed.is_empty());
+        for frame in &unnamed {
+            assert!(frame.instruction_addr.is_some(), "{frame:?}");
+            assert_eq!((&frame.function, frame.in_app), (&None, None));
+        }
+
+        backtrace.resolve();
+        let named = stacktrace(&backtrace).unwrap().frames;
+        let in_app = |name: &str| {
+            let is = |f: &&Frame| f.function.as_deref().is_some_and(|f| f.starts_with(name));
+            named.iter().find(is).and_then(|f| f.in_app)
+        };
+        let ours = "buildmed_hub::crash_reports::tests::only_named_frames";
+        assert_eq!(in_app(ours), Some(true), "{named:#?}");
+        assert_eq!(in_app("std::"), Some(false), "{named:#?}");
+        for frame in &named {
+            assert_eq!(
+                frame.function.is_some(),
+                frame.in_app.is_some(),
+                "{frame:?}"
+            );
+        }
     }
 
     #[test]
