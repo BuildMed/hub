@@ -44,6 +44,8 @@ log = "0.4.35"
 
 # Tests publish a build with throwaway keys; hub-publish is a developer tool and never ships.
 [dev-dependencies]
+# Calls a command through Tauri's own argument parsing.
+tauri = { version = "2.13.1", features = ["test"] }
 hub-publish = { path = "../../../tools/hub-publish" }
 # Key-value pairs on records, to check crash reports ignore them.
 log = { version = "0.4.35", features = ["kv"] }

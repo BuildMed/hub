@@ -1,6 +1,6 @@
 # Crash reports (Sentry)
 
-The launcher's Tauri process reports panics and errors to Sentry, in the project `buildmed/hub`. The code is in [`apps/hub/src-tauri/src/crash_reports.rs`](../apps/hub/src-tauri/src/crash_reports.rs).
+The launcher's Tauri process reports panics and errors, its own and the UI's panics, to Sentry, in the project `buildmed/hub`. The code is in [`apps/hub/src-tauri/src/crash_reports.rs`](../apps/hub/src-tauri/src/crash_reports.rs).
 
 ## Turning it on
 
@@ -20,10 +20,11 @@ To build an installer that reports, set the DSN in the same shell as `BUILDMED_H
 | Report | What it holds |
 |---|---|
 | **Panic** (event) | Source file and line; never the message; the thread (`main`, `tokio-rt-worker` or `other`); stack frames: address, function name, source file, line |
+| **UI panic** (event) | Source file and line, or that it was outside the UI's sources; never the message ("The webview", below) |
 | **`log::error!`** (event and Sentry log) | Module, source file and line; the message only if it has no run-time arguments, otherwise "(message withheld: it has run-time text)" |
 | **`log::warn!`** (breadcrumb and Sentry log), **`log::info!`** (breadcrumb) | The same |
 | **Every event and Sentry log** | The time, release `buildmed-hub@<crate version>`, environment, OS name, OS version (numbers only, and only if the system gives one), and a random ID for the run |
-| **Events only** (panics and `log::error!`) | CPU architecture, and up to the last 50 breadcrumbs, if there are any and they can be read without waiting |
+| **Events only** (panics, UI panics and `log::error!`) | CPU architecture, and up to the last 50 breadcrumbs, if there are any and they can be read without waiting |
 | **Panics, for symbols** | The hub's own executable as `buildmed-hub`: its load address, size and debug ID. No other loaded module |
 
 - **Source files** are cut to the repo path for our crates (`crates/hub-engine/src/net.rs`) and to the bare file name for others.
@@ -75,7 +76,27 @@ The unpacked installer holds no `.pdb`, the `.exe` and `.pdb` have the same debu
 
 ## The webview
 
-The Leptos UI (WebAssembly) isn't covered. Its panics go to the webview's console (`console_error_panic_hook`). A clean follow-up is a small Tauri command the UI's panic hook calls with the message, which the Tauri process reports the same way (so without run-time text); the Sentry browser SDK would need JavaScript, a wider CSP and a second set of privacy rules. `tauri-plugin-sentry` was looked at and not used: it calls itself experimental, injects the browser SDK into the webview, and its default features add a native minidump reporter.
+The Leptos UI (WebAssembly) reports its panics through the Tauri process, with the same rule: no text made at run time. The UI's panic hook calls one command, `ui_panicked`, and then prints the whole panic to the webview's console, which stays on the machine.
+
+**What crosses from the webview:** two small numbers, or nothing. They are the position of a file in a fixed list of the UI's sources and a line in it (`apps/hub/src/panic_place.rs`, compiled into both sides), taken from the panic's compile-time location. A panic in a dependency or the standard library sends nothing instead of a place.
+
+**The webview isn't trusted:** the command takes no text. The Tauri process turns the numbers back into `apps/hub/src/<file>:<line>` only if this build's sources have that line, and ignores anything else. It reports each place once, and at most five places in one run of the hub, so a looping or hostile page can't flood Sentry. Reloading the page doesn't start the count again.
+
+**What a UI panic report holds**, and nothing more (a test compares the whole event):
+
+| Field | Value |
+|---|---|
+| Kind | The fixed text `UI panic`, level `fatal`, marked as not handled |
+| Place | `apps/hub/src/<file>:<line>`, or the fixed text `outside the UI's sources`; also used to group reports |
+| Thread label | `ui` |
+| Time and report ID | When the Tauri process built the report, and a random ID for it |
+| Every event's fields | Release, environment, platform (`native`), OS name and numeric version, CPU architecture, the random ID for the run (and a random span ID), and the last 50 breadcrumbs |
+
+It has no message, stack trace or memory addresses: the UI's frames are WebAssembly offsets that the hub's symbols can't name. Section 12 of the tester licence covers all of it.
+
+**Limits:** a crash of the webview's own process, a JavaScript error outside the UI's code, and a UI that never loads aren't reported.
+
+**Why not the Sentry browser SDK:** it would need JavaScript, a wider CSP and a second set of privacy rules. `tauri-plugin-sentry` was looked at and not used: it calls itself experimental, injects the browser SDK into the webview, and its default features add a native minidump reporter.
 
 ## Dependencies
 

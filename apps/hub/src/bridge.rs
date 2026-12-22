@@ -12,6 +12,10 @@ extern "C" {
     #[wasm_bindgen(catch, js_namespace = ["window", "__TAURI__", "core"], js_name = invoke)]
     async fn tauri_invoke(command: &str, args: JsValue) -> Result<JsValue, JsValue>;
 
+    // Not `async`: a panic hook can't wait, and this posts the message at once.
+    #[wasm_bindgen(catch, js_namespace = ["window", "__TAURI__", "core"], js_name = invoke)]
+    fn tauri_invoke_now(command: &str, args: &JsValue) -> Result<JsValue, JsValue>;
+
     #[wasm_bindgen(catch, js_namespace = ["window", "__TAURI__", "event"], js_name = listen)]
     async fn tauri_listen(
         event: &str,
@@ -24,6 +28,19 @@ pub fn in_tauri() -> bool {
     web_sys::window()
         .and_then(|w| js_sys::Reflect::get(&w, &"__TAURI__".into()).ok())
         .is_some_and(|v| !v.is_undefined() && !v.is_null())
+}
+
+/// Tells the hub that the UI panicked, and where: the numbers from
+/// `panic_place::find`, or `None` for a place outside our sources. It must
+/// not panic, so every failure is ignored.
+pub fn report_panic(place: Option<(u8, u16)>) {
+    let place = place.map_or(JsValue::NULL, |(file, line)| {
+        js_sys::Array::of2(&file.into(), &line.into()).into()
+    });
+    let args = js_sys::Object::new();
+    if js_sys::Reflect::set(&args, &"place".into(), &place).is_ok() {
+        let _ = tauri_invoke_now("ui_panicked", &args);
+    }
 }
 
 // ---- Reading JS values ----
