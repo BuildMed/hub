@@ -19,6 +19,7 @@ Needs 7-Zip (`7z`), a developer tool, to unpack the setup executable and check w
 """
 
 import contextlib
+import functools
 import getpass
 import os
 import platform
@@ -28,6 +29,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import traceback
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -91,22 +93,41 @@ def machine_names(folders: dict[str, Path]) -> dict[str, str]:
     names = {}
     for what, values in sources:
         for name in values:
-            if name.lower().strip(".") not in GENERIC | {""}:
-                names.setdefault(name.lower(), what)
+            if name.lower().strip(".") not in GENERIC | {""} and name.lower() not in map(str.lower, names):
+                names[name] = what
     for name in [name for name in names if len(name) < 3]:
         print(f"build_installer: {names.pop(name)} is too short to search for", file=sys.stderr)
     return names
 
 
-def spelled(text: str, encoding: str) -> bytes:
-    """A pattern for `text` in `encoding`, in either case and with any run of slashes for a slash."""
+@functools.cache
+def spellings() -> dict[str, list[str]]:
+    """For each letter in lower case, every letter that has it as its lower case."""
+    out: dict[str, list[str]] = {}
+    for c in map(chr, range(sys.maxunicode + 1)):
+        out.setdefault("\u03c3" if c == "\u03c2" else c.lower(), []).append(c)
+    return out
+
+
+def spelled(text: str, encoding: str) -> bytes | None:
+    """A pattern for `text` in `encoding`, in either case and with any run of slashes for a slash. None if `encoding`
+    can't write it."""
     pattern = b""
-    for part in re.findall(r"[\\/]+|[^\\/]", text):
+    # "i\u0307" is the lower case of one letter, the dotted capital I: the only one that takes two.
+    for part in re.findall(r"[\\/]+|i\u0307|[^\\/]", text.lower().replace("\u03c2", "\u03c3")):
         if part[0] in "\\/":
-            pattern += b"(?:" + b"|".join(re.escape(slash.encode(encoding)) for slash in "\\/") + b")+"
+            options = ["\\", "/"]
+        elif len(part) == 2:
+            options = ["i\u0307", "I\u0307", "\u0130"]
         else:
-            cases = sorted({part.encode(encoding), part.lower().encode(encoding), part.upper().encode(encoding)})
-            pattern += b"(?:" + b"|".join(re.escape(case) for case in cases) + b")"
+            options = spellings().get(part, [part])
+        written = []
+        for option in options:
+            with contextlib.suppress(UnicodeEncodeError):
+                written.append(re.escape(option.encode(encoding)))
+        if not written:
+            return None
+        pattern += b"(?:" + b"|".join(written) + b")" + (b"+" if part[0] in "\\/" else b"")
     return pattern
 
 
@@ -114,43 +135,42 @@ def occurrences(data: bytes, text: str) -> list[tuple[int, int, str]]:
     """Where `data` holds `text`: the start, the end and the encoding."""
     found = {}
     for encoding, _ in VIEWS:
-        try:
-            pattern = spelled(text, encoding)
-        except UnicodeEncodeError:
-            continue
-        for match in re.finditer(pattern, data):
+        pattern = spelled(text, encoding)
+        for match in re.finditer(pattern, data) if pattern else ():
             found.setdefault(match.span(), encoding)
     return [(start, end, encoding) for (start, end), encoding in found.items()]
 
 
-def junk_around(data: bytes, start: int, end: int) -> float:
-    """How much of the 32 bytes on each side isn't text: about 0.6 in compressed data, almost none among strings.
-    UTF-8 counts as text, and so do the zeros that end strings."""
-    around = data[max(0, start - 32) : start], data[end : end + 32]
-    junk = sum(
-        c == "\ufffd" or (ord(c) < 32 and c not in "\0\t\n\r") or c == "\x7f"
-        for side in around
-        for c in side.decode("utf-8", "replace")
-    )
-    return junk / max(1, len(around[0]) + len(around[1]))
+def looks_compressed(data: bytes, start: int, end: int) -> bool:
+    """Whether the 64 bytes on each side are as varied as chance makes them. 128 random bytes hold about 101 different
+    values; text in any language, tables and machine code repeat themselves and hold far fewer. On the hub's own setup,
+    0.78 of that takes in 99% of the compressed data and none of the machine code."""
+    around = data[max(0, start - 64) : start] + data[end : end + 64]
+    by_chance = 256 * (1 - (255 / 256) ** len(around))
+    return len(around) >= 64 and len(set(around)) > 0.78 * by_chance
 
 
 def next_to(data: bytes, start: int, end: int, encoding: str) -> list[str]:
-    """The characters before and after a match, "" at the end of the data. Outside UTF-16, a neighbour is read as
-    UTF-8 if it is that, else as Windows-1252, but only if text goes on behind it: otherwise it's a stray byte."""
+    """The letters or digits that touch a match and continue its word."""
     if encoding.startswith("utf-16"):
-        return [side.decode(encoding, "replace") for side in (data[max(0, start - 2) : start], data[end : end + 2])]
+        sides = [side.decode(encoding, "replace") for side in (data[max(0, start - 2) : start], data[end : end + 2])]
+        # Past the Latin letters, two stray bytes read as a letter of some script too easily.
+        return [c for c in sides if c.isalnum() and c < "\u0250"]
+    out = []
+    # Control characters mean binary data, where a byte that could be an accented letter is just a byte.
+    text = not re.search(rb"[\x01-\x08\x0b\x0c\x0e-\x1f\x7f]", data[max(0, start - 16) : start] + data[end : end + 16])
     before = [data[max(0, start - n) : start] for n in range(1, 5)]
     after = [data[end : end + n] for n in range(1, 5)]
-    out = []
-    for sides, beyond in ((before, data[max(0, start - 2) : max(0, start - 1)]), (after, data[end + 1 : end + 2])):
+    for sides in (before, after):
         for side in sides:
             with contextlib.suppress(UnicodeDecodeError):
-                out.append(side.decode("utf-8"))
+                c = side.decode("utf-8")
                 break
         else:
-            goes_on = beyond.isascii() and beyond.decode("ascii").isprintable() and beyond != b""
-            out.append(sides[0].decode("cp1252", "replace") if goes_on else "")
+            # 0xff is filler far more often than a "\u00ff".
+            c = "" if sides[0] == b"\xff" else sides[0].decode("cp1252", "replace")
+        if c.isalnum() and (c.isascii() or text):
+            out.append(c)
     return out
 
 
@@ -159,21 +179,35 @@ def names_machine(data: bytes, name: str, start: int, end: int, encoding: str) -
     "channel"), and one of 3 or 4 letters doesn't count inside compressed data, where chance spells it."""
     if len(name) >= 8:
         return True
-    junk = 0.0 if encoding.startswith("utf-16") else junk_around(data, start, end)
-    if len(name) < 5 and junk > 0.4:
+    if len(name) < 5 and not encoding.startswith("utf-16") and looks_compressed(data, start, end):
         return False
-    for c in next_to(data, start, end, encoding):
-        # Among strings, an accented letter continues a word. Next to other data it's a stray byte.
-        if c.isalnum() and (c.isascii() or (c < "\u0250" and junk < 0.1)):
-            return False
-    return True
+    return not next_to(data, start, end, encoding)
 
 
 def seen(what: str, starts: list[int]) -> str:
     """A finding without the text it found: the output may be public."""
     # Latin text in UTF-16 also reads as the other byte order, one byte along: count it once.
-    count = sum(1 for start in starts if start - 1 not in starts)
-    return f"{what}: {count} found, the first at byte {min(starts):#x}"
+    known = set(starts)
+    count = sum(1 for start in known if start - 1 not in known)
+    return f"{what}: {count} found, the first at byte {min(known):#x}"
+
+
+def path_starts(data: bytes) -> list[int]:
+    """Where text shaped like a path to a source or build file starts."""
+    starts = []
+    for encoding, errors in VIEWS:
+        wide = encoding.startswith("utf-16")
+        for skip in (0, 1) if wide else (0,):
+            view = data[skip : len(data) - (len(data) - skip) % 2] if wide else data
+            text = view.decode(encoding, errors)
+            at, offset = 0, skip
+            for match in BUILD_FILE.finditer(text.replace("\\", "/")):
+                between = text[at : match.start()]
+                # "replace" keeps one character for each Windows-1252 byte.
+                offset += len(between) if encoding == "cp1252" else len(between.encode(encoding, errors))
+                at = match.start()
+                starts.append(offset)
+    return starts
 
 
 def find_paths(data: bytes, folders: dict[str, Path], names: dict[str, str]) -> list[str]:
@@ -187,16 +221,8 @@ def find_paths(data: bytes, folders: dict[str, Path], names: dict[str, str]) -> 
         starts = [match[0] for match in occurrences(data, name) if names_machine(data, name, *match)]
         if starts:
             found.append(seen(what, starts))
-    paths = set()
-    for encoding, errors in VIEWS:
-        for skip in (0, 1) if encoding.startswith("utf-16") else (0,):
-            bytes_read = data[skip : len(data) - (len(data) - skip) % 2] if encoding.startswith("utf-16") else data
-            text = bytes_read.decode(encoding, errors)
-            for match in BUILD_FILE.finditer(text.replace("\\", "/")):
-                before = match.start() if encoding == "cp1252" else len(text[: match.start()].encode(encoding, errors))
-                paths.add(skip + before)
-    if paths:
-        found.append(seen("a path to a source or build file", sorted(paths)))
+    if starts := path_starts(data):
+        found.append(seen("a path to a source or build file", starts))
     return found
 
 
@@ -217,6 +243,7 @@ def is_executable(data: bytes) -> bool:
 def problems(path: Path, folders: dict[str, Path], names: dict[str, str]) -> list[str]:
     data = path.read_bytes()
     out = [f"holds {found}" for found in find_paths(data, folders, names)]
+    out += [f"has a file name that holds {found}" for found in find_paths(path.name.encode(), {}, names)]
     if path.suffix == ".exe":
         if not is_executable(data):
             out.append("isn't a Windows executable")
@@ -226,19 +253,28 @@ def problems(path: Path, folders: dict[str, Path], names: dict[str, str]) -> lis
     return out
 
 
+def label(path: Path, number: int) -> str:
+    """What to call a file in the output: its name only if this repo chose it, else its place in the list."""
+    if path.name in (HUB, "hub-anchor.exe", "uninstall.exe") or path.match(SETUP):
+        return path.name
+    kind = path.suffix if path.suffix in (".bmp", ".css", ".dll", ".html", ".js", ".svg", ".wasm") else ""
+    return f"file {number}{kind and f' ({kind})'}"
+
+
 def check(files: list[Path], folders: dict[str, Path]) -> bool:
     names = machine_names(folders)
     ok = True
-    for path in files:
+    for number, path in enumerate(files, 1):
+        file = label(path, number)
         if not path.is_file():
-            print(f"build_installer: {path.name} is missing", file=sys.stderr)
+            print(f"build_installer: {file} is missing", file=sys.stderr)
             ok = False
             continue
         found = problems(path, folders, names)
         for problem in found:
-            print(f"build_installer: {path.name} {problem}", file=sys.stderr)
+            print(f"build_installer: {file} {problem}", file=sys.stderr)
         if not found:
-            print(f"build_installer: {path.name}: no build paths")
+            print(f"build_installer: {file}: no build paths")
         ok = ok and not found
     return ok
 
@@ -265,7 +301,7 @@ def seven_zip() -> str | None:
 
 def unpack(tool: str, setup: Path, into: Path) -> list[Path]:
     """Every file in the setup executable, the uninstaller included."""
-    subprocess.run([tool, "x", "-y", f"-o{into}", str(setup)], check=True, stdout=subprocess.DEVNULL)
+    subprocess.run([tool, "x", "-y", f"-o{into}", str(setup)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return sorted(p for p in into.rglob("*") if p.is_file())
 
 
@@ -330,13 +366,16 @@ def main(args: list[str]) -> int:
 
 
 def run(args: list[str]) -> int:
-    """`main`, without the traceback of an ordinary failure: it would name this machine's folders."""
+    """`main`, with a failure told by its kind and place only: messages and tracebacks can name folders."""
     try:
         return main(args)
-    except subprocess.CalledProcessError as error:
-        print(f"build_installer: {Path(error.cmd[0]).stem} failed with exit code {error.returncode}", file=sys.stderr)
-    except OSError as error:
-        print(f"build_installer: {type(error).__name__}: {error.strerror}", file=sys.stderr)
+    except Exception as error:
+        what = type(error).__name__
+        if isinstance(error, subprocess.CalledProcessError):
+            what = f"{Path(error.cmd[0]).stem} failed with exit code {error.returncode}"
+        trace = traceback.walk_tb(error.__traceback__)
+        lines = [line for frame, line in trace if frame.f_code.co_filename == __file__]
+        print(f"build_installer: {what}, at line {lines[-1]} of this script", file=sys.stderr)
     return 1
 
 
