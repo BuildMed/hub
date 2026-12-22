@@ -1,6 +1,6 @@
 # Tester end-user licence (#73)
 
-**Status: `tester-3`, proposed on 2026-12-22 and awaiting the owner, who has not approved it. It must not land or ship before they do. The approved versions are `tester-1` (2026-12-19) and `tester-2` (2026-12-21); `docs/decisions.md` has the history. Any change to the text between the markers needs the owner's approval and a new version.**
+**Status: `tester-3`, approved by the owner on 2026-12-21, shown the whole of section 12 as it stands. The BuildMed captain wrote its wording, with corrections from review. The owner approved `tester-1` on 2026-12-19 and `tester-2` on 2026-12-21; `docs/decisions.md` has the history. Any change to the text between the markers needs the owner's approval and a new version.**
 
 - **Version:** `tester-3` (`tester-2` with MedSim's crash reports added to section 12, whose last three sentences now cover both products). Setup stores the version a user accepted and shows the licence again only when this changes. Any change to the text between the markers below needs a new version and the owner's approval.
 - **Covers:** BuildMed Hub and the pre-release builds testers install through it (the Hub Test App now, MedSim later). The full commercial terms wait for the owner's sales-model decision.
