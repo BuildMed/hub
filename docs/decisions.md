@@ -547,3 +547,9 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | What the webview may send | **Two small numbers or nothing**: a file's position in a fixed list of the UI's sources, and a line. The Tauri process accepts them only if this build has that line. No text crosses, so a hostile page can only claim a panic at a real line of ours. |
 | Limit | **Each place once and five places at most in one run of the hub**, instead of a rate over time: a UI that panics is already broken, and later panics mostly repeat the first. |
 | No stack trace | **UI reports hold the place only.** WebAssembly frames would be text from the webview, or offsets nothing can name yet. |
+
+## 2026-12-22 (tester licence `tester-3`, MedSim's crash reports; proposed, awaiting the owner)
+
+| Topic | Decision |
+|---|---|
+| MedSim's crash reports | **Proposed, awaiting the owner; not approved.** MedSim now sends its own crash reports, and testers install it under this licence, whose section 12 describes only BuildMed Hub's. `tester-3` adds a paragraph on MedSim's reports and on turning them off in its Settings. The hub's paragraph is unchanged, except that its last three sentences (what reports are for, and the IP address and location) move to a closing paragraph that covers both products, where "We use them only" becomes "We use these reports only". The BuildMed captain wrote the wording. Setup would show the licence again to anyone who accepted `tester-2`. |

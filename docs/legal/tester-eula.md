@@ -1,8 +1,8 @@
 # Tester end-user licence (#73)
 
-**Status: `tester-2`, approved by the owner on 2026-12-21. The owner approved the text of `tester-1` on 2026-12-19, and on 2026-12-21 approved adding a crash-report clause (section 12) and left its wording to the BuildMed captain, who wrote it. A first draft and a revised text were both shown to the owner that day; one sentence changed after that, in review, and the owner then approved the final text (`docs/decisions.md`). Any change to the text between the markers needs the owner's approval and a new version.**
+**Status: `tester-3`, proposed on 2026-12-22 and awaiting the owner, who has not approved it. It must not land or ship before they do. The approved versions are `tester-1` (2026-12-19) and `tester-2` (2026-12-21); `docs/decisions.md` has the history. Any change to the text between the markers needs the owner's approval and a new version.**
 
-- **Version:** `tester-2` (`tester-1` plus section 12, with GENERAL renumbered to 13 and section 10 updated to match). Setup stores the version a user accepted and shows the licence again only when this changes. Any change to the text between the markers below needs a new version and the owner's approval.
+- **Version:** `tester-3` (`tester-2` with MedSim's crash reports added to section 12, whose last three sentences now cover both products). Setup stores the version a user accepted and shows the licence again only when this changes. Any change to the text between the markers below needs a new version and the owner's approval.
 - **Covers:** BuildMed Hub and the pre-release builds testers install through it (the Hub Test App now, MedSim later). The full commercial terms wait for the owner's sales-model decision.
 - **Why it exists:** every Windows build links Microsoft's static VC runtime under the Visual Studio Community 2026 licence. Its Distribution Requirements say we must "require distributors and external end users to agree to terms that protect the Distributable Code at least as much as these license terms" (`AGENTS.md`, "Licences"; `docs/decisions.md`, 2026-12-19). Section 5 does that; the table at the end maps it to Microsoft's terms.
 - **In setup:** the NSIS setup shows it with an "I accept" button and stores the accepted version (`apps/hub/src-tauri/windows/nsis/README.md`, change 10).
@@ -10,7 +10,7 @@
 
 <!-- eula:start -->
 BUILDMED TESTER LICENCE AGREEMENT
-Version tester-2
+Version tester-3
 
 Please read this agreement before you install the software. By selecting "I accept", or by installing or using the software, you agree to it. If you don't agree, don't install or use the software.
 
@@ -66,7 +66,11 @@ You may have rights as a consumer under the laws of where you live that this agr
 
 12. CRASH REPORTS
 
-When BuildMed Hub crashes or runs into a problem, it may automatically send us a report through our error-tracking provider, Sentry. A report may include when the problem happened and where in our code, technical details of the running program, the version of BuildMed Hub, your operating system and its version, your processor type, a random ID that changes each time BuildMed Hub starts, and short fixed notes about what BuildMed Hub was doing just before, such as "tester key saved". Reports don't include your name, your user name, your computer's name, your tester key, your files or where they are stored, or anything you type. We use them only to find and fix problems. Sending a report shows Sentry your IP address, as any internet connection does. We have set Sentry not to store it or a location worked out from it.
+When BuildMed Hub crashes or runs into a problem, it may automatically send us a report through our error-tracking provider, Sentry. A report may include when the problem happened and where in our code, technical details of the running program, the version of BuildMed Hub, your operating system and its version, your processor type, a random ID that changes each time BuildMed Hub starts, and short fixed notes about what BuildMed Hub was doing just before, such as "tester key saved". Reports don't include your name, your user name, your computer's name, your tester key, your files or where they are stored, or anything you type.
+
+When MedSim crashes, it may send us a report through Sentry the next time you start it. A report may include the kind of crash and where in MedSim it happened, the version of MedSim that crashed, when the report was sent, your Windows version, random IDs made for that report, and technical details of MedSim's own program files and of the reporting software built into it. If part of the crash happened in software that isn't ours, the report shows that it did, but not which software. Reports don't include your name, your user name, your computer's name, your tester key, your files or where they are stored, the contents of your computer's memory, or anything you type. You can turn MedSim's crash reports off in its Settings, and your choice stays until you change it.
+
+We use these reports only to find and fix problems. Sending a report shows Sentry your IP address, as any internet connection does. We have set Sentry not to store it or a location worked out from it.
 
 13. GENERAL
 

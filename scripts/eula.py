@@ -30,6 +30,9 @@ APPROVED = {
     # A first draft and a revised text were both shown to the owner that day; one sentence changed after that,
     # and the owner then approved the final text (docs/decisions.md).
     "tester-2": "5c462358850b387d5ce65a783839782d8087b6afbe6a1cf92a77d2dfbe621adb",  # owner, 2026-12-21
+    # PROPOSED, NOT APPROVED: awaiting the owner. The hash is here so the checks run on the pull request, which must not
+    # land before the owner approves this text (docs/decisions.md).
+    "tester-3": "e2e4e66774d6bf018109b4eb2279860dc8f344e7ab0aaab3a0e7d6997a0b7445",  # awaiting the owner
 }
 # A line that defines or undefines the version's symbol, with any flags (!define /ifndef, /redef...).
 DEFINES_VERSION = re.compile(r"^\s*!(?:define|undef)\s+(?:/\S+\s+)*BUILDMED_EULA_VERSION\b", re.IGNORECASE)

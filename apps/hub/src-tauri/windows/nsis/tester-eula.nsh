@@ -14,7 +14,7 @@
 
 ; The licence's version. `scripts/eula.py --check` fails unless it matches the
 ; "Version" line of docs/legal/tester-eula.md.
-!define BUILDMED_EULA_VERSION "tester-2"
+!define BUILDMED_EULA_VERSION "tester-3"
 !define BUILDMED_EULA_VALUE "AcceptedLicence"
 
 !ifndef BUILDMED_EULA_ROOT
