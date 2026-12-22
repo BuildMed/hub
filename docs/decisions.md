@@ -547,3 +547,11 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | What the webview may send | **Two small numbers or nothing**: a file's position in a fixed list of the UI's sources, and a line. The Tauri process accepts them only if this build has that line. No text crosses, so a hostile page can only claim a panic at a real line of ours. |
 | Limit | **Each place once and five places at most in one run of the hub**, instead of a rate over time: a UI that panics is already broken, and later panics mostly repeat the first. |
 | No stack trace | **UI reports hold the place only.** WebAssembly frames would be text from the webview, or offsets nothing can name yet. |
+
+## 2026-12-21 (tester licence `tester-3`, MedSim's crash reports; the owner, with the captain on the wording)
+
+| Topic | Decision |
+|---|---|
+| MedSim's crash reports | **The owner approved the final text of `tester-3` on 2026-12-21**, shown the whole of section 12 as it stands, with the note that nothing else in the licence changes apart from the version line. How it got there: MedSim now sends its own crash reports, and testers install it under this licence, whose section 12 described only BuildMed Hub's. The BuildMed captain wrote the wording, with corrections from a check against the facts and from review. The owner had seen two earlier drafts of the MedSim paragraph the same evening; after each, review changed it: the sentence on software that isn't part of MedSim, when a report is sent, the type of build and how the choice is saved. |
+| What changed from `tester-2` | Section 12 gains a paragraph on MedSim's reports and on turning them off in its Settings. The hub's paragraph is unchanged, except that its last three sentences (what reports are for, and the IP address and location) move to a closing paragraph that covers both products, where "We use them only" becomes "We use these reports only". Setup shows the licence again to anyone who accepted `tester-2`. |
+| MedSim builds for testers | **A MedSim build that reports crashes may go to testers under `tester-3` only if it includes the switch in its Settings that turns them off**, because the licence promises it. |

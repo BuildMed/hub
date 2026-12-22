@@ -1,5 +1,5 @@
 BUILDMED TESTER LICENCE AGREEMENT
-Version tester-2
+Version tester-3
 
 Please read this agreement before you install the software. By selecting "I accept", or by installing or using the software, you agree to it. If you don't agree, don't install or use the software.
 
@@ -55,7 +55,11 @@ You may have rights as a consumer under the laws of where you live that this agr
 
 12. CRASH REPORTS
 
-When BuildMed Hub crashes or runs into a problem, it may automatically send us a report through our error-tracking provider, Sentry. A report may include when the problem happened and where in our code, technical details of the running program, the version of BuildMed Hub, your operating system and its version, your processor type, a random ID that changes each time BuildMed Hub starts, and short fixed notes about what BuildMed Hub was doing just before, such as "tester key saved". Reports don't include your name, your user name, your computer's name, your tester key, your files or where they are stored, or anything you type. We use them only to find and fix problems. Sending a report shows Sentry your IP address, as any internet connection does. We have set Sentry not to store it or a location worked out from it.
+When BuildMed Hub crashes or runs into a problem, it may automatically send us a report through our error-tracking provider, Sentry. A report may include when the problem happened and where in our code, technical details of the running program, the version of BuildMed Hub, your operating system and its version, your processor type, a random ID that changes each time BuildMed Hub starts, and short fixed notes about what BuildMed Hub was doing just before, such as "tester key saved". Reports don't include your name, your user name, your computer's name, your tester key, your files or where they are stored, or anything you type.
+
+When MedSim crashes, it may send us a report through Sentry when you next start it or later. A report may include the kind of crash and where in MedSim it happened, the version of MedSim that crashed, when the report was sent, your Windows version, the type of build that sends the report, random IDs made for that report, and other technical details of the running program, such as the program files that come with MedSim and the reporting software built into it. If part of the crash happened in software that isn't part of MedSim, the report may show that it did, but not which software. Reports don't include your name, your user name, your computer's name, your tester key, your files or where they are stored, the contents of your computer's memory, or anything you type. You can turn MedSim's crash reports off in its Settings. MedSim saves your choice with your other settings for your Windows account on that PC. A report already being sent when you turn them off may still reach us.
+
+We use these reports only to find and fix problems. Sending a report shows Sentry your IP address, as any internet connection does. We have set Sentry not to store it or a location worked out from it.
 
 13. GENERAL
 

@@ -30,6 +30,9 @@ APPROVED = {
     # A first draft and a revised text were both shown to the owner that day; one sentence changed after that,
     # and the owner then approved the final text (docs/decisions.md).
     "tester-2": "5c462358850b387d5ce65a783839782d8087b6afbe6a1cf92a77d2dfbe621adb",  # owner, 2026-12-21
+    # The owner approved the final text on 2026-12-21, shown the whole of section 12. The captain wrote the wording;
+    # the owner had seen two earlier drafts of its MedSim paragraph that evening (docs/decisions.md).
+    "tester-3": "5209824f2d23b759262c48b78ea1d636a1129ffe82068c24e11b012da65671a3",  # owner, 2026-12-21
 }
 # A line that defines or undefines the version's symbol, with any flags (!define /ifndef, /redef...).
 DEFINES_VERSION = re.compile(r"^\s*!(?:define|undef)\s+(?:/\S+\s+)*BUILDMED_EULA_VERSION\b", re.IGNORECASE)

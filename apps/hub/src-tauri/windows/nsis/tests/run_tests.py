@@ -455,7 +455,7 @@ def run_eula_page(makensis: Path) -> int:
                 return None
 
         try:
-            for label, before in (("no accepted version", None), ("an older accepted version", "tester-1")):
+            for label, before in (("no accepted version", None), ("an older accepted version", "tester-2")):
                 set_marker(before)
                 proc = start()
                 hwnd = wizard.wait_dialog(proc)
@@ -471,18 +471,18 @@ def run_eula_page(makensis: Path) -> int:
                 code = finish(proc)
                 check(code == 0 and events() == ["shown", "installed"], f"{label}: I accept installs",
                       f"{code} {events()}")
-                check(marker() == "tester-2", f"{label}: accepting records tester-2", str(marker()))
+                check(marker() == "tester-3", f"{label}: accepting records tester-3", str(marker()))
 
-            set_marker("tester-2")
+            set_marker("tester-3")
             code = finish(start())
             check(code == 0 and events() == ["installed"], "the accepted version skips the page", f"{code} {events()}")
 
-            set_marker("TESTER-2")
+            set_marker("TESTER-3")
             code = finish(start("/S"))
-            check(code == 2 and events() == [] and marker() == "TESTER-2",
+            check(code == 2 and events() == [] and marker() == "TESTER-3",
                   "silent, the version in other case: stops with exit code 2", f"{code} {events()} {marker()}")
 
-            set_marker("tester-2")
+            set_marker("tester-3")
             code = finish(start("/S"))
             check(code == 0 and events() == ["installed"], "silent, accepted version: installs", f"{code} {events()}")
 
