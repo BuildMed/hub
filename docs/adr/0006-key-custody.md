@@ -6,7 +6,7 @@
 
 ## Context
 
-The first keys were made on the build PC, where agents work, and all three shared one password. Whoever controls the root key controls what every installed hub accepts. Development builds are published every day with nobody present, so one key has to be usable unattended.
+The first keys were made on the build PC, where agents work, and all three shared one password. Whoever controls the root key controls what every installed hub accepts. Development builds are published often, by an agent on the build PC after the owner's yes to each one, so one key has to be usable without the owner present.
 
 ## Decision
 
@@ -17,7 +17,7 @@ The first keys were made on the build PC, where agents work, and all three share
 | **root** | Root metadata: which release keys hubs accept | The owner's Private 1Password vault | The owner, when keys change |
 | **stable** | Release builds | The owner's Private vault | The owner, for each Release |
 | **updater** | The hub's own updates | The owner's Private vault | The owner, for each hub release |
-| **development** | Development builds | A vault the build PC's service account can read | The daily publishing job |
+| **development** | Development builds | A vault the build PC's service account can read | The Development publish step, run after the owner's yes |
 
 - **Each key has its own random 256-bit password**, which nobody types. "You can't grant a service account access to your built-in Personal, Private, or Employee vault" ([1Password](https://www.1password.dev/service-accounts/get-started)), so nothing on the build PC can read the first three.
 - **A role decides the channel.** The root key signs a list saying which key is stable and which is development. `hub-keys` reads the channel from that list and has no option to name another, and refuses a public folder in which a key is authorised for anything else. The same list names the updater key and the root version it belongs to, and replacing any key signs a new version. So nobody can slip another updater key into the public folder, or put a replaced one back, without the root key or the whole older folder. The newest folder on `main` guards against the latter. TUF asks that "the compromise of roles using highly vulnerable keys should have minimal impact" ([sections 1.5 and 2.1.2](https://theupdateframework.github.io/specification/latest/)).
@@ -43,7 +43,7 @@ The same sitting makes two keys for other services, because the same person stor
 
 ## Risks accepted for the tester stage
 
-- **The Development key isn't safe from an agent with administrator rights on the build PC.** Agents there have them, so they can read whatever the publishing job can. A second user account or service account on the same PC would not change that. What limits the damage is the key's scope, the 90 days and revocation: whoever takes it can publish a Development build that hubs install, and nothing else.
+- **The Development key isn't safe from an agent with administrator rights on the build PC.** Agents there have them, so they can read whatever the publish step can. A second user account or service account on the same PC would not change that. What limits the damage is the key's scope, the 90 days and revocation: whoever takes it can publish a Development build that hubs install, and nothing else.
 - **Agents can also sign in to the owner's signing PC.** While 1Password is unlocked there, a program running as the owner might reach the keys. What this design gains is that the master keys are no longer stored where agents can read them at any time.
 - **There is one copy of each master key,** in 1Password, until a second copy is made.
 

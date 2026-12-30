@@ -120,6 +120,8 @@ pub enum PublishError {
         channel: String,
         stored: Position,
     },
+    /// The track's history has no such build to publish again.
+    UnknownBuild(String),
     /// R2 couldn't be read, or holds a chunk the publisher can't adopt (#16).
     Remote(String),
 }
@@ -156,6 +158,7 @@ impl fmt::Display for PublishError {
                  build a new one",
                 stored.epoch, stored.sequence
             ),
+            Self::UnknownBuild(id) => write!(f, "this track never published a build `{id}`"),
             Self::Remote(why) => f.write_str(why),
         }
     }
@@ -251,12 +254,7 @@ pub fn publish_with_remote(
     // epochs and their keys are shared by every track (ADR 0005), and a build
     // ID names one build on every channel of its product and platform, since
     // the hub keeps one active build per product (ADR 0002).
-    let releases = output.root().join("releases");
-    let mut all = Vec::new();
-    for (track_dir, t) in output.tracks().map_err(io_at(&releases))? {
-        let history = read_history(&track_dir, &t, &public).map_err(io_at(&track_dir))?;
-        all.push((t, history));
-    }
+    let all = histories(&output, &public)?;
     check_keys(&all, new, public.key_id())?;
 
     // The highest position in the track's history; the same position again
@@ -333,19 +331,108 @@ pub fn publish_with_remote(
     summary.descriptor = digest;
     summary.descriptor_len = descriptor.len();
 
-    let record = record_json(release, key, &digest, descriptor.len() as u64);
-    check_record(&record)?;
+    let (all, history) = (&all, &history);
+    sign_and_install(
+        release,
+        key,
+        &digest,
+        descriptor.len() as u64,
+        all,
+        history,
+        &track,
+    )?;
+    Ok(summary)
+}
+
+/// Publishes a build that is already in `out` again, at a higher position: to
+/// put an earlier build back, or to sign one with another key. Its version
+/// and the hub it needs stay as they were; `times` are when the new record is
+/// issued and when it expires.
+pub fn republish(
+    out: &Path,
+    this: &Track,
+    build_id: &str,
+    position: Position,
+    times: (u64, u64),
+    key: &SigningKey,
+) -> Result<ReleaseRecord, PublishError> {
+    let public = sig::PublicKey::parse(&key.public_key()).map_err(PublishError::Signature)?;
+    let output = Output::create(out).map_err(io_at(out))?;
+    let dir = output
+        .track_dir(&this.product, &this.channel, this.os, this.arch)
+        .map_err(io_at(out))?;
+    let track = TrackLock::acquire(&dir, this.clone(), public.clone()).map_err(io_at(&dir))?;
+    let all = histories(&output, &public)?;
+    check_keys(&all, position, public.key_id())?;
+    let stored = track.published().map_err(io_at(&dir))?.map(|(p, _)| p);
+    if let Some(stored) = stored
+        && position <= stored
+    {
+        return Err(PublishError::Position {
+            stored,
+            new: position,
+        });
+    }
+    let history = track.history().map_err(io_at(&dir))?;
+    let old = history
+        .values()
+        .rev()
+        .find(|p| p.record.build_id().as_str() == build_id)
+        .ok_or_else(|| PublishError::UnknownBuild(build_id.to_owned()))?;
+    let release = Release {
+        product: this.product.clone(),
+        channel: this.channel.clone(),
+        os: this.os,
+        arch: this.arch,
+        build_id: build_id.to_owned(),
+        version: old.record.version().to_owned(),
+        epoch: position.epoch,
+        sequence: position.sequence,
+        issued_at: times.0,
+        expires_at: times.1,
+        min_hub_version: old.record.min_hub_version().to_string(),
+    };
+    let named = old.record.descriptor();
+    let digest = blake3::Hash::from_bytes(*named.blake3().as_bytes());
+    sign_and_install(&release, key, &digest, named.size(), &all, &history, &track)
+}
+
+/// Every track's history in `output`, checked.
+fn histories(output: &Output, key: &sig::PublicKey) -> Result<Vec<TrackHistory>, PublishError> {
+    let releases = output.root().join("releases");
+    let mut all = Vec::new();
+    for (dir, track) in output.tracks().map_err(io_at(&releases))? {
+        let history = read_history(&dir, &track, key).map_err(io_at(&dir))?;
+        all.push((track, history));
+    }
+    Ok(all)
+}
+
+type TrackHistory = (Track, BTreeMap<Position, Published>);
+
+/// Signs `release`'s record of the descriptor, and makes it the track's
+/// current one. `history` is the track's own; `all` holds every track's.
+fn sign_and_install(
+    release: &Release,
+    key: &SigningKey,
+    digest: &blake3::Hash,
+    descriptor_len: u64,
+    all: &[TrackHistory],
+    history: &BTreeMap<Position, Published>,
+    track: &TrackLock,
+) -> Result<ReleaseRecord, PublishError> {
+    let public = sig::PublicKey::parse(&key.public_key()).map_err(PublishError::Signature)?;
+    let record = record_json(release, key, digest, descriptor_len);
+    let checked = check_record(&record)?;
+    let new = checked.position();
     let signature = key.sign(&record, Purpose::Release.trusted_comment());
     sig::verify(&public, Purpose::Release, &record, signature.as_bytes())
         .map_err(PublishError::Signature)?;
 
     // A build ID names one descriptor for good, and a position already
     // published takes only the same record again.
-    let named = (
-        Blake3Digest::from(*digest.as_bytes()),
-        descriptor.len() as u64,
-    );
-    for (t, history) in &all {
+    let named = (Blake3Digest::from(*digest.as_bytes()), descriptor_len);
+    for (t, history) in all {
         if t.product != release.product || t.os != release.os || t.arch != release.arch {
             continue;
         }
@@ -365,25 +452,20 @@ pub fn publish_with_remote(
     if let Some(existing) = history.get(&new)
         && existing.json != record
     {
-        return Err(PublishError::Position {
-            stored: stored.unwrap_or(new),
-            new,
-        });
+        let stored = history.keys().next_back().copied().unwrap_or(new);
+        return Err(PublishError::Position { stored, new });
     }
+    let path = track.record_path();
     track
         .install(new, &record, signature.as_bytes())
-        .map_err(io_at(&dir))?;
-    Ok(summary)
+        .map_err(io_at(path.parent().unwrap_or(&path)))?;
+    Ok(checked)
 }
 
 /// Checks that each epoch has one key ID across every track's history, that
 /// no key ID serves two epochs, and that `key` fits: it is the key of epoch
 /// `new.epoch` if that has one, and no other epoch's (ADR 0005).
-fn check_keys(
-    all: &[(Track, BTreeMap<Position, Published>)],
-    new: Position,
-    key: KeyId,
-) -> Result<(), PublishError> {
+fn check_keys(all: &[TrackHistory], new: Position, key: KeyId) -> Result<(), PublishError> {
     let mut epochs: BTreeMap<u64, (KeyId, Position)> = BTreeMap::new();
     for (&at, published) in all.iter().flat_map(|(_, history)| history) {
         let id = published.record.key_id();
