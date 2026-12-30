@@ -545,6 +545,32 @@ fn switching_between_versions_of_one_build_takes_the_new_record() {
     lib.play(PRODUCT).unwrap();
 }
 
+/// The installed record can't be read, so which version it is isn't known.
+/// Leaving that build as active would report a switch that never happened.
+#[test]
+fn switching_replaces_a_build_whose_record_cant_be_read() {
+    let world = World::new("versions-unread").with_development("2026.12.19-0001", "1.0.0");
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    install(&lib, Version::Release);
+    let record = world
+        .library
+        .join(PRODUCT)
+        .join("builds")
+        .join("2026.12.19-0001")
+        .join(".hub")
+        .join("release.json");
+    std::fs::write(&record, b"damaged").unwrap();
+
+    // A restarted hub reads the damaged record afresh.
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    install(&lib, Version::Development);
+    assert_eq!(
+        installed(&lib),
+        Some((Version::Development, "1.0.0".into()))
+    );
+    lib.play(PRODUCT).unwrap();
+}
+
 #[test]
 fn a_paused_download_keeps_its_version() {
     let world = World::new("versions-paused").with_development("2026.12.30-dev", "2.0.0-dev");

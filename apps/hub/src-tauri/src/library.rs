@@ -1421,7 +1421,7 @@ impl<P: Spawn + 'static> Library<P> {
     ) -> Result<String, Failure> {
         let setup = self.setup()?.clone();
         let id = self.product(product)?;
-        let (cancel, version, switching) = {
+        let (cancel, version, replace) = {
             let entries = self.entries();
             let entry = entries.get(product);
             let job = entry
@@ -1432,7 +1432,9 @@ impl<P: Spawn + 'static> Library<P> {
             (
                 job.cancel.clone(),
                 job.version,
-                installed.is_some_and(|i| i.version != job.version),
+                // Unknown counts as another version: the active build's record
+                // may be the thing that is damaged.
+                installed.is_none_or(|i| i.version != job.version),
             )
         };
         let options = Options {
@@ -1508,7 +1510,8 @@ impl<P: Spawn + 'static> Library<P> {
             // Both versions may be the same build, once a Development build is
             // released as it is. The build must then carry the new version's
             // record, so it is put in place again rather than left as active.
-            let result = if switching {
+            // Nothing was installed, or its version can't be read: the same.
+            let result = if replace {
                 machine.reactivate(&lock, &library_owned, &staged, &accepted, &running)
             } else {
                 machine.activate(&lock, &library_owned, &staged, &accepted, &running)
