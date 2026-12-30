@@ -1,10 +1,12 @@
 use super::SignInError;
 
-/// Only the rotating refresh token persists. The presence of this credential
+/// Only the rotating refresh token persists, with the account's email beside it. The presence of this credential
 /// lets a returning player open the launcher even when the API is offline.
 pub trait SessionStore: Send + Sync {
     fn load(&self) -> Result<Option<String>, SignInError>;
-    fn save(&self, refresh: &str) -> Result<(), SignInError>;
+    /// `email` is the account's address, for display only.
+    fn save(&self, refresh: &str, email: Option<&str>) -> Result<(), SignInError>;
+    fn email(&self) -> Result<Option<String>, SignInError>;
     fn delete(&self) -> Result<(), SignInError>;
 }
 
@@ -24,6 +26,10 @@ pub(super) fn os_store(scope: &str) -> Result<Box<dyn SessionStore>, SignInError
     }
 }
 
+/// Stands where the email would until one is known.
+#[cfg(windows)]
+const NO_EMAIL: &str = "BuildMed account";
+
 #[cfg(windows)]
 struct Vault(crate::credentials::CredentialManager);
 
@@ -37,10 +43,15 @@ impl SessionStore for Vault {
         Ok(value)
     }
 
-    fn save(&self, refresh: &str) -> Result<(), SignInError> {
+    fn save(&self, refresh: &str, email: Option<&str>) -> Result<(), SignInError> {
         self.0
-            .write_text(refresh, "BuildMed account", "BuildMed Hub session")
+            .write_text(refresh, email.unwrap_or(NO_EMAIL), "BuildMed Hub session")
             .map_err(|_| SignInError::Store)
+    }
+
+    fn email(&self) -> Result<Option<String>, SignInError> {
+        let user = self.0.read_user().map_err(|_| SignInError::Store)?;
+        Ok(user.filter(|user| user != NO_EMAIL))
     }
 
     fn delete(&self) -> Result<(), SignInError> {
@@ -55,10 +66,14 @@ fn windows_session_rotates_independently_and_deletes_idempotently() {
     let vault = os_store(&slot).unwrap();
     for i in 0..2 {
         let value = format!("session-{i}");
-        vault.save(&value).unwrap();
-        assert_eq!(os_store(&slot).unwrap().load().unwrap(), Some(value));
+        let email = (i == 1).then_some("ana@example.org");
+        vault.save(&value, email).unwrap();
+        let again = os_store(&slot).unwrap();
+        assert_eq!(again.load().unwrap(), Some(value));
+        assert_eq!(again.email().unwrap().as_deref(), email);
     }
     vault.delete().unwrap();
     vault.delete().unwrap();
     assert!(vault.load().unwrap().is_none());
+    assert!(vault.email().unwrap().is_none());
 }

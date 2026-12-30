@@ -5,14 +5,14 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use reqwest::header::{CONTENT_TYPE, HeaderValue};
-use reqwest::{Client, StatusCode, Url};
+use reqwest::StatusCode;
 use serde::Deserialize;
 use tokio::time::Instant;
 
 use super::pass::{LaunchPass, PassIssuer, PassRequest, Refusal};
-use crate::net::{self, http_client};
-use crate::sign_in::{AccessToken, Account, SignIn, SignInError, Status, origin};
+use crate::net;
+use crate::portal_api::Api;
+use crate::sign_in::{AccessToken, Account, SignIn, SignInError, Status};
 
 const PATH: &str = "/functions/v1/launch-pass";
 /// The longest one request may take, so that a second try still fits.
@@ -25,9 +25,7 @@ const MAX_REPLY: usize = 4096;
 /// Asks the portal, with the account's access token.
 pub struct Portal<P> {
     account: Arc<Account<P>>,
-    client: Client,
-    endpoint: Url,
-    key: HeaderValue,
+    api: Api,
 }
 
 /// What one request came to, short of a pass.
@@ -71,18 +69,9 @@ impl<P: SignIn> Portal<P> {
     /// `api` is the bare origin of the portal's API and `key` its publishable
     /// key, as [`crate::sign_in::Supabase::new`] takes them.
     pub fn new(api: &str, key: &str, account: Arc<Account<P>>) -> Result<Self, SignInError> {
-        let mut endpoint = origin(api)?;
-        if key.trim().is_empty() {
-            return Err(SignInError::NotConfigured);
-        }
-        endpoint.set_path(PATH);
-        let mut key = HeaderValue::from_str(key).map_err(|_| SignInError::NotConfigured)?;
-        key.set_sensitive(true);
         Ok(Self {
             account,
-            client: http_client(&endpoint).map_err(|_| SignInError::Unavailable)?,
-            endpoint,
-            key,
+            api: Api::new(api, key)?,
         })
     }
 
@@ -134,31 +123,17 @@ impl<P: SignIn> Portal<P> {
         })
         .to_string();
         let left = deadline.saturating_duration_since(Instant::now());
-        let failed = |e: reqwest::Error| match net::failure(&e) {
+        let timeout = REQUEST_TIMEOUT.min(left);
+        let answer = self
+            .api
+            .send(PATH, Some(body), token, timeout, MAX_REPLY)
+            .await;
+        let (status, bytes) = answer.map_err(|e| match e {
             // A second try finds the same certificate and the same clock.
             net::Failure::ClockWrong => Attempt::Refused(Refusal::ClockWrong),
             e => Attempt::TryAgain(e.into()),
-        };
-        let mut response = self
-            .client
-            .post(self.endpoint.clone())
-            .header("apikey", self.key.clone())
-            .header(CONTENT_TYPE, "application/json")
-            // Marked sensitive by reqwest.
-            .bearer_auth(token.expose())
-            .timeout(REQUEST_TIMEOUT.min(left))
-            .body(body)
-            .send()
-            .await
-            .map_err(failed)?;
-        let status = response.status();
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(failed)? {
-            if bytes.len() + chunk.len() > MAX_REPLY {
-                return Err(Attempt::Refused(Refusal::Unavailable));
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        })?;
+        let bytes = bytes.ok_or(Attempt::Refused(Refusal::Unavailable))?;
         let reply = serde_json::from_slice(&bytes).ok();
         match (status, reply) {
             (StatusCode::OK, Some(Reply::Pass(pass))) => {
@@ -203,68 +178,17 @@ impl<P: SignIn> PassIssuer for Portal<P> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     use super::*;
     use crate::id::ProductId;
     use crate::launch::pass::Nonce;
-    use crate::sign_in::{SessionStore, Tokens};
+    use crate::portal_api::testing::{self, Provider};
 
     const NONCE: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 
-    struct Memory(Mutex<Option<String>>);
-
-    impl SessionStore for Memory {
-        fn load(&self) -> Result<Option<String>, SignInError> {
-            Ok(self.0.lock().unwrap().clone())
-        }
-        fn save(&self, refresh: &str) -> Result<(), SignInError> {
-            *self.0.lock().unwrap() = Some(refresh.into());
-            Ok(())
-        }
-        fn delete(&self) -> Result<(), SignInError> {
-            *self.0.lock().unwrap() = None;
-            Ok(())
-        }
-    }
-
-    /// Gives `token-1`, then `token-2` and so on, or fails.
-    #[derive(Default)]
-    struct Provider {
-        given: Mutex<usize>,
-        fails: Option<SignInError>,
-    }
-
-    impl SignIn for Provider {
-        fn client_id(&self) -> &str {
-            "hub"
-        }
-        async fn exchange(&self, _: &str, _: &str, _: &str) -> Result<Tokens, SignInError> {
-            unreachable!()
-        }
-        async fn refresh(&self, _: &str) -> Result<Tokens, SignInError> {
-            let mut given = self.given.lock().unwrap();
-            *given += 1;
-            match self.fails {
-                Some(e) => Err(e),
-                None => Ok(Tokens {
-                    access_token: format!("token-{given}"),
-                    refresh_token: format!("refresh-{given}"),
-                    expires_in: 3600,
-                    token_type: "bearer".into(),
-                }),
-            }
-        }
-    }
-
     fn portal(api: &str, provider: Provider, session: Option<&str>) -> Portal<Provider> {
-        let store = Memory(Mutex::new(session.map(str::to_owned)));
-        let account =
-            Account::new("http://localhost:5173", provider, Box::new(store), |_| ()).unwrap();
-        Portal::new(api, "public-key", Arc::new(account)).unwrap()
+        Portal::new(api, "public-key", testing::account(provider, session)).unwrap()
     }
 
     fn request() -> PassRequest {
@@ -284,39 +208,13 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api = format!("http://{}", listener.local_addr().unwrap());
         let portal = portal(&api, provider, Some("refresh-0"));
-        let seen = Mutex::new(Vec::new());
-        let serve = async {
-            for reply in replies {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut got = Vec::new();
-                let mut buffer = [0; 4096];
-                // The body is JSON, so the last byte is its closing brace.
-                while !got.ends_with(b"}") {
-                    let n = stream.read(&mut buffer).await.unwrap();
-                    got.extend_from_slice(&buffer[..n]);
-                }
-                seen.lock().unwrap().push(String::from_utf8(got).unwrap());
-                let (status, body) = reply.split_once('|').unwrap();
-                if status != "hang up" {
-                    let head = format!(
-                        "HTTP/1.1 {status}\r\nLocation: /elsewhere\r\nConnection: close\r\n\
-                         Content-Length: {}\r\n\r\n",
-                        body.len()
-                    );
-                    stream.write_all((head + body).as_bytes()).await.unwrap();
-                }
-            }
-            // One request too many would find nobody, and be counted here.
-            let more = tokio::time::timeout(Duration::from_millis(1500), listener.accept());
-            assert!(more.await.is_err(), "another request");
-        };
         let request = request();
         let deadline = Instant::now() + Duration::from_secs(30);
-        let (outcome, ()) = tokio::join!(portal.issue(&request, deadline), serve);
-        (
-            outcome.map(|pass| pass.expose_for_test().to_owned()),
-            seen.into_inner().unwrap(),
-        )
+        let (outcome, seen) = tokio::join!(
+            portal.issue(&request, deadline),
+            testing::serve(&listener, replies)
+        );
+        (outcome.map(|pass| pass.expose_for_test().to_owned()), seen)
     }
 
     async fn ask(replies: &[&str]) -> (Result<String, Refusal>, Vec<String>) {
@@ -435,7 +333,7 @@ mod tests {
             let portal = portal(
                 "http://127.0.0.1:9",
                 Provider {
-                    fails: Some(fails),
+                    fails: Some(fails).into(),
                     ..Provider::default()
                 },
                 Some("refresh-0"),

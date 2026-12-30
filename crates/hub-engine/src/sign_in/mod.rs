@@ -143,6 +143,12 @@ impl<P: SignIn> Account<P> {
         }
     }
 
+    /// The signed-in account's address, for display. `None` if this PC's
+    /// session is older than the hub's keeping of it.
+    pub fn email(&self) -> Result<Option<String>, SignInError> {
+        self.store.email()
+    }
+
     pub async fn sign_in(
         &self,
         open: impl FnOnce(&str) -> Result<(), SignInError>,
@@ -279,7 +285,13 @@ impl<P: SignIn> Account<P> {
         let refresh_at = Instant::now()
             .checked_add(Duration::from_secs(tokens.expires_in.saturating_sub(60)))
             .ok_or(SignInError::Unavailable)?;
-        self.store.save(&tokens.refresh_token)?;
+        // A refresh usually doesn't name the account again. A new sign-in
+        // starts from an empty store, so this never keeps someone else's.
+        let email = match tokens.email {
+            Some(email) => Some(email),
+            None => self.store.email()?,
+        };
+        self.store.save(&tokens.refresh_token, email.as_deref())?;
         let access = AccessToken(tokens.access_token);
         self.state.lock().unwrap().cached = Some(Cached {
             access: access.clone(),

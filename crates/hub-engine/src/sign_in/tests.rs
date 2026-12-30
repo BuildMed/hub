@@ -11,15 +11,18 @@ use super::*;
 const SITE: &str = "http://localhost:5173";
 
 #[derive(Default, Clone)]
-struct Memory(Arc<Mutex<Option<String>>>);
+struct Memory(Arc<Mutex<Option<(String, Option<String>)>>>);
 
 impl SessionStore for Memory {
     fn load(&self) -> Result<Option<String>, SignInError> {
-        Ok(self.0.lock().unwrap().clone())
+        Ok(self.0.lock().unwrap().clone().map(|(refresh, _)| refresh))
     }
-    fn save(&self, refresh: &str) -> Result<(), SignInError> {
-        *self.0.lock().unwrap() = Some(refresh.into());
+    fn save(&self, refresh: &str, email: Option<&str>) -> Result<(), SignInError> {
+        *self.0.lock().unwrap() = Some((refresh.into(), email.map(str::to_owned)));
         Ok(())
+    }
+    fn email(&self) -> Result<Option<String>, SignInError> {
+        Ok(self.0.lock().unwrap().clone().and_then(|(_, email)| email))
     }
     fn delete(&self) -> Result<(), SignInError> {
         *self.0.lock().unwrap() = None;
@@ -40,6 +43,8 @@ fn pair(n: usize) -> Tokens {
         refresh_token: format!("refresh-{n}"),
         expires_in: 3600,
         token_type: "bearer".into(),
+        // Only a sign-in names the account.
+        email: (n == 0).then(|| "ana@example.org".into()),
     }
 }
 
@@ -159,7 +164,13 @@ async fn browser_handoff_cancel_retry_and_local_sign_out() {
         account.access_token().await.unwrap().expose(),
         pair(0).access_token
     );
+    // A refresh doesn't name the account, so the hub keeps what it knew.
+    let old = account.access_token().await.unwrap();
+    account.access_token_after(&old).await.unwrap();
+    assert_eq!(memory.load().unwrap(), Some(pair(1).refresh_token));
+    assert_eq!(account.email().unwrap().as_deref(), Some("ana@example.org"));
     account.sign_out().await.unwrap();
+    assert_eq!(account.email(), Ok(None));
     assert!(memory.load().unwrap().is_none());
     assert!(matches!(
         account.access_token().await,
@@ -190,7 +201,7 @@ async fn browser_handoff_cancel_retry_and_local_sign_out() {
 #[tokio::test]
 async fn restored_session_survives_offline_rotates_once_then_obeys_revocation() {
     let memory = Memory::default();
-    memory.save(&pair(0).refresh_token).unwrap();
+    memory.save(&pair(0).refresh_token, None).unwrap();
     let account = Account::new(SITE, Fake::default(), Box::new(memory.clone()), |_| {}).unwrap();
     *account.provider.failure.lock().unwrap() = Some(SignInError::Unavailable);
     assert!(matches!(
@@ -227,7 +238,7 @@ async fn restored_session_survives_offline_rotates_once_then_obeys_revocation() 
 #[tokio::test]
 async fn late_refresh_cannot_restore_a_forgotten_session() {
     let memory = Memory::default();
-    memory.save(&pair(0).refresh_token).unwrap();
+    memory.save(&pair(0).refresh_token, None).unwrap();
     let account = Account::new(SITE, Fake::default(), Box::new(memory), |_| {}).unwrap();
     let (refresh, _) =
         tokio::join!(biased; account.access_token(), async { account.sign_out().await.unwrap() });
@@ -254,8 +265,11 @@ async fn vault_calls_never_hold_the_account_state_mutex() {
         fn load(&self) -> Result<Option<String>, SignInError> {
             self.vault().load()
         }
-        fn save(&self, refresh: &str) -> Result<(), SignInError> {
-            self.vault().save(refresh)
+        fn save(&self, refresh: &str, email: Option<&str>) -> Result<(), SignInError> {
+            self.vault().save(refresh, email)
+        }
+        fn email(&self) -> Result<Option<String>, SignInError> {
+            self.vault().email()
         }
         fn delete(&self) -> Result<(), SignInError> {
             self.vault().delete()
@@ -263,7 +277,7 @@ async fn vault_calls_never_hold_the_account_state_mutex() {
     }
 
     let memory = Memory::default();
-    memory.save(&pair(0).refresh_token).unwrap();
+    memory.save(&pair(0).refresh_token, None).unwrap();
     let account = Arc::new_cyclic(|owner| {
         let store = Probe {
             owner: owner.clone(),
