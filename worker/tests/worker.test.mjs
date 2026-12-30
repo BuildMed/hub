@@ -175,17 +175,21 @@ describe("requests the Worker refuses", () => {
   test("every response carries the marker header and none is a 429", async () => {
     // A client tells the Worker's own replies from Cloudflare's edge errors, such as 1027 (the Free plan's daily
     // request limit: HTTP 429 with the body "error code: 1027"), by this header. The Worker never sends 429.
-    const responses = await Promise.all([
-      worker.fetch(`/${chunkKey}`, { headers: bearer(active) }),
-      worker.fetch(`/${chunkKey}`),
-      worker.fetch("/nope", { headers: bearer(active) }),
-      worker.fetch(`/${chunkKey}`, { method: "DELETE" }),
-    ]);
-    for (const response of responses) {
-      assert.equal(response.headers.get(MARKER), "1");
-      assert.notEqual(response.status, 429);
-      await response.arrayBuffer();
-    }
+    // Each body is read as it arrives. Left waiting for the slowest of the four, one could be gone by then.
+    const requests = [
+      [`/${chunkKey}`, { headers: bearer(active) }],
+      [`/${chunkKey}`],
+      ["/nope", { headers: bearer(active) }],
+      [`/${chunkKey}`, { method: "DELETE" }],
+    ];
+    await Promise.all(
+      requests.map(async ([path, init]) => {
+        const response = await worker.fetch(path, init);
+        await response.arrayBuffer();
+        assert.equal(response.headers.get(MARKER), "1");
+        assert.notEqual(response.status, 429);
+      }),
+    );
   });
 });
 
