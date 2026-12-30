@@ -75,7 +75,7 @@ A failure before step 7 leaves R2's current record untouched; run `hub-publish u
 
 If R2 already holds a chunk in another encoding than the local folder's copy, for example after a zstd upgrade, R2's copy stays: delete the local `chunks/<digest>` and publish again with `--upload`, which adopts R2's copy.
 
-**Evidence.** `--evidence` is the `public-keys` folder `hub-keys generate` writes (`roots/`, `key-auth.json`, `key-auth.sig`). Without it, those files are read from the output folder, where `hub_publish::dev` puts them. They are uploaded to `roots/<n>.json`/`.sig` and to `releases/<product>/<channel>/<os>-<arch>/key-auth.json`/`.sig`, the keys the engine fetches.
+**Evidence.** `--evidence` is the public folder `hub-keys` writes, the repo's `keys/`: `roots/`, and `key-auth/<channel>.json`/`.sig` for the track's channel. A folder with one `key-auth.json`/`.sig` works too, as the first ceremony wrote it. Without `--evidence`, those files are read from the output folder, where `hub_publish::dev` puts them. They are uploaded to `roots/<n>.json`/`.sig` and to `releases/<product>/<channel>/<os>-<arch>/key-auth.json`/`.sig`, the keys the engine fetches.
 
 ### The account budget (ADR 0003)
 

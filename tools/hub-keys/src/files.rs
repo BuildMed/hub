@@ -1,4 +1,4 @@
-//! Creating the ceremony's folders and files: always new, never through a
+//! Creating the tool's folders and files: always new, never through a
 //! link, never over an existing file, and the private folder for its owner
 //! only.
 
@@ -7,7 +7,7 @@ use std::path::Path;
 
 use hub_publish::key::in_git_tree;
 
-use crate::{Error, PRIVATE_DIR};
+use crate::Error;
 
 /// How the private folder was locked down.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,10 +54,10 @@ pub fn with_output<T>(out: &Path, write: impl FnOnce() -> Result<T, Error>) -> R
     result
 }
 
-pub fn create_private(out: &Path) -> Result<Lockdown, Error> {
-    let private = out.join(PRIVATE_DIR);
-    create_dir(&private, true)?;
-    Ok(lock_down(&private))
+/// A new folder only its owner can read.
+pub fn create_private(path: &Path) -> Result<Lockdown, Error> {
+    create_dir(path, true)?;
+    Ok(lock_down(path))
 }
 
 /// A new folder for public files.

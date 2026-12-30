@@ -695,7 +695,9 @@ fn uploading_the_current_release_again_delivers_a_new_root() {
     let tmp = TempDir::new("new-root");
     let (root, stable, development) = (throwaway_key(), throwaway_key(), throwaway_key());
     let (out, evidence, build) = (tmp.join("out"), tmp.join("keys"), tmp.join("build"));
-    std::fs::create_dir_all(evidence.join("roots")).unwrap();
+    for dir in ["roots", "key-auth"] {
+        std::fs::create_dir_all(evidence.join(dir)).unwrap();
+    }
     let expires_at = NOW + 365 * 86_400;
     let write = |name: &str, value: serde_json::Value, purpose: &str, signatures: usize| {
         let bytes = serde_json::to_vec_pretty(&value).unwrap();
@@ -721,16 +723,19 @@ fn uploading_the_current_release_again_delivers_a_new_root() {
         ])
     };
     write_root(1, epochs("authorised"));
-    write(
-        "key-auth",
-        serde_json::json!({
-            "schema": 1, "root_version": 1, "epoch": 1, "key": stable.public_key(),
-            "products": ["hub-test-app"], "channels": ["stable"],
-            "issued_at": NOW - 60, "expires_at": expires_at,
-        }),
-        "buildmed-hub/key-auth/1",
-        1,
-    );
+    // One folder holds both keys' authorisations; the track picks its own.
+    for (channel, epoch, key) in [("stable", 1, &stable), ("development", 2, &development)] {
+        write(
+            &format!("key-auth/{channel}"),
+            serde_json::json!({
+                "schema": 1, "root_version": 1, "epoch": epoch, "key": key.public_key(),
+                "products": ["hub-test-app"], "channels": [channel],
+                "issued_at": NOW - 60, "expires_at": expires_at,
+            }),
+            "buildmed-hub/key-auth/1",
+            1,
+        );
+    }
     stage_test_app("v1", &build);
     publish(&build, &out, &release("v1", 1), &launch(), &stable).unwrap();
     let mut req = request(&out);

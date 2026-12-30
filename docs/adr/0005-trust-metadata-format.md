@@ -61,10 +61,9 @@
 
 ### One key per channel (2026-12-30)
 
-Development builds are published unattended, so they have a release key of their own: **epoch 2, authorised for `development` only**, beside epoch 1, authorised for `stable` only. This uses the format as it is. A root may list several `authorised` epochs, each authorisation carries its own scope, and positions are kept per track, so the two never meet. A leaked Development key can't sign `stable`, and revoking its epoch leaves `stable` alone.
+Development builds are published unattended, so they have a release key of their own, authorised for `development` only, beside one authorised for `stable` only. This uses the format as it is: a root may list several `authorised` epochs, each authorisation carries its own scope, and positions are kept per track, so the two never meet. A leaked Development key can't sign `stable`, and revoking its epoch leaves `stable` alone. Where the keys live, and how the tool keeps each to its channel, is in ADR 0006.
 
-- **Why:** the TUF specification asks that "the compromise of roles using highly vulnerable keys should have minimal impact" and limits a delegated role to some of the delegating role's targets ([sections 1.5 and 2.1.2](https://theupdateframework.github.io/specification/latest/)).
-- **A wide authorisation is never signed.** Signing a narrower one later doesn't cancel it: hubs accept any authorisation from the current root key until it expires. `hub-keys` refuses to name `development` with another channel.
+- **A wide authorisation is never signed.** Signing a narrower one later doesn't cancel it: hubs accept any authorisation from the current root key until it expires.
 - **What it doesn't cover:** whoever holds the Development key can sign a Development build that hubs install, until the epoch is revoked. The job's storage token is a separate risk: it can delete or replace any object it may write, though hubs refuse what the keys don't cover.
 
 ### Evidence

@@ -1814,11 +1814,15 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "ct-codecs",
+ "ed25519-compact",
+ "getrandom 0.4.4",
  "hub-engine",
  "hub-publish",
  "minisign",
  "minisign-verify",
  "rpassword",
+ "scrypt",
+ "serde",
  "serde_json",
  "zeroize",
 ]

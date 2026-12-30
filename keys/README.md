@@ -2,7 +2,7 @@
 
 This folder holds BuildMed Hub's **public** keys and the trust documents the key ceremony signs (#17). Only public files belong here; private keys never enter this repo.
 
-The owner makes them with `hub-keys generate` (see [`docs/keys.md`](../docs/keys.md)), and the files from its `public-keys` folder are committed here in a pull request:
+These are the first keys, made with an earlier version of `hub-keys`. The next ceremony replaces them all, in a new layout ([`docs/keys.md`](../docs/keys.md)):
 
 | File | What it is |
 |---|---|
@@ -21,4 +21,4 @@ Where they are used (#19):
 - `roots/` and `key-auth.*` are `hub-publish`'s `--evidence` folder: pass `--evidence keys`.
 - `crates/hub-engine/tests/real_keys.rs` checks that they all agree and verify. Every other test signs with throwaway keys made at run time.
 
-The restore test checks the backups against these files: `hub-keys verify-restore --private <folder> --public keys`. The `untrusted comment` lines (`roots/1.sig` says "release key" for the root key) aren't signed and are never read.
+The `untrusted comment` lines (`roots/1.sig` says "release key" for the root key) aren't signed and are never read.
