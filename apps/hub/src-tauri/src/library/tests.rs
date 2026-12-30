@@ -1271,6 +1271,47 @@ fn a_tampered_record_fails_verification() {
 }
 
 #[test]
+fn a_build_that_needs_a_newer_hub_asks_for_an_update() {
+    let world = World::new("hub-too-old");
+    let newer = Release {
+        sequence: 2,
+        min_hub_version: "999.0.0".into(),
+        ..release(Version::Release, "2026.12.19-0001", "1.0.0")
+    };
+    let build = world.root.join("build");
+    publish(
+        &build,
+        &world.publish,
+        &newer,
+        &launch(),
+        world.keys.release(),
+    )
+    .unwrap();
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    let err = rt().block_on(lib.offer(PRODUCT, None, None)).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::HubTooOld);
+    assert!(err.message.contains("999.0.0"), "{}", err.message);
+    // Starting an install without the offer is refused too.
+    let rt = rt();
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
+    rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+    let ProductState::Failed { error, .. } = state(&lib) else {
+        panic!("{:?}", state(&lib));
+    };
+    assert_eq!(error.kind, ErrorKind::HubTooOld);
+    assert!(!world.library.join(PRODUCT).join("builds").exists());
+}
+
+/// The engine compares against its own version, so it must be the hub's.
+#[test]
+fn the_engine_and_the_hub_share_a_version() {
+    assert_eq!(
+        hub_engine::record::HubVersion::current().to_string(),
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+#[test]
 fn a_missing_source_folder_is_not_found() {
     let world = World::new("offline-folder");
     std::fs::remove_dir_all(&world.publish).unwrap();
@@ -2184,6 +2225,13 @@ fn only_refusals_the_build_is_to_blame_for_offer_repair() {
     let ui = launch_error(&LaunchError::Trust(TrustError::CheckpointLimit));
     assert_ne!(ui.kind, ErrorKind::Verification, "{}", ui.message);
     assert!(!ui.message.contains("Repair"), "{}", ui.message);
+    // Nor is a hub that is too old for the build: only updating it helps.
+    let version = hub_engine::record::HubVersion::current();
+    let old = launch_error(&LaunchError::Trust(TrustError::HubTooOld {
+        needed: version,
+        hub: version,
+    }));
+    assert_eq!(old.kind, ErrorKind::HubTooOld);
     assert_eq!(
         launch_error(&LaunchError::Moved).kind,
         ErrorKind::Verification

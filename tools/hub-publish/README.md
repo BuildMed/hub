@@ -29,8 +29,10 @@ cargo run -p hub-publish --release --locked -- \
   --build <build folder> --out <output folder> --key <release key file> \
   --product hub-test-app --channel stable --os windows --arch x86_64 \
   --build-id 2026.12.19-0001 --version 1.0.0 --epoch 1 --sequence 1 \
-  --entry hub-test-app.exe
+  --entry hub-test-app.exe --min-hub-version 0.1.0
 ```
+
+`--min-hub-version` is the oldest hub that can run this build. Older hubs refuse to install or start it and tell the player to update, so name the first hub with everything the build needs.
 
 `--help` lists every option. The release key is a password-protected minisign Ed25519 secret key file, kept outside any Git working tree (ADR 0003); the tool refuses one inside a clone. It asks for the password on the terminal and never prints, logs or stores it. The real key is made by the key ceremony (`hub-keys`, `docs/keys.md`). Tests use throwaway keys made at run time.
 

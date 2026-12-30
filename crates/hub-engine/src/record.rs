@@ -76,6 +76,11 @@ pub struct HubVersion {
 }
 
 impl HubVersion {
+    /// The hub this engine is built into: they share the workspace version.
+    pub fn current() -> Self {
+        Self::parse(env!("CARGO_PKG_VERSION")).expect("the workspace version is MAJOR.MINOR.PATCH")
+    }
+
     /// Parses `MAJOR.MINOR.PATCH`.
     pub fn parse(raw: &str) -> Option<Self> {
         let mut parts = raw.split('.').map(|part| {

@@ -28,7 +28,7 @@ impl Data {
 }
 
 /// The states the switcher offers, by URL key and label.
-pub const STATES: [(&str, &str); 48] = [
+pub const STATES: [(&str, &str); 51] = [
     ("empty", "Empty library"),
     ("not-installed", "Not installed"),
     ("dialog", "Install to"),
@@ -67,6 +67,9 @@ pub const STATES: [(&str, &str); 48] = [
     ("switch-failed", "Switch version: failed"),
     ("dialog-switch", "Switch version: dialog"),
     ("no-avx2", "Processor not supported"),
+    ("hub-too-old", "Hub too old"),
+    ("hub-too-old-stopped", "Hub too old: download stopped"),
+    ("dialog-hub-too-old", "Install to: hub too old"),
     // Sign-in (#120): the product states above are all signed in.
     ("signed-out", "Sign-in: signed out"),
     ("signing-in", "Sign-in: waiting for browser"),
@@ -213,6 +216,14 @@ fn label(version: Version, data: Data) -> &'static str {
         (Data::Demo, Version::Development) => "2026.12.30",
         (Data::Worst, _) => "12.104.3-rc.17+build.2026.12.19-0001",
     }
+}
+
+const HUB_TOO_OLD: &str =
+    "This version needs BuildMed Hub 0.3.0 or newer. Update BuildMed Hub first.";
+
+/// Why the "Install to" dialog has nothing to offer in `state`, if so.
+pub fn refused_offer(product: &str, data: Data, state: &str) -> Option<HubError> {
+    (state == "dialog-hub-too-old").then(|| error(product, "hub_too_old", HUB_TOO_OLD, data))
 }
 
 pub fn offer(product: &str, version: Version, data: Data, no_space: bool) -> Offer {
@@ -362,6 +373,12 @@ pub fn status(product: &str, data: Data, state: &str) -> (Status, bool) {
             ),
             folder: Some(folder(product, data)),
             partial: Some(Job::Repair),
+        },
+        "hub-too-old" => failed_installed("hub_too_old", HUB_TOO_OLD),
+        "hub-too-old-stopped" => Status::Failed {
+            error: error(product, "hub_too_old", HUB_TOO_OLD, data),
+            folder: None,
+            partial: Some(Job::Install),
         },
         "in-use" => failed_installed(
             "in_use",
