@@ -20,7 +20,11 @@ add("development pass on its own track", true, { pass: developmentPass, track: d
 add("development pass on the stable track", false, { pass: developmentPass });
 add("stable pass on the development track", false, { track: development });
 for (const track of ["development", "Development/windows-x86_64", "development/linux-x86_64", "development/windows-x86_64/"]) {
-  add("unknown track " + track, false, { pass: token({ track }), track });
+  // On every path, so the claim itself has to be refused, not only the path.
+  const pass = token({ track });
+  for (const path of [track, "stable/windows-x86_64", development]) {
+    add(`unknown track ${track} on ${path}`, false, { pass, track: path });
+  }
 }
 const [h, , s] = pass.split(".");
 add("tampered account", false, { pass: [h, token({ sub: randomUUID() }).split(".")[1], s].join(".") });

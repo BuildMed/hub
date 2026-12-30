@@ -149,7 +149,7 @@ cargo build -p hub-keys --release --locked
   --product hub-test-app --product medsim --channel stable --channel development --out <new folder outside every clone>
 ```
 
-Without `--valid-days` it expires with root 1. Then copy the output's `key-auth.json` and `key-auth.sig` into `keys/`, change the channels `crates/hub-engine/tests/real_keys.rs` expects, and open a pull request. Upload with `--evidence keys` from then on. A `stable` upload replaces that track's authorisation too.
+Without `--valid-days` it expires with root 1. Then copy the output's `key-auth.json` and `key-auth.sig` into `keys/`, change the channels `crates/hub-engine/tests/real_keys.rs` expects, update `keys/README.md` (it says these are the ceremony's files, unchanged), and open a pull request. Upload with `--evidence keys` from then on. A `stable` upload replaces that track's authorisation too.
 
 ## Recovery runbooks
 

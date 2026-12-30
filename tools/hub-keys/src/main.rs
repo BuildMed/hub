@@ -27,7 +27,8 @@ generate        Makes the three BuildMed Hub signing keys (the Tauri updater key
                 by one password you choose. Writes <new folder>/private-keys (for the USB
                 stick and the password manager) and <new folder>/public-keys (for the repo).
                 Defaults: --product hub-test-app --product medsim --channel stable
-                --valid-days 730.
+                --channel development --valid-days 730. Naming any --product or
+                --channel replaces that flag's defaults, so give the full list.
 generate-key    Makes and tests one encrypted replacement pair. With --private, checks the
                 ceremony password against the existing product-root.key first.
 next-root       Checks the history, signs the next version and writes new embedded values.
