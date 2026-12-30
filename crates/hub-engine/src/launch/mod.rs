@@ -813,6 +813,33 @@ pub(crate) fn read_evidence<F: Fs, S: TrustStore>(
     }
 }
 
+/// The release record inside `product`'s active build, or `None` if it isn't
+/// installed or the record can't be read.
+///
+/// **Not verified**: any local user can write there. It says which version
+/// the player is on, for display and for choosing the track to ask for;
+/// launching and installing check the evidence themselves.
+pub fn installed_record<F: Fs>(
+    machine: &Machine<F>,
+    library: &Path,
+    product: &ProductId,
+) -> Option<ReleaseRecord> {
+    let fs = machine.fs();
+    let receipt = machine.receipt(library, product).ok()??;
+    let mut dir = fs.open_path(library).ok()?;
+    for name in [
+        product.as_str(),
+        BUILDS,
+        receipt.build().as_str(),
+        HUB_FOLDER,
+    ] {
+        dir = fs.open_dir(&dir, name).ok()?;
+    }
+    let bytes = read_small(fs, &dir, library, "release.json", MAX_RECORD_LEN).ok()?;
+    let record = ReleaseRecord::parse(&bytes).ok()?;
+    (record.product() == product && record.build_id() == receipt.build()).then_some(record)
+}
+
 fn evidence_error(path: PathBuf, reason: &str) -> LaunchError {
     LaunchError::Evidence {
         path,

@@ -16,7 +16,7 @@ use crate::bridge;
 use crate::confirm::{self, TwoPress};
 use crate::demo;
 use crate::focus_by_id;
-use crate::install::Hub;
+use crate::install::Shell;
 
 pub const SIGN_IN_ID: &str = "gate-sign-in";
 const REOPEN_ID: &str = "gate-reopen";
@@ -475,22 +475,22 @@ pub struct Account {
     pub confirm_sign_out: TwoPress,
     /// The demo's pending "browser finished" timer.
     demo_timer: StoredValue<Option<TimeoutHandle>>,
-    hub: Hub,
+    shell: Shell,
 }
 
 impl Account {
-    pub fn new(hub: Hub) -> Self {
+    pub fn new(shell: Shell) -> Self {
         let account = Self {
             model: RwSignal::new(Model::default()),
             confirm_sign_out: TwoPress::new(),
             demo_timer: StoredValue::new(None),
-            hub,
+            shell,
         };
-        if let Some((_, state)) = hub.demo.get_untracked() {
+        if let Some((_, state)) = shell.demo.get_untracked() {
             // The demo's state picker sets the account too.
             account.show_demo(&state);
             Effect::new(move |_| {
-                if let Some((_, state)) = hub.demo.get() {
+                if let Some((_, state)) = shell.demo.get() {
                     account.show_demo(&state);
                 }
             });
@@ -515,7 +515,7 @@ impl Account {
     }
 
     fn is_demo(&self) -> bool {
-        self.hub.demo.get_untracked().is_some()
+        self.shell.demo.get_untracked().is_some()
     }
 
     fn show_demo(&self, state: &str) {
@@ -523,7 +523,7 @@ impl Account {
         self.confirm_sign_out.disarm();
         self.model.set(demo::account(state));
         if state == "sign-out-failed" {
-            self.hub.open_account();
+            self.shell.open_account();
         }
     }
 
@@ -848,7 +848,7 @@ pub fn SignInAnnouncer(account: Account) -> impl IntoView {
 /// The title bar's account button: it opens Settings, Account. Hidden
 /// while signed out, where the whole window is the sign-in screen.
 #[component]
-pub fn AccountButton(account: Account, hub: Hub) -> impl IntoView {
+pub fn AccountButton(account: Account, shell: Shell) -> impl IntoView {
     let phase = Memo::new(move |_| account.phase());
     move || {
         let title = match phase.get() {
@@ -864,8 +864,8 @@ pub fn AccountButton(account: Account, hub: Hub) -> impl IntoView {
                 type="button"
                 title=title
                 on:click=move |_| {
-                    if !hub.dialog.get_untracked() {
-                        hub.open_account();
+                    if !shell.dialog.get_untracked() {
+                        shell.open_account();
                     }
                 }
             >

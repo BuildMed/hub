@@ -29,6 +29,7 @@ Copyleft (GPL, LGPL, AGPL, and MPL apart from the named exceptions), share-alike
 - Act only on this repo's GitHub. Spend nothing, and create no accounts or external services.
 - `BuildMed/medsim-unreal` is a separate project with its own chief of staff. Read it freely. Ask for changes there, such as a publish step in its packaging, as an issue on that repo naming the hub work it serves; its own lanes make them.
 - `main`'s history is never rewritten; force-push only a PR's own branch, with `--force-with-lease`.
+- Follow established practice for secure code, authentication and nearly everything else, and **check it instead of assuming** (owner, 2026-12-30). For a choice that affects security, read the current primary source (Tauri, Rust, Microsoft Learn, Cloudflare, an RFC, the TUF specification) and link it in the PR or ADR. If there is none, say so.
 - Secrets, tokens and signing keys are never shown or committed. An update-signing private key lives outside the repo.
 - Every branch, worktree or file whose work isn't in `main` stays.
 - The launcher's own installer and updates are public on this repo's GitHub Releases (owner, 2026-12-18). Product builds (the test product, MedSim) stay private in R2 behind tester keys until the owner says otherwise.

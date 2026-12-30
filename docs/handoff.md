@@ -2,7 +2,7 @@
 
 From the MedSim chief of staff, 2026-12-02, at the owner's request. You run `BuildMed/hub` from here; MedSim (`BuildMed/medsim-unreal`) keeps its own chief of staff.
 
-> **Out of date since 2026-12-27.** MedSim is now a Rust program for Windows, not the Unreal package described below, and its Development version is what the hub ships first. Read the 2026-12-30 section of `docs/decisions.md` before anything here.
+> **Out of date (2026-12-30).** MedSim is now a Rust program for Windows, not the Unreal package described below, and its Development version is what the hub ships first. Read the 2026-12-30 section of `docs/decisions.md` before anything here.
 
 ## Where things stand
 
