@@ -302,9 +302,8 @@ impl UiError {
 // ---- Errors, in the player's words ----
 
 const NO_KEY: &str = "A tester key is needed to download products. Paste the key you were given in Settings, Account.";
-const KEY_UNKNOWN: &str = "The download service doesn't recognise your tester key. Check it in Settings, Account, or ask BuildMed for a new one.";
-const KEY_REVOKED: &str =
-    "Your tester key was revoked. Ask BuildMed for a new one, then paste it in Settings, Account.";
+const KEY_UNKNOWN: &str = "The download service doesn't recognise your tester key. Check or remove it in Settings, Account, or ask BuildMed for a new one.";
+const KEY_REVOKED: &str = "Your tester key was revoked. Remove it in Settings, Account: products you have a licence for don't need one. Otherwise, ask BuildMed for a new key.";
 const OFFLINE: &str = "BuildMed Hub can't reach the download service. Check your internet connection, then try again.";
 const DISK_FULL: &str =
     "There isn't enough free space in this Library. Free some space or choose another folder.";
@@ -1051,18 +1050,16 @@ impl<P: Spawn + 'static> Library<P> {
             .collect()
     }
 
-    /// The account has just signed out.
+    /// The account has just signed out. Its download passes are forgotten.
     pub fn signed_out(&self) {
         self.signed_out.fetch_add(1, Ordering::SeqCst);
+        if let Some(passes) = &self.passes {
+            passes.clear();
+        }
     }
 
     /// Takes over what the account's licences are now, `None` if not known.
     pub fn set_licences(&self, licences: Option<Vec<Licence>>) {
-        if licences.is_none()
-            && let Some(passes) = &self.passes
-        {
-            passes.clear();
-        }
         *self.licences.lock().unwrap_or_else(|e| e.into_inner()) = licences;
         self.recheck_refusals();
     }

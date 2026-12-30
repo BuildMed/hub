@@ -1350,14 +1350,18 @@ fn details(detail: Option<String>) -> impl IntoView {
     })
 }
 
-#[component]
-fn ErrorBox(hub: Hub, error: HubError, installed: bool, partial: Option<Job>) -> impl IntoView {
-    // Where the player can fix it: the key, the sign-in or the licence.
-    let settings = match error.kind.as_str() {
+/// Opens where the player can fix it: the key, the sign-in or the licence.
+fn settings_button(kind: &str) -> Option<&'static str> {
+    match kind {
         "no_key" | "key_revoked" => Some("Open Settings"),
         "sign_in" | "licence" => Some("Open Account"),
         _ => None,
-    };
+    }
+}
+
+#[component]
+fn ErrorBox(hub: Hub, error: HubError, installed: bool, partial: Option<Job>) -> impl IntoView {
+    let settings = settings_button(&error.kind);
     let action = hub.action.get_untracked();
     let next = if installed {
         next_step(&error.kind, action)
@@ -1734,12 +1738,12 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
                             view! { <p class="dialog__loading" role="status">"Checking the release…"</p> }.into_any()
                         }
                         OfferState::Failed(error) => {
-                            let needs_key = matches!(error.kind.as_str(), "no_key" | "key_revoked");
+                            let settings = settings_button(&error.kind);
                             view! {
                                 <div class="status__error dialog__error" role="alert">
                                     <p class="status__error-title">{error_title(&error.kind, false, None)}</p>
                                     <p class="status__error-text">{error_text(&error)}</p>
-                                    {needs_key.then(|| view! {
+                                    {settings.map(|label| view! {
                                         <div class="status__controls">
                                             <button
                                                 class="status__button"
@@ -1749,7 +1753,7 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
                                                     hub.shell.open_account();
                                                 }
                                             >
-                                                "Open Settings"
+                                                {label}
                                             </button>
                                         </div>
                                     })}

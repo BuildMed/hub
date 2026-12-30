@@ -9,6 +9,7 @@
 //! else: its header is marked sensitive and nothing here can be formatted.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -27,6 +28,11 @@ const PATH: &str = "/functions/v1/licence-pass";
 /// How long a pass is used before the next one is fetched. One that ends
 /// sooner, with its licence, is refused by the Worker, which has the same effect.
 const USED_FOR: Duration = Duration::from_secs(4 * 60);
+/// The portal's limit counts requests per minute, and a full minute without
+/// one always clears it.
+const RATE_LIMITED_FOR: Duration = Duration::from_secs(60);
+/// How long a failure answers for the parallel requests and their retries.
+const FAILED_FOR: Duration = Duration::from_secs(5);
 
 /// Why there is no pass, where asking again won't help.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
@@ -48,6 +54,34 @@ pub enum NoPass {
     NotCovered,
 }
 
+/// Why there is no pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PassError {
+    /// Asking again won't help.
+    No(NoPass),
+    /// Too many were asked for in the last minute.
+    RateLimited,
+    /// Asking again may work.
+    Unavailable(String),
+}
+
+impl From<NoPass> for PassError {
+    fn from(why: NoPass) -> Self {
+        Self::No(why)
+    }
+}
+
+impl From<PassError> for SourceError {
+    fn from(error: PassError) -> Self {
+        let why = match error {
+            PassError::No(why) => return why.into(),
+            PassError::RateLimited => "too many were asked for".into(),
+            PassError::Unavailable(why) => why,
+        };
+        SourceError::Unavailable(format!("no download pass: {why}"))
+    }
+}
+
 /// A pass as an `Authorization` header, marked sensitive.
 pub struct DownloadPass(HeaderValue);
 
@@ -66,17 +100,29 @@ impl DownloadPass {
 
 /// Where passes come from: the portal, for the signed-in account.
 pub trait PassSource: Send + Sync {
-    /// [`SourceError::Unavailable`] if asking again may work.
-    fn issue<'a>(&'a self, track: &'a Track) -> Asked<'a, DownloadPass, SourceError>;
+    fn issue<'a>(&'a self, track: &'a Track) -> Asked<'a, DownloadPass, PassError>;
+}
+
+/// The last answer for one product and track, until it is too old.
+#[derive(Default)]
+enum Held {
+    #[default]
+    Nothing,
+    Pass(HeaderValue, Instant),
+    Failed(PassError, Instant),
 }
 
 #[derive(Default)]
-struct Held(Option<(HeaderValue, Instant)>);
+struct Slot {
+    held: tokio::sync::Mutex<Held>,
+    /// Counts answers, so a request that waited for one knows it is new.
+    answers: AtomicU64,
+}
 
 /// The passes in use, one for each product and track.
 pub struct Passes {
     source: Box<dyn PassSource>,
-    held: Mutex<HashMap<String, Arc<tokio::sync::Mutex<Held>>>>,
+    held: Mutex<HashMap<String, Arc<Slot>>>,
 }
 
 impl Passes {
@@ -108,24 +154,49 @@ impl Passes {
             let name = format!("{}/{}", track.product, track.name());
             Arc::clone(held.entry(name).or_default())
         };
-        // Whoever comes first asks; the others wait and share the answer.
-        let mut slot = slot.lock().await;
-        if let Some((header, until)) = &slot.0
-            && Some(header) != refused
-            && Instant::now() < *until
-        {
-            return Ok(header.clone());
+        // Whoever comes first asks; the others wait and share the answer, be
+        // it a pass or a failure.
+        let before = slot.answers.load(Ordering::SeqCst);
+        let mut held = slot.held.lock().await;
+        let shared = slot.answers.load(Ordering::SeqCst) != before;
+        match &*held {
+            Held::Pass(header, until) if Some(header) != refused && Instant::now() < *until => {
+                return Ok(header.clone());
+            }
+            Held::Failed(error, _) if shared => return Err(error.clone().into()),
+            Held::Failed(PassError::RateLimited, until) => {
+                tokio::time::sleep_until(*until).await;
+            }
+            Held::Failed(error, until) if Instant::now() < *until => {
+                return Err(error.clone().into());
+            }
+            _ => {}
         }
-        slot.0 = None;
+        *held = Held::Nothing;
         let asked = Instant::now();
-        let DownloadPass(header) = self.source.issue(track).await?;
-        slot.0 = Some((header.clone(), asked + USED_FOR));
-        Ok(header)
+        let answer = self.source.issue(track).await;
+        slot.answers.fetch_add(1, Ordering::SeqCst);
+        match answer {
+            Ok(DownloadPass(header)) => {
+                *held = Held::Pass(header.clone(), asked + USED_FOR);
+                Ok(header)
+            }
+            // Not kept: the player may get a licence and try again at once.
+            Err(PassError::No(why)) => Err(why.into()),
+            Err(error) => {
+                let wait = match error {
+                    PassError::RateLimited => RATE_LIMITED_FOR,
+                    _ => FAILED_FOR,
+                };
+                *held = Held::Failed(error.clone(), Instant::now() + wait);
+                Err(error.into())
+            }
+        }
     }
 }
 
 impl<P: SignIn> PassSource for Portal<P> {
-    fn issue<'a>(&'a self, track: &'a Track) -> Asked<'a, DownloadPass, SourceError> {
+    fn issue<'a>(&'a self, track: &'a Track) -> Asked<'a, DownloadPass, PassError> {
         Box::pin(async move {
             let body = serde_json::json!({
                 "product": track.product.as_str(),
@@ -143,17 +214,13 @@ impl<P: SignIn> PassSource for Portal<P> {
                     Err(NoPass::SignInRequired.into())
                 }
                 Err(SignInError::ClockWrong) => Err(NoPass::ClockWrong.into()),
-                Err(e) => Err(unavailable(&format!("{e:?}"))),
+                Err(e) => Err(PassError::Unavailable(format!("{e:?}"))),
             }
         })
     }
 }
 
-fn unavailable(why: &str) -> SourceError {
-    SourceError::Unavailable(format!("no download pass: {why}"))
-}
-
-fn read(status: StatusCode, reply: &[u8]) -> Result<DownloadPass, SourceError> {
+fn read(status: StatusCode, reply: &[u8]) -> Result<DownloadPass, PassError> {
     #[derive(Deserialize)]
     struct Issued {
         pass: String,
@@ -166,7 +233,7 @@ fn read(status: StatusCode, reply: &[u8]) -> Result<DownloadPass, SourceError> {
         return serde_json::from_slice(reply)
             .ok()
             .and_then(|Issued { pass }| DownloadPass::parse(&pass))
-            .ok_or_else(|| unavailable("the reply makes no sense"));
+            .ok_or_else(|| PassError::Unavailable("the reply makes no sense".into()));
     }
     if status == StatusCode::UNAUTHORIZED {
         return Err(NoPass::SignInRequired.into());
@@ -175,9 +242,10 @@ fn read(status: StatusCode, reply: &[u8]) -> Result<DownloadPass, SourceError> {
     Err(match error.as_deref() {
         Ok("no_licence") => NoPass::NoLicence.into(),
         Ok("development_not_included") => NoPass::DevelopmentNotIncluded.into(),
-        // A rate limit, an outage, or something in front of the portal: worth
-        // another try after a while. The code alone goes into the detail.
-        _ => unavailable(&format!("HTTP {}", status.as_u16())),
+        _ if status == StatusCode::TOO_MANY_REQUESTS => PassError::RateLimited,
+        // An outage, or something in front of the portal: worth another try
+        // after a while. The code alone goes into the detail.
+        _ => PassError::Unavailable(format!("HTTP {}", status.as_u16())),
     })
 }
 

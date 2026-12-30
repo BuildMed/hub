@@ -59,7 +59,7 @@ pub use chunk::{MAX_WINDOW_LOG, decode_chunk};
 pub use evidence::{EvidenceError, Track, download_size, fetch_descriptor, fetch_evidence};
 pub use key::{InvalidTesterKey, TesterKey};
 #[cfg(not(target_family = "wasm"))]
-pub use pass::{DownloadPass, NoPass, PassSource, Passes};
+pub use pass::{DownloadPass, NoPass, PassError, PassSource, Passes};
 pub use source::{
     FolderSource, InvalidObjectKey, MAX_OBJECT_KEY_LEN, ObjectKey, Source, SourceError,
     quota_resume_at,

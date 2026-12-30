@@ -12,8 +12,8 @@ use common::publish::{descriptor_ref, file, noise, publish, text};
 use common::server::{Response, Server, fake_key, serve, worker};
 use common::temp::TempDir;
 use hub_engine::download::{
-    DownloadPass, NoPass, ObjectKey, Options, PassSource, Passes, Source, SourceError, TesterKey,
-    Track, WorkerSource, stage,
+    DownloadPass, NoPass, ObjectKey, Options, PassError, PassSource, Passes, Source, SourceError,
+    TesterKey, Track, WorkerSource, stage,
 };
 use hub_engine::licences::Asked;
 
@@ -184,7 +184,7 @@ async fn errors_dont_carry_the_key_even_when_a_reply_echoes_it() {
 struct Portal(Arc<AtomicUsize>);
 
 impl PassSource for Portal {
-    fn issue<'a>(&'a self, _: &'a Track) -> Asked<'a, DownloadPass, SourceError> {
+    fn issue<'a>(&'a self, _: &'a Track) -> Asked<'a, DownloadPass, PassError> {
         let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
         Box::pin(async move { Ok(DownloadPass::parse(&format!("n{n}.pass.x")).unwrap()) })
     }

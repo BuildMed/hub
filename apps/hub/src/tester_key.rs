@@ -73,6 +73,11 @@ async fn call(command: &str, key: Option<String>) -> Result<bool, (String, Strin
     }
 }
 
+/// Whether this PC has a tester key.
+pub async fn is_saved() -> bool {
+    call("tester_key_status", None).await == Ok(true)
+}
+
 fn sentence(message: &str) -> String {
     let mut chars = message.chars();
     let mut text: String = chars

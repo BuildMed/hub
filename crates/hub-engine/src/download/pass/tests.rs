@@ -21,7 +21,7 @@ async fn asked(
     provider: Provider,
     session: Option<&str>,
     replies: &[&str],
-) -> (Result<String, SourceError>, Vec<String>) {
+) -> (Result<String, PassError>, Vec<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api = format!("http://{}", listener.local_addr().unwrap());
     let portal = Portal::new(&api, "public-key", testing::account(provider, session)).unwrap();
@@ -61,6 +61,9 @@ async fn an_old_access_token_is_replaced_once() {
 
 #[tokio::test]
 async fn refusals_are_final_and_outages_are_not() {
+    let limited = r#"429 Too Many Requests|{"error":"rate_limited"}"#;
+    let (pass, _) = asked(Provider::default(), Some("refresh-0"), &[limited]).await;
+    assert_eq!(pass, Err(PassError::RateLimited));
     for (reply, expected) in [
         (
             r#"403 Forbidden|{"error":"no_licence"}"#,
@@ -70,7 +73,6 @@ async fn refusals_are_final_and_outages_are_not() {
             r#"403 Forbidden|{"error":"development_not_included"}"#,
             Some(NoPass::DevelopmentNotIncluded),
         ),
-        (r#"429 Too Many Requests|{"error":"rate_limited"}"#, None),
         (r#"503 Service Unavailable|{"error":"unavailable"}"#, None),
         ("502 Bad Gateway|<html>", None),
         (r#"200 OK|{"pass":"a.b\r\nx: y.c","expires_at":1}"#, None),
@@ -81,7 +83,7 @@ async fn refusals_are_final_and_outages_are_not() {
         match expected {
             Some(no_pass) => assert_eq!(pass, Err(no_pass.into()), "{reply}"),
             None => assert!(
-                matches!(pass, Err(SourceError::Unavailable(_))),
+                matches!(pass, Err(PassError::Unavailable(_))),
                 "{reply}: {pass:?}"
             ),
         }
@@ -95,7 +97,7 @@ async fn refusals_are_final_and_outages_are_not() {
 struct Counting(Arc<AtomicUsize>);
 
 impl PassSource for Counting {
-    fn issue<'a>(&'a self, _: &'a Track) -> Asked<'a, DownloadPass, SourceError> {
+    fn issue<'a>(&'a self, _: &'a Track) -> Asked<'a, DownloadPass, PassError> {
         Box::pin(async {
             tokio::time::sleep(Duration::from_millis(100)).await;
             let n = self.0.fetch_add(1, Ordering::SeqCst);
@@ -131,4 +133,63 @@ async fn one_pass_serves_every_request_until_it_is_old_refused_or_forgotten() {
     passes.clear();
     assert_eq!(get(&development, None).await, "Bearer n4.x.x");
     assert_eq!(counting.0.load(Ordering::SeqCst), 5);
+}
+
+/// Refuses with `error` until `until`, and counts how often it was asked.
+struct Failing {
+    error: PassError,
+    until: Instant,
+    asked: Arc<AtomicUsize>,
+}
+
+impl PassSource for Failing {
+    fn issue<'a>(&'a self, _: &'a Track) -> Asked<'a, DownloadPass, PassError> {
+        Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            if Instant::now() < self.until {
+                return Err(self.error.clone());
+            }
+            Ok(DownloadPass::parse("a.b.c").unwrap())
+        })
+    }
+}
+
+/// A download's four parallel requests, each trying again five times with the
+/// engine's default waits: how many got a pass, and how often the portal was
+/// asked.
+async fn download(error: PassError, lasts: Duration) -> (usize, usize) {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let passes = Passes::new(Failing {
+        error,
+        until: Instant::now() + lasts,
+        asked: asked.clone(),
+    });
+    let track = track("development");
+    let job = async || {
+        for wait in [1, 2, 4, 8, 16, 0] {
+            if passes.header(&track, None).await.is_ok() {
+                return 1;
+            }
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+        }
+        0
+    };
+    let (a, b, c, d) = tokio::join!(job(), job(), job(), job());
+    (a + b + c + d, asked.load(Ordering::SeqCst))
+}
+
+#[tokio::test(start_paused = true)]
+async fn parallel_requests_share_a_rate_limit_and_outlast_it() {
+    let limited = PassError::RateLimited;
+    assert_eq!(download(limited, Duration::from_secs(59)).await, (4, 2));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_outage_costs_a_few_requests_and_no_burst() {
+    let down = || PassError::Unavailable("down".into());
+    assert_eq!(download(down(), Duration::from_secs(9)).await, (4, 3));
+    let (got, asked) = download(down(), Duration::from_secs(3600)).await;
+    assert_eq!(got, 0);
+    assert!(asked <= 5, "{asked}");
 }

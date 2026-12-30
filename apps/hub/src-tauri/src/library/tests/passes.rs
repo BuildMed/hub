@@ -1,6 +1,6 @@
 //! Downloads with the account's licence instead of a tester key.
 
-use hub_engine::download::{DownloadPass, NoPass, PassSource, Passes};
+use hub_engine::download::{DownloadPass, NoPass, PassError, PassSource, Passes};
 use hub_engine::licences::Asked;
 
 use super::*;
@@ -13,7 +13,7 @@ struct Portal {
 }
 
 impl PassSource for Portal {
-    fn issue<'a>(&'a self, track: &'a Track) -> Asked<'a, DownloadPass, SourceError> {
+    fn issue<'a>(&'a self, track: &'a Track) -> Asked<'a, DownloadPass, PassError> {
         self.asked.lock().unwrap().push(track.name());
         let refuses = *self.refuses.lock().unwrap();
         Box::pin(async move {
@@ -79,8 +79,7 @@ fn a_licence_is_enough_to_install() {
         *portal.asked.lock().unwrap(),
         std::slice::from_ref(&platform)
     );
-    lib.set_licences(None);
-    lib.set_licences(Some(licence()));
+    lib.signed_out();
     rt().block_on(lib.offer(PRODUCT, None, None)).unwrap();
     assert_eq!(*portal.asked.lock().unwrap(), [platform.clone(), platform]);
 }

@@ -25,7 +25,7 @@ use crate::format;
 use crate::install::Shell;
 use crate::licences::{LicenceSettings, Licences};
 use crate::products;
-use crate::tester_key::TesterKeyField;
+use crate::tester_key::{self, TesterKeyField};
 
 const GEAR_ID: &str = "settings-gear";
 const BACK_ID: &str = "settings-back";
@@ -883,6 +883,9 @@ fn LauncherSection(shell: Shell, prefs: RwSignal<Load<Prefs>>) -> impl IntoView 
 #[component]
 fn AccountSection(account: Account, licences: Licences) -> impl IntoView {
     let signed_in = Memo::new(move |_| account.phase() == Phase::SignedIn);
+    // A key that is saved is used before the licence, so it isn't hidden.
+    let has_key = RwSignal::new(false);
+    spawn_local(async move { has_key.set(tester_key::is_saved().await) });
     view! {
         <div class="settings__group">
             <AccountSettings account=account email=licences.email />
@@ -892,7 +895,7 @@ fn AccountSection(account: Account, licences: Licences) -> impl IntoView {
             >
                 <LicenceSettings licences=licences />
                 // Folded away: a player's licence key goes in the field above.
-                <details class="settings__more">
+                <details class="settings__more" prop:open=move || has_key.get()>
                     <summary>"For BuildMed's own tests"</summary>
                     <TesterKeyField />
                 </details>
