@@ -62,6 +62,9 @@ pub struct Setup {
     pub state: PathBuf,
     pub embedded: Embedded,
     pub trust: HubTrustStore,
+    /// Products whose Development version this player may install. Only a
+    /// development config fills it, until licences do (#88).
+    pub development: Vec<String>,
 }
 
 /// The hub's configuration: a setup, or why products can't be installed.
@@ -138,6 +141,7 @@ pub fn built_in_setup(
         state,
         embedded,
         trust,
+        development: Vec::new(),
     })
 }
 
@@ -170,14 +174,16 @@ pub fn dev_config_path(
 ///   "embedded": "E:/hub-scratch/18/embedded.json",
 ///   "trust": "E:/hub-scratch/18/trust",
 ///   "library": "E:/hub-scratch/18/Library",
-///   "state": "E:/hub-scratch/18/state"
+///   "state": "E:/hub-scratch/18/state",
+///   "development": ["hub-test-app"]
 /// }
 /// ```
 ///
 /// `source` is `{ "folder": … }` or `{ "worker": "https://…" }`. `library`
 /// and `state` default to the real machine folders. The trust folder, and a
 /// test `state\` folder with its `index\` and `locks\`, are created if
-/// missing; the real `state\` is setup's to make.
+/// missing; the real `state\` is setup's to make. `development` stands in for
+/// a licence: the products whose Development version can be installed.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DevConfig {
@@ -186,6 +192,8 @@ pub struct DevConfig {
     trust: PathBuf,
     library: Option<PathBuf>,
     state: Option<PathBuf>,
+    #[serde(default)]
+    development: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -242,6 +250,7 @@ impl DevConfig {
             state,
             embedded,
             trust: HubTrustStore::development(self.trust),
+            development: self.development,
         })
     }
 }

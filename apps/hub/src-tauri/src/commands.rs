@@ -11,7 +11,7 @@ use tauri::{AppHandle, State};
 
 use crate::library::{
     DownloadPrefs, ErrorKind, InstallOffer, Library, LibraryInfo, ProductView, UiError,
-    UninstallOutcome,
+    UninstallOutcome, Version,
 };
 use crate::shell;
 
@@ -28,10 +28,11 @@ pub fn library_products(library: State<'_, Lib>) -> Vec<ProductView> {
 pub async fn install_offer(
     library: State<'_, Lib>,
     product: String,
+    version: Option<Version>,
     folder: Option<String>,
 ) -> Result<InstallOffer, UiError> {
     let library = Arc::clone(&library);
-    library.offer(&product, folder).await
+    library.offer(&product, version, folder).await
 }
 
 /// Starts (or resumes) an install. Progress and the outcome arrive as events.
@@ -39,10 +40,11 @@ pub async fn install_offer(
 pub fn install_start(
     library: State<'_, Lib>,
     product: String,
+    version: Option<Version>,
     folder: Option<String>,
     auto_update: Option<bool>,
 ) -> Result<(), UiError> {
-    let (target, run) = library.start_install(&product, folder, auto_update)?;
+    let (target, run) = library.start_install(&product, version, folder, auto_update)?;
     let library = Arc::clone(&library);
     tauri::async_runtime::spawn(library.run_install(product, target, run));
     Ok(())

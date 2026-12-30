@@ -22,7 +22,8 @@ use crate::bridge::{self, DownloadPrefs, HubError, LibraryInfo, Prefs};
 use crate::demo::{self, Data};
 use crate::focus_by_id;
 use crate::format;
-use crate::install::Hub;
+use crate::install::Shell;
+use crate::products;
 use crate::tester_key::TesterKeyField;
 
 const GEAR_ID: &str = "settings-gear";
@@ -128,8 +129,8 @@ fn note_view(note: RwSignal<Option<Note>>) -> impl IntoView {
 }
 
 /// The demo's data set, if the page runs in a plain browser.
-fn demo_data(hub: Hub) -> Option<Data> {
-    hub.demo.get_untracked().map(|(data, _)| data)
+fn demo_data(shell: Shell) -> Option<Data> {
+    shell.demo.get_untracked().map(|(data, _)| data)
 }
 
 /// The Settings view: a back button, the section list and the panel.
@@ -138,7 +139,7 @@ fn demo_data(hub: Hub) -> Option<Data> {
 pub fn SettingsView(
     open: RwSignal<bool>,
     current: RwSignal<usize>,
-    hub: Hub,
+    shell: Shell,
     account: Account,
 ) -> impl IntoView {
     let close = move || {
@@ -159,7 +160,7 @@ pub fn SettingsView(
 
     // Loaded once per opening, shared by Downloads, Launcher and About.
     let prefs = RwSignal::new(Load::<Prefs>::Loading);
-    match demo_data(hub) {
+    match demo_data(shell) {
         Some(data) => prefs.set(Load::Ready(demo::prefs(data))),
         None => spawn_local(async move {
             prefs.set(match bridge::prefs().await {
@@ -222,12 +223,12 @@ pub fn SettingsView(
                     {move || {
                         let section = &SECTIONS[current.get()];
                         let body = match section.key {
-                            "library" => view! { <LibrarySection hub=hub /> }.into_any(),
+                            "library" => view! { <LibrarySection shell=shell /> }.into_any(),
                             "downloads" => {
-                                view! { <DownloadsSection hub=hub prefs=prefs /> }.into_any()
+                                view! { <DownloadsSection shell=shell prefs=prefs /> }.into_any()
                             }
                             "launcher" => {
-                                view! { <LauncherSection hub=hub prefs=prefs /> }.into_any()
+                                view! { <LauncherSection shell=shell prefs=prefs /> }.into_any()
                             }
                             "account" => view! { <AccountSection account=account /> }.into_any(),
                             _ => view! { <AboutSection prefs=prefs /> }.into_any(),
@@ -284,24 +285,15 @@ fn Toggle(
 
 // ---- Library ----
 
-/// A product's name for a product ID, or the ID itself.
-fn product_name(id: &str) -> String {
-    match id {
-        "hub-test-app" => "Hub Test App".to_owned(),
-        "medsim" => "MedSim".to_owned(),
-        other => other.to_owned(),
-    }
-}
-
 fn products_line(products: &[String]) -> String {
     match products.len() {
         0 => "No products yet".to_owned(),
-        1 => format!("1 product: {}", product_name(&products[0])),
+        1 => format!("1 product: {}", products::name(&products[0])),
         n => format!(
             "{n} products: {}",
             products
                 .iter()
-                .map(|p| product_name(p))
+                .map(|p| products::name(p))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -333,13 +325,13 @@ fn used_share(library: &LibraryInfo) -> Option<f64> {
 }
 
 #[component]
-fn LibrarySection(hub: Hub) -> impl IntoView {
+fn LibrarySection(shell: Shell) -> impl IntoView {
     let libraries = RwSignal::new(Load::<Vec<LibraryInfo>>::Loading);
     let busy = RwSignal::new(false);
     let note = RwSignal::new(None::<Note>);
     let typed = RwSignal::new(String::new());
     let add_error = RwSignal::new(None::<String>);
-    let demo = demo_data(hub);
+    let demo = demo_data(shell);
 
     match demo {
         Some(data) => libraries.set(Load::Ready(demo::libraries(data))),
@@ -637,12 +629,12 @@ fn parse_limit(text: &str) -> Result<u64, String> {
 }
 
 #[component]
-fn DownloadsSection(hub: Hub, prefs: RwSignal<Load<Prefs>>) -> impl IntoView {
+fn DownloadsSection(shell: Shell, prefs: RwSignal<Load<Prefs>>) -> impl IntoView {
     let note = RwSignal::new(None::<Note>);
     let limit_typed = RwSignal::new(String::new());
     let limit_error = RwSignal::new(None::<String>);
     let busy = RwSignal::new(false);
-    let demo = demo_data(hub);
+    let demo = demo_data(shell);
 
     let current = move || match prefs.get() {
         Load::Ready(p) => Some(p.downloads),
@@ -802,10 +794,10 @@ fn DownloadsSection(hub: Hub, prefs: RwSignal<Load<Prefs>>) -> impl IntoView {
 // ---- Launcher ----
 
 #[component]
-fn LauncherSection(hub: Hub, prefs: RwSignal<Load<Prefs>>) -> impl IntoView {
+fn LauncherSection(shell: Shell, prefs: RwSignal<Load<Prefs>>) -> impl IntoView {
     let note = RwSignal::new(None::<Note>);
     let busy = RwSignal::new(false);
-    let demo = demo_data(hub);
+    let demo = demo_data(shell);
     let version = move || match prefs.get() {
         Load::Ready(p) => p.version,
         _ => env!("CARGO_PKG_VERSION").to_owned(),

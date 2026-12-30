@@ -2,7 +2,7 @@
 //!
 //! An RSI-style layout in the BuildMed brand: a custom title bar, a left rail
 //! of product tiles, full-bleed hero art, a big action button and news cards.
-//! The Hub Test App's button installs, shows progress and plays (#18,
+//! Each product's button installs, shows progress and plays (#18,
 //! `install`); the engine does the work in the Tauri process.
 
 mod account;
@@ -23,8 +23,8 @@ use leptos::prelude::*;
 use wasm_bindgen::JsCast;
 
 use account::{Account, AccountButton, SignInAnnouncer, SignInScreen};
-use install::{ActionArea, DemoSwitcher, Hub, InstallDialog};
-use products::{PRODUCTS, Product, Status};
+use install::{ActionArea, DemoSwitcher, Hub, InstallDialog, Shell};
+use products::{PRODUCTS, Product};
 use settings::{SettingsGear, SettingsView};
 
 fn main() {
@@ -47,15 +47,12 @@ fn App() -> impl IntoView {
     // The Settings view replaces the hero and news while open.
     let settings_open = RwSignal::new(false);
     let settings_section = RwSignal::new(0usize);
-    let hub = Hub::new(settings_open, settings_section);
-    let test_app = PRODUCTS
-        .iter()
-        .find(|p| p.key == "test-app")
-        .expect("the Hub Test App is in the catalog");
-    let test_app_name = Signal::derive(move || hero_name(hub, test_app));
+    let shell = Shell::new(settings_open, settings_section);
+    let hubs = Hub::all(shell);
+    let selected_name = Signal::derive(move || hero_name(shell, hubs[selected.get()].product));
     // Signed out, the whole window below the title bar is the sign-in
     // screen (#120). A build without accounts keeps the tester flow.
-    let account = Account::new(hub);
+    let account = Account::new(shell);
     let gate = Memo::new(move |_| match account.phase() {
         account::Phase::Checking => Gate::Checking,
         phase if phase.is_open() => Gate::Open,
@@ -68,7 +65,7 @@ fn App() -> impl IntoView {
     Effect::new(move |before: Option<Gate>| {
         let now = gate.get();
         if now == Gate::SignIn {
-            hub.dialog.set(false);
+            shell.dialog.set(false);
             settings_open.set(false);
         }
         if before.is_some_and(|b| b != Gate::Checking && b != now) {
@@ -88,15 +85,17 @@ fn App() -> impl IntoView {
         now
     });
     // The demo can open Settings at a section (`?settings=library`).
-    if hub.demo.get_untracked().is_some()
+    if shell.demo.get_untracked().is_some()
         && let Some(index) = demo::settings_section().and_then(|key| settings::section_index(&key))
     {
         settings_section.set(index);
         settings_open.set(true);
     }
-    // The demo shows the Hub Test App's states, so it starts on its tile.
-    if hub.demo.get_untracked().is_some()
-        && let Some(index) = PRODUCTS.iter().position(|p| p.key == "test-app")
+    // The demo starts on the Hub Test App's tile, or `?product=medsim`.
+    if shell.demo.get_untracked().is_some()
+        && let Some(index) = PRODUCTS
+            .iter()
+            .position(|p| p.id == demo::initial_product())
     {
         selected.set(index);
     }
@@ -105,7 +104,7 @@ fn App() -> impl IntoView {
         <div class="shell">
             // The title bar stays usable (minimise, close, drag) while the
             // dialog is open.
-            <TitleBar hub=hub account=account />
+            <TitleBar shell=shell account=account />
             // Above the gate, so it outlives the screens it speaks for.
             <SignInAnnouncer account=account />
             {move || match gate.get() {
@@ -123,21 +122,21 @@ fn App() -> impl IntoView {
                     view! {
                         // The rest of the window is inert while the dialog is
                         // open, so focus stays in it.
-                        <div class="body" inert=move || hub.dialog.get()>
+                        <div class="body" inert=move || shell.dialog.get()>
                             <Rail selected=selected settings_open=settings_open />
                             <main class="content" id="content">
                                 // The product panel stays mounted while Settings
                                 // is open, hidden, so the rail's tabs always
                                 // control a real panel.
                                 <div class="product-view" hidden=move || settings_open.get()>
-                                    <Hero selected=selected hub=hub />
+                                    <Hero selected=selected shell=shell hubs=hubs />
                                     <News />
                                 </div>
                                 <Show when=move || settings_open.get()>
                                     <SettingsView
                                         open=settings_open
                                         current=settings_section
-                                        hub=hub
+                                        shell=shell
                                         account=account
                                     />
                                 </Show>
@@ -147,8 +146,13 @@ fn App() -> impl IntoView {
                         .into_any()
                 }
             }}
-            <InstallDialog hub=hub product_name=test_app_name />
-            <DemoSwitcher hub=hub />
+            {move || {
+                let hub = hubs[selected.get()];
+                view! {
+                    <InstallDialog hub=hub product_name=selected_name />
+                    <DemoSwitcher hub=hub />
+                }
+            }}
         </div>
     }
 }
@@ -163,20 +167,20 @@ enum Gate {
 
 /// The product's name as the hero shows it: the demo's worst case may
 /// replace it with a long one.
-fn hero_name(hub: Hub, product: &Product) -> String {
-    match hub
+fn hero_name(shell: Shell, product: &Product) -> String {
+    match shell
         .demo
         .get()
         .and_then(|(data, _)| demo::product_name(data))
     {
-        Some(long) if product.status == Status::Installable => long.to_owned(),
+        Some(long) => long.to_owned(),
         _ => product.name.to_owned(),
     }
 }
 
 /// The custom dark title bar: brand, the account button and window controls.
 #[component]
-fn TitleBar(hub: Hub, account: Account) -> impl IntoView {
+fn TitleBar(shell: Shell, account: Account) -> impl IntoView {
     view! {
         <header class="titlebar" data-tauri-drag-region>
             <div class="titlebar__brand" data-tauri-drag-region>
@@ -185,7 +189,7 @@ fn TitleBar(hub: Hub, account: Account) -> impl IntoView {
                 <span class="titlebar__app" data-tauri-drag-region>"Hub"</span>
             </div>
             <div class="titlebar__right">
-                <AccountButton account=account hub=hub />
+                <AccountButton account=account shell=shell />
                 <div class="winctl" role="group" aria-label="Window">
                     <button
                         class="winctl__btn"
@@ -274,7 +278,7 @@ fn Rail(selected: RwSignal<usize>, settings_open: RwSignal<bool>) -> impl IntoVi
                                 aria-selected=move || is_selected().to_string()
                                 aria-controls="hero"
                                 tabindex=move || if is_selected() { "0" } else { "-1" }
-                                aria-label=tile_label(product)
+                                aria-label=product.name
                                 title=product.name
                                 on:click=move |_| {
                                     selected.set(index);
@@ -283,8 +287,6 @@ fn Rail(selected: RwSignal<usize>, settings_open: RwSignal<bool>) -> impl IntoVi
                             >
                                 <span class="tile__art" aria-hidden="true"></span>
                                 <span class="tile__name">{product.short_name}</span>
-                                {(product.status == Status::ComingSoon)
-                                    .then(|| view! { <span class="tile__badge">"Soon"</span> })}
                             </button>
                         }
                     })
@@ -292,13 +294,6 @@ fn Rail(selected: RwSignal<usize>, settings_open: RwSignal<bool>) -> impl IntoVi
             </div>
             <SettingsGear open=settings_open />
         </nav>
-    }
-}
-
-fn tile_label(product: &Product) -> String {
-    match product.status {
-        Status::ComingSoon => format!("{}, coming soon", product.name),
-        Status::Installable => product.name.to_string(),
     }
 }
 
@@ -322,7 +317,7 @@ pub(crate) fn focus_by_id(id: &str) {
 
 /// Full-bleed hero art with the logo, product name and the big action button.
 #[component]
-fn Hero(selected: RwSignal<usize>, hub: Hub) -> impl IntoView {
+fn Hero(selected: RwSignal<usize>, shell: Shell, hubs: [Hub; PRODUCTS.len()]) -> impl IntoView {
     view! {
         <section
             id="hero"
@@ -347,27 +342,17 @@ fn Hero(selected: RwSignal<usize>, hub: Hub) -> impl IntoView {
                 .collect_view()}
             <div class="hero__scrim" aria-hidden="true"></div>
             {move || {
-                let product = PRODUCTS[selected.get()];
+                let hub = hubs[selected.get()];
+                let product = hub.product;
+                let name = Signal::derive(move || hero_name(shell, product));
                 view! {
                     <div class="hero__content">
-                        <h1 class="hero__title" title=move || hero_name(hub, &product)>
-                            {move || hero_name(hub, &product)}
+                        <h1 class="hero__title" title=move || name.get()>
+                            {move || name.get()}
                         </h1>
                         <p class="hero__tagline">{product.tagline}</p>
                         <div class="hero__actions">
-                            {match product.status {
-                                Status::ComingSoon => view! {
-                                    <button class="action action--soon" type="button" disabled>
-                                        "Coming soon"
-                                    </button>
-                                    <p class="hero__meta">{product.meta}</p>
-                                }
-                                .into_any(),
-                                Status::Installable => {
-                                    let name = Signal::derive(move || hero_name(hub, &product));
-                                    view! { <ActionArea hub=hub name=name /> }.into_any()
-                                }
-                            }}
+                            <ActionArea hub=hub name=name />
                         </div>
                     </div>
                 }
@@ -383,17 +368,17 @@ fn News() -> impl IntoView {
         (
             "Launcher",
             "BuildMed Hub preview",
-            "The first build of the hub: a one-click setup for Windows, with MedSim on the way.",
+            "The first build of the hub: a one-click setup for Windows, and one place for every BuildMed product.",
         ),
         (
             "MedSim",
             "Laparoscopic training at home",
-            "MedSim, our laparoscopic surgery simulator, joins the hub after milestone 1.",
+            "MedSim, our laparoscopic surgery simulator, starts with a Development version. It is unfinished and changes often; Release comes later.",
         ),
         (
             "Updates",
-            "Small, verified updates",
-            "Products update in signed chunks, so a new build only downloads what changed.",
+            "Every build is checked",
+            "Each build is signed. BuildMed Hub checks its files when it installs them, and again before the product starts.",
         ),
     ];
 

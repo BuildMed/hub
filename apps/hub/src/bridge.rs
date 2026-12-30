@@ -131,6 +131,10 @@ pub enum Status {
     /// Removing the installed files (#22).
     Uninstalling,
     Paused {
+        /// What was being downloaded.
+        version: Version,
+        /// Set if a build is installed, so Play still works.
+        folder: Option<String>,
         done: u64,
         total: u64,
         /// Set when the daily download quota paused it (Unix seconds).
@@ -149,9 +153,99 @@ pub enum Status {
     Failed {
         error: HubError,
         folder: Option<String>,
-        /// A partial download is kept; Cancel discards it.
-        partial: bool,
+        /// What was stopped, if its files are kept: Resume continues it and
+        /// Cancel discards it.
+        partial: Option<Job>,
     },
+}
+
+/// What a stopped job was doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Job {
+    Install,
+    Repair,
+}
+
+/// The versions a product comes in (`docs/decisions.md`, 2026-12-30).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Version {
+    Release,
+    Development,
+}
+
+impl Version {
+    pub const ALL: [Self; 2] = [Self::Release, Self::Development];
+
+    /// The hub's name for it.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Release => "release",
+            Self::Development => "development",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Release => "Release",
+            Self::Development => "Development",
+        }
+    }
+
+    fn parse(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.key() == key)
+    }
+}
+
+/// Whether this player can install a version, and if not, why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Availability {
+    Available,
+    NotYet,
+    NotIncluded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Versions {
+    pub release: Availability,
+    pub development: Availability,
+}
+
+impl Versions {
+    pub fn get(self, version: Version) -> Availability {
+        match version {
+            Version::Release => self.release,
+            Version::Development => self.development,
+        }
+    }
+
+    /// The one to offer first: Release once there is one.
+    pub fn first(self) -> Version {
+        if self.release == Availability::NotYet {
+            Version::Development
+        } else {
+            Version::Release
+        }
+    }
+
+    fn read(value: &JsValue) -> Option<Self> {
+        let one = |name| match text(value, name)?.as_str() {
+            "available" => Some(Availability::Available),
+            "not_yet" => Some(Availability::NotYet),
+            "not_included" => Some(Availability::NotIncluded),
+            _ => None,
+        };
+        Some(Self {
+            release: one("release")?,
+            development: one("development")?,
+        })
+    }
+}
+
+/// The version installed, and its build's own version text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstalledVersion {
+    pub version: Version,
+    pub label: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,6 +253,11 @@ pub struct ProductView {
     pub product: String,
     pub status: Status,
     pub auto_update: bool,
+    pub versions: Versions,
+    pub installed: Option<InstalledVersion>,
+    /// The version a running or stopped job is for.
+    pub target: Option<Version>,
+    pub cpu_supported: bool,
 }
 
 impl ProductView {
@@ -186,6 +285,10 @@ impl ProductView {
             },
             "uninstalling" => Status::Uninstalling,
             "paused" => Status::Paused {
+                version: text(value, "version")
+                    .and_then(|v| Version::parse(&v))
+                    .unwrap_or(Version::Release),
+                folder: text(value, "folder"),
                 done: n("done_bytes"),
                 total: n("total_bytes"),
                 resume_at: number(value, "resume_at"),
@@ -201,7 +304,11 @@ impl ProductView {
             "failed" => Status::Failed {
                 error: HubError::read(&field(value, "error")),
                 folder: text(value, "folder"),
-                partial: flag(value, "partial").unwrap_or(false),
+                partial: match text(value, "partial").as_deref() {
+                    Some("install") => Some(Job::Install),
+                    Some("repair") => Some(Job::Repair),
+                    _ => None,
+                },
             },
             _ => return None,
         };
@@ -209,6 +316,18 @@ impl ProductView {
             product: text(value, "product")?,
             status,
             auto_update: flag(value, "auto_update").unwrap_or(true),
+            versions: Versions::read(&field(value, "versions"))?,
+            cpu_supported: flag(value, "cpu_supported").unwrap_or(true),
+            target: text(value, "target").and_then(|v| Version::parse(&v)),
+            installed: {
+                let installed = field(value, "installed");
+                text(&installed, "version")
+                    .and_then(|v| Version::parse(&v))
+                    .map(|version| InstalledVersion {
+                        version,
+                        label: text(&installed, "label").unwrap_or_default(),
+                    })
+            },
         })
     }
 }
@@ -271,17 +390,28 @@ pub async fn products() -> Result<Vec<ProductView>, HubError> {
     Ok(list.iter().filter_map(|v| ProductView::read(&v)).collect())
 }
 
-pub async fn offer(product: &str, folder: Option<String>) -> Result<Offer, HubError> {
+pub async fn offer(
+    product: &str,
+    version: Version,
+    folder: Option<String>,
+) -> Result<Offer, HubError> {
     let value = call(
         "install_offer",
-        &[("product", product.into()), ("folder", opt(folder))],
+        &[
+            ("product", product.into()),
+            ("version", version.key().into()),
+            ("folder", opt(folder)),
+        ],
     )
     .await?;
     Offer::read(&value).ok_or_else(unexpected)
 }
 
+/// Starts an install or a switch of version. `version` and `folder` are
+/// `None` to resume a stopped download.
 pub async fn install(
     product: &str,
+    version: Option<Version>,
     folder: Option<String>,
     auto_update: Option<bool>,
 ) -> Result<(), HubError> {
@@ -289,6 +419,7 @@ pub async fn install(
         "install_start",
         &[
             ("product", product.into()),
+            ("version", opt(version.map(|v| v.key().to_owned()))),
             ("folder", opt(folder)),
             (
                 "autoUpdate",
