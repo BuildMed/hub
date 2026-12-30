@@ -125,7 +125,12 @@ impl World {
         };
         publish(&build, &publish_dir, &release, &launch, keys.release()).unwrap();
         let embedded = keys
-            .write_trust(&publish_dir, &t, now() - 60, now() + 86_400)
+            .write_trust(
+                &publish_dir,
+                std::slice::from_ref(&t),
+                now() - 60,
+                now() + 86_400,
+            )
             .unwrap();
 
         let state = root.join("state");

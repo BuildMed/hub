@@ -142,7 +142,7 @@ impl Options {
     pub fn new(now: u64) -> Self {
         Self {
             products: vec!["hub-test-app".into(), "medsim".into()],
-            channels: vec!["stable".into()],
+            channels: vec!["development".into(), "stable".into()],
             valid_days: DEFAULT_VALID_DAYS,
             now,
         }

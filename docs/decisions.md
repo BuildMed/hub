@@ -562,3 +562,20 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 |---|---|
 | macOS runner shortages | **The owner chose to use their MacBook Air as a temporary CI runner**, after GitHub cancelled the macOS job on `main` five times in one afternoon without giving it a machine, and knowing the risk of a personal computer serving a public repo. The repository variable `CI_MAC_SELF_HOSTED` switches it on; it's off by default. The rules are in `docs/ci-mac-runner.md`. |
 | Protection | **Every outside contributor's workflow run now needs approval** (it was first-time contributors only). The runner takes one job, then unregisters, and is online only while needed. A fork's pull request goes to GitHub's machines even with the switch on. |
+
+## 2026-12-30 (MedSim's Development version; the owner, with the captain on the details)
+
+| Topic | Decision |
+|---|---|
+| Product | **MedSim is the first real product in the hub**, product ID `medsim`. It is now a Rust program for Windows; the Unreal version the older sections and `docs/handoff.md` describe is no longer the one that ships. |
+| Versions | **Each product offers Release and Development.** Release shows "Not available yet" until one exists. Development is unfinished, and the hub says so. |
+| Tracks | **`development/windows-x86_64` beside `stable/windows-x86_64`** (captain). "Release" in the hub is the `stable` channel. This replaces "One track for now" (2026-12-02). Each track has its own release sequence, rollback floor and download permission; stored chunks are shared. |
+| Access | **An account and a licence are required, and a licence says whether it includes Development.** |
+| Licence check | **Online at every start.** This replaces "always launch offline" (2026-12-18) for products that need a licence. Losing the connection during play doesn't stop a running session (captain). |
+| Copied folders | **The product itself also refuses to start without a signed pass from the hub.** That stops casual copying, not someone who modifies the program. |
+| Builds | **Published automatically once a day**, skipping unchanged builds, and a bad build can be pulled back (captain). |
+| Updates | **On by default and switchable per product**, applied while the product is closed. |
+| Player files | **MedSim keeps settings and recordings outside its install folder**, in `%LOCALAPPDATA%\BuildMed\MedSim\` (captain). The hub's refusal of extra files in a build stays as strict as it is. |
+| Order | **The Hub Test App proves each step before MedSim uses it** (captain). |
+| Windows certificate | **Not yet.** |
+| Reviews | **While Codex Hub is out of usage, a fresh, read-only Claude Opus 5.6 reviews each PR** (owner). This waives the different-model-family rule for that time, and Gemini isn't used instead. The effort and the merge bar don't change, and each review record says Codex was out. |

@@ -472,7 +472,7 @@ mod tests {
             Command::Generate { out, options } => {
                 assert_eq!(out, PathBuf::from("keys"));
                 assert_eq!(options.products, ["hub-test-app", "medsim"]);
-                assert_eq!(options.channels, ["stable"]);
+                assert_eq!(options.channels, ["development", "stable"]);
                 assert_eq!(options.valid_days, hub_keys::DEFAULT_VALID_DAYS);
                 assert_eq!(options.now, 1000);
             }

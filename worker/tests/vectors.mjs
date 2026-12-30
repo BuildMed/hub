@@ -1,5 +1,5 @@
 // Port of the portal's pass-vectors cases. Rust reads stdout through a pipe.
-import { issuer, track } from "./passes.mjs";
+import { development, issuer, track } from "./passes.mjs";
 import { randomUUID } from "node:crypto";
 
 const now = 1700000000;
@@ -15,6 +15,13 @@ add("expired", false, { now: claims.exp });
 add("future", false, { now: now - 1 });
 add("wrong product", false, { product: "hub-test-app" });
 add("wrong track", false, { track: "stable/linux-x86_64" });
+const developmentPass = token({ track: development });
+add("development pass on its own track", true, { pass: developmentPass, track: development });
+add("development pass on the stable track", false, { pass: developmentPass });
+add("stable pass on the development track", false, { track: development });
+for (const track of ["development", "Development/windows-x86_64", "development/linux-x86_64", "development/windows-x86_64/"]) {
+  add("unknown track " + track, false, { pass: token({ track }), track });
+}
 const [h, , s] = pass.split(".");
 add("tampered account", false, { pass: [h, token({ sub: randomUUID() }).split(".")[1], s].join(".") });
 add("padding", false, { pass: pass + "==" });

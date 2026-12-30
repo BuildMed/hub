@@ -81,9 +81,23 @@ id_type!(
     BuildId
 );
 id_type!(
-    /// A release channel. One track for now (`docs/decisions.md`), but records carry it.
+    /// A release channel. The hub offers two, [`Channel::release`] and
+    /// [`Channel::development`] (`docs/decisions.md`, 2026-12-30); records may
+    /// name any.
     Channel
 );
+
+impl Channel {
+    /// `stable`: the versions players see as "Release".
+    pub fn release() -> Self {
+        Self("stable".into())
+    }
+
+    /// `development`: unfinished builds, for licences that include them.
+    pub fn development() -> Self {
+        Self("development".into())
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -137,7 +151,9 @@ mod tests {
 
     #[test]
     fn channels_pass_the_same_rules() {
-        assert_eq!(Channel::parse("stable").unwrap().as_str(), "stable");
+        for channel in [Channel::release(), Channel::development()] {
+            assert_eq!(Channel::parse(channel.as_str()), Ok(channel));
+        }
         assert_eq!(
             Channel::parse("aux"),
             Err(IdError::Path(PathError::ReservedName))

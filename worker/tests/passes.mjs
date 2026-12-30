@@ -2,6 +2,7 @@
 import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
 
 export const track = "stable/windows-x86_64";
+export const development = "development/windows-x86_64";
 export function issuer(iat = Math.floor(Date.now() / 1000) - 5) {
   const pair = generateKeyPairSync("ed25519");
   const header = { alg: "EdDSA", typ: "buildmed-licence-pass+jwt", kid: "test-pass" };

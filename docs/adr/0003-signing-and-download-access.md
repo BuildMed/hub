@@ -3,6 +3,7 @@
 - **Status:** accepted, 2026-12-18
 - **Decided by:** the owner (key offline on the signing PC with a backup; tester key and Worker; hard $0 cap). Key split set by the chief of staff from the second opinion.
 - **Second opinion:** Codex GPT-6.2 Sol, high: agree with changes
+- **Development track amendment, 2026-12-30.** A second track beside `stable` (`docs/decisions.md`). No format changed.
 - **Download access amendment, 2026-12-20 (#89)**. Claude Opus 5.5 at high effort gave the cross-family second opinion in batch review C of PR #121.
 
 ## Decision
@@ -39,7 +40,7 @@ The Worker authorises each GET, HEAD and range request before reading the reques
 
 The issuer signs a compact v1 JWS with a dedicated online Ed25519 key, separate from the three offline pairs. The Worker accepts at most 1024 ASCII bytes, uses `kid` only to select a public key pinned in `LICENCE_PASS_KEYS`, verifies the original signing input and requires the exact v1 header and claims. An empty map disables passes. Checking locally avoids a call to the issuer for each chunk. A pass must satisfy `0 < exp - iat <= 300` and `iat <= now < exp` in whole Unix seconds. Revocation blocks renewal. Expiry stops new requests immediately and lets an existing stream finish.
 
-A valid pass permits shared `roots/<positive version>.json` and `.sig` files. It also permits `release.json`, `release.sig`, `key-auth.json` and `key-auth.sig` under exactly `releases/<product>/<channel>/<os>-<arch>/`. The Worker matches whole segments. V1 accepts only `stable/windows-x86_64`. Other paths are denied except for the indexed objects below.
+A valid pass permits shared `roots/<positive version>.json` and `.sig` files. It also permits `release.json`, `release.sig`, `key-auth.json` and `key-auth.sig` under exactly `releases/<product>/<channel>/<os>-<arch>/`. The Worker matches whole segments. V1 accepts `stable/windows-x86_64` and, since 2026-12-30, `development/windows-x86_64`; a pass opens only the track it names, so the issuer decides who gets Development. Other paths are denied except for the indexed objects below.
 
 Until #90, tester keys remain an alternative with bucket-wide access. Workers KV stores a hash of each key and its status. Revocation takes effect once KV propagates it. The Rust engine keeps tester keys in the OS credential store, outside the webview. Keep bearer credentials out of URLs and logs.
 

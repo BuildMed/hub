@@ -52,7 +52,6 @@ use throttle::Throttled;
 /// The products the hub can install now. MedSim is "Coming soon" and lives
 /// only in the UI's catalog.
 pub const INSTALLABLE: [&str; 1] = ["hub-test-app"];
-const CHANNEL: &str = "stable";
 /// The event every [`ProductView`] change goes out on.
 pub const EVENT: &str = "hub://product";
 
@@ -792,7 +791,7 @@ impl<P: Spawn + 'static> Library<P> {
         })?;
         Ok(Track {
             product: product.clone(),
-            channel: Channel::parse(CHANNEL).expect("a valid channel"),
+            channel: Channel::release(),
             os,
             arch,
         })

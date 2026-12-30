@@ -62,12 +62,12 @@ impl Source {
         let keys = DevKeys::generate();
         keys.write_trust(
             &dir.join("out"),
-            &EngineTrack {
+            &[Channel::release(), Channel::development()].map(|channel| EngineTrack {
                 product: ProductId::parse("hub-test-app").unwrap(),
-                channel: Channel::parse("stable").unwrap(),
+                channel,
                 os: Os::Windows,
                 arch: Arch::X86_64,
-            },
+            }),
             NOW - 86_400,
             NOW + 365 * 86_400,
         )
@@ -776,6 +776,70 @@ fn prune_keeps_what_releases_need_and_deletes_only_after_planning_again() {
 
     // A stale plan is refused.
     assert!(prune::apply(&store, &plan, later + 2 * 86_400).is_err());
+}
+
+/// `development` beside `stable`: chunks are shared, everything that says who
+/// may download what is per track, and pruning counts both tracks.
+#[test]
+fn development_is_published_beside_stable_without_touching_it() {
+    const DEVELOPMENT: &str = "releases/hub-test-app/development/windows-x86_64";
+    let s3 = FakeS3::start();
+    let store = s3.store();
+    let src = Source::new("development");
+    let upload = |channel: &str| {
+        let mut req = request(&src.out());
+        req.track.channel = channel.into();
+        upload::upload(&store, &usage(), &Budget::default(), &req).unwrap();
+    };
+    s3.set_clock(NOW);
+    src.publish("v1", 5);
+    upload("stable");
+    let stable: Vec<_> = s3
+        .objects()
+        .into_keys()
+        .filter(|k| !k.starts_with("locks/"))
+        .map(|k| (k.clone(), s3.get(&k).unwrap()))
+        .collect();
+
+    // Its own sequence, from 1, though `stable` is at 5.
+    let build = src.dir.join("build-development");
+    stage_test_app("v2", &build);
+    let mut r = release("v2", 1);
+    r.channel = "development".into();
+    publish(&build, &src.out(), &r, &launch(), src.keys.release()).unwrap();
+    upload("development");
+
+    for (key, bytes) in &stable {
+        assert_eq!(s3.get(key).as_ref(), Some(bytes), "{key} changed");
+    }
+    let record = s3.get(&format!("{DEVELOPMENT}/release.json")).unwrap();
+    let record = ReleaseRecord::parse(&record).unwrap();
+    assert_eq!(record.channel(), &Channel::development());
+    let digest = record.descriptor().blake3().to_string();
+    let shard = format!("descriptors/{}", &digest[..2]);
+    let row = |track: &str| {
+        s3.get(&format!(
+            "membership/v1/hub-test-app/{track}/windows-x86_64/{shard}"
+        ))
+        .is_some_and(|b| {
+            b.windows(32)
+                .any(|w| w == record.descriptor().blake3().as_bytes())
+        })
+    };
+    assert!(row("development"));
+    assert!(!row("stable"), "a stable pass must not reach this build");
+
+    // Pruning long after expiry keeps the newest of each track.
+    let policy = Policy {
+        keep_per_track: 1,
+        ..Policy::default()
+    };
+    let plan = prune::plan(&store, policy, NOW + 60 * 86_400).unwrap();
+    assert_eq!(
+        plan.kept_releases,
+        [format!("{DEVELOPMENT}@1-1"), format!("{PREFIX}@1-5")]
+    );
+    assert!(plan.delete.is_empty(), "{:?}", plan.delete);
 }
 
 #[test]

@@ -12,6 +12,7 @@
 //! Where the real roots and key authorisations are uploaded is #16's and
 //! #17's; this module is for development and tests only.
 
+use std::collections::BTreeSet;
 use std::io;
 use std::path::Path;
 
@@ -48,13 +49,14 @@ impl DevKeys {
         &self.release
     }
 
-    /// Writes `roots/1.json` and `.sig`, and the track's `key-auth.json` and
-    /// `.sig`, into `out`, valid from `issued_at` to `expires_at` (Unix
-    /// seconds). Returns the embedded trust values (`embedded.json`).
+    /// Writes `roots/1.json` and `.sig` into `out`, and one authorisation for
+    /// all of `tracks` as each track's `key-auth.json` and `.sig`, valid from
+    /// `issued_at` to `expires_at` (Unix seconds). Returns the embedded trust
+    /// values (`embedded.json`).
     pub fn write_trust(
         &self,
         out: &Path,
-        track: &Track,
+        tracks: &[Track],
         issued_at: u64,
         expires_at: u64,
     ) -> io::Result<Vec<u8>> {
@@ -67,28 +69,31 @@ impl DevKeys {
             "epochs": [{ "epoch": 1, "key": self.release.public_key(), "status": "authorised" }],
         }))?;
         let root_sig = self.root.sign(&root, ROOT);
+        let products: BTreeSet<_> = tracks.iter().map(|t| t.product.as_str()).collect();
+        let channels: BTreeSet<_> = tracks.iter().map(|t| t.channel.as_str()).collect();
         let auth = serde_json::to_vec_pretty(&json!({
             "schema": 1,
             "root_version": 1,
             "epoch": 1,
             "key": self.release.public_key(),
-            "products": [track.product.as_str()],
-            "channels": [track.channel.as_str()],
+            "products": products,
+            "channels": channels,
             "issued_at": issued_at,
             "expires_at": expires_at,
         }))?;
         let auth_sig = self.root.sign(&auth, KEY_AUTH);
 
         let roots = out.join("roots");
-        let mut track_dir = out.to_owned();
-        track_dir.extend(track.prefix().split('/'));
-        for dir in [&roots, &track_dir] {
-            create_plain_dir(out, dir)?;
-        }
+        create_plain_dir(out, &roots)?;
         write_new(&roots.join("1.json"), &root)?;
         write_new(&roots.join("1.sig"), root_sig.as_bytes())?;
-        write_new(&track_dir.join("key-auth.json"), &auth)?;
-        write_new(&track_dir.join("key-auth.sig"), auth_sig.as_bytes())?;
+        for track in tracks {
+            let mut dir = out.to_owned();
+            dir.extend(track.prefix().split('/'));
+            create_plain_dir(out, &dir)?;
+            write_new(&dir.join("key-auth.json"), &auth)?;
+            write_new(&dir.join("key-auth.sig"), auth_sig.as_bytes())?;
+        }
 
         let embedded = serde_json::to_vec_pretty(&json!({
             "schema": 1,

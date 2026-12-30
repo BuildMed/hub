@@ -1,7 +1,7 @@
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { startWorker } from "./harness.mjs";
-import { issuer, shard, track } from "./passes.mjs";
+import { development, issuer, shard, track } from "./passes.mjs";
 
 const { keys, token, claims } = issuer();
 const pass = token();
@@ -106,5 +106,36 @@ test("GET, HEAD and ranges require typed membership, including on cache hits", a
     await worker.bucket.put(index, shard(index, [[digest, claims.exp], [other, claims.exp]]));
     assert.equal(await (await fetch(kind + "/" + other)).text(), "new");
     assert.equal(await (await fetch(key, await worker.issue())).text(), "abcdef");
+  }
+});
+
+test("a pass opens only the track it was signed for", async () => {
+  const passes = { [track]: pass, [development]: token({ track: development }) };
+  const digests = { [track]: "cd".repeat(32), [development]: "cd" + "ee".repeat(31) };
+  const shared = "cd" + "11".repeat(31);
+  await worker.bucket.put("chunks/" + shared, "shared");
+  for (const own of [track, development]) {
+    await worker.bucket.put(`releases/medsim/${own}/release.json`, own);
+    for (const kind of ["chunks", "descriptors"]) {
+      const index = `membership/v1/medsim/${own}/${kind}/cd`;
+      // Rows are sorted by digest, as the publisher writes them.
+      const rows = [[digests[own], claims.exp], [shared, claims.exp]].sort(([a], [b]) => (a < b ? -1 : 1));
+      await worker.bucket.put(index, shard(index, rows));
+      await worker.bucket.put(kind + "/" + digests[own], own);
+    }
+  }
+  for (const [own, other] of [[track, development], [development, track]]) {
+    const read = (key, method) => fetch(key, passes[own], method);
+    assert.equal(await (await read(`releases/medsim/${own}/release.json`)).text(), own);
+    assert.equal(await (await read("chunks/" + shared)).text(), "shared");
+    for (const kind of ["chunks", "descriptors"]) {
+      assert.equal(await (await read(kind + "/" + digests[own])).text(), own);
+      for (const method of ["GET", "HEAD"]) {
+        assert.equal((await read(kind + "/" + digests[other], method)).status, 403);
+      }
+    }
+    for (const file of ["release.json", "release.sig", "key-auth.json", "key-auth.sig"]) {
+      assert.equal((await read(`releases/medsim/${other}/${file}`, "HEAD")).status, 403);
+    }
   }
 });
