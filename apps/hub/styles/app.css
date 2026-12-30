@@ -487,7 +487,7 @@ h3 {
 /* Wide enough for the big button, its Manage button and a folder line. */
 .hero__content {
   width: min(660px, 100%);
-  padding: 0 var(--gutter) clamp(28px, 5vh, 48px);
+  padding: 24px var(--gutter) clamp(28px, 5vh, 48px);
 }
 
 .hero__title {
@@ -633,9 +633,20 @@ h3 {
   outline-offset: 3px;
 }
 
+/* Play beside Resume or Update. */
+.action--second {
+  border-color: var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text);
+}
+
 @media (hover: hover) and (pointer: fine) {
   .action:hover:not(:disabled):not(.action--progress) {
     background: var(--accent-hover);
+  }
+
+  .action--second:hover:not(:disabled):not(.action--progress) {
+    background: var(--surface-3);
   }
 }
 

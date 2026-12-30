@@ -108,6 +108,8 @@ pub struct Hub {
     /// `None` until the hub has answered.
     pub status: RwSignal<Option<Status>>,
     pub auto_update: RwSignal<bool>,
+    /// The version text of an update that can be installed.
+    update: RwSignal<Option<String>>,
     /// A one-off message about the last action (a refused Pause, say).
     pub notice: RwSignal<Option<String>>,
     /// Cancel asks once more before it discards a download (#108). It
@@ -165,6 +167,7 @@ impl Hub {
             picked: RwSignal::new(None),
             status: RwSignal::new(None),
             auto_update: RwSignal::new(true),
+            update: RwSignal::new(None),
             notice: RwSignal::new(None),
             confirm_cancel: TwoPress::new(),
             menu_open: RwSignal::new(false),
@@ -177,6 +180,7 @@ impl Hub {
 
     fn apply(&self, view: bridge::ProductView) {
         self.auto_update.set(view.auto_update);
+        self.update.set(view.update);
         self.cpu_supported.set(view.cpu_supported);
         self.set_versions(view.versions, view.installed);
         self.target.set(view.target);
@@ -223,6 +227,12 @@ impl Hub {
             None if self.status.with(has_build) => self.picked.get(),
             None => None,
         }
+    }
+
+    /// Whether the running download is an update of the installed version.
+    fn updating(&self) -> bool {
+        let installed = self.installed.with(|i| i.as_ref().map(|i| i.version));
+        installed.is_some() && self.target.get() == installed
     }
 
     /// Whether the player could go back to the version they have now.
@@ -273,7 +283,7 @@ impl Hub {
             handle.clear();
         }
         self.ticker.set_value(None);
-        if matches!(state, "downloading" | "repairing") {
+        if matches!(state, "downloading" | "updating" | "repairing") {
             // A progress event every 250 ms, as the engine sends them.
             let hub = *self;
             let handle = set_interval_with_handle(
@@ -295,9 +305,11 @@ impl Hub {
         let scene = demo::scene(self.product.id, data, state);
         self.cpu_supported
             .set(state != "no-avx2" || self.product.needs.is_empty());
+        self.target
+            .set(demo::target(&status, installed.as_ref().map(|i| i.version)));
         self.set_versions(versions, installed);
-        self.target.set(demo::target(&status));
         self.picked.set(scene.picked);
+        self.update.set(scene.update);
         self.set_status(status);
         self.shell.dialog.set(dialog);
         self.notice.set(None);
@@ -426,6 +438,22 @@ impl Hub {
             return;
         }
         spawn_local(async move { hub.report(bridge::cancel_play(hub.product.id).await) });
+    }
+
+    /// Whether the product updates by itself.
+    pub fn set_auto_update(&self, on: bool) {
+        let hub = *self;
+        hub.auto_update.set(on);
+        if hub.demo_data().is_some() {
+            return;
+        }
+        spawn_local(async move {
+            let result = bridge::set_auto_update(hub.product.id, on).await;
+            if result.is_err() {
+                hub.auto_update.set(!on);
+            }
+            hub.report(result);
+        });
     }
 
     /// Continues what was stopped.
@@ -710,6 +738,7 @@ fn offers_menu(phase: &Phase) -> bool {
 pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
     let phase = Memo::new(move |_| phase_of(hub.status.get(), hub.action.get()));
     let switching = Memo::new(move |_| hub.switching_to());
+    let has_update = Memo::new(move |_| hub.update.with(Option::is_some));
     let has_menu = Memo::new(move |_| offers_menu(&phase.get()));
     let running = Signal::derive(move || phase.get() == Phase::Running);
     // A notice is about one moment: it goes when the phase moves on.
@@ -888,6 +917,23 @@ pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
             }
             .into_any()
         }
+        phase @ (Phase::Installed { .. } | Phase::Failed { folder: Some(_), partial: None, .. })
+            if has_update.get() && retriable(&phase) =>
+        {
+            view! {
+                <button
+                    id=ACTION_ID
+                    class="action"
+                    type="button"
+                    on:click=move |_| hub.install(None, None, None)
+                >
+                    {icon(DOWNLOAD_ICON)}
+                    "Update"
+                </button>
+                {play_button(hub, None)}
+            }
+            .into_any()
+        }
         Phase::Installed { .. } | Phase::Failed { folder: Some(_), .. } => {
             play_button(hub, Some(ACTION_ID)).into_any()
         }
@@ -921,11 +967,18 @@ pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
     }
 }
 
+/// Whether Update could work now: not if the last try needs a newer hub.
+fn retriable(phase: &Phase) -> bool {
+    !matches!(phase, Phase::Failed { error, .. } if !can_retry(&error.kind))
+}
+
+/// Without an ID it is the second button, beside Resume or Update.
 fn play_button(hub: Hub, id: Option<&'static str>) -> impl IntoView {
     view! {
         <button
             id=id
-            class="action action--play"
+            class="action"
+            class:action--second=id.is_none()
             type="button"
             disabled=move || !hub.cpu_supported.get()
             on:click=move |_| hub.play()
@@ -1185,12 +1238,14 @@ fn StatusDetail(hub: Hub, phase: Memo<Phase>, name: Signal<String>) -> impl Into
                 {if repair { "Getting the repair ready…" } else { "Getting the release ready…" }}
             </p>
             {controls(hub, true, repair)}
+            {update_hint(hub)}
         }
         .into_any(),
         // Activation is short and can't be stopped halfway, so it has no controls.
         Phase::Installing { activating } => view! {
             <p class="status__line">{line}</p>
             {(!activating).then(|| controls(hub, true, false))}
+            {(!activating).then(|| update_hint(hub))}
         }
         .into_any(),
         Phase::Repairing { activating } => view! {
@@ -1235,6 +1290,14 @@ fn StatusDetail(hub: Hub, phase: Memo<Phase>, name: Signal<String>) -> impl Into
                         </p>
                     }
                 })}
+            {move || {
+                let label = hub.update.get().filter(|_| hub.switching_to().is_none())?;
+                Some(view! {
+                    <p class="status__line">
+                        {format!("{} {label} is available.", hub.version().label())}
+                    </p>
+                })
+            }}
             <p class="hero__meta">
                 {move || match hub.installed.get() {
                     Some(i) => format!("{} {}, installed in", i.version.label(), i.label),
@@ -1263,6 +1326,15 @@ fn StatusDetail(hub: Hub, phase: Memo<Phase>, name: Signal<String>) -> impl Into
             partial,
         } => view! { <ErrorBox hub=hub error=error installed=folder.is_some() partial=partial /> }
             .into_any(),
+    }
+}
+
+/// While an update downloads: how to play meanwhile.
+fn update_hint(hub: Hub) -> impl IntoView {
+    move || {
+        hub.updating().then(|| {
+            view! { <p class="status__hint">"This is an update. To play now, pause it."</p> }
+        })
     }
 }
 

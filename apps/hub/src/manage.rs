@@ -1,7 +1,8 @@
-//! The product's Manage menu (#117): Repair and Uninstall, beside Play.
+//! The product's Manage menu (#117): updating by itself (#20), Repair and
+//! Uninstall, beside Play.
 //!
 //! A menu button in the WAI-ARIA pattern: the trigger opens a `role="menu"`
-//! of two items, focus moves into it, the arrow keys, Home and End move
+//! of a check item and two actions, focus moves into it, the arrow keys, Home and End move
 //! between the items, Esc closes it and hands focus back to the trigger, and
 //! a press outside closes it. Uninstall can't be undone, so it uses the same
 //! two-press confirmation as Cancel (#108): its first press arms it, a
@@ -18,14 +19,17 @@ use crate::install::Hub;
 
 pub const TRIGGER_ID: &str = "manage-trigger";
 const MENU_ID: &str = "manage-menu";
+const UPDATES_ID: &str = "manage-updates";
 const REPAIR_ID: &str = "manage-repair";
 pub const UNINSTALL_ID: &str = "manage-uninstall";
 const UNINSTALL_HINT_ID: &str = "manage-uninstall-hint";
 const RUNNING_NOTE_ID: &str = "manage-running";
 /// The menu's items, top to bottom, for the arrow keys.
-const ITEMS: [&str; 2] = [REPAIR_ID, UNINSTALL_ID];
+const ITEMS: [&str; 3] = [UPDATES_ID, REPAIR_ID, UNINSTALL_ID];
 
 const DOTS_ICON: &str = "M5.5 12h.01M12 12h.01M18.5 12h.01";
+const ON_ICON: &str = "M5 5h14v14H5zM8.5 12l2.5 2.5 4.5-5";
+const OFF_ICON: &str = "M5 5h14v14H5z";
 const REPAIR_ICON: &str =
     "M12 3.5l7 2.8v5.2c0 4.2-2.9 7.6-7 9-4.1-1.4-7-4.8-7-9V6.3zM9 12l2.2 2.2L15.5 10";
 const UNINSTALL_ICON: &str = "M4.5 7h15M9.5 7V4.5h5V7M6.5 7l.9 12.5h9.2L17.5 7M10 11v5M14 11v5";
@@ -82,7 +86,7 @@ pub fn open_at(hub: Hub, item: &'static str) {
 }
 
 /// The Manage button and its menu. `running`: the product is running, so
-/// both items are unavailable and the menu says why.
+/// Repair and Uninstall are unavailable and the menu says why.
 #[component]
 pub fn ManageMenu(hub: Hub, running: Signal<bool>, name: Signal<String>) -> impl IntoView {
     let open = hub.menu_open;
@@ -182,13 +186,13 @@ pub fn ManageMenu(hub: Hub, running: Signal<bool>, name: Signal<String>) -> impl
                 // Only while the menu exists, so it never names a missing element.
                 aria-controls=move || open.get().then_some(MENU_ID)
                 aria-label=move || format!("Manage {}", name.get())
-                title="Repair or uninstall"
+                title="Updates, repair and uninstall"
                 on:keydown=on_trigger_key
                 on:click=move |_| {
                     if open.get_untracked() {
                         close(false);
                     } else {
-                        open_at(hub, REPAIR_ID);
+                        open_at(hub, UPDATES_ID);
                     }
                 }
             >
@@ -209,6 +213,27 @@ pub fn ManageMenu(hub: Hub, running: Signal<bool>, name: Signal<String>) -> impl
                         aria-describedby=move || running.get().then_some(RUNNING_NOTE_ID)
                         on:keydown=on_menu_key
                     >
+                        // A check item: it changes in place and the menu stays.
+                        <button
+                            id=UPDATES_ID
+                            class="manage__item"
+                            type="button"
+                            role="menuitemcheckbox"
+                            tabindex="-1"
+                            aria-checked=move || hub.auto_update.get().to_string()
+                            on:click=move |_| hub.set_auto_update(!hub.auto_update.get_untracked())
+                        >
+                            {move || {
+                                icon(if hub.auto_update.get() { ON_ICON } else { OFF_ICON }, 18, "2")
+                            }}
+                            <span class="manage__text">
+                                <span class="manage__label">"Update automatically"</span>
+                                <span class="manage__detail">
+                                    "Install new versions while it's closed"
+                                </span>
+                            </span>
+                        </button>
+                        <div class="manage__separator" role="separator"></div>
                         <button
                             id=REPAIR_ID
                             class="manage__item"
@@ -252,15 +277,19 @@ pub fn ManageMenu(hub: Hub, running: Signal<bool>, name: Signal<String>) -> impl
                                 <span class="manage__label">
                                     {move || if armed() { "Uninstall now" } else { "Uninstall" }}
                                 </span>
-                                <span class="manage__detail">
-                                    "Remove the installed files. Files you added stay."
-                                </span>
+                                // The hint below takes its place, so the menu
+                                // still fits a small window.
+                                <Show when=move || !armed()>
+                                    <span class="manage__detail">
+                                        "Remove it from this PC. Files you added stay."
+                                    </span>
+                                </Show>
                             </span>
                         </button>
                     </div>
                     <Show when=armed>
                         <p id=UNINSTALL_HINT_ID class="manage__hint" role="status">
-                            {move || format!("Press again to remove {} from this PC. Esc keeps it.", name.get())}
+                            "Press again to remove it from this PC. Esc keeps it."
                         </p>
                     </Show>
                 </div>

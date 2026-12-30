@@ -264,6 +264,8 @@ pub struct ProductView {
     pub product: String,
     pub status: Status,
     pub auto_update: bool,
+    /// The version text of an update that can be installed.
+    pub update: Option<String>,
     pub versions: Versions,
     pub installed: Option<InstalledVersion>,
     /// The version a running or stopped job is for.
@@ -330,6 +332,7 @@ impl ProductView {
             product: text(value, "product")?,
             status,
             auto_update: flag(value, "auto_update").unwrap_or(true),
+            update: text(value, "update"),
             versions: Versions::read(&field(value, "versions"))?,
             cpu_supported: flag(value, "cpu_supported").unwrap_or(true),
             target: text(value, "target").and_then(|v| Version::parse(&v)),
@@ -468,6 +471,16 @@ pub async fn cancel_play(product: &str) -> Result<(), HubError> {
     call("product_play_cancel", &[("product", product.into())])
         .await
         .map(|_| ())
+}
+
+/// Turns updating by itself on or off for one product.
+pub async fn set_auto_update(product: &str, on: bool) -> Result<(), HubError> {
+    call(
+        "product_auto_update",
+        &[("product", product.into()), ("on", on.into())],
+    )
+    .await
+    .map(|_| ())
 }
 
 /// Starts a repair (#21). Progress and the outcome arrive on `hub://product`.
