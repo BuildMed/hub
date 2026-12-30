@@ -28,7 +28,7 @@ impl Data {
 }
 
 /// The states the switcher offers, by URL key and label.
-pub const STATES: [(&str, &str); 51] = [
+pub const STATES: [(&str, &str); 55] = [
     ("empty", "Empty library"),
     ("not-installed", "Not installed"),
     ("dialog", "Install to"),
@@ -44,6 +44,10 @@ pub const STATES: [(&str, &str); 51] = [
     ("disk-full", "Disk full"),
     ("verification", "Verification"),
     ("installed", "Installed"),
+    ("starting", "Starting"),
+    ("licence-offline", "Play: licence not checked"),
+    ("licence-needed", "Play: licence needed"),
+    ("start-failed", "Play: didn't start"),
     ("running", "Running"),
     // Repair and Uninstall (#117).
     ("menu", "Manage menu"),
@@ -184,6 +188,7 @@ pub fn versions(
     let on_disk = matches!(
         status,
         Status::Installed { .. }
+            | Status::Starting { .. }
             | Status::Running { .. }
             | Status::Repairing { .. }
             | Status::Paused {
@@ -380,6 +385,21 @@ pub fn status(product: &str, data: Data, state: &str) -> (Status, bool) {
             folder: None,
             partial: Some(Job::Install),
         },
+        "starting" => Status::Starting {
+            folder: folder(product, data),
+        },
+        "licence-offline" => failed_installed(
+            "licence_check",
+            "Your licence is checked online each time this product starts, and BuildMed can't be reached. Check your internet connection, then try again.",
+        ),
+        "licence-needed" => failed_installed(
+            "licence",
+            "You need a licence that includes Development to play this version.",
+        ),
+        "start-failed" => failed_installed(
+            "other",
+            "The product didn't start as it should, so BuildMed Hub closed it. Try again; if it keeps happening, repair it.",
+        ),
         "in-use" => failed_installed(
             "in_use",
             "The product is still running, or something it started still has its files open. Close it, then try again.",
@@ -449,7 +469,8 @@ pub fn scene(product: &str, data: Data, state: &str) -> Scene {
             Some(Action::Repair)
         }
         "in-use" | "uninstalling" | "uninstalled" => Some(Action::Uninstall),
-        "launch-failed" | "repair-stopped" => Some(Action::Play),
+        "launch-failed" | "repair-stopped" | "licence-offline" | "licence-needed"
+        | "start-failed" => Some(Action::Play),
         "switch-failed" => Some(Action::Install),
         _ => None,
     };

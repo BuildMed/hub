@@ -61,7 +61,7 @@ Remove-Item Env:\BUILDMED_HUB_WORKER_URL
 
 The script runs `cargo tauri build` in `apps\hub` and fails if a build path is left in what ships; a plain `cargo tauri build` stops before bundling ([`docs/crash-reports.md`](crash-reports.md), "Readable stack traces"). Keep `target\release\buildmed_hub.pdb` with an installer that reports crashes.
 
-The address is compiled in (`apps/hub/src-tauri/src/config.rs`): cargo rebuilds the hub when the variable changes, and a build made without it says "Product downloads aren't set up in this build of BuildMed Hub yet." Check it went in: `Select-String -Path "target\release\BuildMed Hub.exe" -Pattern "dl.buildmed.org" -SimpleMatch -Quiet` → `True`. The installer is `target\release\bundle\nsis\BuildMed Hub_0.1.0_x64-setup.exe`. The hub also embeds the real root (`keys/embedded.json`) and the updater key, whatever the variable says.
+The address is compiled in (`apps/hub/src-tauri/src/config.rs`): cargo rebuilds the hub when the variable changes, and a build made without it says "Product downloads aren't set up in this build of BuildMed Hub yet." Check it went in: `Select-String -Path "target\release\BuildMed Hub.exe" -Pattern "dl.buildmed.org" -SimpleMatch -Quiet` → `True`. The installer is `target\release\bundle\nsis\BuildMed Hub_<version>_x64-setup.exe`. The hub also embeds the real root (`keys/embedded.json`) and the updater key, whatever the variable says.
 
 Then send the tester key to Andor privately (its contents only; the clipboard is enough) and delete `~/andor.key.txt` on the Linux PC after the run.
 

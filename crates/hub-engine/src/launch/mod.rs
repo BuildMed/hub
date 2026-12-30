@@ -667,7 +667,8 @@ impl<P: Spawn> Launcher<P> {
         self
     }
 
-    fn is_checked(&self, product: &ProductId) -> bool {
+    /// Whether `product` has the launch check.
+    pub fn is_checked(&self, product: &ProductId) -> bool {
         CHECKED_PRODUCTS.contains(&product.as_str()) || self.also_checked.contains(product)
     }
 
