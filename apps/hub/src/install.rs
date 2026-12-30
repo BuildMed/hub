@@ -13,7 +13,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 
 use crate::bridge::{
-    self, Availability, HubError, InstalledVersion, Kept, KeptKind, Offer, Status, Step,
+    self, Availability, HubError, InstalledVersion, Job, Kept, KeptKind, Offer, Status, Step,
     UninstallReport, Version, Versions,
 };
 use crate::confirm::{self, TwoPress};
@@ -95,6 +95,8 @@ pub struct Hub {
     /// The versions the player can choose between, once the hub has said.
     pub versions: RwSignal<Option<Versions>>,
     pub installed: RwSignal<Option<InstalledVersion>>,
+    /// The version a running or stopped job is for.
+    target: RwSignal<Option<Version>>,
     /// Whether this PC's processor can run it.
     pub cpu_supported: RwSignal<bool>,
     /// The version picked but not installed yet. It is only a choice on
@@ -155,6 +157,7 @@ impl Hub {
             shell,
             versions: RwSignal::new(None),
             installed: RwSignal::new(None),
+            target: RwSignal::new(None),
             cpu_supported: RwSignal::new(true),
             picked: RwSignal::new(None),
             status: RwSignal::new(None),
@@ -173,6 +176,7 @@ impl Hub {
         self.auto_update.set(view.auto_update);
         self.cpu_supported.set(view.cpu_supported);
         self.set_versions(view.versions, view.installed);
+        self.target.set(view.target);
         self.set_status(view.status);
     }
 
@@ -186,11 +190,13 @@ impl Hub {
     }
 
     /// The version the big button is about: the player's pick, else the
-    /// installed one, else the first the product offers.
+    /// installed one, else the one being downloaded, else the first the
+    /// product offers.
     pub fn version(&self) -> Version {
         self.picked
             .get()
             .or_else(|| self.installed.with(|i| i.as_ref().map(|i| i.version)))
+            .or_else(|| self.target.get())
             .or_else(|| self.versions.get().map(Versions::first))
             .unwrap_or(Version::Release)
     }
@@ -245,7 +251,11 @@ impl Hub {
             // Play is about the version that is installed.
             if matches!(
                 next,
-                Status::Paused { .. } | Status::Failed { partial: true, .. }
+                Status::Paused { .. }
+                    | Status::Failed {
+                        partial: Some(_),
+                        ..
+                    }
             ) {
                 self.picked.set(None);
             }
@@ -283,6 +293,7 @@ impl Hub {
         self.cpu_supported
             .set(state != "no-avx2" || self.product.needs.is_empty());
         self.set_versions(versions, installed);
+        self.target.set(demo::target(&status));
         self.picked.set(scene.picked);
         self.set_status(status);
         self.shell.dialog.set(dialog);
@@ -320,7 +331,14 @@ impl Hub {
         self.status.with_untracked(|s| {
             matches!(
                 s,
-                Some(Status::Repairing { .. } | Status::Paused { repair: true, .. })
+                Some(
+                    Status::Repairing { .. }
+                        | Status::Paused { repair: true, .. }
+                        | Status::Failed {
+                            partial: Some(Job::Repair),
+                            ..
+                        }
+                )
             )
         })
     }
@@ -389,6 +407,14 @@ impl Hub {
             return;
         }
         spawn_local(async move { hub.report(bridge::play(hub.product.id).await) });
+    }
+
+    /// Continues what was stopped.
+    fn resume(&self, job: Job) {
+        match job {
+            Job::Install => self.install(None, None, None),
+            Job::Repair => self.repair(),
+        }
     }
 
     /// Checks every installed file and restores damaged ones (#21).
@@ -565,7 +591,7 @@ enum Phase {
     Failed {
         error: HubError,
         folder: Option<String>,
-        partial: bool,
+        partial: Option<Job>,
     },
 }
 
@@ -717,10 +743,10 @@ pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
         .into_any(),
         Phase::Failed {
             folder: None,
-            partial: true,
+            partial: Some(job),
             ..
         } => view! {
-            <button id=ACTION_ID class="action action--resume" type="button" on:click=move |_| hub.install(None, None, None)>
+            <button id=ACTION_ID class="action action--resume" type="button" on:click=move |_| hub.resume(job)>
                 {icon(RESUME_ICON)}
                 "Resume"
             </button>
@@ -792,7 +818,7 @@ pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
                 class="action action--progress action--resume"
                 type="button"
                 style=move || fill(percent())
-                on:click=move |_| if repair { hub.repair() } else { hub.install(None, None, None) }
+                on:click=move |_| hub.resume(if repair { Job::Repair } else { Job::Install })
             >
                 <span class="action__fill" aria-hidden="true"></span>
                 <span class="action__label">{icon(RESUME_ICON)} "Resume"</span>
@@ -800,7 +826,7 @@ pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
             {installed.then(|| play_button(hub, None))}
         }
         .into_any(),
-        Phase::Installed { .. } | Phase::Failed { folder: Some(_), partial: false, .. }
+        Phase::Installed { .. } | Phase::Failed { folder: Some(_), partial: None, .. }
             if switching.get().is_some() =>
         {
             let to = switching.get_untracked().map_or("", Version::label);
@@ -871,7 +897,7 @@ fn play_button(hub: Hub, id: Option<&'static str>) -> impl IntoView {
 fn can_pick(phase: &Phase) -> bool {
     matches!(
         phase,
-        Phase::NotInstalled | Phase::Installed { .. } | Phase::Failed { partial: false, .. }
+        Phase::NotInstalled | Phase::Installed { .. } | Phase::Failed { partial: None, .. }
     )
 }
 
@@ -1033,13 +1059,12 @@ fn StatusDetail(hub: Hub, phase: Memo<Phase>, name: Signal<String>) -> impl Into
             resume_at: None,
             repair,
             version,
-            folder,
+            ..
         }) => {
-            // Beside an installed build, say what is waiting.
-            let what = match (repair, folder) {
-                (true, _) => "Repair paused".to_owned(),
-                (false, Some(_)) => format!("{} download paused", version.label()),
-                (false, None) => "Paused".to_owned(),
+            let what = if repair {
+                "Repair paused".to_owned()
+            } else {
+                format!("{} download paused", version.label())
             };
             if total == 0 {
                 what
@@ -1227,7 +1252,7 @@ fn details(detail: Option<String>) -> impl IntoView {
 }
 
 #[component]
-fn ErrorBox(hub: Hub, error: HubError, installed: bool, partial: bool) -> impl IntoView {
+fn ErrorBox(hub: Hub, error: HubError, installed: bool, partial: Option<Job>) -> impl IntoView {
     let needs_key = matches!(error.kind.as_str(), "no_key" | "key_revoked");
     let action = hub.action.get_untracked();
     let next = if installed {
@@ -1287,7 +1312,7 @@ fn ErrorBox(hub: Hub, error: HubError, installed: bool, partial: bool) -> impl I
                             </button>
                         }
                     })}
-                {(!installed && !partial)
+                {(!installed && partial.is_none())
                     .then(|| {
                         view! {
                             <button class="status__button" type="button" on:click=move |_| hub.shell.dialog.set(true)>
@@ -1298,25 +1323,28 @@ fn ErrorBox(hub: Hub, error: HubError, installed: bool, partial: bool) -> impl I
                 {next_button}
             </div>
             {partial
-                .then(|| {
-                    let repair = action == Some(Action::Repair);
-                    // Without a build, Resume is the big button; a repair
-                    // offers "Try again".
-                    let resume = installed && !repair;
+                .map(|job| {
+                    // Without a build, Resume is the big button; "Repair" and
+                    // "Try again" already continue a stopped repair.
+                    let offered = matches!(next, Next::Repair | Next::Retry(Action::Repair));
+                    let resume = match job {
+                        Job::Install => installed.then_some("Resume download"),
+                        Job::Repair => (installed && !offered).then_some("Resume repair"),
+                    };
                     view! {
                         {resume
-                            .then(|| {
+                            .map(|label| {
                                 view! {
                                     <button
                                         class="status__button"
                                         type="button"
-                                        on:click=move |_| hub.install(None, None, None)
+                                        on:click=move |_| hub.resume(job)
                                     >
-                                        "Resume download"
+                                        {label}
                                     </button>
                                 }
                             })}
-                        {controls(hub, false, repair)}
+                        {controls(hub, false, job == Job::Repair)}
                     }
                 })}
             {details(error.detail.clone())}

@@ -153,9 +153,17 @@ pub enum Status {
     Failed {
         error: HubError,
         folder: Option<String>,
-        /// A partial download is kept; Cancel discards it.
-        partial: bool,
+        /// What was stopped, if its files are kept: Resume continues it and
+        /// Cancel discards it.
+        partial: Option<Job>,
     },
+}
+
+/// What a stopped job was doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Job {
+    Install,
+    Repair,
 }
 
 /// The versions a product comes in (`docs/decisions.md`, 2026-12-30).
@@ -247,6 +255,8 @@ pub struct ProductView {
     pub auto_update: bool,
     pub versions: Versions,
     pub installed: Option<InstalledVersion>,
+    /// The version a running or stopped job is for.
+    pub target: Option<Version>,
     pub cpu_supported: bool,
 }
 
@@ -294,7 +304,11 @@ impl ProductView {
             "failed" => Status::Failed {
                 error: HubError::read(&field(value, "error")),
                 folder: text(value, "folder"),
-                partial: flag(value, "partial").unwrap_or(false),
+                partial: match text(value, "partial").as_deref() {
+                    Some("install") => Some(Job::Install),
+                    Some("repair") => Some(Job::Repair),
+                    _ => None,
+                },
             },
             _ => return None,
         };
@@ -304,6 +318,7 @@ impl ProductView {
             auto_update: flag(value, "auto_update").unwrap_or(true),
             versions: Versions::read(&field(value, "versions"))?,
             cpu_supported: flag(value, "cpu_supported").unwrap_or(true),
+            target: text(value, "target").and_then(|v| Version::parse(&v)),
             installed: {
                 let installed = field(value, "installed");
                 text(&installed, "version")

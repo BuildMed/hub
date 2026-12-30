@@ -76,6 +76,8 @@ pub struct ProductView {
     pub versions: Versions,
     /// The version installed now, if any and if its record can be read.
     pub installed: Option<InstalledVersion>,
+    /// The version a running or stopped job is for.
+    pub target: Option<Version>,
     /// Whether this PC's processor can run the product at all.
     pub cpu_supported: bool,
 }
@@ -131,12 +133,12 @@ pub enum ProductState {
         folder: String,
     },
     /// The last operation failed. `folder` is set if a build is still
-    /// installed there, so Play still works; `partial` if a partial download
-    /// is kept, which Cancel discards.
+    /// installed there, so Play still works; `partial` says what was stopped
+    /// if its files are kept. Resume continues that, and Cancel discards it.
     Failed {
         error: UiError,
         folder: Option<String>,
-        partial: bool,
+        partial: Option<JobKind>,
     },
 }
 
@@ -293,8 +295,7 @@ const NOT_YET: &str = "This version isn't available yet.";
 const NOT_INCLUDED: &str = "Your licence doesn't include the Development version of this product.";
 const ALREADY_INSTALLED: &str =
     "This product is already installed in another Library. Uninstall it there first.";
-const STOPPED_FIRST: &str =
-    "A stopped download of the other version is kept. Resume or cancel it first.";
+const STOPPED_FIRST: &str = "A stopped download or repair is kept. Resume or cancel it first.";
 const NOT_FOUND: &str = "This product isn't available for download yet.";
 const BUSY: &str = "BuildMed Hub is already working on this product. Wait for it to finish.";
 const SETUP: &str =
@@ -577,14 +578,18 @@ struct Partial {
     library: PathBuf,
     version: Version,
     places: Vec<Place>,
+    /// When the daily quota lets it go on by itself.
+    resume_at: Option<u64>,
 }
 
 /// A staging folder a download may have left: its Library and the build
 /// descriptor's digest.
 type Place = (PathBuf, Blake3Digest);
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum JobKind {
+/// What a job does to the product's files.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobKind {
     Install,
     Repair,
 }
@@ -956,6 +961,11 @@ impl<P: Spawn + 'static> Library<P> {
             auto_update: self.auto_update(product),
             versions: self.versions(product),
             installed: entry.installed_version.clone(),
+            target: entry
+                .job
+                .as_ref()
+                .map(|j| j.version)
+                .or_else(|| entry.partial.as_ref().map(|p| p.version)),
             cpu_supported: self.cpu_supported(product),
         })
     }
@@ -1022,7 +1032,7 @@ impl<P: Spawn + 'static> Library<P> {
             folder,
             done_bytes,
             total_bytes,
-            resume_at: None,
+            resume_at: partial.resume_at,
             repair: partial.kind == JobKind::Repair,
         }
     }
@@ -1083,7 +1093,7 @@ impl<P: Spawn + 'static> Library<P> {
                     ProductState::Failed {
                         error,
                         folder: None,
-                        partial: false,
+                        partial: None,
                     },
                     None,
                 ),
@@ -1233,8 +1243,8 @@ impl<P: Spawn + 'static> Library<P> {
     }
 
     /// Claims the product for an install or repair run, all under one lock.
-    /// With `expect`, only if the product is still paused by that run (a quota
-    /// timer's resume).
+    /// With `expect`, only if that run's download still waits for the quota (a
+    /// quota timer's resume).
     fn claim(
         &self,
         product: &str,
@@ -1258,16 +1268,7 @@ impl<P: Spawn + 'static> Library<P> {
         if matches!(entry.state, Some(ProductState::Running { .. })) {
             return Err(UiError::new(ErrorKind::InUse, IN_USE));
         }
-        if let Some(generation) = expect
-            && (entry.generation != generation
-                || !matches!(
-                    entry.state,
-                    Some(ProductState::Paused {
-                        resume_at: Some(_),
-                        ..
-                    })
-                ))
-        {
+        if expect.is_some_and(|generation| !Self::waits_for_quota(entry, generation)) {
             return Err(UiError::new(ErrorKind::Busy, BUSY));
         }
         // Resume continues what was stopped. A repair is of the installed
@@ -1278,8 +1279,11 @@ impl<P: Spawn + 'static> Library<P> {
                 (kind == JobKind::Install || stopped.kind == kind).then_some(stopped.version)
             })
             .unwrap_or(current);
-        // Taking it over would lose track of its files.
-        if entry.partial.as_ref().is_some_and(|p| p.version != version) {
+        // Taking it over would lose track of its files, or drop a repair the
+        // installed build still needs: an install leaves that build as it is.
+        if entry.partial.as_ref().is_some_and(|p| {
+            p.version != version || (p.kind == JobKind::Repair && kind == JobKind::Install)
+        }) {
             return Err(UiError::new(ErrorKind::Busy, STOPPED_FIRST));
         }
         if kind == JobKind::Install {
@@ -1356,8 +1360,10 @@ impl<P: Spawn + 'static> Library<P> {
             library: library.clone(),
             version,
             places: places.clone(),
+            resume_at: None,
         };
         let partial = (!places.is_empty()).then(|| stopped.clone());
+        let left = partial.as_ref().map(|p| p.kind);
         let mut installed = None;
         let mut quota_at = None;
         let (state, keep) = match result {
@@ -1389,7 +1395,7 @@ impl<P: Spawn + 'static> Library<P> {
                     ProductState::Failed {
                         error,
                         folder: previous_folder,
-                        partial: true,
+                        partial: left,
                     },
                     partial,
                 ),
@@ -1416,7 +1422,10 @@ impl<P: Spawn + 'static> Library<P> {
                         resume_at: Some(resume_at),
                         repair: kind == JobKind::Repair,
                     },
-                    Some(stopped),
+                    Some(Partial {
+                        resume_at: Some(resume_at),
+                        ..stopped
+                    }),
                 )
             }
             Err(failure) => (
@@ -1426,7 +1435,7 @@ impl<P: Spawn + 'static> Library<P> {
                         Failure::Ui(e) => e,
                     },
                     folder: previous_folder,
-                    partial: partial.is_some(),
+                    partial: left,
                 },
                 partial,
             ),
@@ -1508,12 +1517,14 @@ impl<P: Spawn + 'static> Library<P> {
         // Checked again here, against the trust state of this moment.
         let accepted = self.release(&setup, &source, &track, &options).await?;
         let digest = accepted.record().descriptor().blake3();
+        // Before staging is noted: a folder that can't be used holds nothing
+        // to resume, so the player can choose another one.
+        if !same_path(library, &setup.library) {
+            create_library(library)?;
+        }
         self.note_staging(product, generation, (library.to_owned(), digest));
         if options.cancel.is_cancelled() {
             return Err(DownloadError::Cancelled.into());
-        }
-        if !same_path(library, &setup.library) {
-            create_library(library)?;
         }
 
         let machine = self.machine(&setup);
@@ -1574,11 +1585,13 @@ impl<P: Spawn + 'static> Library<P> {
         .await
         .map_err(|e| UiError::new(ErrorKind::Other, OTHER).with(e))?;
         match activated {
-            Ok(_) | Err(InstallError::AlreadyActive) => {
+            Ok(_) => {
                 // Activation removed the staging folder; nothing is left to discard.
                 self.forget_staging(product, generation, &(library.to_owned(), digest));
                 Ok(display(&library.join(product)))
             }
+            // The staging folder is still there; `finish_job` discards it.
+            Err(InstallError::AlreadyActive) => Ok(display(&library.join(product))),
             Err(e) => Err((&e).into()),
         }
     }
@@ -1671,7 +1684,13 @@ impl<P: Spawn + 'static> Library<P> {
             let stopped = entry.partial.is_some()
                 || matches!(
                     entry.state,
-                    Some(ProductState::Paused { .. } | ProductState::Failed { partial: true, .. })
+                    Some(
+                        ProductState::Paused { .. }
+                            | ProductState::Failed {
+                                partial: Some(_),
+                                ..
+                            }
+                    )
                 );
             let playing =
                 entry.launching || matches!(entry.state, Some(ProductState::Running { .. }));
@@ -1700,12 +1719,13 @@ impl<P: Spawn + 'static> Library<P> {
             entry.discarding = false;
             self.job_finished.notify_one();
             if let Err(error) = &result {
+                let left = partial.as_ref().map(|p| p.kind);
                 entry.partial = partial;
                 let folder = entry.installed.as_ref().map(|l| display(&l.join(product)));
                 entry.state = Some(ProductState::Failed {
                     error: error.clone(),
                     folder,
-                    partial: true,
+                    partial: left,
                 });
                 self.emit(product, &entries);
             } else {
@@ -1739,9 +1759,20 @@ impl<P: Spawn + 'static> Library<P> {
         .map_err(|e| UiError::new(ErrorKind::Other, DISCARD_FAILED).with(e))
     }
 
+    /// Whether the download `generation` stopped still waits for the quota:
+    /// not cancelled, and not resumed by the player.
+    fn waits_for_quota(entry: &Entry, generation: u64) -> bool {
+        entry.generation == generation
+            && entry
+                .partial
+                .as_ref()
+                .is_some_and(|p| p.resume_at.is_some())
+    }
+
     /// Resumes a download the quota paused once `resume_at` passes, unless
     /// the player resumed, cancelled or restarted it first. It checks the
     /// wall clock every few minutes, so a PC that slept still resumes on time.
+    /// If the player is in the product just then, it goes on once they close it.
     fn resume_later(
         self: Arc<Self>,
         product: String,
@@ -1753,23 +1784,30 @@ impl<P: Spawn + 'static> Library<P> {
         tauri::async_runtime::spawn(async move {
             loop {
                 let now = (self.now)();
-                if now >= resume_at {
-                    break;
-                }
-                let wait = (resume_at - now).min(CHECK_EVERY);
+                let wait = if now < resume_at {
+                    (resume_at - now).min(CHECK_EVERY)
+                } else {
+                    match self.claim(&product, None, None, kind, Some(generation)) {
+                        Ok((library, run)) => {
+                            match kind {
+                                JobKind::Install => self.run_install(product, library, run).await,
+                                JobKind::Repair => self.run_repair(product, library, run).await,
+                            }
+                            return;
+                        }
+                        Err(e) if matches!(e.kind, ErrorKind::InUse | ErrorKind::Busy) => {
+                            CHECK_EVERY
+                        }
+                        Err(_) => return,
+                    }
+                };
                 tokio::time::sleep(Duration::from_secs(wait)).await;
-                let current = self
+                let waiting = self
                     .entries()
                     .get(&product)
-                    .is_some_and(|e| e.generation == generation);
-                if !current {
+                    .is_some_and(|e| Self::waits_for_quota(e, generation));
+                if !waiting {
                     return;
-                }
-            }
-            if let Ok((library, run)) = self.claim(&product, None, None, kind, Some(generation)) {
-                match kind {
-                    JobKind::Install => self.run_install(product, library, run).await,
-                    JobKind::Repair => self.run_repair(product, library, run).await,
                 }
             }
         });
@@ -2096,7 +2134,7 @@ impl<P: Spawn + 'static> Library<P> {
                     entry.state = Some(ProductState::Failed {
                         error: err.clone(),
                         folder,
-                        partial: entry.partial.is_some(),
+                        partial: entry.partial.as_ref().map(|p| p.kind),
                     });
                     self.emit(product, &entries);
                     Err(err)
@@ -2172,7 +2210,7 @@ impl<P: Spawn + 'static> Library<P> {
                         entry.state = Some(ProductState::Failed {
                             error: error.clone(),
                             folder: Some(display(&library.join(product))),
-                            partial: entry.partial.is_some(),
+                            partial: entry.partial.as_ref().map(|p| p.kind),
                         });
                         self.emit(product, &entries);
                     }

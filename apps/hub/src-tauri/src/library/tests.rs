@@ -698,7 +698,7 @@ fn a_failed_switch_can_be_played_past_and_cancelled_later() {
         state(&lib),
         ProductState::Failed {
             folder: Some(_),
-            partial: true,
+            partial: Some(JobKind::Install),
             ..
         }
     ));
@@ -720,6 +720,173 @@ fn repair_leaves_a_stopped_switch_alone() {
     assert_eq!(refused.message, STOPPED_FIRST);
     assert_paused_switch(&lib);
     assert_eq!(staged(&world), 1);
+}
+
+/// Damages one installed file and returns it.
+fn damage(world: &World) -> PathBuf {
+    let file = world
+        .library
+        .join(PRODUCT)
+        .join("builds/2026.12.19-0001/data/greeting.txt");
+    std::fs::write(&file, b"corrupted").unwrap();
+    file
+}
+
+#[test]
+fn a_stopped_repair_is_continued_as_a_repair_after_a_refused_play() {
+    let world = World::new("repair-stopped");
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    install(&lib, Version::Release);
+    let file = damage(&world);
+    let (target, run) = lib.start_repair(PRODUCT).unwrap();
+    lib.pause(PRODUCT).unwrap();
+    rt().block_on(lib.clone().run_repair(PRODUCT.into(), target, run));
+
+    assert_eq!(lib.play(PRODUCT).unwrap_err().kind, ErrorKind::Verification);
+    let refused = state(&lib);
+    let ProductState::Failed { partial, .. } = &refused else {
+        panic!("{refused:?}");
+    };
+    assert_eq!(*partial, Some(JobKind::Repair), "what Resume continues");
+
+    // An install would leave the damaged build as it is and call it done.
+    for version in [None, Some(Version::Release)] {
+        let error = lib.start_install(PRODUCT, version, None, None).unwrap_err();
+        assert_eq!(error.message, STOPPED_FIRST);
+    }
+    assert_eq!(state(&lib), refused);
+
+    let (target, run) = lib.start_repair(PRODUCT).unwrap();
+    rt().block_on(lib.clone().run_repair(PRODUCT.into(), target, run));
+    assert!(matches!(
+        state(&lib),
+        ProductState::Installed { repaired: true, .. }
+    ));
+    assert_eq!(std::fs::read(&file).unwrap(), b"hello");
+    assert_eq!(staged(&world), 0);
+    lib.play(PRODUCT).unwrap();
+}
+
+#[test]
+fn cancel_waits_until_the_product_is_closed() {
+    let world = World::new("cancel-running").with_development("2026.12.30-dev", "2.0.0-dev");
+    let lib = stopped_switch(&world);
+    let set = |launching, state| {
+        let mut entries = lib.entries();
+        let entry = entries.get_mut(PRODUCT).unwrap();
+        entry.launching = launching;
+        entry.state = state;
+    };
+    let folder = display(&world.library.join(PRODUCT));
+    let paused = state(&lib);
+    for (launching, now) in [
+        (true, paused.clone()),
+        (false, ProductState::Running { folder }),
+    ] {
+        set(launching, Some(now.clone()));
+        rt().block_on(lib.cancel(PRODUCT)).unwrap();
+        assert_eq!(state(&lib), now);
+        assert_eq!(staged(&world), 1);
+    }
+    set(false, Some(paused));
+    rt().block_on(lib.cancel(PRODUCT)).unwrap();
+    assert_eq!(staged(&world), 0);
+}
+
+#[test]
+fn installing_the_build_that_is_already_there_leaves_no_files() {
+    let world = World::new("install-again");
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    install(&lib, Version::Release);
+    install(&lib, Version::Release);
+    assert!(matches!(state(&lib), ProductState::Installed { .. }));
+    assert_eq!(staged(&world), 0);
+}
+
+#[test]
+fn a_stopped_first_install_says_which_version_it_is() {
+    let world = World::new("first-stopped").with_development("2026.12.30-dev", "2.0.0-dev");
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    assert_eq!(lib.products()[0].target, None);
+    let started = lib
+        .start_install(PRODUCT, Some(Version::Development), None, None)
+        .unwrap();
+    assert_eq!(view(&lib).target, Some(Version::Development));
+    stop_after_download(&lib, started, JobKind::Install);
+    assert_eq!(view(&lib).target, Some(Version::Development));
+    rt().block_on(lib.cancel(PRODUCT)).unwrap();
+    assert_eq!(view(&lib).target, None);
+}
+
+#[test]
+fn a_folder_that_cant_be_made_leaves_nothing_to_resume() {
+    let world = World::new("bad-folder");
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    std::fs::write(world.root.join("file"), b"in the way").unwrap();
+    let inside = world.root.join("file").join("Library");
+    let (target, run) = lib
+        .start_install(PRODUCT, None, Some(display(&inside)), None)
+        .unwrap();
+    rt().block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+    assert!(
+        matches!(
+            state(&lib),
+            ProductState::Failed {
+                folder: None,
+                partial: None,
+                ..
+            }
+        ),
+        "{:?}",
+        state(&lib)
+    );
+    // So another folder can be chosen.
+    install(&lib, Version::Release);
+}
+
+#[test]
+fn a_failed_uninstall_keeps_the_stopped_download() {
+    let world = World::new("uninstall-failed").with_development("2026.12.30-dev", "2.0.0-dev");
+    let lib = stopped_switch(&world);
+    let product = world.library.join(PRODUCT);
+    std::fs::remove_file(product.join("receipt.json")).unwrap();
+    rt().block_on(lib.uninstall(PRODUCT)).unwrap_err();
+    assert!(
+        matches!(
+            state(&lib),
+            ProductState::Failed {
+                partial: Some(JobKind::Install),
+                ..
+            }
+        ),
+        "{:?}",
+        state(&lib)
+    );
+    assert_eq!(staged(&world), 1);
+    rt().block_on(lib.cancel(PRODUCT)).unwrap();
+    assert_eq!(staged(&world), 0);
+}
+
+#[test]
+fn uninstalling_deletes_a_stopped_download_in_another_library() {
+    let world = World::new("uninstall-elsewhere").with_development("2026.12.30-dev", "2.0.0-dev");
+    let lib = stopped_switch(&world);
+    let other = world.root.join("Other Library");
+    create_library(&other).unwrap();
+    let staging = other.join(PRODUCT).join("staging");
+    std::fs::create_dir_all(&staging).unwrap();
+    let digest = {
+        let mut entries = lib.entries();
+        let partial = entries.get_mut(PRODUCT).unwrap().partial.as_mut().unwrap();
+        let digest = partial.places[0].1;
+        partial.places.push((other.clone(), digest));
+        digest
+    };
+    let left = staging.join(digest.to_string());
+    std::fs::rename(world.staging().join(digest.to_string()), &left).unwrap();
+    rt().block_on(lib.uninstall(PRODUCT)).unwrap();
+    assert_eq!(state(&lib), ProductState::NotInstalled);
+    assert!(!left.exists());
 }
 
 #[test]
@@ -1298,6 +1465,7 @@ fn errors_map_to_the_kinds_the_ui_shows() {
             version: Version::Development,
             label: "1.0.0".into(),
         }),
+        target: Some(Version::Release),
         cpu_supported: true,
     };
     assert_eq!(
@@ -1306,6 +1474,7 @@ fn errors_map_to_the_kinds_the_ui_shows() {
             "product": PRODUCT, "state": "paused", "version": "release", "folder": null, "done_bytes": 1, "total_bytes": 2,
             "resume_at": 3, "repair": false, "auto_update": true,
             "versions": { "release": "not_yet", "development": "not_included" },
+            "target": "release",
             "installed": { "version": "development", "label": "1.0.0" },
             "cpu_supported": true
         })
@@ -1418,6 +1587,43 @@ fn a_quota_timer_cant_resume_after_cancel_or_a_newer_run() {
 }
 
 #[test]
+fn a_quota_pause_still_resumes_by_itself_after_a_play() {
+    let world = World::new("quota-play").with_development("2026.12.30-dev", "2.0.0-dev");
+    let stub = stub(&world.publish, Mode::Serve);
+    let world = world.with_source(SourceConfig::Worker(stub.origin.clone()));
+    let (lib, _, _) = library(&world, keyed());
+    install(&lib, Version::Release);
+    *stub.mode.lock().unwrap() = Mode::QuotaOnChunks;
+    let (target, run) = lib
+        .start_install(PRODUCT, Some(Version::Development), None, None)
+        .unwrap();
+    rt().block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+    let waits = |s: &ProductState| {
+        matches!(
+            s,
+            ProductState::Paused {
+                resume_at: Some(_),
+                ..
+            }
+        )
+    };
+    assert!(waits(&state(&lib)), "{:?}", state(&lib));
+
+    lib.play(PRODUCT).unwrap();
+    let after = wait_for(&lib, waits);
+    assert!(waits(&after), "{after:?}");
+    *stub.mode.lock().unwrap() = Mode::Serve;
+    let (target, resumed) = lib
+        .claim(PRODUCT, None, None, JobKind::Install, Some(run))
+        .unwrap();
+    rt().block_on(lib.clone().run_install(PRODUCT.into(), target, resumed));
+    assert_eq!(
+        installed(&lib).map(|(version, _)| version),
+        Some(Version::Development)
+    );
+}
+
+#[test]
 fn a_failed_resume_keeps_the_partial_download_for_cancel() {
     let world = World::new("failed-resume");
     let stub = stub(&world.publish, Mode::QuotaOnChunks);
@@ -1434,7 +1640,7 @@ fn a_failed_resume_keeps_the_partial_download_for_cancel() {
     let ProductState::Failed { partial, .. } = state(&lib) else {
         panic!("{:?}", state(&lib))
     };
-    assert!(partial);
+    assert_eq!(partial, Some(JobKind::Install));
     assert_eq!(std::fs::read_dir(world.staging()).unwrap().count(), 1);
     rt.block_on(lib.cancel(PRODUCT)).unwrap();
     assert_eq!(state(&lib), ProductState::NotInstalled);
@@ -1817,7 +2023,7 @@ fn repair_restores_corrupted_file_emits_progress_and_launches() {
     let ProductState::Failed {
         error,
         folder: Some(failed_in),
-        partial: false,
+        partial: None,
     } = state(&lib)
     else {
         panic!("{:?}", state(&lib));

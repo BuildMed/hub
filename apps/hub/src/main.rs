@@ -377,8 +377,8 @@ fn News() -> impl IntoView {
         ),
         (
             "Updates",
-            "Small, verified updates",
-            "Products update in signed chunks, so a new build only downloads what changed.",
+            "Every build is checked",
+            "Each build is signed. BuildMed Hub checks its files when it installs them, and again before the product starts.",
         ),
     ];
 

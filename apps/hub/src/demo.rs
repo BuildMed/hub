@@ -7,8 +7,8 @@
 
 use crate::account::{Code, Message, Model, Phase};
 use crate::bridge::{
-    Availability, DownloadPrefs, HubError, InstalledVersion, Kept, KeptKind, LibraryInfo, Offer,
-    Prefs, Status, Step, UninstallReport, Version, Versions,
+    Availability, DownloadPrefs, HubError, InstalledVersion, Job, Kept, KeptKind, LibraryInfo,
+    Offer, Prefs, Status, Step, UninstallReport, Version, Versions,
 };
 use crate::install::{Action, Done};
 
@@ -28,7 +28,7 @@ impl Data {
 }
 
 /// The states the switcher offers, by URL key and label.
-pub const STATES: [(&str, &str); 47] = [
+pub const STATES: [(&str, &str); 48] = [
     ("empty", "Empty library"),
     ("not-installed", "Not installed"),
     ("dialog", "Install to"),
@@ -54,6 +54,7 @@ pub const STATES: [(&str, &str); 47] = [
     ("repaired", "Repaired"),
     ("repair-failed", "Repair: offline"),
     ("launch-failed", "Play: files damaged"),
+    ("repair-stopped", "Play: repair stopped"),
     ("in-use", "Uninstall: in use"),
     ("needs-reinstall", "Needs reinstall"),
     ("uninstalling", "Uninstalling"),
@@ -198,6 +199,14 @@ pub fn versions(
     (versions, installed)
 }
 
+/// The version a job in the demo is for, where the status says.
+pub fn target(status: &Status) -> Option<Version> {
+    match status {
+        Status::Paused { version, .. } => Some(*version),
+        _ => None,
+    }
+}
+
 fn label(version: Version, data: Data) -> &'static str {
     match (data, version) {
         (Data::Demo, Version::Release) => "1.0.0",
@@ -262,13 +271,13 @@ pub fn status(product: &str, data: Data, state: &str) -> (Status, bool) {
     let failed = |kind, message| Status::Failed {
         error: error(product, kind, message, data),
         folder: None,
-        partial: false,
+        partial: None,
     };
     // An installed product's failure: Play still works.
     let failed_installed = |kind, message| Status::Failed {
         error: error(product, kind, message, data),
         folder: Some(folder(product, data)),
-        partial: false,
+        partial: None,
     };
     let resume_at = {
         let now = (js_sys::Date::now() / 1000.0) as u64;
@@ -313,7 +322,7 @@ pub fn status(product: &str, data: Data, state: &str) -> (Status, bool) {
                 data,
             ),
             folder: Some(folder(product, data)),
-            partial: true,
+            partial: Some(Job::Install),
         },
         "quota" => Status::Paused {
             version: Version::Development,
@@ -344,6 +353,16 @@ pub fn status(product: &str, data: Data, state: &str) -> (Status, bool) {
             "verification",
             "The installed files failed their security check, so the product wasn't started. Repair it to restore them.",
         ),
+        "repair-stopped" => Status::Failed {
+            error: error(
+                product,
+                "verification",
+                "The installed files failed their security check, so the product wasn't started. Repair it to restore them.",
+                data,
+            ),
+            folder: Some(folder(product, data)),
+            partial: Some(Job::Repair),
+        },
         "in-use" => failed_installed(
             "in_use",
             "The product is still running, or something it started still has its files open. Close it, then try again.",
@@ -413,7 +432,7 @@ pub fn scene(product: &str, data: Data, state: &str) -> Scene {
             Some(Action::Repair)
         }
         "in-use" | "uninstalling" | "uninstalled" => Some(Action::Uninstall),
-        "launch-failed" => Some(Action::Play),
+        "launch-failed" | "repair-stopped" => Some(Action::Play),
         "switch-failed" => Some(Action::Install),
         _ => None,
     };
