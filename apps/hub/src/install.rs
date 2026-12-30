@@ -1319,7 +1319,7 @@ fn next_step(kind: &str, action: Option<Action>) -> Next {
         ("needs_reinstall", _) => Next::Uninstall,
         // Fixed in Settings, or by updating the hub, not by trying again.
         ("no_key" | "key_revoked" | "hub_too_old" | "sign_in" | "licence", _) => Next::Nothing,
-        ("licence_check", _) => Next::Retry(Action::Play),
+        ("licence_check", Some(Action::Play) | None) => Next::Retry(Action::Play),
         ("verification", Some(Action::Repair)) => Next::Retry(Action::Repair),
         ("verification", Some(Action::Play) | None) => Next::Repair,
         (_, Some(Action::Repair)) => Next::Retry(Action::Repair),
@@ -2016,6 +2016,10 @@ mod tests {
         );
         assert_eq!(next_step("no_key", Some(Action::Repair)), Next::Nothing);
         assert_eq!(next_step("licence", Some(Action::Play)), Next::Nothing);
+        assert_eq!(
+            next_step("licence_check", Some(Action::Install)),
+            Next::Nothing
+        );
         assert_eq!(
             next_step("licence_check", Some(Action::Play)),
             Next::Retry(Action::Play)

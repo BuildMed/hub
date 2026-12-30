@@ -78,6 +78,10 @@ pub enum SourceError {
     KeyRejected,
     #[error("this tester key was revoked")]
     KeyRevoked,
+    /// The signed-in account may not download this, or can't be asked about it.
+    #[cfg(not(target_family = "wasm"))]
+    #[error("no download pass: {0}")]
+    NoPass(#[from] super::pass::NoPass),
     /// Cloudflare's daily request quota is used up (error 1027). Downloads
     /// pause until `resume_at` (Unix seconds), just after 00:00 UTC.
     #[error("today's download quota is used up; downloads resume at {resume_at} (Unix time)")]

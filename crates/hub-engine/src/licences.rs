@@ -109,7 +109,7 @@ impl From<SignInError> for RedeemError {
     }
 }
 
-type Asked<'a, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
+pub type Asked<'a, T, E> = Pin<Box<dyn Future<Output = Result<T, E>> + Send + 'a>>;
 
 /// Where licences come from.
 pub trait LicenceSource: Send + Sync {
@@ -136,7 +136,7 @@ impl<P: SignIn> Portal<P> {
     /// the answer may mean that the session is over. A session that really is
     /// can't be refreshed, which signs this PC out. Both go out for the account
     /// that is signed in now, or not at all.
-    async fn ask(
+    pub(crate) async fn ask(
         &self,
         path: &str,
         body: Option<String>,

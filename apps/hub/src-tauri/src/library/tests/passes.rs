@@ -1,0 +1,146 @@
+//! Downloads with the account's licence instead of a tester key.
+
+use hub_engine::download::{DownloadPass, NoPass, PassSource, Passes};
+use hub_engine::licences::Asked;
+
+use super::*;
+
+/// The portal: a pass, or why not.
+#[derive(Clone, Default)]
+struct Portal {
+    refuses: Arc<Mutex<Option<NoPass>>>,
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+impl PassSource for Portal {
+    fn issue<'a>(&'a self, track: &'a Track) -> Asked<'a, DownloadPass, SourceError> {
+        self.asked.lock().unwrap().push(track.name());
+        let refuses = *self.refuses.lock().unwrap();
+        Box::pin(async move {
+            match refuses {
+                Some(why) => Err(why.into()),
+                None => Ok(DownloadPass::parse("down.load.pass").unwrap()),
+            }
+        })
+    }
+}
+
+fn licence() -> Vec<Licence> {
+    vec![Licence {
+        product: PRODUCT.into(),
+        development: false,
+        ends_at: None,
+        revoked: false,
+    }]
+}
+
+/// The test app needing a licence, which this account has, from a Worker.
+fn licensed(world: &World, keys: MemoryStore) -> (Arc<Library<Recorder>>, Portal) {
+    let portal = Portal::default();
+    let (lib, _, _) = library(world, keys);
+    let mut lib = Arc::into_inner(lib).unwrap();
+    lib.launcher = Launcher::with_spawner(Recorder::default())
+        .with_elevation(|| Ok(Elevation::Standard))
+        .with_checked(vec![ProductId::parse(PRODUCT).unwrap()]);
+    let issuer = Issuer {
+        signed_in: true,
+        answer: None,
+        once: false,
+        asked: Mutex::default(),
+    };
+    let lib = lib
+        .with_issuer(Some(Arc::new(issuer)))
+        .with_passes(Some(Arc::new(Passes::new(portal.clone()))));
+    lib.set_licences(Some(licence()));
+    (Arc::new(lib), portal)
+}
+
+fn served(label: &str) -> (World, Stub) {
+    let world = World::new(label);
+    let server = stub(&world.publish, Mode::Serve);
+    let world = world.with_source(SourceConfig::Worker(server.origin.clone()));
+    (world, server)
+}
+
+#[test]
+fn a_licence_is_enough_to_install() {
+    let (world, server) = served("pass-install");
+    let (lib, portal) = licensed(&world, MemoryStore::new());
+    install(&lib, Version::Release);
+    let seen = server.keys_seen.lock().unwrap().clone();
+    assert!(seen.len() > 3);
+    assert!(
+        seen.iter().all(|k| k.contains("down.load.pass")),
+        "{seen:?}"
+    );
+    // One pass did for all of it, until the account signs out.
+    let platform = track().name();
+    assert_eq!(
+        *portal.asked.lock().unwrap(),
+        std::slice::from_ref(&platform)
+    );
+    lib.set_licences(None);
+    lib.set_licences(Some(licence()));
+    rt().block_on(lib.offer(PRODUCT, None, None)).unwrap();
+    assert_eq!(*portal.asked.lock().unwrap(), [platform.clone(), platform]);
+}
+
+#[test]
+fn a_saved_tester_key_still_goes_first() {
+    let (world, server) = served("pass-key");
+    let (lib, portal) = licensed(&world, keyed());
+    install(&lib, Version::Release);
+    assert!(portal.asked.lock().unwrap().is_empty());
+    let seen = server.keys_seen.lock().unwrap().clone();
+    let key = fake_key().to_ascii_lowercase();
+    assert!(seen.iter().all(|k| k.contains(&key)), "{seen:?}");
+}
+
+#[test]
+fn an_account_without_a_pass_is_told_why() {
+    let (world, server) = served("pass-refused");
+    let (lib, portal) = licensed(&world, MemoryStore::new());
+    for (why, kind) in [
+        (NoPass::NoLicence, ErrorKind::Licence),
+        (NoPass::DevelopmentNotIncluded, ErrorKind::Licence),
+        (NoPass::SignInRequired, ErrorKind::SignIn),
+        (NoPass::ClockWrong, ErrorKind::LicenceCheck),
+        (NoPass::NotAccepted, ErrorKind::LicenceCheck),
+    ] {
+        *portal.refuses.lock().unwrap() = Some(why);
+        let error = rt().block_on(lib.offer(PRODUCT, None, None)).unwrap_err();
+        assert_eq!(error.kind, kind, "{why:?}");
+        assert!(!error.message.contains("key"), "{}", error.message);
+    }
+    assert!(server.keys_seen.lock().unwrap().is_empty());
+}
+
+/// The installed build's parts are gone from the service, or outside the pass.
+#[test]
+fn repair_installs_the_current_release_once_the_old_one_is_withdrawn() {
+    let (world, _server) = served("pass-repair");
+    let (lib, _) = licensed(&world, MemoryStore::new());
+    install(&lib, Version::Release);
+    std::fs::remove_dir_all(world.publish.join("chunks")).unwrap();
+    let build = world.root.join("build");
+    std::fs::write(build.join("hub-test-app.exe"), b"another program").unwrap();
+    std::fs::write(build.join("data").join("greeting.txt"), b"new").unwrap();
+    let newer = Release {
+        sequence: 2,
+        ..release(Version::Release, "2027.01.02-0001", "1.1.0")
+    };
+    publish(
+        &build,
+        &world.publish,
+        &newer,
+        &launch(),
+        world.keys.release(),
+    )
+    .unwrap();
+
+    damage(&world);
+    let (target, run) = lib.start_repair(PRODUCT).unwrap();
+    rt().block_on(lib.clone().run_repair(PRODUCT.into(), target, run));
+    assert_eq!(installed(&lib), Some((Version::Release, "1.1.0".into())));
+    assert_eq!(staged(&world), 0);
+}

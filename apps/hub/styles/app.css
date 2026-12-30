@@ -948,6 +948,17 @@ h3 {
   font-size: 13px;
 }
 
+.settings__more > summary {
+  width: max-content;
+  color: var(--text-2);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.settings__more[open] > summary {
+  margin-bottom: 16px;
+}
+
 .status__details {
   color: var(--text-3);
   font-size: 12px;

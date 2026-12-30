@@ -6,7 +6,7 @@
 //!   without it is the daily quota (error 1027): [`SourceError::DailyQuota`].
 //! - Resuming sends `Range: bytes=<n>-` and checks `Content-Range` before
 //!   splicing anything onto the bytes already held.
-//! - The tester key goes only in the `Authorization` header, marked sensitive,
+//! - The tester key or download pass goes only in the `Authorization` header, marked sensitive,
 //!   to the one configured origin: redirects are never followed, and the
 //!   origin must be HTTPS (or plain HTTP on a literal loopback address such
 //!   as `127.0.0.1`, for a local `wrangler dev` and tests; never a name like
@@ -15,6 +15,7 @@
 //!   (`rustls-platform-verifier`), never bundled roots (`docs/decisions.md`).
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use reqwest::header::{AUTHORIZATION, CONTENT_RANGE, HeaderValue, RANGE, USER_AGENT};
@@ -22,7 +23,9 @@ use reqwest::{Client, StatusCode, Url};
 use serde::Deserialize;
 use thiserror::Error;
 
+use super::Track;
 use super::key::TesterKey;
+use super::pass::{NoPass, Passes};
 use super::source::{ObjectKey, Source, SourceError, quota_resume_at};
 
 /// The header every reply written by the Worker carries.
@@ -40,18 +43,25 @@ pub enum WorkerConfigError {
     Tls(String),
 }
 
-/// Fetches objects from the download Worker with a tester key.
+/// What a request is allowed by.
+enum Credential {
+    Key(HeaderValue),
+    Pass(Arc<Passes>, Track),
+}
+
+/// Fetches objects from the download Worker, with a tester key or with the
+/// signed-in account's licence.
 pub struct WorkerSource {
     client: Client,
     origin: Url,
-    authorization: HeaderValue,
+    credential: Credential,
 }
 
 impl fmt::Debug for WorkerSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WorkerSource")
             .field("origin", &self.origin.as_str())
-            .field("authorization", &"<redacted>")
+            .field("credential", &"<redacted>")
             .finish()
     }
 }
@@ -60,16 +70,61 @@ impl WorkerSource {
     /// A source for the Worker at `origin`, such as
     /// `https://buildmed-hub-worker.<subdomain>.workers.dev`.
     pub fn new(origin: &str, key: TesterKey) -> Result<Self, WorkerConfigError> {
-        let origin = parse_origin(origin)?;
-        let client = crate::net::http_client(&origin).map_err(WorkerConfigError::Tls)?;
         let mut authorization = HeaderValue::from_str(&format!("Bearer {}", key.expose()))
             .expect("a parsed tester key is a valid header value");
         authorization.set_sensitive(true);
+        Self::with(origin, Credential::Key(authorization))
+    }
+
+    /// A source for the objects of `track` alone, allowed by the signed-in
+    /// account's licence.
+    pub fn with_passes(
+        origin: &str,
+        passes: Arc<Passes>,
+        track: Track,
+    ) -> Result<Self, WorkerConfigError> {
+        Self::with(origin, Credential::Pass(passes, track))
+    }
+
+    fn with(origin: &str, credential: Credential) -> Result<Self, WorkerConfigError> {
+        let origin = parse_origin(origin)?;
         Ok(Self {
-            client,
+            client: crate::net::http_client(&origin).map_err(WorkerConfigError::Tls)?,
             origin,
-            authorization,
+            credential,
         })
+    }
+
+    /// Sends one request. A pass the Worker refuses, because it ended or this
+    /// PC slept, is replaced once.
+    async fn send(&self, url: Url, offset: u64) -> Result<reqwest::Response, SourceError> {
+        let mut refused = None;
+        loop {
+            let authorization = match &self.credential {
+                Credential::Key(key) => key.clone(),
+                Credential::Pass(passes, track) => passes.header(track, refused.as_ref()).await?,
+            };
+            let mut request = self
+                .client
+                .get(url.clone())
+                .header(AUTHORIZATION, authorization.clone())
+                .header(
+                    USER_AGENT,
+                    concat!("BuildMed-Hub/", env!("CARGO_PKG_VERSION")),
+                );
+            if offset > 0 {
+                request = request.header(RANGE, format!("bytes={offset}-"));
+            }
+            // reqwest's errors name the URL (origin and object key), never headers.
+            let response = request.send().await.map_err(unavailable)?;
+            let by_pass = matches!(self.credential, Credential::Pass(..));
+            if !(by_pass && response.status() == StatusCode::UNAUTHORIZED && marked(&response)) {
+                return Ok(response);
+            }
+            if refused.replace(authorization).is_some() {
+                return Err(NoPass::NotAccepted.into());
+            }
+        }
     }
 
     /// Checks `origin` as [`WorkerSource::new`] does, without a key, so a
@@ -108,6 +163,12 @@ fn unavailable(e: impl fmt::Display) -> SourceError {
     SourceError::Unavailable(e.to_string())
 }
 
+/// Whether the Worker wrote this reply.
+fn marked(response: &reqwest::Response) -> bool {
+    let marker = response.headers().get(MARKER_HEADER);
+    marker.is_some_and(|v| v.as_bytes() == b"1")
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -123,25 +184,9 @@ impl Source for WorkerSource {
     ) -> Result<(), SourceError> {
         let url = self.origin.join(key.as_str()).map_err(unavailable)?;
         let offset = buf.len() as u64;
-        let mut request = self
-            .client
-            .get(url)
-            .header(AUTHORIZATION, self.authorization.clone())
-            .header(
-                USER_AGENT,
-                concat!("BuildMed-Hub/", env!("CARGO_PKG_VERSION")),
-            );
-        if offset > 0 {
-            request = request.header(RANGE, format!("bytes={offset}-"));
-        }
-        // reqwest's errors name the URL (origin and object key), never headers.
-        let mut response = request.send().await.map_err(unavailable)?;
+        let mut response = self.send(url, offset).await?;
         let status = response.status();
-        let marked = response
-            .headers()
-            .get(MARKER_HEADER)
-            .is_some_and(|v| v.as_bytes() == b"1");
-        if !marked {
+        if !marked(&response) {
             if status == StatusCode::TOO_MANY_REQUESTS {
                 return Err(SourceError::DailyQuota {
                     resume_at: quota_resume_at(now()),

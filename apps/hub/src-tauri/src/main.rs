@@ -64,7 +64,8 @@ fn main() {
                     let _ = handle.emit(library::EVENT, view);
                 }),
             )
-            .with_issuer(config::pass_issuer(&login));
+            .with_issuer(config::pass_issuer(&login))
+            .with_passes(config::download_passes(&login));
             let library = Arc::new(library);
             let handle = app.handle().clone();
             let licences = Arc::new(licences::Licences::new(

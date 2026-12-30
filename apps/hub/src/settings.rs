@@ -61,7 +61,7 @@ pub const SECTIONS: [Section; 5] = [
     Section {
         key: "account",
         name: "Account",
-        summary: "Your BuildMed account, your licences and tester access.",
+        summary: "Your BuildMed account and your licences.",
     },
     Section {
         key: "about",
@@ -882,13 +882,21 @@ fn LauncherSection(shell: Shell, prefs: RwSignal<Load<Prefs>>) -> impl IntoView 
 
 #[component]
 fn AccountSection(account: Account, licences: Licences) -> impl IntoView {
+    let signed_in = Memo::new(move |_| account.phase() == Phase::SignedIn);
     view! {
         <div class="settings__group">
             <AccountSettings account=account email=licences.email />
-            <Show when=move || account.phase() == Phase::SignedIn>
+            <Show
+                when=move || signed_in.get()
+                fallback=|| view! { <TesterKeyField /> }
+            >
                 <LicenceSettings licences=licences />
+                // Folded away: a player's licence key goes in the field above.
+                <details class="settings__more">
+                    <summary>"For BuildMed's own tests"</summary>
+                    <TesterKeyField />
+                </details>
             </Show>
-            <TesterKeyField />
         </div>
     }
 }

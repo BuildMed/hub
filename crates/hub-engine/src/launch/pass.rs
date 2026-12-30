@@ -112,22 +112,26 @@ fn parse_challenge(line: &[u8]) -> Option<Challenge> {
 
 // ---- The answer ----
 
+/// Whether `text` has a pass's outline: three non-empty base64url segments of
+/// at most [`MAX_PASS`] bytes in all.
+pub(crate) fn is_pass_shaped(text: &str) -> bool {
+    let segments: Vec<&str> = text.split('.').collect();
+    text.len() <= MAX_PASS
+        && segments.len() == 3
+        && segments
+            .iter()
+            .all(|s| !s.is_empty() && s.bytes().all(is_base64url))
+}
+
 /// A signed pass for one start. No `Debug`, no `Display`: it is a credential
 /// until the product has used it.
 pub struct LaunchPass(String);
 
 impl LaunchPass {
-    /// Takes three non-empty base64url segments of at most [`MAX_PASS`]
-    /// bytes. Only the product can check the signature; this keeps anything
-    /// but a pass, a line break included, out of the pipe.
+    /// Only the product can check a pass. This keeps anything but the outline
+    /// of one, a line break included, out of the pipe.
     pub fn parse(text: String) -> Option<Self> {
-        let segments: Vec<&str> = text.split('.').collect();
-        let good = text.len() <= MAX_PASS
-            && segments.len() == 3
-            && segments
-                .iter()
-                .all(|s| !s.is_empty() && s.bytes().all(is_base64url));
-        good.then_some(Self(text))
+        is_pass_shaped(&text).then_some(Self(text))
     }
 
     #[cfg(test)]

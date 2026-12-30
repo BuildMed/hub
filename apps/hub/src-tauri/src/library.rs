@@ -26,8 +26,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hub_engine::digest::Blake3Digest;
 use hub_engine::download::{
-    self, Cancel, DownloadError, Event, FolderSource, ObjectKey, Options, Phase, Progress, Source,
-    SourceError, Track, WorkerSource,
+    self, Cancel, DownloadError, Event, FolderSource, NoPass, ObjectKey, Options, Passes, Phase,
+    Progress, Source, SourceError, Track, WorkerSource,
 };
 use hub_engine::id::ProductId;
 use hub_engine::install::fs::{Fs, FsError, OsFs};
@@ -340,6 +340,7 @@ pub fn download_error(error: &DownloadError) -> UiError {
         DownloadError::Source { error, .. } => match error {
             SourceError::KeyRejected => UiError::new(K::NoKey, KEY_UNKNOWN),
             SourceError::KeyRevoked => UiError::new(K::KeyRevoked, KEY_REVOKED),
+            SourceError::NoPass(why) => no_pass(*why),
             SourceError::NotFound => UiError::new(K::NotFound, NOT_FOUND),
             SourceError::DailyQuota { resume_at } => quota(*resume_at),
             _ => UiError::new(K::Other, OTHER),
@@ -358,6 +359,27 @@ pub fn download_error(error: &DownloadError) -> UiError {
         DownloadError::Cancelled => UiError::new(K::Other, "The download was stopped."),
     };
     e.with(error)
+}
+
+/// Why the account's licence downloads nothing.
+fn no_pass(why: NoPass) -> UiError {
+    use ErrorKind as K;
+    match why {
+        NoPass::NoLicence => UiError::new(K::Licence, NO_LICENCE),
+        NoPass::DevelopmentNotIncluded => UiError::new(K::Licence, NOT_INCLUDED),
+        NoPass::SignInRequired => UiError::new(
+            K::SignIn,
+            "Your sign-in has ended. Sign in again, then try again.",
+        ),
+        NoPass::ClockWrong => UiError::new(
+            K::LicenceCheck,
+            "The secure connection to BuildMed failed. Check that this PC's date and time are right, then try again.",
+        ),
+        NoPass::NotAccepted => UiError::new(
+            K::LicenceCheck,
+            "The download service didn't accept your licence. Try again later; if it keeps happening, tell BuildMed.",
+        ),
+    }
 }
 
 fn quota(resume_at: u64) -> UiError {
@@ -505,6 +527,18 @@ const NO_LICENCE_CHECK: &str =
     "This build of BuildMed Hub can't check licences, so it can't start this product.";
 const DIDNT_START: &str = "The product didn't start as it should, so BuildMed Hub closed it. Try again; if it keeps happening, repair it.";
 const PASS_NOT_TAKEN: &str = "Your licence is fine, but the product didn't accept the check. Install its newest version or update BuildMed Hub; if it keeps happening, tell BuildMed.";
+
+/// Whether a part of a build isn't offered any more: deleted, or outside what
+/// the account's download pass covers.
+fn is_withdrawn(error: &DownloadError) -> bool {
+    matches!(
+        error,
+        DownloadError::Source {
+            error: SourceError::NotFound | SourceError::Refused { status: 403, .. },
+            ..
+        }
+    )
+}
 
 fn repair_error(error: &RepairError) -> Failure {
     use ErrorKind as K;
@@ -724,6 +758,8 @@ pub struct Library<P: Spawn = OsSpawner> {
     /// How many accounts have signed out, so that what fails for one isn't
     /// said to the next.
     signed_out: AtomicU64,
+    /// Downloads with the account's licence.
+    passes: Option<Arc<Passes>>,
     /// This account's licences, once read.
     licences: Mutex<Option<Vec<Licence>>>,
     limits: Limits,
@@ -812,6 +848,7 @@ impl<P: Spawn + 'static> Library<P> {
             launcher,
             issuer: None,
             signed_out: AtomicU64::new(0),
+            passes: None,
             licences: Mutex::default(),
             limits: Limits::default(),
             options: Options::default(),
@@ -829,6 +866,13 @@ impl<P: Spawn + 'static> Library<P> {
     /// check doesn't start.
     pub fn with_issuer(mut self, issuer: Option<Arc<dyn PassIssuer>>) -> Self {
         self.issuer = issuer;
+        self
+    }
+
+    /// Lets the account's licence download products that need one. Without it,
+    /// everything needs a tester key.
+    pub fn with_passes(mut self, passes: Option<Arc<Passes>>) -> Self {
+        self.passes = passes;
         self
     }
 
@@ -922,21 +966,30 @@ impl<P: Spawn + 'static> Library<P> {
         Trust::new(setup.embedded.clone(), setup.trust.clone())
     }
 
-    fn source(&self, setup: &Setup) -> Result<AnySource, UiError> {
+    /// Where `track` is downloaded from. A tester key, if this PC has one, goes
+    /// before the account's licence until tester keys are retired (#90).
+    fn source(&self, setup: &Setup, track: &Track) -> Result<AnySource, UiError> {
         match &setup.source {
             SourceConfig::Folder(path) => Ok(AnySource::Folder(FolderSource::new(path))),
             SourceConfig::Worker(origin) => {
-                let keys = self
-                    .keys
+                let key = match &self.keys {
+                    Ok(keys) => keys.current(),
+                    Err(e) => Err(*e),
+                };
+                let passes = self
+                    .passes
                     .as_ref()
-                    .map_err(|e| UiError::new(ErrorKind::NoKey, NO_KEY).with(e))?;
-                let key = keys
-                    .current()
-                    .map_err(|e| UiError::new(ErrorKind::NoKey, NO_KEY).with(e))?
-                    .ok_or_else(|| UiError::new(ErrorKind::NoKey, NO_KEY))?;
-                WorkerSource::new(origin, key)
-                    .map(AnySource::Worker)
-                    .map_err(|e| UiError::new(ErrorKind::Unavailable, OTHER).with(e))
+                    .filter(|_| self.needs_licence(track.product.as_str()));
+                match (key, passes) {
+                    (Ok(Some(key)), _) => WorkerSource::new(origin, key),
+                    (_, Some(passes)) => {
+                        WorkerSource::with_passes(origin, Arc::clone(passes), track.clone())
+                    }
+                    (Ok(None), None) => return Err(UiError::new(ErrorKind::NoKey, NO_KEY)),
+                    (Err(e), None) => return Err(UiError::new(ErrorKind::NoKey, NO_KEY).with(e)),
+                }
+                .map(AnySource::Worker)
+                .map_err(|e| UiError::new(ErrorKind::Unavailable, OTHER).with(e))
             }
         }
     }
@@ -1001,6 +1054,11 @@ impl<P: Spawn + 'static> Library<P> {
 
     /// Takes over what the account's licences are now, `None` if not known.
     pub fn set_licences(&self, licences: Option<Vec<Licence>>) {
+        if licences.is_none()
+            && let Some(passes) = &self.passes
+        {
+            passes.clear();
+        }
         *self.licences.lock().unwrap_or_else(|e| e.into_inner()) = licences;
         self.recheck_refusals();
     }
@@ -1356,8 +1414,8 @@ impl<P: Spawn + 'static> Library<P> {
             Some(raw) => check_library(&raw, &setup, &self.libraries(&setup))?,
         };
         let free_bytes = probe_library(&library)?;
-        let source = self.source(&setup)?;
         let track = Self::track(&id, version)?;
+        let source = self.source(&setup, &track)?;
         let failure = |f: Failure| match f {
             Failure::Download(e) => download_error(&e),
             Failure::Ui(e) => e,
@@ -1713,8 +1771,8 @@ impl<P: Spawn + 'static> Library<P> {
             cancel,
             ..self.options.clone()
         };
-        let source = self.source(&setup)?;
         let track = Self::track(&id, version)?;
+        let source = self.source(&setup, &track)?;
         // Checked again here, against the trust state of this moment.
         let accepted = self.release(&setup, &source, &track, &options).await?;
         let digest = accepted.record().descriptor().blake3();
@@ -2135,7 +2193,8 @@ impl<P: Spawn + 'static> Library<P> {
                 if options.cancel.is_cancelled() {
                     return Err(DownloadError::Cancelled.into());
                 }
-                let source = Arc::new(Throttled::new(self.source(&setup)?, self.limit.clone()));
+                let source = self.source(&setup, verified.track())?;
+                let source = Arc::new(Throttled::new(source, self.limit.clone()));
                 let (tx, mut rx) = mpsc::channel(16);
                 let repaired = {
                     let forward = async {
@@ -2161,6 +2220,14 @@ impl<P: Spawn + 'static> Library<P> {
                     Ok(_) => {
                         self.forget_staging(product, generation, &(library.to_owned(), digest));
                         Ok(display(&library.join(product)))
+                    }
+                    // Only the current release and those just before it can be
+                    // downloaded: install the current one instead.
+                    Err(RepairError::Download(e)) if is_withdrawn(&e) => {
+                        self.reinstall_for_repair(
+                            &id, version, library, generation, &setup, &options,
+                        )
+                        .await
                     }
                     Err(e) => Err(repair_error(&e)),
                 }
@@ -2190,8 +2257,8 @@ impl<P: Spawn + 'static> Library<P> {
     ) -> Result<String, Failure> {
         let product = id.as_str();
         self.check_version(product, version)?;
-        let source = self.source(setup)?;
         let track = Self::track(id, version)?;
+        let source = self.source(setup, &track)?;
         let accepted = self.release(setup, &source, &track, options).await?;
         let digest = accepted.record().descriptor().blake3();
         self.note_staging(product, generation, (library.to_owned(), digest));

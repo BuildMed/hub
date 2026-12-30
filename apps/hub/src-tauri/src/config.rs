@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::trust_store::HubTrustStore;
+use hub_engine::download::Passes;
 use hub_engine::id::ProductId;
 use hub_engine::install::fs::{Fs, FsError, OsFs};
 use hub_engine::launch::Portal;
@@ -72,12 +73,21 @@ pub fn licence_source(login: &crate::sign_in::Login) -> Option<Arc<dyn LicenceSo
     Some(Arc::new(portal))
 }
 
+/// Download passes for the account that signs in. `None` in a build without
+/// accounts: downloads there need a tester key.
+pub fn download_passes(login: &crate::sign_in::Login) -> Option<Arc<Passes>> {
+    let account = login.as_ref().ok()?;
+    let portal = licences::Portal::new(PORTAL_API, PORTAL_KEY, account.clone()).ok()?;
+    Some(Arc::new(Passes::new(portal)))
+}
+
 /// Where products come from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceConfig {
     /// A local folder of `hub-publish` output (development).
     Folder(PathBuf),
-    /// The download Worker's origin, reached with the tester key.
+    /// The download Worker's origin, reached with the account's licence or a
+    /// tester key.
     Worker(String),
 }
 

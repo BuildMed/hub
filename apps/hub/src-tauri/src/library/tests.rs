@@ -25,6 +25,8 @@ use hub_publish::{ContainerMode, Launch, Release, publish};
 use super::*;
 use crate::config::{Config, Setup, SourceConfig, plain};
 
+mod passes;
+
 const PRODUCT: &str = "hub-test-app";
 
 // ---- A recording spawner ----
