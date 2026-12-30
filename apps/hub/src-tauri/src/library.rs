@@ -705,6 +705,8 @@ struct Partial {
     places: Vec<Place>,
     /// When the daily quota lets it go on by itself.
     resume_at: Option<u64>,
+    /// Play stopped it: it goes on when the product has closed.
+    for_play: bool,
 }
 
 /// A staging folder a download may have left: its Library and the build
@@ -733,6 +735,8 @@ struct Job {
     places: Vec<Place>,
     /// It started by itself, so a failure isn't shown (`updates`).
     quiet: bool,
+    /// Play is what stops it.
+    for_play: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1592,6 +1596,7 @@ impl<P: Spawn + 'static> Library<P> {
             // What it left in another Library goes once this run is done.
             places: partial.map(|p| p.places).unwrap_or_default(),
             quiet: false,
+            for_play: false,
         });
         if entry.progress.is_some() && !matches!(entry.state, Some(ProductState::Paused { .. })) {
             entry.progress = None;
@@ -1617,7 +1622,7 @@ impl<P: Spawn + 'static> Library<P> {
         kind: JobKind,
         result: Result<String, Failure>,
     ) {
-        let (stop, version, places, quiet, previous) = {
+        let (stop, version, places, quiet, for_play, previous) = {
             let entries = self.entries();
             let entry = entries.get(&product);
             let job = entry
@@ -1628,6 +1633,7 @@ impl<P: Spawn + 'static> Library<P> {
                 job.map(|j| j.version),
                 job.map(|j| j.places.clone()).unwrap_or_default(),
                 job.is_some_and(|j| j.quiet),
+                job.is_some_and(|j| j.for_play),
                 entry.and_then(|e| e.installed.clone()),
             )
         };
@@ -1643,6 +1649,7 @@ impl<P: Spawn + 'static> Library<P> {
             version,
             places: places.clone(),
             resume_at: None,
+            for_play,
         };
         let partial = (!places.is_empty()).then(|| stopped.clone());
         let left = partial.as_ref().map(|p| p.kind);
@@ -2484,6 +2491,33 @@ impl<P: Spawn + 'static> Library<P> {
 
     // ---- Play ----
 
+    /// [`Library::play`], also while a download runs: that stops first, keeps
+    /// what it has, and goes on when the product has closed. Activation can't
+    /// be stopped, so Play is refused for that moment.
+    pub async fn play_now(self: &Arc<Self>, product: &str) -> Result<(), UiError> {
+        self.product(product)?;
+        let stopping = {
+            let mut entries = self.entries();
+            let entry = entries.entry(product.to_owned()).or_default();
+            let installed = entry.installed.is_some();
+            match entry.job.as_mut().filter(|j| j.kind == JobKind::Install) {
+                Some(job) if installed => {
+                    job.request_stop(Stop::Pause)?;
+                    job.for_play = true;
+                    true
+                }
+                _ => false,
+            }
+        };
+        while stopping && self.entries().get(product).is_some_and(|e| e.job.is_some()) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (this, product) = (Arc::clone(self), product.to_owned());
+        tokio::task::spawn_blocking(move || this.play(&product))
+            .await
+            .map_err(|e| UiError::new(ErrorKind::Other, OTHER).with(e))?
+    }
+
     /// Launches `product`'s active build. It shows as running until it and
     /// everything it started exit. One with the launch check first shows as
     /// starting, and what comes of it arrives as its state.
@@ -2792,7 +2826,7 @@ impl<P: Spawn + 'static> Play<P> {
             }
         }
         self.hub.refresh(&self.product, true);
-        self.hub.check_after_play(self.product);
+        self.hub.after_play(self.product);
     }
 }
 

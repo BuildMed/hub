@@ -62,9 +62,9 @@ impl Entry {
         }
     }
 
-    /// Whether an update may start by itself now. A download the player
-    /// paused goes on only after they played, which is what they paused it for.
-    fn takes_update(&self, after_play: bool) -> bool {
+    /// Whether an update may start by itself now: not over a download the
+    /// player stopped.
+    fn takes_update(&self) -> bool {
         let idle = matches!(
             self.state,
             Some(
@@ -73,13 +73,11 @@ impl Entry {
                     | ProductState::Failed { .. }
             )
         );
-        let paused = self.partial.as_ref().is_none_or(|p| {
-            after_play
-                && p.kind == JobKind::Install
-                && Some(p.version) == self.on()
-                && p.resume_at.is_none()
-        });
-        idle && paused && self.update.as_ref().is_some_and(|u| !u.skipped)
+        let free = self
+            .partial
+            .as_ref()
+            .is_none_or(|p| p.for_play && Some(p.version) == self.on());
+        idle && free && self.update.as_ref().is_some_and(|u| !u.skipped)
     }
 }
 
@@ -101,15 +99,25 @@ impl<P: Spawn + 'static> Library<P> {
     pub async fn check_updates(self: &Arc<Self>) -> bool {
         let mut answered = true;
         for product in INSTALLABLE {
-            answered &= self.check_update(product, false).await;
+            answered &= self.check_update(product).await;
         }
         answered
     }
 
-    /// The product has exited: its update can go in.
-    pub(super) fn check_after_play(self: &Arc<Self>, product: String) {
-        let this = Arc::clone(self);
-        tauri::async_runtime::spawn(async move { this.check_update(&product, true).await });
+    /// The product has exited: what Play stopped goes on, or else an update
+    /// that waited goes in.
+    pub(super) fn after_play(self: &Arc<Self>, product: String) {
+        let stopped = {
+            let entries = self.entries();
+            let partial = entries.get(&product).and_then(|e| e.partial.as_ref());
+            partial.filter(|p| p.for_play).map(|p| p.version)
+        };
+        if let Some(version) = stopped {
+            self.install_quietly(&product, version);
+        } else {
+            let this = Arc::clone(self);
+            tauri::async_runtime::spawn(async move { this.check_update(&product).await });
+        }
     }
 
     /// Stores whether `product` updates by itself, and starts at once if so.
@@ -126,14 +134,14 @@ impl<P: Spawn + 'static> Library<P> {
         drop(entries);
         if on {
             let (this, product) = (Arc::clone(self), product.to_owned());
-            tauri::async_runtime::spawn(async move { this.check_update(&product, false).await });
+            tauri::async_runtime::spawn(async move { this.check_update(&product).await });
         }
         Ok(())
     }
 
     /// Checks `product`, clears its staging and starts its update if it may.
     /// `false` if the source couldn't be asked.
-    pub(super) async fn check_update(self: &Arc<Self>, product: &str, after_play: bool) -> bool {
+    pub(super) async fn check_update(self: &Arc<Self>, product: &str) -> bool {
         let _one = self.checking.lock().await;
         let (Ok(setup), Ok(id)) = (self.setup().cloned(), self.product(product)) else {
             return true;
@@ -173,23 +181,28 @@ impl<P: Spawn + 'static> Library<P> {
             }
             changed = entry.update != before;
         }
-        if !self.start_update(product, after_play) && changed {
+        if !self.start_update(product) && changed {
             self.emit(product, &self.entries());
         }
         answered
     }
 
     /// Starts the update found for `product`, if it may start by itself.
-    fn start_update(self: &Arc<Self>, product: &str, after_play: bool) -> bool {
+    fn start_update(self: &Arc<Self>, product: &str) -> bool {
         let version = {
             let entries = self.entries();
-            let entry = entries.get(product).filter(|e| e.takes_update(after_play));
+            let entry = entries.get(product).filter(|e| e.takes_update());
             match entry.and_then(Entry::on) {
                 Some(version) if self.auto_update(product) => version,
                 _ => return false,
             }
         };
-        // Refused if anything else has started, the product included.
+        self.install_quietly(product, version)
+    }
+
+    /// Installs `version` without the player having asked just now. `false` if
+    /// anything else has started, the product included.
+    fn install_quietly(self: &Arc<Self>, product: &str, version: Version) -> bool {
         let Ok((library, run)) = self.claim(product, Some(version), None, JobKind::Install, None)
         else {
             return false;

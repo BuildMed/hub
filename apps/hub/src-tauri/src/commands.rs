@@ -61,9 +61,10 @@ pub async fn install_cancel(library: State<'_, Lib>, product: String) -> Result<
     library.cancel(&product).await
 }
 
-#[tauri::command(async)]
-pub fn product_play(library: State<'_, Lib>, product: String) -> Result<(), UiError> {
-    library.play(&product)
+#[tauri::command]
+pub async fn product_play(library: State<'_, Lib>, product: String) -> Result<(), UiError> {
+    let library = Arc::clone(&library);
+    library.play_now(&product).await
 }
 
 /// Stops a start that is still waiting for its licence check.

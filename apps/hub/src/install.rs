@@ -229,12 +229,6 @@ impl Hub {
         }
     }
 
-    /// Whether the running download is an update of the installed version.
-    fn updating(&self) -> bool {
-        let installed = self.installed.with(|i| i.as_ref().map(|i| i.version));
-        installed.is_some() && self.target.get() == installed
-    }
-
     /// Whether the player could go back to the version they have now.
     fn can_switch_back(&self) -> bool {
         let installed = self.installed.with(|i| i.as_ref().map(|i| i.version));
@@ -836,6 +830,7 @@ pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
                 <span class="action__fill" aria-hidden="true"></span>
                 <span class="action__label">"Preparing…"</span>
             </div>
+            {(!repair).then(|| play_meanwhile(hub))}
         }
         .into_any(),
         Phase::Starting => view! {
@@ -864,7 +859,9 @@ pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
             </div>
         }
         .into_any(),
-        phase @ (Phase::Installing { .. } | Phase::Repairing { .. }) => view! {
+        phase @ (Phase::Installing { .. } | Phase::Repairing { .. }) => {
+            let downloading = phase == Phase::Installing { activating: false };
+            view! {
             <div
                 id=ACTION_ID
                 class="action action--progress"
@@ -883,8 +880,10 @@ pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
                 <span class="action__fill" aria-hidden="true"></span>
                 <span class="action__label">{move || format!("{}%", percent())}</span>
             </div>
+            {downloading.then(|| play_meanwhile(hub))}
         }
-        .into_any(),
+        .into_any()
+        }
         Phase::Paused { repair, installed, .. } => view! {
             <button
                 id=ACTION_ID
@@ -970,6 +969,16 @@ pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
 /// Whether Update could work now: not if the last try needs a newer hub.
 fn retriable(phase: &Phase) -> bool {
     !matches!(phase, Phase::Failed { error, .. } if !can_retry(&error.kind))
+}
+
+/// Play during a download, if a build is installed. The download stops for it
+/// and goes on afterwards.
+fn play_meanwhile(hub: Hub) -> impl IntoView {
+    move || {
+        hub.installed
+            .with(Option::is_some)
+            .then(|| play_button(hub, None))
+    }
 }
 
 /// Without an ID it is the second button, beside Resume or Update.
@@ -1238,14 +1247,12 @@ fn StatusDetail(hub: Hub, phase: Memo<Phase>, name: Signal<String>) -> impl Into
                 {if repair { "Getting the repair ready…" } else { "Getting the release ready…" }}
             </p>
             {controls(hub, true, repair)}
-            {update_hint(hub)}
         }
         .into_any(),
         // Activation is short and can't be stopped halfway, so it has no controls.
         Phase::Installing { activating } => view! {
             <p class="status__line">{line}</p>
             {(!activating).then(|| controls(hub, true, false))}
-            {(!activating).then(|| update_hint(hub))}
         }
         .into_any(),
         Phase::Repairing { activating } => view! {
@@ -1326,15 +1333,6 @@ fn StatusDetail(hub: Hub, phase: Memo<Phase>, name: Signal<String>) -> impl Into
             partial,
         } => view! { <ErrorBox hub=hub error=error installed=folder.is_some() partial=partial /> }
             .into_any(),
-    }
-}
-
-/// While an update downloads: how to play meanwhile.
-fn update_hint(hub: Hub) -> impl IntoView {
-    move || {
-        hub.updating().then(|| {
-            view! { <p class="status__hint">"This is an update. To play now, pause it."</p> }
-        })
     }
 }
 

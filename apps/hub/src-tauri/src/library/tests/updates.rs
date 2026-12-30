@@ -43,7 +43,7 @@ fn label(lib: &Library<Recorder>) -> Option<String> {
 }
 
 fn check(lib: &Arc<Library<Recorder>>) -> bool {
-    rt().block_on(lib.check_update(PRODUCT, false))
+    rt().block_on(lib.check_update(PRODUCT))
 }
 
 fn wait_for_label(lib: &Library<Recorder>, wanted: &str) {
@@ -206,20 +206,50 @@ fn a_cancelled_update_waits_for_the_player() {
     wait_for_label(&lib, "1.0.2");
 }
 
+/// Presses Play while `version` is being downloaded.
+fn play_during_download(lib: &Arc<Library<Recorder>>, version: Version) {
+    let (target, run) = lib
+        .start_install(PRODUCT, Some(version), None, None)
+        .unwrap();
+    let download = lib.clone().run_install(PRODUCT.into(), target, run);
+    let (played, ()) = rt().block_on(async { tokio::join!(lib.play_now(PRODUCT), download) });
+    played.unwrap();
+}
+
 #[test]
-fn an_update_paused_to_play_goes_on_afterwards() {
+fn play_works_during_an_update_which_goes_on_afterwards() {
+    let world = World::new("update-play");
+    let (lib, recorder) = outdated(&world);
+    lib.set_auto_update(PRODUCT, false).unwrap();
+    play_during_download(&lib, Version::Release);
+    let program = recorder.0.lock().unwrap()[0].program.clone();
+    assert!(display(&program).contains("2026.12.19-0001"), "{program:?}");
+    wait_for_label(&lib, "1.0.1");
+    assert_eq!(recorder.0.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_switch_goes_on_after_a_play_too() {
+    let world = World::new("switch-play").with_development("2026.12.30-dev", "2.0.0-dev");
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    install(&lib, Version::Release);
+    play_during_download(&lib, Version::Development);
+    wait_for_label(&lib, "2.0.0-dev");
+}
+
+#[test]
+fn a_download_the_player_paused_stays_paused() {
     let world = World::new("update-paused");
-    let (lib, _) = outdated(&world);
+    let (lib, recorder) = outdated(&world);
     let started = lib.start_install(PRODUCT, None, None, None).unwrap();
     stop_after_download(&lib, started, JobKind::Install);
     check(&lib);
-    assert!(
-        matches!(state(&lib), ProductState::Paused { .. }),
-        "the player paused it: {:?}",
-        state(&lib)
-    );
-    lib.play(PRODUCT).unwrap();
-    wait_for_label(&lib, "1.0.1");
+    assert!(matches!(state(&lib), ProductState::Paused { .. }));
+    rt().block_on(lib.play_now(PRODUCT)).unwrap();
+    wait_for(&lib, |s| matches!(s, ProductState::Paused { .. }));
+    check(&lib);
+    assert!(matches!(state(&lib), ProductState::Paused { .. }));
+    assert_eq!(recorder.0.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -271,7 +301,7 @@ fn updates_need_a_licence_too() {
     let c = checked(&world, &[], None);
     world.publish_update(2, "1.0.1");
     let update = || {
-        rt().block_on(c.lib.check_update(PRODUCT, false));
+        rt().block_on(c.lib.check_update(PRODUCT));
         let views = c.lib.products();
         let view = views.into_iter().find(|v| v.product == PRODUCT).unwrap();
         (view.update, view.installed.map(|i| i.label))
