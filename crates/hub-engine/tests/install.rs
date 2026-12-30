@@ -12,7 +12,9 @@ use std::sync::Mutex;
 use common::publish::{Published, file, noise, publish, text};
 use common::temp::TempDir;
 use common::*;
-use hub_engine::download::{FolderSource, Options, StagedBuild, stage};
+use hub_engine::download::{
+    FolderSource, ObjectKey, Options, Source, SourceError, StagedBuild, download_size, stage,
+};
 use hub_engine::id::{BuildId, ProductId};
 use hub_engine::install::fs::{DirEntry, Durability, FileMeta, Fs, FsError, OsFs};
 use hub_engine::install::{
@@ -2189,4 +2191,130 @@ async fn unix_build_in_use_relies_on_running_list_and_never_follows_symlinks() {
         .build_in_use(&world.library, &product(), &build("v-link"), &[])
         .unwrap_err();
     assert!(matches!(err, InstallError::Unsafe { .. }), "{err:?}");
+}
+
+/// A folder source that remembers which objects were asked for.
+struct Recording {
+    inner: FolderSource,
+    asked: Mutex<Vec<String>>,
+}
+
+impl Source for Recording {
+    async fn fetch(
+        &self,
+        key: &ObjectKey,
+        buf: &mut Vec<u8>,
+        limit: u64,
+    ) -> Result<(), SourceError> {
+        self.asked.lock().unwrap().push(key.as_str().to_owned());
+        self.inner.fetch(key, buf, limit).await
+    }
+}
+
+/// Installs `published` over the active build, reusing its chunks. Returns the
+/// chunks it fetched, in key order, and the size it expected to download.
+async fn update(world: &World, published: &Published, build_id: &str) -> (Vec<String>, u64) {
+    let folder = world.root.join(format!("source-{build_id}"));
+    published.write_to(&folder);
+    let accepted = release(published, build_id);
+    let machine = world.machine();
+    let lock = machine.lock(&product()).unwrap();
+    let staging = machine.prepare_staging(&lock, &world.library).unwrap();
+    let source = Arc::new(Recording {
+        inner: FolderSource::new(folder),
+        asked: Mutex::default(),
+    });
+    let options = Options {
+        reuse: machine.reusable(&world.library, &product()),
+        ..Options::default()
+    };
+    let staged = stage(source.clone(), &accepted, &staging, &options, None)
+        .await
+        .unwrap();
+    let expected = download_size(staged.descriptor(), options.reuse.as_ref());
+    drop(options);
+    machine
+        .activate(&lock, &world.library, &staged, &accepted, &[])
+        .unwrap();
+    let mut asked = source.asked.lock().unwrap().clone();
+    asked.retain(|key| key.starts_with("chunks/"));
+    asked.sort();
+    (asked, expected)
+}
+
+#[tokio::test]
+async fn an_update_downloads_only_the_chunks_that_changed() {
+    let world = World::new("update-reuse");
+    activate_v1(&world, &world.machine()).await;
+    let old = v1().chunk_keys();
+    let new = v2();
+    let mut changed = new.chunk_keys();
+    changed.retain(|key| !old.contains(key));
+    assert!(!changed.is_empty() && changed.len() < new.chunk_keys().len());
+
+    let (asked, expected) = update(&world, &new, "v2").await;
+
+    assert_eq!(asked, changed);
+    let bytes: u64 = changed.iter().map(|k| new.objects[k].len() as u64).sum();
+    assert_eq!(expected, bytes);
+    // The whole build, and nothing else: the removed file is gone.
+    assert_build(&world, "v2", &new);
+    assert!(
+        !world
+            .build_dir("v2")
+            .join("data/removed-in-v2.txt")
+            .exists()
+    );
+}
+
+#[tokio::test]
+async fn a_damaged_installed_chunk_is_downloaded_instead() {
+    let world = World::new("update-damaged");
+    activate_v1(&world, &world.machine()).await;
+    // Same length, other bytes; and a file that is gone altogether.
+    let installed = world.build_dir("v1");
+    std::fs::write(installed.join("app.exe"), vec![0; 40_000]).unwrap();
+    std::fs::remove_file(installed.join("data/unchanged.txt")).unwrap();
+
+    let new = v2();
+    let (asked, _) = update(&world, &new, "v2").await;
+
+    assert_eq!(asked, new.chunk_keys());
+    assert_build(&world, "v2", &new);
+}
+
+#[tokio::test]
+async fn old_staging_folders_go_and_a_resumable_one_stays() {
+    let world = World::new("collect-staging");
+    let (_, old) = world.stage(&v1(), "v1").await;
+    let (kept, _) = world.stage(&v2(), "v2").await;
+    let staging = world.product_dir().join("staging");
+    std::fs::write(staging.join("stray.tmp"), "x").unwrap();
+    let machine = world.machine();
+    assert!(machine.has_staging(&world.library, &product()));
+
+    let lock = machine.lock(&product()).unwrap();
+    let keep = [kept.record().descriptor().blake3()];
+    assert_ne!(keep[0], old.record().descriptor().blake3());
+    let removed = machine
+        .collect_staging(&lock, &world.library, &keep)
+        .unwrap();
+
+    assert_eq!(removed, 2);
+    assert_eq!(names(&staging), [keep[0].to_string()]);
+    machine.collect_staging(&lock, &world.library, &[]).unwrap();
+    assert!(!machine.has_staging(&world.library, &product()));
+}
+
+#[test]
+fn nothing_to_reuse_or_clear_before_a_first_install() {
+    let world = World::new("nothing-to-reuse");
+    let machine = world.machine();
+    assert!(machine.reusable(&world.library, &product()).is_none());
+    assert!(!machine.has_staging(&world.library, &product()));
+    let lock = machine.lock(&product()).unwrap();
+    assert_eq!(
+        machine.collect_staging(&lock, &world.library, &[]).unwrap(),
+        0
+    );
 }
