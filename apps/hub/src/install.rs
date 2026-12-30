@@ -121,6 +121,9 @@ pub struct Hub {
     pub confirm_uninstall: TwoPress,
     /// What the player last asked for, if anything since the hub started.
     pub action: RwSignal<Option<Action>>,
+    /// Play was pressed and the hub hasn't answered: a download may have to
+    /// stop first, which takes a moment.
+    play_pressed: RwSignal<bool>,
     /// The last uninstall's outcome, while it still applies.
     pub done: RwSignal<Option<Done>>,
     /// The demo's progress ticker, so "Downloading" moves as a real one does.
@@ -173,6 +176,7 @@ impl Hub {
             menu_open: RwSignal::new(false),
             confirm_uninstall: TwoPress::new(),
             action: RwSignal::new(None),
+            play_pressed: RwSignal::new(false),
             done: RwSignal::new(None),
             ticker: StoredValue::new(None),
         }
@@ -242,13 +246,13 @@ impl Hub {
     /// to Paused, say) disarms Cancel; a progress event, which only moves
     /// the byte counts, doesn't.
     fn set_status(&self, next: Status) {
-        let moved_on = self.status.with_untracked(|now| {
-            phase_of(now.clone(), None) != phase_of(Some(next.clone()), None)
-        });
+        let moved_on = self
+            .status
+            .with_untracked(|now| phase_of(now.clone()) != phase_of(Some(next.clone())));
         if moved_on {
             self.confirm_cancel.disarm();
             self.confirm_uninstall.disarm();
-            if !offers_menu(&phase_of(Some(next.clone()), None)) {
+            if !offers_menu(&phase_of(Some(next.clone()))) {
                 self.menu_open.set(false);
             }
             if !Done::fits(&next) {
@@ -414,13 +418,21 @@ impl Hub {
 
     pub fn play(&self) {
         let hub = *self;
+        if hub.play_pressed.get_untracked() {
+            return;
+        }
         hub.notice.set(None);
         hub.action.set(Some(Action::Play));
         if let Some(data) = hub.demo_data() {
             hub.set_status(demo::status(hub.product.id, data, "running").0);
             return;
         }
-        spawn_local(async move { hub.report(bridge::play(hub.product.id).await) });
+        hub.play_pressed.set(true);
+        spawn_local(async move {
+            let result = bridge::play(hub.product.id).await;
+            hub.play_pressed.set(false);
+            hub.report(result);
+        });
     }
 
     /// Stops a start before the product has its licence check. Nothing is
@@ -639,15 +651,12 @@ enum Phase {
     },
 }
 
-/// `action`: what the player last asked for, which tells a repair's
-/// Preparing from an install's.
-fn phase_of(status: Option<Status>, action: Option<Action>) -> Phase {
-    let repair = action == Some(Action::Repair);
+fn phase_of(status: Option<Status>) -> Phase {
     match status {
         None => Phase::Loading,
         Some(Status::Unavailable(message)) => Phase::Unavailable(message),
         Some(Status::NotInstalled) => Phase::NotInstalled,
-        Some(Status::Preparing) => Phase::Preparing { repair },
+        Some(Status::Preparing { repair }) => Phase::Preparing { repair },
         Some(Status::Installing { step, .. }) => Phase::Installing {
             activating: step == Step::Installing,
         },
@@ -730,7 +739,7 @@ fn offers_menu(phase: &Phase) -> bool {
 /// The version picker, the big button and what goes beside it.
 #[component]
 pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
-    let phase = Memo::new(move |_| phase_of(hub.status.get(), hub.action.get()));
+    let phase = Memo::new(move |_| phase_of(hub.status.get()));
     let switching = Memo::new(move |_| hub.switching_to());
     let has_update = Memo::new(move |_| hub.update.with(Option::is_some));
     let has_menu = Memo::new(move |_| offers_menu(&phase.get()));
@@ -990,10 +999,11 @@ fn play_button(hub: Hub, id: Option<&'static str>) -> impl IntoView {
             class:action--second=id.is_none()
             type="button"
             disabled=move || !hub.cpu_supported.get()
+            aria-disabled=move || hub.play_pressed.get().to_string()
             on:click=move |_| hub.play()
         >
             {icon(PLAY_ICON)}
-            "Play"
+            {move || if hub.play_pressed.get() { "Starting…" } else { "Play" }}
         </button>
     }
 }

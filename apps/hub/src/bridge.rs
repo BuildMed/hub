@@ -117,7 +117,9 @@ pub enum Step {
 pub enum Status {
     Unavailable(String),
     NotInstalled,
-    Preparing,
+    Preparing {
+        repair: bool,
+    },
     Installing {
         step: Step,
         done: u64,
@@ -285,7 +287,9 @@ impl ProductView {
         let status = match text(value, "state")?.as_str() {
             "unavailable" => Status::Unavailable(text(value, "message").unwrap_or_default()),
             "not_installed" => Status::NotInstalled,
-            "preparing" => Status::Preparing,
+            "preparing" => Status::Preparing {
+                repair: flag(value, "repair").unwrap_or(false),
+            },
             "installing" => Status::Installing {
                 step: step(),
                 done: n("done_bytes"),

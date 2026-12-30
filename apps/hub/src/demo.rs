@@ -314,7 +314,7 @@ pub fn status(product: &str, data: Data, state: &str) -> (Status, bool) {
         "empty" => Status::Unavailable(
             "Product downloads aren't set up in this build of BuildMed Hub yet.".into(),
         ),
-        "preparing" => Status::Preparing,
+        "preparing" => Status::Preparing { repair: false },
         "downloading" | "updating" => Status::Installing {
             step: Step::Downloading,
             done,

@@ -98,7 +98,9 @@ pub enum ProductState {
     },
     NotInstalled,
     /// Fetching the release and taking the product's lock.
-    Preparing,
+    Preparing {
+        repair: bool,
+    },
     Installing {
         step: Step,
         done_bytes: u64,
@@ -690,6 +692,9 @@ struct Entry {
     start_cancel: Option<Cancel>,
     /// Cancel is deleting a stopped download.
     discarding: bool,
+    /// A check is clearing out old downloads (`updates`). Whatever needs the
+    /// product's lock waits for it with [`Library::cleared`]; Play doesn't.
+    clearing: bool,
     /// Uninstall is removing the product.
     uninstalling: bool,
     /// An update found for the installed build.
@@ -705,7 +710,8 @@ struct Partial {
     places: Vec<Place>,
     /// When the daily quota lets it go on by itself.
     resume_at: Option<u64>,
-    /// Play stopped it: it goes on when the product has closed.
+    /// The player started it and Play stopped it: it goes on when the product
+    /// has closed. An update that started by itself starts anew instead.
     for_play: bool,
 }
 
@@ -735,13 +741,14 @@ struct Job {
     places: Vec<Place>,
     /// It started by itself, so a failure isn't shown (`updates`).
     quiet: bool,
-    /// Play is what stops it.
-    for_play: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// Why a job should stop. A later one never overrules a greater one.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Stop {
     None,
+    /// The product is to start; the job goes on afterwards.
+    Play,
     Pause,
     Cancel,
 }
@@ -751,10 +758,7 @@ impl Job {
         if self.activating {
             return Err(UiError::new(ErrorKind::Busy, NOT_STOPPABLE));
         }
-        // Cancel wins over an earlier pause, never the other way round.
-        if self.stop != Stop::Cancel {
-            self.stop = stop;
-        }
+        self.stop = self.stop.max(stop);
         self.cancel.cancel();
         Ok(())
     }
@@ -1492,7 +1496,7 @@ impl<P: Spawn + 'static> Library<P> {
         while self
             .entries()
             .values()
-            .any(|e| e.job.is_some() || e.discarding || e.uninstalling)
+            .any(|e| e.job.is_some() || e.discarding || e.clearing || e.uninstalling)
         {
             self.job_finished.notified().await;
         }
@@ -1596,12 +1600,13 @@ impl<P: Spawn + 'static> Library<P> {
             // What it left in another Library goes once this run is done.
             places: partial.map(|p| p.places).unwrap_or_default(),
             quiet: false,
-            for_play: false,
         });
         if entry.progress.is_some() && !matches!(entry.state, Some(ProductState::Paused { .. })) {
             entry.progress = None;
         }
-        entry.state = Some(ProductState::Preparing);
+        entry.state = Some(ProductState::Preparing {
+            repair: kind == JobKind::Repair,
+        });
         self.emit(product, &entries);
         Ok((library, generation))
     }
@@ -1622,7 +1627,7 @@ impl<P: Spawn + 'static> Library<P> {
         kind: JobKind,
         result: Result<String, Failure>,
     ) {
-        let (stop, version, places, quiet, for_play, previous) = {
+        let (stop, version, places, quiet, previous) = {
             let entries = self.entries();
             let entry = entries.get(&product);
             let job = entry
@@ -1633,7 +1638,6 @@ impl<P: Spawn + 'static> Library<P> {
                 job.map(|j| j.version),
                 job.map(|j| j.places.clone()).unwrap_or_default(),
                 job.is_some_and(|j| j.quiet),
-                job.is_some_and(|j| j.for_play),
                 entry.and_then(|e| e.installed.clone()),
             )
         };
@@ -1649,7 +1653,7 @@ impl<P: Spawn + 'static> Library<P> {
             version,
             places: places.clone(),
             resume_at: None,
-            for_play,
+            for_play: stop == Stop::Play && !quiet,
         };
         let partial = (!places.is_empty()).then(|| stopped.clone());
         let left = partial.as_ref().map(|p| p.kind);
@@ -1689,17 +1693,21 @@ impl<P: Spawn + 'static> Library<P> {
                     partial,
                 ),
             },
-            Err(Failure::Download(DownloadError::Cancelled)) if stop == Stop::Pause => (
-                ProductState::Paused {
-                    version,
-                    folder: previous_folder,
-                    done_bytes,
-                    total_bytes,
-                    resume_at: None,
-                    repair: kind == JobKind::Repair,
-                },
-                Some(stopped),
-            ),
+            Err(Failure::Download(DownloadError::Cancelled))
+                if stop == Stop::Pause || (stop == Stop::Play && !quiet) =>
+            {
+                (
+                    ProductState::Paused {
+                        version,
+                        folder: previous_folder,
+                        done_bytes,
+                        total_bytes,
+                        resume_at: None,
+                        repair: kind == JobKind::Repair,
+                    },
+                    Some(stopped),
+                )
+            }
             // What arrived stays in staging for the next check.
             Err(_) if quiet && let Some(folder) = &previous_folder => (
                 ProductState::Installed {
@@ -1828,6 +1836,7 @@ impl<P: Spawn + 'static> Library<P> {
             return Err(DownloadError::Cancelled.into());
         }
 
+        self.cleared(product).await;
         let machine = self.machine(&setup);
         let lock = machine.lock(&id).map_err(|e| Failure::from(&e))?;
         let staging = machine
@@ -1849,6 +1858,9 @@ impl<P: Spawn + 'static> Library<P> {
         };
         // It holds the installed build open, which activation replaces.
         options.reuse = None;
+        if self.is_quiet(product, generation) && self.in_use(&setup, library, &id).await {
+            return Err(UiError::new(ErrorKind::InUse, IN_USE).into());
+        }
 
         // A Pause or Cancel that arrived while the files were checked wins;
         // otherwise activation begins and can no longer be stopped.
@@ -1883,11 +1895,6 @@ impl<P: Spawn + 'static> Library<P> {
             } else {
                 machine.activate(&lock, &library_owned, &staged, &accepted, &running)
             };
-            // Nothing here can be resumed any more. What can't go now goes
-            // at a later check.
-            if result.is_ok() {
-                let _ = machine.collect_staging(&lock, &library_owned, &[]);
-            }
             drop(lock);
             result
         })
@@ -1902,6 +1909,34 @@ impl<P: Spawn + 'static> Library<P> {
             // The staging folder is still there; `finish_job` discards it.
             Err(InstallError::AlreadyActive) => Ok(display(&library.join(product))),
             Err(e) => Err((&e).into()),
+        }
+    }
+
+    fn is_quiet(&self, product: &str, generation: u64) -> bool {
+        let entries = self.entries();
+        let job = entries.get(product).and_then(|e| e.job.as_ref());
+        job.is_some_and(|j| j.generation == generation && j.quiet)
+    }
+
+    /// Whether the installed build is open somewhere, or that can't be told:
+    /// this hub may have been restarted while the product ran.
+    async fn in_use(&self, setup: &Setup, library: &Path, id: &ProductId) -> bool {
+        let machine = self.machine(setup);
+        let (library, id) = (library.to_owned(), id.clone());
+        let in_use = tokio::task::spawn_blocking(move || {
+            let Some(receipt) = machine.receipt(&library, &id)? else {
+                return Ok(false);
+            };
+            machine.build_in_use(&library, &id, receipt.build(), &[])
+        });
+        !matches!(in_use.await, Ok(Ok::<_, InstallError>(false)))
+    }
+
+    /// Waits until no check is clearing out `product`'s old downloads, which
+    /// holds the product's lock for a moment.
+    async fn cleared(&self, product: &str) {
+        while self.entries().get(product).is_some_and(|e| e.clearing) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 
@@ -2053,6 +2088,7 @@ impl<P: Spawn + 'static> Library<P> {
         }
         let setup = self.setup()?;
         let id = self.product(product)?;
+        self.cleared(product).await;
         let machine = self.machine(setup);
         let places = places.to_vec();
         tokio::task::spawn_blocking(move || {
@@ -2225,6 +2261,7 @@ impl<P: Spawn + 'static> Library<P> {
             cancel,
             ..self.options.clone()
         };
+        self.cleared(product).await;
         let machine = self.machine(&setup);
         let lock = machine.lock(&id).map_err(|e| Failure::from(&e))?;
         let running = self.launcher.running().builds(&lock);
@@ -2417,6 +2454,7 @@ impl<P: Spawn + 'static> Library<P> {
             }
         };
 
+        self.cleared(product).await;
         let this = Arc::clone(self);
         let id_owned = id.clone();
         let library_owned = library.clone();
@@ -2502,8 +2540,7 @@ impl<P: Spawn + 'static> Library<P> {
             let installed = entry.installed.is_some();
             match entry.job.as_mut().filter(|j| j.kind == JobKind::Install) {
                 Some(job) if installed => {
-                    job.request_stop(Stop::Pause)?;
-                    job.for_play = true;
+                    job.request_stop(Stop::Play)?;
                     true
                 }
                 _ => false,
@@ -2512,10 +2549,20 @@ impl<P: Spawn + 'static> Library<P> {
         while stopping && self.entries().get(product).is_some_and(|e| e.job.is_some()) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let (this, product) = (Arc::clone(self), product.to_owned());
-        tokio::task::spawn_blocking(move || this.play(&product))
+        let (this, name) = (Arc::clone(self), product.to_owned());
+        let played = tokio::task::spawn_blocking(move || this.play(&name))
             .await
-            .map_err(|e| UiError::new(ErrorKind::Other, OTHER).with(e))?
+            .map_err(|e| UiError::new(ErrorKind::Other, OTHER).with(e))?;
+        // Refused at once, so there is no exit to wait for. An error that shows
+        // as the product's state stays, beside Resume.
+        let shown = matches!(
+            self.entries().get(product).and_then(|e| e.state.as_ref()),
+            Some(ProductState::Failed { .. })
+        );
+        if stopping && played.is_err() && !shown {
+            self.after_play(product.to_owned());
+        }
+        played
     }
 
     /// Launches `product`'s active build. It shows as running until it and
@@ -2549,7 +2596,7 @@ impl<P: Spawn + 'static> Library<P> {
             {
                 return Err(UiError::new(ErrorKind::Busy, BUSY));
             }
-            if entry.discarding {
+            if self.is_closing() || entry.discarding {
                 return Err(UiError::new(ErrorKind::Busy, BUSY));
             }
             entry.launching = true;

@@ -89,6 +89,31 @@ fn an_update_says_how_little_it_downloads() {
 }
 
 #[test]
+fn an_update_downloads_only_what_changed() {
+    let world = World::new("update-reuse");
+    let server = stub(&world.publish, Mode::Serve);
+    let world = world.with_source(SourceConfig::Worker(server.origin.clone()));
+    let (lib, _, _) = library(&world, keyed());
+    install(&lib, Version::Release);
+    world.publish_update(2, "1.0.1");
+    server.paths.lock().unwrap().clear();
+    check(&lib);
+    wait_for_label(&lib, "1.0.1");
+    let paths = server.paths.lock().unwrap();
+    let chunks = paths.iter().filter(|p| p.starts_with("chunks/")).count();
+    assert_eq!(chunks, 1, "{paths:?}");
+}
+
+#[test]
+fn checks_are_an_hour_apart_but_a_failed_one_is_repeated() {
+    let at = 1_800_000_000;
+    assert!(crate::library::updates::is_due(None, at));
+    assert!(!crate::library::updates::is_due(Some(at), at + 3599));
+    assert!(crate::library::updates::is_due(Some(at), at + 3600));
+    assert!(crate::library::updates::is_due(Some(at), at - 1));
+}
+
+#[test]
 fn without_automatic_updates_the_player_decides() {
     let world = World::new("update-manual");
     let (lib, _) = outdated(&world);
@@ -204,6 +229,20 @@ fn a_cancelled_update_waits_for_the_player() {
     world.publish_update(3, "1.0.2");
     check(&lib);
     wait_for_label(&lib, "1.0.2");
+}
+
+/// Notes a download that Play has just stopped, the product running.
+fn stopped_by_play(lib: &Arc<Library<Recorder>>, version: Version, quiet: bool) {
+    let (target, run) = lib
+        .start_install(PRODUCT, Some(version), None, None)
+        .unwrap();
+    {
+        let mut entries = lib.entries();
+        let job = entries.get_mut(PRODUCT).unwrap().job.as_mut().unwrap();
+        job.quiet = quiet;
+        job.request_stop(Stop::Play).unwrap();
+    }
+    rt().block_on(lib.clone().run_install(PRODUCT.into(), target, run));
 }
 
 /// Presses Play while `version` is being downloaded.
@@ -322,4 +361,166 @@ fn updates_need_a_licence_too() {
         assert!(Instant::now() < until, "{:?}", c.state());
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// The player asked for it, so it says what became of it.
+#[test]
+fn a_switch_that_fails_after_a_play_is_still_there() {
+    let world = World::new("switch-play-quota").with_development("2026.12.30-dev", "2.0.0-dev");
+    let server = stub(&world.publish, Mode::Serve);
+    let world = world.with_source(SourceConfig::Worker(server.origin.clone()));
+    let (lib, _, _) = library(&world, keyed());
+    install(&lib, Version::Release);
+    stopped_by_play(&lib, Version::Development, false);
+    *server.mode.lock().unwrap() = Mode::QuotaOnChunks;
+    lib.after_play(PRODUCT.into());
+    let after = wait_for(&lib, |s| {
+        matches!(
+            s,
+            ProductState::Paused {
+                resume_at: Some(_),
+                ..
+            }
+        )
+    });
+    let ProductState::Paused {
+        version, resume_at, ..
+    } = after
+    else {
+        panic!("{after:?}");
+    };
+    assert_eq!(version, Version::Development);
+    assert!(resume_at.is_some());
+}
+
+/// Pause and Play in either order: the pause is what the player wants.
+#[test]
+fn a_pause_beside_a_play_stays_a_pause() {
+    for order in [[Stop::Pause, Stop::Play], [Stop::Play, Stop::Pause]] {
+        let world = World::new("update-pause-play");
+        let (lib, _) = outdated(&world);
+        let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
+        for stop in order {
+            let mut entries = lib.entries();
+            let job = entries.get_mut(PRODUCT).unwrap().job.as_mut().unwrap();
+            job.request_stop(stop).unwrap();
+        }
+        rt().block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+        rt().block_on(lib.play_now(PRODUCT)).unwrap();
+        wait_for(&lib, |s| matches!(s, ProductState::Paused { .. }));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(matches!(state(&lib), ProductState::Paused { .. }));
+        assert_eq!(label(&lib).as_deref(), Some("1.0.0"));
+    }
+}
+
+#[test]
+fn automatic_updates_turned_off_while_playing_stay_off() {
+    let world = World::new("update-off-playing");
+    let (lib, _) = outdated(&world);
+    lib.set_auto_update(PRODUCT, false).unwrap();
+    check(&lib);
+    stopped_by_play(&lib, Version::Release, true);
+    // As it was before the update started, with Update there to press.
+    assert!(matches!(state(&lib), ProductState::Installed { .. }));
+    lib.play(PRODUCT).unwrap();
+    wait_for(&lib, |s| matches!(s, ProductState::Installed { .. }));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(label(&lib).as_deref(), Some("1.0.0"));
+    assert_eq!(view(&lib).update.as_deref(), Some("1.0.1"));
+
+    // Left on, it goes in after all.
+    lib.save_settings(|s| s.auto_update.clear());
+    lib.play(PRODUCT).unwrap();
+    wait_for_label(&lib, "1.0.1");
+}
+
+#[test]
+fn an_update_leaves_the_other_versions_download() {
+    let world = World::new("update-other").with_development("2026.12.30-dev", "2.0.0-dev");
+    let lib = stopped_switch(&world);
+    drop(lib);
+    world.publish_update(2, "1.0.1");
+    // The hub starts again and doesn't know of the stopped switch.
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    check(&lib);
+    wait_for_label(&lib, "1.0.1");
+    assert_eq!(staged(&world), 1);
+    check(&lib);
+    assert_eq!(staged(&world), 1);
+}
+
+#[test]
+fn a_stopped_download_outlives_its_release() {
+    let world = World::new("update-stopped-old");
+    let (lib, _) = outdated(&world);
+    let started = lib.start_install(PRODUCT, None, None, None).unwrap();
+    stop_after_download(&lib, started, JobKind::Install);
+    world.publish_update(3, "1.0.2");
+    check(&lib);
+    assert_eq!(staged(&world), 1);
+    assert!(matches!(state(&lib), ProductState::Paused { .. }));
+}
+
+/// A service with nothing on it isn't one whose releases were withdrawn.
+#[test]
+fn staging_stays_when_the_service_is_empty() {
+    let world = World::new("update-staging-empty");
+    let (lib, _) = outdated(&world);
+    let started = lib.start_install(PRODUCT, None, None, None).unwrap();
+    stop_after_download(&lib, started, JobKind::Install);
+    drop(lib);
+    std::fs::remove_dir_all(&world.publish).unwrap();
+    std::fs::create_dir_all(&world.publish).unwrap();
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    assert!(!check(&lib));
+    assert_eq!(staged(&world), 1);
+}
+
+#[test]
+fn a_check_clearing_old_downloads_doesnt_hold_up_play() {
+    let world = World::new("update-clearing");
+    let (lib, recorder) = outdated(&world);
+    lib.set_auto_update(PRODUCT, false).unwrap();
+    lib.entries().get_mut(PRODUCT).unwrap().clearing = true;
+    lib.play(PRODUCT).unwrap();
+    wait_for(&lib, |s| matches!(s, ProductState::Installed { .. }));
+    assert_eq!(recorder.0.lock().unwrap().len(), 1);
+    // An install waits for it.
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
+    let waiting = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(label(&lib).as_deref(), Some("1.0.0"));
+        lib.entries().get_mut(PRODUCT).unwrap().clearing = false;
+    };
+    let run = lib.clone().run_install(PRODUCT.into(), target, run);
+    rt().block_on(async { tokio::join!(run, waiting) });
+    assert_eq!(label(&lib).as_deref(), Some("1.0.1"));
+}
+
+#[test]
+fn a_closing_hub_starts_nothing() {
+    let world = World::new("update-closing");
+    let (lib, recorder) = outdated(&world);
+    rt().block_on(lib.shutdown());
+    assert_eq!(lib.play(PRODUCT).unwrap_err().kind, ErrorKind::Busy);
+    assert!(recorder.0.lock().unwrap().is_empty());
+}
+
+/// The product was started before this hub was, so only its open files tell.
+#[cfg(windows)]
+#[test]
+fn an_update_waits_for_a_product_this_hub_didnt_start() {
+    let world = World::new("update-open");
+    let (lib, _) = outdated(&world);
+    let builds = world.library.join(PRODUCT).join("builds");
+    let build = std::fs::read_dir(builds).unwrap().next().unwrap().unwrap();
+    let open = std::fs::File::open(build.path().join("data").join("greeting.txt")).unwrap();
+    check(&lib);
+    wait_for(&lib, |s| matches!(s, ProductState::Installed { .. }));
+    assert_eq!(label(&lib).as_deref(), Some("1.0.0"));
+    assert_eq!(view(&lib).update.as_deref(), Some("1.0.1"));
+    drop(open);
+    check(&lib);
+    wait_for_label(&lib, "1.0.1");
 }

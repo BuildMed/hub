@@ -650,6 +650,11 @@ h3 {
   }
 }
 
+/* Play, while a download stops for it. */
+.action[aria-disabled="true"] {
+  cursor: progress;
+}
+
 .action:disabled,
 .action--soon {
   border-color: var(--border-strong);

@@ -311,6 +311,8 @@ struct Stub {
     origin: String,
     mode: Arc<Mutex<Mode>>,
     keys_seen: Arc<Mutex<Vec<String>>>,
+    /// The objects asked for.
+    paths: Arc<Mutex<Vec<String>>>,
 }
 
 fn stub(root: &Path, mode: Mode) -> Stub {
@@ -318,7 +320,13 @@ fn stub(root: &Path, mode: Mode) -> Stub {
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let mode = Arc::new(Mutex::new(mode));
     let keys_seen = Arc::new(Mutex::new(Vec::new()));
-    let (root, m, seen) = (root.to_owned(), mode.clone(), keys_seen.clone());
+    let paths = Arc::new(Mutex::new(Vec::new()));
+    let (root, m, seen, asked) = (
+        root.to_owned(),
+        mode.clone(),
+        keys_seen.clone(),
+        paths.clone(),
+    );
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
@@ -340,6 +348,7 @@ fn stub(root: &Path, mode: Mode) -> Stub {
             }
             let mode = m.lock().unwrap().clone();
             let key = path.trim_start_matches('/');
+            asked.lock().unwrap().push(key.to_owned());
             let (status, marked, body): (u16, bool, Vec<u8>) = match mode {
                 Mode::Hold(prefix, pending) if key.starts_with(prefix) => {
                     let _ = pending.send(stream);
@@ -382,6 +391,7 @@ fn stub(root: &Path, mode: Mode) -> Stub {
         origin,
         mode,
         keys_seen,
+        paths,
     }
 }
 
@@ -1109,7 +1119,10 @@ fn install_to_then_play() {
         }
     );
     let seen = views.lock().unwrap().clone();
-    assert!(seen.iter().any(|v| v.state == ProductState::Preparing));
+    assert!(
+        seen.iter()
+            .any(|v| matches!(v.state, ProductState::Preparing { repair: false }))
+    );
     assert!(seen.iter().any(|v| matches!(
         v.state,
         ProductState::Installing {
@@ -1669,7 +1682,7 @@ fn activation_cant_be_paused_or_cancelled() {
         rt().block_on(lib.cancel(PRODUCT)).unwrap_err().kind,
         ErrorKind::Busy
     );
-    assert_eq!(state(&lib), ProductState::Preparing);
+    assert!(matches!(state(&lib), ProductState::Preparing { .. }));
 }
 
 #[test]
@@ -1686,7 +1699,7 @@ fn a_superseded_run_publishes_nothing() {
         .unwrap()
         .generation = run + 1;
     rt().block_on(lib.clone().run_install(PRODUCT.into(), target, run));
-    assert_eq!(state(&lib), ProductState::Preparing);
+    assert!(matches!(state(&lib), ProductState::Preparing { .. }));
 }
 
 #[test]
@@ -2223,7 +2236,11 @@ fn repair_restores_corrupted_file_emits_progress_and_launches() {
         .iter()
         .map(|v| v.state.clone())
         .collect();
-    assert!(emitted.iter().any(|s| matches!(s, ProductState::Preparing)));
+    assert!(
+        emitted
+            .iter()
+            .any(|s| matches!(s, ProductState::Preparing { repair: true }))
+    );
     assert!(
         emitted
             .iter()

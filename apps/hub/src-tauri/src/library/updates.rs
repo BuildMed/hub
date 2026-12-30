@@ -3,7 +3,8 @@
 //! A check fetches the installed version's release and accepts it like any
 //! install would, so an older one is refused here too. A different build is an
 //! update. It installs by itself if the player lets the product update
-//! automatically and it isn't running; otherwise the view offers it.
+//! automatically and it isn't running, also not since before this hub
+//! started; otherwise the view offers it.
 //!
 //! Such a run never shows an error: the installed build still plays, what was
 //! downloaded stays for the next check, and Update is offered, which says what
@@ -16,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use hub_engine::digest::Blake3Digest;
-use hub_engine::download::{DownloadError, SourceError};
+use hub_engine::download::{DownloadError, SourceError, Track};
 use hub_engine::id::ProductId;
 use hub_engine::launch::{Spawn, installed_record};
 use hub_engine::trust::AcceptedRelease;
@@ -73,12 +74,28 @@ impl Entry {
                     | ProductState::Failed { .. }
             )
         );
-        let free = self
-            .partial
-            .as_ref()
-            .is_none_or(|p| p.for_play && Some(p.version) == self.on());
-        idle && free && self.update.as_ref().is_some_and(|u| !u.skipped)
+        idle && self.partial.is_none() && self.update.as_ref().is_some_and(|u| !u.skipped)
     }
+}
+
+/// Whether it's time to check again, after one that got its answers at
+/// `checked`. A clock set back counts as due.
+pub(super) fn is_due(checked: Option<u64>, now: u64) -> bool {
+    checked.is_none_or(|at| now.checked_sub(at).is_none_or(|passed| passed >= EVERY))
+}
+
+/// Whether `error` says that `track` has no release. Any other missing file,
+/// such as the first root, means the service isn't as it should be.
+fn has_no_release(error: &DownloadError, track: &Track) -> bool {
+    let DownloadError::Source {
+        key,
+        error: SourceError::NotFound,
+    } = error
+    else {
+        return false;
+    };
+    let name = key.as_str().strip_prefix(track.prefix().as_str());
+    matches!(name, Some("/key-auth.json" | "/release.json"))
 }
 
 impl<P: Spawn + 'static> Library<P> {
@@ -87,8 +104,7 @@ impl<P: Spawn + 'static> Library<P> {
         let mut checked = None;
         loop {
             let now = (self.now)();
-            // A clock set back counts as due.
-            if checked.is_none_or(|at| now.checked_sub(at).is_none_or(|passed| passed >= EVERY)) {
+            if is_due(checked, now) {
                 checked = self.check_updates().await.then_some(now);
             }
             tokio::time::sleep(TICK).await;
@@ -104,17 +120,23 @@ impl<P: Spawn + 'static> Library<P> {
         answered
     }
 
-    /// The product has exited: what Play stopped goes on, or else an update
-    /// that waited goes in.
+    /// The product has exited: the download of theirs that Play stopped goes
+    /// on, or else an update that waited goes in, if it still may.
     pub(super) fn after_play(self: &Arc<Self>, product: String) {
         let stopped = {
             let entries = self.entries();
             let partial = entries.get(&product).and_then(|e| e.partial.as_ref());
             partial.filter(|p| p.for_play).map(|p| p.version)
         };
-        if let Some(version) = stopped {
-            self.install_quietly(&product, version);
-        } else {
+        let resumed = stopped.is_some_and(|version| {
+            let claimed = self.claim(&product, Some(version), None, JobKind::Install, None);
+            claimed.is_ok_and(|(library, run)| {
+                let install = Arc::clone(self).run_install(product.clone(), library, run);
+                tauri::async_runtime::spawn(install);
+                true
+            })
+        });
+        if !resumed {
             let this = Arc::clone(self);
             tauri::async_runtime::spawn(async move { this.check_update(&product).await });
         }
@@ -147,7 +169,11 @@ impl<P: Spawn + 'static> Library<P> {
             return true;
         };
         self.refresh(product, false);
-        let on = self.entries().get(product).and_then(Entry::on);
+        let (on, generation) = {
+            let entries = self.entries();
+            let entry = entries.get(product);
+            (entry.and_then(Entry::on), entry.map_or(0, |e| e.generation))
+        };
         let newest = match on {
             Some(version) if self.check_version(product, version).is_ok() => {
                 Some((version, self.newest(&setup, &id, version).await))
@@ -165,9 +191,10 @@ impl<P: Spawn + 'static> Library<P> {
         if let Some(entry) = self.entries().get_mut(product) {
             let before = entry.update.clone();
             match found {
-                // Something was installed meanwhile: this answer is about
-                // another build.
-                Some((version, _)) if entry.job.is_some() || entry.on() != Some(version) => {}
+                // Something else started meanwhile, so this answer may be
+                // about another build.
+                Some((version, _))
+                    if entry.generation != generation || entry.on() != Some(version) => {}
                 Some((_, update)) => {
                     let skipped = before.as_ref().filter(|u| u.skipped).map(|u| u.descriptor);
                     entry.update = update.map(|u| Update {
@@ -226,10 +253,7 @@ impl<P: Spawn + 'static> Library<P> {
         let source = self.source(setup, &track)?;
         match self.release(setup, &source, &track, &self.options).await {
             Ok(release) => Ok(Some(release)),
-            Err(Failure::Download(DownloadError::Source {
-                error: SourceError::NotFound,
-                ..
-            })) => Ok(None),
+            Err(Failure::Download(e)) if has_no_release(&e, &track) => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -287,15 +311,10 @@ impl<P: Spawn + 'static> Library<P> {
         {
             let mut entries = self.entries();
             let entry = entries.entry(product.to_owned()).or_default();
-            if self.is_closing()
-                || entry.job.is_some()
-                || entry.launching
-                || entry.discarding
-                || entry.uninstalling
-            {
+            if self.is_closing() || entry.job.is_some() || entry.discarding || entry.uninstalling {
                 return;
             }
-            entry.discarding = true;
+            entry.clearing = true;
             keep.extend(
                 entry
                     .partial
@@ -313,7 +332,7 @@ impl<P: Spawn + 'static> Library<P> {
         })
         .await;
         if let Some(entry) = self.entries().get_mut(product) {
-            entry.discarding = false;
+            entry.clearing = false;
         }
         self.job_finished.notify_one();
     }
