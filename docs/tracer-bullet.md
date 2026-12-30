@@ -40,7 +40,7 @@ Copy the whole `~/tracer/v1` folder to the Linux PC (for example `scp -r`), outs
      --build ~/tracer/v1 --out ~/tracer/publish --key <release key file> \
      --product hub-test-app --channel stable --os windows --arch x86_64 \
      --build-id 2026.12.19-0001 --version 1.0.0 --epoch 1 --sequence 1 \
-     --entry hub-test-app.exe --expires-in-days 30 \
+     --entry hub-test-app.exe --min-hub-version 0.1.0 --expires-in-days 30 \
      --upload --usage ~/tracer/usage.json --evidence keys
    ```
 

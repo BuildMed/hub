@@ -232,6 +232,7 @@ fn trust_needs_repair(e: &TrustError) -> bool {
         TrustError::Store { .. }
         | TrustError::FutureIssue(_)
         | TrustError::CheckpointLimit
+        | TrustError::HubTooOld { .. }
         | TrustError::RootConflict { .. } => false,
     }
 }
@@ -1382,6 +1383,10 @@ mod tests {
             LaunchError::Trust(TrustError::RootUnverified {
                 from: Source::Checkpoint,
                 version: 2,
+            }),
+            LaunchError::Trust(TrustError::HubTooOld {
+                needed: crate::record::HubVersion::parse("9.0.0").unwrap(),
+                hub: crate::record::HubVersion::current(),
             }),
             LaunchError::from(InstallError::Unsafe { path: path() }),
             LaunchError::Io {
