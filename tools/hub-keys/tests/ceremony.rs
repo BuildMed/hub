@@ -97,6 +97,10 @@ impl KeyStore for Memory {
         Ok(secret)
     }
 
+    fn has(&self, role: Role, key_id: &str) -> Result<bool, Error> {
+        Ok(self.keys.borrow().contains_key(&(role, key_id.to_owned())))
+    }
+
     fn keep(&self, extra: &dyn Extra) -> Result<Zeroizing<String>, Error> {
         let mut extras = self.extras.borrow_mut();
         extras.push(Zeroizing::new(extra.file().to_owned()));
@@ -545,6 +549,67 @@ fn a_changed_public_folder_is_refused_before_any_key_is_opened() {
     refused("another key's public file");
     fs::write(public.join("tauri-updater.pub"), "AAAA").unwrap();
     refused("a broken updater key");
+    let (_other, _, theirs) = made("changed-updater");
+    fs::copy(
+        theirs.join("tauri-updater.pub"),
+        public.join("tauri-updater.pub"),
+    )
+    .unwrap();
+    assert!(refused("another updater key").contains("tauri-updater.pub isn't"));
+
+    // Values that would only make hubs refuse more.
+    edit(
+        "embedded.json",
+        "\"revoked_epochs\": []",
+        "\"revoked_epochs\": [2]",
+    );
+    assert!(refused("a made-up revocation").contains("doesn't revoke what"));
+    let mut embedded: Value =
+        serde_json::from_slice(&fs::read(public.join("embedded.json")).unwrap()).unwrap();
+    embedded["positions"] = json!([{
+        "product": "medsim", "channel": "development", "os": "windows", "arch": "x86_64",
+        "epoch": 999, "sequence": 1,
+    }]);
+    fs::write(public.join("embedded.json"), embedded.to_string()).unwrap();
+    assert!(refused("a made-up position").contains("positions"));
+    for end in ["json", "sig"] {
+        fs::remove_file(public.join(format!("key-auth/stable.{end}"))).unwrap();
+    }
+    assert!(refused("no permission for Release").contains("is missing"));
+}
+
+/// A role list signed by the root key itself is still held to the rules.
+#[test]
+fn a_wrong_role_list_is_refused_whoever_signed_it() {
+    let (_tmp, keys, public) = made("role-list");
+    let root = keys.key(&public, Role::Root);
+    let key = keys.key(&public, Role::Development);
+    let good: Value =
+        serde_json::from_slice(&fs::read(public.join("roles.json")).unwrap()).unwrap();
+    let refused = |edit: &dyn Fn(&mut Value)| {
+        let mut list = good.clone();
+        edit(&mut list);
+        let bytes = list.to_string().into_bytes();
+        fs::write(public.join("roles.json"), &bytes).unwrap();
+        let sig = root.sign(&bytes, "buildmed-hub/key-roles/1");
+        fs::write(public.join("roles.sig"), sig).unwrap();
+        Snapshot::read(&public).err().map(|e| e.to_string())
+    };
+    assert_eq!(refused(&|_| ()), None);
+    let error = refused(&|list| list["epochs"][1]["role"] = json!("stable"));
+    assert!(error.unwrap().contains("two live stable keys"));
+    let error = refused(&|list| list["root_version"] = json!(2));
+    assert!(error.unwrap().contains("isn't the current root's"));
+    // One key for two jobs: the Development key would sign the hub's updates.
+    let text = format!(
+        "untrusted comment: minisign public key {}\n{}\n",
+        key.key_id(),
+        key.public_key()
+    );
+    let line = Base64::encode_to_string(text).unwrap();
+    fs::write(public.join("tauri-updater.pub"), line).unwrap();
+    let error = refused(&|list| list["updater"] = json!(key.public_key()));
+    assert!(error.unwrap().contains("reused"));
 }
 
 // ---- Changing keys while hubs are installed ----
@@ -659,6 +724,25 @@ fn a_leaked_development_key_is_cut_off_and_release_is_untouched() {
     let fresh = build(&out, &key, Role::Development, "development");
     hub.accept(&track("development"), &fresh, NOW + 120)
         .unwrap();
+
+    // The values a new hub embeds can't lose the revocation, or an earlier root.
+    let path = out.join("embedded.json");
+    let good: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(good["revoked_epochs"], json!([3]));
+    for (field, value, says) in [
+        ("revoked_epochs", json!([]), "doesn't revoke what"),
+        (
+            "root_history",
+            json!(["0".repeat(64), good["root_history"][1]]),
+            "root history",
+        ),
+    ] {
+        let mut changed = good.clone();
+        changed[field] = value;
+        fs::write(&path, changed.to_string()).unwrap();
+        let error = Snapshot::read(&out).err().unwrap().to_string();
+        assert!(error.contains(says), "{field}: {error}");
+    }
 }
 
 /// A key replaced as planned and found leaked later: its old epoch goes too.
@@ -806,6 +890,8 @@ fn an_expired_root_is_renewed_only_by_asking_for_it() {
         now + DEVELOPMENT_DAYS * DAY
     );
     // Before the root was issued, the clock is wrong.
+    let error = plain.check(&from(), NOW - 1).unwrap_err();
+    assert!(error.to_string().contains("clock"), "{error}");
     assert!(authorise(from(), &keys, Role::Stable, None, None, NOW - 1).is_err());
 }
 
@@ -888,11 +974,50 @@ fn a_second_copy_brings_the_keys_back_into_an_empty_vault() {
     assert!(restore(&wrong, &empty, &snapshot, &mut quiet()).is_err());
     assert!(empty.keys.borrow().is_empty());
     let copy = Copy::new(private, passphrase());
+    // The copy's key is encrypted anew, not with the old salt.
+    let salt = |secret: &Secret| {
+        let text = Base64::decode_to_vec(secret.file.trim(), None).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        Base64::decode_to_vec(text.lines().nth(1).unwrap(), None).unwrap()[6..38].to_vec()
+    };
+    let id = snapshot.key(Role::Root).unwrap().key_id().to_string();
+    assert_ne!(
+        salt(&copy.load(Role::Root, &id).unwrap()),
+        salt(&keys.load(Role::Root, &id).unwrap())
+    );
     restore(&copy, &empty, &snapshot, &mut quiet()).unwrap();
     for secret in empty.keys.borrow().values() {
         assert_ne!(*secret.password, *passphrase(), "each has its own again");
         assert_eq!(secret.password.len(), 43);
     }
+    // One lost key comes back, and the others stay as they are.
+    let password = |role| {
+        let id = snapshot.key(role).unwrap().key_id().to_string();
+        empty.load(role, &id).unwrap().password.clone()
+    };
+    let before = COPIED.map(password);
+    let updater = snapshot.key(Role::Updater).unwrap().key_id().to_string();
+    let at = (Role::Updater, updater);
+    empty.keys.borrow_mut().remove(&at).unwrap();
+    restore(&copy, &empty, &snapshot, &mut quiet()).unwrap();
+    let after = COPIED.map(password);
+    for (role, (before, after)) in COPIED.iter().zip(before.iter().zip(&after)) {
+        assert_eq!(before == after, *role != Role::Updater, "{role:?}");
+    }
+    // One that is there but can't be used stops it before anything is saved.
+    empty.keys.borrow_mut().remove(&at).unwrap();
+    let root = (Role::Root, id);
+    let mut good = Zeroizing::new("damaged".to_owned());
+    std::mem::swap(
+        &mut empty.keys.borrow_mut().get_mut(&root).unwrap().password,
+        &mut good,
+    );
+    let error = restore(&copy, &empty, &snapshot, &mut quiet()).unwrap_err();
+    assert!(error.to_string().contains("Nothing was saved"), "{error}");
+    assert!(!empty.keys.borrow().contains_key(&at));
+    empty.keys.borrow_mut().get_mut(&root).unwrap().password = good;
+    restore(&copy, &empty, &snapshot, &mut quiet()).unwrap();
+
     // The root key is back, so a lost Development key can be replaced.
     let next = change(&[Role::Development], Why::Planned, Some(2))
         .apply(snapshot, &empty, NOW + 60, &mut quiet())
@@ -922,10 +1047,11 @@ mod command {
         }
 
         fn run(&self, args: &str, typed: &str) -> Output {
-            self.run_with(args, typed, "no")
+            self.run_with(args, typed, &[])
         }
 
-        fn run_with(&self, args: &str, typed: &str, changes: &str) -> Output {
+        /// `env`: how the stand-in behaves.
+        fn run_with(&self, args: &str, typed: &str, env: &[(&str, &str)]) -> Output {
             let path = std::env::var("PATH").unwrap();
             let bin = self.0.join("bin");
             let mut child = Command::new(env!("CARGO_BIN_EXE_hub-keys"))
@@ -933,7 +1059,7 @@ mod command {
                 .current_dir(&self.0.0)
                 .env("PATH", format!("{}:{path}", bin.display()))
                 .env("FAKE_OP_DIR", self.0.join("1password"))
-                .env("FAKE_OP_CHANGES", changes)
+                .envs(env.iter().copied())
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -950,6 +1076,13 @@ mod command {
             let text = String::from_utf8(text).unwrap();
             assert!(out.status.success(), "{args}: {text}");
             text
+        }
+
+        /// Runs a command that must fail, and returns what it said.
+        fn fails(&self, args: &str, env: &[(&str, &str)]) -> String {
+            let out = self.run_with(args, "yes\n", env);
+            assert!(!out.status.success(), "{args}, {env:?}");
+            String::from_utf8(out.stderr).unwrap()
         }
 
         /// Every value in the stand-in's items that is marked as concealed.
@@ -1096,14 +1229,158 @@ mod command {
             let error = String::from_utf8(out.stderr).unwrap();
             assert!(error.contains(says), "{args}: {error}");
         }
-        // A vault that doesn't give back what it was given, found with a test
-        // item, which is deleted.
-        let args = "ceremony --out o --development-vault Publishing";
-        let out = pc.run_with(args, "yes\n", "yes");
-        assert!(!out.status.success());
-        let error = String::from_utf8(out.stderr).unwrap();
-        assert!(error.contains("something else"), "{error}");
         assert!(pc.secrets().is_empty());
         assert!(!pc.0.join("o").exists());
+    }
+
+    const CEREMONY: &str = "ceremony --out o --development-vault Publishing";
+
+    /// Found with a test item, which is deleted, before any key exists.
+    #[test]
+    fn it_stops_when_a_vault_changes_what_it_keeps() {
+        let pc = Pc::new("changes");
+        for change in [
+            "key file:text",
+            "key file:end",
+            "key file:breaks",
+            "password:text",
+            "public key:text",
+        ] {
+            let error = pc.fails(CEREMONY, &[("FAKE_OP_CHANGES", change)]);
+            assert!(error.contains("1Password gave back another"), "{error}");
+            assert!(pc.secrets().is_empty(), "{change}");
+            assert!(!pc.0.join("o").exists());
+        }
+    }
+
+    /// The trial's values are no easier to keep than the real ones.
+    #[test]
+    fn the_trial_is_longer_than_every_real_value() {
+        let pc = Pc::new("trial");
+        let backup = if has_age() { "--backup-key" } else { "" };
+        pc.ok(&format!("{CEREMONY} --launch-key launch-test {backup}"));
+        let longest = pc.secrets().iter().map(|(_, v)| v.len()).max().unwrap();
+        assert!(longest < 4096, "{longest}");
+        assert!(!has_age() || longest > 2000, "{longest}");
+    }
+
+    #[test]
+    fn it_uses_one_named_account() {
+        let pc = Pc::new("accounts");
+        let two = [("FAKE_OP_ACCOUNTS", "one two")];
+        let error = pc.fails(CEREMONY, &two);
+        for says in [
+            "more than one account",
+            "--account",
+            "one@example.com at one.example.com",
+        ] {
+            assert!(error.contains(says), "{error}");
+        }
+        let error = pc.fails(&format!("{CEREMONY} --account three@example.com"), &two);
+        assert!(error.contains("no account"), "{error}");
+        let error = pc.fails(CEREMONY, &[("FAKE_OP_ACCOUNTS", "")]);
+        assert!(error.contains("knows no account"), "{error}");
+        assert!(pc.secrets().is_empty());
+
+        fs::remove_file(pc.0.join("1password/log")).unwrap();
+        let out = pc.run_with(
+            &format!("{CEREMONY} --account two@example.com"),
+            "yes\n",
+            &two,
+        );
+        assert!(out.status.success());
+        let shown = String::from_utf8(out.stdout).unwrap();
+        assert!(shown.contains("Use the 1Password account two@example.com at two.example.com"));
+        let log = fs::read_to_string(pc.0.join("1password/log")).unwrap();
+        for call in log.lines().filter(|l| !l.contains(r#"["account", "list""#)) {
+            assert!(call.contains(r#""--account", "USER-two""#), "{call}");
+        }
+        // With one account, it is shown and needs no naming.
+        let shown = pc.ok("ceremony --out p --development-vault Publishing");
+        assert!(shown.contains("one@example.com"));
+        assert!(
+            shown.contains("SEPARATE set"),
+            "the first run's keys are there"
+        );
+    }
+
+    #[test]
+    fn a_service_key_is_replaced_alone() {
+        let pc = Pc::new("service");
+        let shown = pc.ok("service-keys --out new --launch-key launch-next");
+        assert!(shown.contains("launch-next"));
+        let written: Vec<String> = tree(&pc.0.join("new")).into_keys().collect();
+        assert_eq!(written, ["launch-next.public.json"]);
+        let secrets = pc.secrets();
+        assert_eq!(secrets.len(), 1);
+        assert_eq!(secrets[0].0, "vault-own");
+        pc.fails("service-keys --out newer --launch-key launch-next", &[]);
+        pc.fails("service-keys --out newer", &[]);
+    }
+
+    /// Windows starts a program from the caller's own folder first.
+    #[test]
+    fn a_program_beside_the_tool_is_never_used() {
+        let pc = Pc::new("beside");
+        let tool = pc.0.join("tool");
+        fs::create_dir(&tool).unwrap();
+        let exe = tool.join("hub-keys");
+        fs::copy(env!("CARGO_BIN_EXE_hub-keys"), &exe).unwrap();
+        fs::write(tool.join("op"), b"planted").unwrap();
+        let run = |path: String| {
+            Command::new(&exe)
+                .args(CEREMONY.split_whitespace())
+                .current_dir(&tool)
+                .env("PATH", path)
+                .env("FAKE_OP_DIR", pc.0.join("1password"))
+                .stdin(Stdio::null())
+                .output()
+                .unwrap()
+        };
+        let error = |out: Output| String::from_utf8(out.stderr).unwrap();
+        let system = std::env::var("PATH").unwrap();
+        let (own, real) = (tool.display(), pc.0.join("bin"));
+        // The real one is found behind the planted one; alone, that isn't used.
+        let out = run(format!("{own}:.:{}:{system}", real.display()));
+        assert!(error(out).contains("stopped; nothing was changed"));
+        let out = run(format!("{own}:.:/nowhere"));
+        assert!(error(out).contains("`op` isn't installed"));
+    }
+
+    #[test]
+    fn nothing_is_signed_without_a_yes() {
+        let pc = Pc::new("unasked");
+        pc.ok("ceremony --out one --development-vault Publishing");
+        for args in [
+            "authorise --public one/keys --out two --role development",
+            "renew --public one/keys --out two --version 2 --valid-days 800",
+            "second-copy --public one/keys --out two",
+        ] {
+            let out = pc.run(args, "");
+            let error = String::from_utf8(out.stderr).unwrap();
+            assert!(
+                !out.status.success() && error.contains("stopped"),
+                "{args}: {error}"
+            );
+            assert!(!pc.0.join("two").exists());
+        }
+    }
+
+    /// A stopped run's launch key would make its title name two items.
+    #[test]
+    fn it_stops_before_a_title_is_used_twice() {
+        let pc = Pc::new("leftover");
+        let args = format!("{CEREMONY} --launch-key launch-test");
+        // The key is saved, but its reference reads something else.
+        let error = pc.fails(&args, &[("FAKE_OP_READ_ADDS", "x")]);
+        assert!(error.contains("`op read` gives something else"), "{error}");
+        let left = pc.secrets().len();
+        assert!(left > 0 && !pc.0.join("o").exists());
+
+        let error = pc.fails(&args, &[]);
+        assert!(error.contains("already has an item called"), "{error}");
+        assert_eq!(pc.secrets().len(), left, "nothing was made");
+        // Under another name, or once the item is archived, it goes on.
+        pc.ok(&format!("{CEREMONY} --launch-key launch-other"));
     }
 }

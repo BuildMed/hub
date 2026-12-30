@@ -7,9 +7,9 @@ use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hub_keys::{
-    BackupKey, COPIED, Change, Copy, Error, Extra, LaunchKey, Lockdown, OnePassword, Role,
-    Snapshot, Why, authorise, ceremony, check_out, check_passphrase, restore, second_copy,
-    test_keys, utc_date,
+    BackupKey, COPIED, Change, Copy, DEVELOPMENT_DAYS, Error, Extra, LaunchKey, Lockdown,
+    OnePassword, Role, Snapshot, Why, authorise, ceremony, check_out, check_passphrase,
+    find_program, restore, second_copy, service_keys, test_keys, utc_date,
 };
 use zeroize::Zeroizing;
 
@@ -25,6 +25,7 @@ Usage:
                        [--days <n>] [--product <id>]...
   hub-keys second-copy --public <folder> --out <new folder>
   hub-keys restore     --public <folder> --copy <folder>
+  hub-keys service-keys --out <new folder> [--launch-key <name>] [--backup-key]
 
 A role is root, stable, development or updater. --public is the newest public folder: the
 repo's keys/, or the keys folder an earlier command wrote.
@@ -38,14 +39,17 @@ replace      Makes new keys for the roles named. planned: what the old key signe
 renew        Makes the root last longer.
 authorise    Lets a release key go on publishing. Development lasts 90 days at most.
 second-copy  Copies the root, stable and updater keys to a folder, under a passphrase.
-restore      Puts a second copy's keys back into 1Password.
+restore      Puts the keys 1Password no longer has back into it, from a second copy.
+service-keys Makes another launch pass key or backup key, to replace one.
 
 Keys are kept in 1Password: development in --development-vault, the others in your Private vault
 (--private-vault, \"Private\" by default). The
-1Password app must be unlocked, with its command-line tool turned on. Keys are never shown
-or written to a file, except a second copy, which is encrypted.";
+1Password app must be unlocked, with its command-line tool turned on. If it has more than one
+account, name one with --account <email or address>. Keys are never shown or written to a file,
+except a second copy, which is encrypted.";
 
 struct Vaults {
+    account: Option<String>,
     private: String,
     development: Option<String>,
 }
@@ -61,7 +65,8 @@ impl Vaults {
             ));
         }
         OnePassword::connect(
-            "op".into(),
+            find_program("op")?,
+            self.account.as_deref(),
             master.then_some(self.private.as_str()),
             self.development.as_deref().filter(|_| development),
         )
@@ -98,6 +103,11 @@ enum Command {
     Restore {
         public: PathBuf,
         copy: PathBuf,
+    },
+    ServiceKeys {
+        out: PathBuf,
+        launch: Option<String>,
+        backup: bool,
     },
 }
 
@@ -176,6 +186,7 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<(Command, Vaults), Str
     }
     let f = &mut flags;
     let vaults = Vaults {
+        account: f.one("account")?,
         private: f.one("private-vault")?.unwrap_or_else(|| "Private".into()),
         development: f.one("development-vault")?,
     };
@@ -256,6 +267,18 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<(Command, Vaults), Str
             public: f.required("public")?.into(),
             copy: f.required("copy")?.into(),
         },
+        "service-keys" => {
+            let launch = f.one("launch-key")?;
+            let backup = f.one("backup-key")?.is_some();
+            if launch.is_none() && !backup {
+                return Err("name `--launch-key`, `--backup-key` or both".into());
+            }
+            Command::ServiceKeys {
+                out: f.required("out")?.into(),
+                launch,
+                backup,
+            }
+        }
         other => return Err(format!("unknown command `{other}`")),
     };
     match flags.0.first() {
@@ -299,6 +322,44 @@ fn new_passphrase() -> Result<Zeroizing<String>, Error> {
     }
     Ok(first)
 }
+
+/// The keys for other services that were asked for.
+fn extras(launch: Option<&str>, backup: bool) -> Result<Vec<Box<dyn Extra>>, Error> {
+    let mut extras: Vec<Box<dyn Extra>> = Vec::new();
+    if let Some(kid) = launch {
+        extras.push(Box::new(LaunchKey::make(kid)?));
+    }
+    if backup {
+        extras.push(Box::new(BackupKey::make(find_program("age-keygen")?)?));
+    }
+    Ok(extras)
+}
+
+fn save_plan(extras: &[Box<dyn Extra>]) -> impl Iterator<Item = String> {
+    extras
+        .iter()
+        .map(|extra| format!("Save a new \"{}\" in your own vault", extra.title()))
+}
+
+fn print_public(extras: &[Box<dyn Extra>]) {
+    for extra in extras {
+        print!("\n{}, public line:\n{}", extra.title(), extra.public_line());
+    }
+}
+
+/// The 1Password account in use. Whoever makes keys must see which it is.
+fn account(keys: &OnePassword) -> Result<String, Error> {
+    let account = keys.account().ok_or_else(|| {
+        Error::Options(
+            "1Password's command-line tool knows no account. In the 1Password app, turn on \
+             Settings, Developer, Integrate with 1Password CLI"
+                .into(),
+        )
+    })?;
+    Ok(format!("Use the 1Password account {account}"))
+}
+
+const TRIAL: &str = "Save a test item, read it back and delete it, in each vault";
 
 fn describe(s: &Snapshot, now: u64) {
     let root = s.root();
@@ -347,7 +408,10 @@ fn run(command: Command, vaults: &Vaults, now: u64) -> Result<(), Error> {
         } => {
             check_out(&out)?;
             let keys = vaults.open(&Role::ALL)?;
+            let extras = extras(launch.as_deref(), backup)?;
             let mut plan = vec![
+                account(&keys)?,
+                TRIAL.into(),
                 "Make four new signing keys: root, stable, development and updater".to_owned(),
                 format!(
                     "Save root, stable and updater in your own vault \"{}\"",
@@ -358,24 +422,14 @@ fn run(command: Command, vaults: &Vaults, now: u64) -> Result<(), Error> {
                     vaults.development.as_deref().unwrap_or_default()
                 ),
             ];
-            let mut extras: Vec<Box<dyn Extra>> = Vec::new();
-            if let Some(kid) = &launch {
-                extras.push(Box::new(LaunchKey::make(kid)?));
-            }
-            if backup {
-                extras.push(Box::new(BackupKey::make("age-keygen".into())?));
-            }
-            for extra in &extras {
+            plan.extend(save_plan(&extras));
+            plan.push(format!("Write only public files to {}", out.display()));
+            for title in keys.check_unused(&extras)? {
                 plan.push(format!(
-                    "Save a new \"{}\" in your own vault",
-                    extra.title()
+                    "Leave \"{title}\" alone, which is there already. This makes a SEPARATE set of \
+                     keys, which hubs using that one won't accept"
                 ));
             }
-            plan.push(format!("Write only public files to {}", out.display()));
-            plan.insert(
-                0,
-                "Save a test item in both vaults, read it back and delete it".into(),
-            );
             confirm(&plan)?;
             keys.trial()?;
             println!("The test items came back unchanged and are deleted.\n");
@@ -386,9 +440,25 @@ fn run(command: Command, vaults: &Vaults, now: u64) -> Result<(), Error> {
                 );
             })?;
             wrote(&out, &snapshot, now);
-            for extra in &extras {
-                print!("\n{}, public line:\n{}", extra.title(), extra.public_line());
-            }
+            print_public(&extras);
+        }
+        Command::ServiceKeys {
+            out,
+            launch,
+            backup,
+        } => {
+            check_out(&out)?;
+            let keys = vaults.open(&[Role::Root])?;
+            let extras = extras(launch.as_deref(), backup)?;
+            let mut plan = vec![account(&keys)?, TRIAL.into()];
+            plan.extend(save_plan(&extras));
+            plan.push(format!("Write only public lines to {}", out.display()));
+            keys.check_unused(&extras)?;
+            confirm(&plan)?;
+            keys.trial()?;
+            service_keys(&keys, &out, &extras, say)?;
+            println!("\nDone. Public files, safe to share: {}", out.display());
+            print_public(&extras);
         }
         Command::Test {
             public,
@@ -432,6 +502,19 @@ fn run(command: Command, vaults: &Vaults, now: u64) -> Result<(), Error> {
             check_out(&out)?;
             let snapshot = Snapshot::read(&public)?;
             let keys = vaults.open(&[Role::Root])?;
+            let lasts = match (days, role) {
+                (Some(days), _) => format!("{days} days from now"),
+                (None, Role::Development) => format!("{DEVELOPMENT_DAYS} days from now"),
+                (None, _) => "as long as the root".into(),
+            };
+            let mut plan = vec![format!(
+                "Let the {} key publish for {lasts}, in place of its current permission",
+                role.name()
+            )];
+            if let Some(products) = &products {
+                plan.push(format!("Let it publish only {}", products.join(" and ")));
+            }
+            confirm(&plan)?;
             let next = authorise(snapshot, &keys, role, products, days, now)?;
             next.write(&out)?;
             wrote(&out, &next, now);
@@ -440,6 +523,11 @@ fn run(command: Command, vaults: &Vaults, now: u64) -> Result<(), Error> {
             check_out(&out)?;
             let snapshot = Snapshot::read(&public)?;
             let keys = vaults.open(&COPIED)?;
+            confirm(&[format!(
+                "Copy the root, stable and updater keys from 1Password to {}, under a passphrase \
+                 you choose",
+                out.display()
+            )])?;
             let lockdown = second_copy(&keys, &snapshot, &out, new_passphrase()?, say)?;
             if let Lockdown::NotApplied(why) = lockdown {
                 println!(
@@ -452,9 +540,16 @@ fn run(command: Command, vaults: &Vaults, now: u64) -> Result<(), Error> {
         Command::Restore { public, copy } => {
             let snapshot = Snapshot::read(&public)?;
             let keys = vaults.open(&COPIED)?;
+            confirm(&[
+                "Check the root, stable and updater keys in the copy and in 1Password".into(),
+                format!(
+                    "Save those that 1Password no longer has in your own vault \"{}\"",
+                    vaults.private
+                ),
+            ])?;
             let copy = Copy::new(copy, passphrase("The copy's passphrase: ")?);
             restore(&copy, &keys, &snapshot, say)?;
-            println!("\nDone. The keys are back in 1Password.");
+            println!("\nDone. All three are in 1Password, and they work.");
         }
     }
     Ok(())

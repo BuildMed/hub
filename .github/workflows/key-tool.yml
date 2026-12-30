@@ -63,3 +63,32 @@ jobs:
           path: out/
           if-no-files-found: error
           retention-days: 7
+
+  # The owner's PC isn't signed in to GitHub, so the script's own check must work without a login. No token here either.
+  check:
+    name: Check as the owner's PC does
+    needs: attest
+    runs-on: windows-latest
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: hub-keys
+          path: keys tool
+      - name: Run the script's check, signed out
+        shell: powershell
+        env:
+          COMMIT: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          # Otherwise gh behaves as in a workflow, and asks for a token.
+          Remove-Item Env:GITHUB_ACTIONS, Env:CI -ErrorAction SilentlyContinue
+          gh auth status 2>$null
+          if ($LASTEXITCODE -eq 0) { throw 'gh is signed in, so this proves nothing' }
+          $script = 'keys tool\ceremony.ps1'
+          powershell -ExecutionPolicy Bypass -File $script -Commit $env:COMMIT -CheckOnly
+          if ($LASTEXITCODE -ne 0) { throw 'the check failed on the right program' }
+          powershell -ExecutionPolicy Bypass -File $script -Commit ('0' * 40) -CheckOnly 2>$null
+          if ($LASTEXITCODE -eq 0) { throw 'the check passed for another commit' }
+          "ceremony.ps1 SHA-256: $((Get-FileHash $script).Hash)"
+          exit 0

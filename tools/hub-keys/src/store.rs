@@ -5,7 +5,7 @@
 
 use std::borrow::Cow;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use hub_engine::trust::sig::PublicKey;
@@ -14,10 +14,30 @@ use zeroize::Zeroizing;
 
 use crate::{Error, Role, Secret, files};
 
+/// Finds a program in `PATH`, with its full path. Windows would also start one
+/// from this program's own folder or the current one, and that folder came
+/// from a download.
+pub fn find_program(name: &str) -> Result<PathBuf, Error> {
+    let own = std::env::current_exe().and_then(|p| p.canonicalize()).ok();
+    let own = own.as_deref().and_then(Path::parent);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute() && dir.canonicalize().ok().as_deref() != own)
+        .map(|dir| dir.join(format!("{name}{}", std::env::consts::EXE_SUFFIX)))
+        .find(|file| file.is_file())
+        .ok_or_else(|| {
+            Error::Options(format!(
+                "the program `{name}` isn't installed (docs/keys.md lists what is needed)"
+            ))
+        })
+}
+
 /// Keeps private keys, each under its role and key ID.
 pub trait KeyStore {
     fn save(&self, secret: &Secret, public: &PublicKey) -> Result<(), Error>;
     fn load(&self, role: Role, key_id: &str) -> Result<Secret, Error>;
+    /// Whether anything is kept under this role and key ID, usable or not.
+    fn has(&self, role: Role, key_id: &str) -> Result<bool, Error>;
     /// Saves another service's key and returns the file that reading it back
     /// gives.
     fn keep(&self, extra: &dyn Extra) -> Result<Zeroizing<String>, Error>;
@@ -35,6 +55,10 @@ pub trait Extra {
     /// Checks that `stored` is this key's file and works with the public line.
     fn prove(&self, stored: &str) -> Result<(), Error>;
 }
+
+/// The trial's text is at least this long. The longest real value is a
+/// post-quantum backup key's file, about 2,100 characters.
+const TRIAL_LEN: usize = 4096;
 
 const PASSWORD: &str = "password";
 const KEY_FILE: &str = "key file";
@@ -85,8 +109,8 @@ impl<'a> NewField<'a> {
     }
 }
 
-/// Borrows from the reply where it can, so the reply's wiped buffer stays the
-/// only copy.
+/// Borrows from the reply where it can. A value with an escaped line break
+/// can't be borrowed, so parsing leaves an unwiped copy of it in memory.
 #[derive(Deserialize)]
 struct Item<'a> {
     #[serde(borrow, default)]
@@ -106,11 +130,41 @@ struct Made {
     id: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct Vault {
     id: String,
+    name: String,
     #[serde(rename = "type", default)]
     kind: String,
+}
+
+/// An item in a vault's list, which holds no secrets.
+#[derive(Deserialize)]
+struct Listed {
+    title: String,
+}
+
+/// An account `op` can use, as `op account list` gives it.
+#[derive(Clone, Debug, Deserialize)]
+struct Account {
+    url: String,
+    email: String,
+    user_uuid: String,
+    account_uuid: String,
+}
+
+impl Account {
+    fn is(&self, name: &str) -> bool {
+        [&self.url, &self.email, &self.user_uuid, &self.account_uuid]
+            .iter()
+            .any(|v| v.eq_ignore_ascii_case(name))
+    }
+}
+
+impl std::fmt::Display for Account {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} at {}", self.email, self.url)
+    }
 }
 
 /// 1Password, through `op`. The master keys and the Development key live in
@@ -118,23 +172,29 @@ struct Vault {
 #[derive(Debug)]
 pub struct OnePassword {
     op: PathBuf,
-    master: Option<String>,
-    development: Option<String>,
+    account: Option<Account>,
+    master: Option<Vault>,
+    development: Option<Vault>,
 }
 
 impl OnePassword {
-    /// Finds the vaults by name. `master` must be the owner's own Private
-    /// vault, which no service account can open, and `development` must not.
+    /// Finds the account and the vaults by name. `master` must be the owner's
+    /// own Private vault, which no service account can open, and
+    /// `development` must not. Without `account`, there must be only one:
+    /// otherwise `op` would pick.
     pub fn connect(
         op: PathBuf,
+        account: Option<&str>,
         master: Option<&str>,
         development: Option<&str>,
     ) -> Result<Self, Error> {
         let mut found = Self {
             op,
+            account: None,
             master: None,
             development: None,
         };
+        found.account = found.choose_account(account)?;
         if let Some(name) = master {
             let vault = found.vault(name)?;
             if vault.kind != "PERSONAL" {
@@ -144,7 +204,7 @@ impl OnePassword {
                     vault.kind
                 )));
             }
-            found.master = Some(vault.id);
+            found.master = Some(vault);
         }
         if let Some(name) = development {
             let vault = found.vault(name)?;
@@ -154,9 +214,49 @@ impl OnePassword {
                      vault it uses"
                 )));
             }
-            found.development = Some(vault.id);
+            found.development = Some(vault);
         }
         Ok(found)
+    }
+
+    /// Every later call names the account chosen here.
+    fn choose_account(&self, name: Option<&str>) -> Result<Option<Account>, Error> {
+        let reply = self.run(
+            &["account", "list", "--format", "json"],
+            None,
+            "list its accounts",
+        )?;
+        let all: Vec<Account> = serde_json::from_slice(&reply)
+            .map_err(|_| Error::Vault("couldn't read op's answer about its accounts".into()))?;
+        let listed = || {
+            let lines: Vec<String> = all.iter().map(|a| format!("\n  {a}")).collect();
+            lines.concat()
+        };
+        let mut hits = all.iter().filter(|a| name.is_none_or(|n| a.is(n)));
+        match (name, hits.next(), hits.next()) {
+            (_, Some(only), None) => Ok(Some(only.clone())),
+            // A service account isn't in the list. It has no Private vault.
+            (None, None, _) => Ok(None),
+            (None, Some(_), Some(_)) => Err(Error::Vault(format!(
+                "1Password has more than one account here. Name the one to use with --account and \
+                 its email or address:{}",
+                listed()
+            ))),
+            (Some(name), Some(_), Some(_)) => Err(Error::Vault(format!(
+                "\"{name}\" fits more than one 1Password account. Use the other of its email and \
+                 address:{}",
+                listed()
+            ))),
+            (Some(name), None, _) => Err(Error::Vault(format!(
+                "1Password has no account \"{name}\" here:{}",
+                listed()
+            ))),
+        }
+    }
+
+    /// The account in use, for the person to check.
+    pub fn account(&self) -> Option<String> {
+        self.account.as_ref().map(ToString::to_string)
     }
 
     fn vault(&self, name: &str) -> Result<Vault, Error> {
@@ -169,19 +269,20 @@ impl OnePassword {
             .map_err(|_| Error::Vault("couldn't read op's answer about the vault".into()))
     }
 
-    fn vault_for(&self, role: Role) -> Result<&str, Error> {
+    fn vault_for(&self, role: Role) -> Result<&Vault, Error> {
         let (vault, flag) = match role {
             Role::Development => (&self.development, "--development-vault"),
             Role::Root | Role::Stable | Role::Updater => (&self.master, "--private-vault"),
         };
-        vault.as_deref().ok_or_else(|| {
+        vault.as_ref().ok_or_else(|| {
             Error::Options(format!("name the {} key's vault with {flag}", role.name()))
         })
     }
 
     /// Runs `op`. Its answers can hold keys, even without `--reveal`, so they
-    /// are wiped after use and never shown; nor are its error messages when
-    /// it was given a key.
+    /// are never shown, and the buffer they end up in is wiped after use;
+    /// smaller ones it outgrew while reading are not. Its error messages
+    /// aren't shown either when it was given a key.
     fn run(
         &self,
         args: &[&str],
@@ -189,8 +290,12 @@ impl OnePassword {
         what: &str,
     ) -> Result<Zeroizing<Vec<u8>>, Error> {
         let failed = |why: String| Error::Vault(format!("1Password couldn't {what}: {why}"));
-        let mut child = Command::new(&self.op)
-            .args(args)
+        let mut command = Command::new(&self.op);
+        command.args(args);
+        if let Some(account) = &self.account {
+            command.args(["--account", &account.user_uuid]);
+        }
+        let mut child = command
             .stdin(if input.is_some() {
                 Stdio::piped()
             } else {
@@ -221,12 +326,14 @@ impl OnePassword {
     }
 
     /// Saves an item and returns its ID.
-    fn create(&self, vault: &str, item: &NewItem<'_>) -> Result<String, Error> {
+    fn create(&self, vault: &Vault, item: &NewItem<'_>) -> Result<String, Error> {
         // Sized up front: a growing buffer would leave copies behind.
         let mut json = Zeroizing::new(Vec::with_capacity(64 * 1024));
         serde_json::to_writer(&mut *json, item).expect("serialises");
         let reply = self.run(
-            &["item", "create", "-", "--vault", vault, "--format", "json"],
+            &[
+                "item", "create", "-", "--vault", &vault.id, "--format", "json",
+            ],
             Some(&json),
             "save the item",
         )?;
@@ -237,37 +344,111 @@ impl OnePassword {
 
     /// Saves, reads back and deletes a throwaway item in each vault, so a
     /// problem with a vault, a prompt or the format shows before any key exists.
+    /// Its values have the shape of the real ones: several lines that end in a
+    /// line break, longer than any key, and one long public line.
     pub fn trial(&self) -> Result<(), Error> {
         for vault in [&self.master, &self.development].into_iter().flatten() {
-            let value = Secret::password()?;
+            let password = Secret::password()?;
+            let mut file = Zeroizing::new(String::with_capacity(TRIAL_LEN + 64));
+            while file.len() < TRIAL_LEN {
+                file.push_str(&Secret::password()?);
+                file.push('\n');
+            }
+            let line = file.replace('\n', "");
             let id = self.create(
                 vault,
                 &NewItem {
                     title: "TEST hub ceremony, safe to delete",
                     category: "PASSWORD",
-                    fields: vec![NewField::concealed("key_file", KEY_FILE, &value)],
+                    fields: vec![
+                        NewField::concealed("password", PASSWORD, &password).purpose("PASSWORD"),
+                        NewField::concealed("key_file", KEY_FILE, &file),
+                        NewField::text("public_key", PUBLIC_KEY, &line),
+                    ],
                 },
             )?;
-            let back = self.read(vault, &id, [KEY_FILE]);
+            let back = self.read(vault, &id, [PASSWORD, KEY_FILE, PUBLIC_KEY]);
             // Deleted whatever came back.
             self.run(
-                &["item", "delete", &id, "--vault", vault],
+                &["item", "delete", &id, "--vault", &vault.id],
                 None,
                 "delete the test item",
             )?;
-            if *back?[0] != *value {
-                return Err(Error::Vault(
-                    "1Password gave back something else than was saved".into(),
-                ));
+            for (back, (field, saved)) in back?.iter().zip([
+                (PASSWORD, password.as_str()),
+                (KEY_FILE, file.as_str()),
+                (PUBLIC_KEY, line.as_str()),
+            ]) {
+                if back.as_str() != saved {
+                    return Err(Error::Vault(format!(
+                        "1Password gave back another \"{field}\" than was saved in \"{}\"",
+                        vault.name
+                    )));
+                }
             }
         }
         Ok(())
     }
 
-    /// Reads fields back by the item's title, from the server, not the cache.
+    /// The titles of a vault's items, archived ones left out.
+    fn titles(&self, vault: &Vault) -> Result<Vec<String>, Error> {
+        let reply = self.run(
+            &[
+                "item",
+                "list",
+                "--vault",
+                &vault.id,
+                "--format",
+                "json",
+                "--cache=false",
+            ],
+            None,
+            "list the vault's items",
+        )?;
+        let items: Vec<Listed> = serde_json::from_slice(&reply)
+            .map_err(|_| Error::Vault("couldn't read op's list of items".into()))?;
+        Ok(items.into_iter().map(|i| i.title).collect())
+    }
+
+    /// Refuses titles that an item in the Private vault already has. An
+    /// extra is opened later by its title, which must then name one item.
+    /// Returns the signing keys that are already there.
+    pub fn check_unused(&self, extras: &[Box<dyn Extra>]) -> Result<Vec<String>, Error> {
+        let vault = self.vault_for(Role::Root)?;
+        let titles = self.titles(vault)?;
+        for extra in extras {
+            let title = extra.title();
+            if titles.contains(&title) {
+                return Err(Error::Vault(format!(
+                    "\"{}\" already has an item called \"{title}\". If a stopped ceremony left \
+                     it, archive it in 1Password and run this again. If it is in use, stop",
+                    vault.name
+                )));
+            }
+        }
+        let signing = titles.into_iter().filter(|t| Role::is_title(t));
+        Ok(signing.collect())
+    }
+
+    /// Reads a field the way its user will: `op read` with its reference.
+    /// `op` ends what it prints with a line break of its own.
+    fn read_reference(&self, vault: &Vault, title: &str) -> Result<Zeroizing<String>, Error> {
+        let reference = format!("op://{}/{title}/{KEY_FILE}", vault.name);
+        let reply = self.run(
+            &["read", &reference, "--cache=false"],
+            None,
+            &format!("read \"{reference}\""),
+        )?;
+        std::str::from_utf8(&reply)
+            .map(|text| Zeroizing::new(text.to_owned()))
+            .map_err(|_| Error::Vault(format!("\"{reference}\" isn't text")))
+    }
+
+    /// Reads fields back by the item's title or ID, from the server, not the
+    /// cache.
     fn read<const N: usize>(
         &self,
-        vault: &str,
+        vault: &Vault,
         title: &str,
         labels: [&str; N],
     ) -> Result<[Zeroizing<String>; N], Error> {
@@ -277,7 +458,7 @@ impl OnePassword {
                 "get",
                 title,
                 "--vault",
-                vault,
+                &vault.id,
                 "--format",
                 "json",
                 "--reveal",
@@ -337,10 +518,15 @@ impl KeyStore for OnePassword {
         })
     }
 
+    fn has(&self, role: Role, key_id: &str) -> Result<bool, Error> {
+        let titles = self.titles(self.vault_for(role)?)?;
+        Ok(titles.contains(&role.title(key_id)))
+    }
+
     fn keep(&self, extra: &dyn Extra) -> Result<Zeroizing<String>, Error> {
         let vault = self.vault_for(Role::Root)?;
         let (title, line) = (extra.title(), extra.public_line());
-        self.create(
+        let id = self.create(
             vault,
             &NewItem {
                 title: &title,
@@ -352,7 +538,14 @@ impl KeyStore for OnePassword {
                 ],
             },
         )?;
-        let [file] = self.read(vault, &title, [KEY_FILE])?;
+        let [file] = self.read(vault, &id, [KEY_FILE])?;
+        // Nothing finds these by ID later, so their reference must work too.
+        let named = self.read_reference(vault, &title)?;
+        if named.trim_end() != file.trim_end() {
+            return Err(Error::Vault(format!(
+                "`op read` gives something else for \"{title}\" than the item holds"
+            )));
+        }
         Ok(file)
     }
 }
@@ -391,6 +584,10 @@ impl KeyStore for Copy {
             file,
             password: self.passphrase.clone(),
         })
+    }
+
+    fn has(&self, role: Role, key_id: &str) -> Result<bool, Error> {
+        Ok(self.dir.join(Self::file(role, key_id)).exists())
     }
 
     fn keep(&self, _: &dyn Extra) -> Result<Zeroizing<String>, Error> {

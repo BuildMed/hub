@@ -55,6 +55,17 @@ impl Role {
     /// Its 1Password item. The key ID makes the title unique and lets the
     /// public files say which item to open.
     pub fn title(self, key_id: &str) -> String {
-        format!("BuildMed Hub {} key {key_id}", self.name())
+        format!("{}{key_id}", self.title_start())
+    }
+
+    fn title_start(self) -> String {
+        format!("BuildMed Hub {} key ", self.name())
+    }
+
+    /// Whether an item's title is a signing key's.
+    pub fn is_title(title: &str) -> bool {
+        Self::ALL
+            .iter()
+            .any(|r| title.starts_with(&r.title_start()))
     }
 }

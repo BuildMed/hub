@@ -34,12 +34,13 @@ pub use backup::BackupKey;
 pub use files::{Lockdown, check_out};
 pub use launch::LaunchKey;
 pub use ops::{
-    COPIED, Change, Why, authorise, ceremony, check_passphrase, restore, second_copy, test_keys,
+    COPIED, Change, Why, authorise, ceremony, check_passphrase, restore, second_copy, service_keys,
+    test_keys,
 };
 pub use role::Role;
 pub use secret::Secret;
 pub use snapshot::{EMBEDDED_JSON, Snapshot};
-pub use store::{Copy, Extra, KeyStore, OnePassword};
+pub use store::{Copy, Extra, KeyStore, OnePassword, find_program};
 pub use time::utc_date;
 
 /// The public folder inside an output folder; its contents replace the

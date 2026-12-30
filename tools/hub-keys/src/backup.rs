@@ -14,10 +14,12 @@ use zeroize::Zeroizing;
 use crate::Error;
 use crate::store::Extra;
 
-/// An X25519 key, as agreed with the accounts service. From version 1.4,
-/// `age-keygen` makes a post-quantum key unless told otherwise.
-const KIND: &str = "-pq=false";
-const PUBLIC_LEN: usize = 62;
+/// A post-quantum key, as agreed with the accounts service: backups made
+/// today stay closed to a future quantum computer. Age 1.4 makes this kind by
+/// default; asking for it by name makes an older one do the same or fail.
+const KIND: &str = "-pq";
+const PUBLIC_PREFIX: &str = "age1pq1";
+const PUBLIC_LEN: usize = 1959;
 
 pub struct BackupKey {
     program: PathBuf,
@@ -61,7 +63,7 @@ fn recipient(program: &PathBuf, file: &str) -> Result<String, Error> {
     let plain = line
         .bytes()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
-    if line.len() != PUBLIC_LEN || !line.starts_with("age1") || !plain {
+    if line.len() != PUBLIC_LEN || !line.starts_with(PUBLIC_PREFIX) || !plain {
         return Err(bad(
             "`age-keygen` gave another kind of key than was asked for",
         ));

@@ -36,7 +36,7 @@ use hub_engine::descriptor::{BuildDescriptor, Codec};
 use hub_engine::digest::Blake3Digest;
 use hub_engine::record::{MAX_DESCRIPTOR_LEN, MAX_RECORD_LEN, Position, ReleaseRecord};
 use hub_engine::trust::sig::{self, MAX_SIGNATURE_FILE_LEN, Purpose};
-use hub_engine::trust::{KeyAuthorisation, MAX_TRUST_DOC_LEN, Root};
+use hub_engine::trust::{KeyAuthorisation, MAX_TRUST_DOC_LEN, Root, Signed};
 
 use crate::budget::{Budget, BudgetError, Planned, Usage, UsageSource};
 use crate::output::{Track, json_name, read_plain};
@@ -389,15 +389,21 @@ fn read_local(req: &UploadRequest) -> Result<LocalTrack, UploadError> {
         }
         roots.push((root, json, sig));
     }
-    let Some((first, first_json, first_sig)) = roots.first() else {
+    if roots.is_empty() {
         return Err(UploadError::Invalid(format!(
             "no roots/1.json in {}; pass --evidence with the public folder hub-keys wrote",
             evidence.display()
         )));
-    };
-    sig::verify(first.key(), Purpose::Root, first_json, first_sig).map_err(|e| {
-        UploadError::Invalid(format!("roots/1.sig doesn't verify with root 1's key: {e}"))
-    })?;
+    }
+    // A root in the bucket is never replaced, so a bad one would stay.
+    let chain: Vec<Signed> = roots
+        .iter()
+        .map(|(_, bytes, signature)| Signed {
+            bytes: bytes.clone(),
+            signature: signature.clone(),
+        })
+        .collect();
+    crate::roots::verify(&chain).map_err(UploadError::Invalid)?;
     let auth_json = read_small(&auth_file("json"), MAX_TRUST_DOC_LEN)?;
     let auth_sig = read_small(&auth_file("sig"), MAX_SIGNATURE_FILE_LEN)?;
     let auth = KeyAuthorisation::parse(&auth_json)

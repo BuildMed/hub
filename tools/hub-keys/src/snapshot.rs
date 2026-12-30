@@ -6,14 +6,13 @@
 //! is written: the engine walks the roots from version 1, as a hub does.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::io::{self, Read};
+use std::io::Read;
 use std::path::Path;
 
 use ct_codecs::{Base64, Decoder, Encoder};
 use hub_engine::trust::sig::{MAX_SIGNATURE_FILE_LEN, PublicKey, Purpose, verify};
-use hub_engine::trust::{Embedded, LockedCheckpoint, Signed, Trust, TrustStore};
-use hub_engine::trust::{EpochStatus, KeyAuthorisation, MAX_TRUST_DOC_LEN, Root};
-use hub_engine::trust::{MAX_ROOTS, MAX_STATE_LEN};
+use hub_engine::trust::{Embedded, EpochStatus, KeyAuthorisation, Root, Signed};
+use hub_engine::trust::{MAX_ROOTS, MAX_STATE_LEN, MAX_TRUST_DOC_LEN};
 use hub_publish::key::SigningKey;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -26,14 +25,16 @@ const KEY_AUTH: &str = "key-auth";
 /// The role list's own purpose, which the engine never accepts for anything.
 const ROLES_COMMENT: &str = "buildmed-hub/key-roles/1";
 
-/// Which key each epoch is, signed by the current root key. Without it, the
-/// repo's word would decide which key may publish what.
+/// Which key each epoch is, and the updater key, signed by the current root
+/// key. Without it, the repo's word would decide which key may publish what,
+/// and which key signs the hub's own updates.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Roles {
     schema: u32,
     root_version: u64,
     epochs: Vec<RoleEntry>,
+    updater: String,
 }
 
 #[derive(Deserialize)]
@@ -59,25 +60,6 @@ pub(crate) struct NextRoot {
     pub bytes: Vec<u8>,
     pub roles: BTreeMap<u64, Role>,
     pub revoked: BTreeSet<u64>,
-}
-
-// Each check is a fresh walk from root 1. The signing PC's own state is never used.
-struct Offline;
-impl TrustStore for Offline {
-    fn read_anchor(&self) -> io::Result<Option<Vec<u8>>> {
-        Ok(None)
-    }
-    fn lock_checkpoint(&self) -> io::Result<Box<dyn LockedCheckpoint + '_>> {
-        Ok(Box::new(Offline))
-    }
-}
-impl LockedCheckpoint for Offline {
-    fn read_checkpoint(&self) -> io::Result<Option<Vec<u8>>> {
-        Ok(None)
-    }
-    fn replace_checkpoint(&self, _: &[u8]) -> io::Result<()> {
-        Ok(())
-    }
 }
 
 pub(crate) fn check(e: impl std::fmt::Display) -> Error {
@@ -159,6 +141,24 @@ fn read_text(path: &Path) -> Result<String, Error> {
         .map_err(|_| check(format!("{} isn't text", path.display())))
 }
 
+fn sign_roles(
+    root: &SigningKey,
+    current: &Root,
+    roles: &BTreeMap<u64, Role>,
+    updater: &PublicKey,
+) -> Signed {
+    let epochs: Vec<Value> = roles
+        .iter()
+        .map(|(epoch, role)| json!({"epoch": epoch, "role": role.name()}))
+        .collect();
+    let bytes = pretty(&json!({
+        "schema": 1, "root_version": current.version(), "epochs": epochs,
+        "updater": updater.as_str(),
+    }));
+    let signature = root.sign(&bytes, ROLES_COMMENT).into_bytes();
+    Signed { bytes, signature }
+}
+
 impl Snapshot {
     /// Signs `next` with `signers` (the previous root key, then its own) and
     /// everything that goes with it: the role list, and an authorisation for
@@ -196,21 +196,14 @@ impl Snapshot {
         embedded["revoked_epochs"] = json!(next.revoked);
         roots.push(signed);
 
-        let epochs: Vec<Value> = next
-            .roles
-            .iter()
-            .map(|(epoch, role)| json!({"epoch": epoch, "role": role.name()}))
-            .collect();
-        let bytes =
-            pretty(&json!({"schema": 1, "root_version": current.version(), "epochs": epochs}));
-        let signature = root.sign(&bytes, ROLES_COMMENT).into_bytes();
+        let roles_doc = sign_roles(root, &current, &next.roles, &updater);
         let mut snapshot = Self {
             roots,
             current,
             embedded,
             revoked: next.revoked,
             roles: next.roles,
-            roles_doc: Signed { bytes, signature },
+            roles_doc,
             auths: BTreeMap::new(),
             updater,
         };
@@ -352,26 +345,29 @@ impl Snapshot {
     }
 
     fn checked(self) -> Result<Self, Error> {
-        let first = &self.roots[0];
-        let initial = Root::parse(&first.bytes).map_err(check)?;
-        verify(initial.key(), Purpose::Root, &first.bytes, &first.signature)
-            .map_err(|e| check(format!("roots/1.sig doesn't verify: {e}")))?;
         // From root 1, not the embedded one: that would check the earlier
         // roots by hash only, and miss a bad signature or transition.
-        let start = Embedded::parse(&pretty(&json!({
-            "schema": 1, "root_history": [hash(first)], "root": stored(first)?,
-            "positions": [], "revoked_epochs": [],
-        })))
-        .map_err(check)?;
-        Trust::new(start, Offline)
-            .learn_roots(&self.roots)
-            .map_err(check)?;
+        hub_publish::roots::verify(&self.roots).map_err(check)?;
         Embedded::parse(&pretty(&self.embedded)).map_err(check)?;
         let last = self.roots.last().expect("at least one root");
         if self.embedded["root_history"] != json!(self.roots.iter().map(hash).collect::<Vec<_>>())
             || self.embedded["root"] != stored(last)?
         {
             return Err(check("embedded.json doesn't match the signed root history"));
+        }
+        // Both only ever refuse more, so nobody would notice until hubs do.
+        let revoked = self.current.epochs().iter();
+        let revoked: BTreeSet<u64> = revoked
+            .filter(|e| e.status == EpochStatus::Revoked)
+            .map(|e| e.epoch)
+            .collect();
+        if self.revoked != revoked {
+            return Err(check("embedded.json doesn't revoke what the root revokes"));
+        }
+        if self.embedded["positions"] != json!([]) {
+            return Err(check(
+                "embedded.json holds release positions, which nothing here writes",
+            ));
         }
         self.check_reuse()?;
         self.check_roles()?;
@@ -396,9 +392,6 @@ impl Snapshot {
         remember(&self.updater)?;
         for epoch in self.current.epochs() {
             remember(&epoch.key)?;
-            if epoch.status == EpochStatus::Revoked && !self.revoked.contains(&epoch.epoch) {
-                return Err(check("embedded.json is missing a revocation"));
-            }
         }
         let mut previous = None;
         for signed in &self.roots {
@@ -426,6 +419,11 @@ impl Snapshot {
         if list.schema != 1 || list.root_version != self.current.version() {
             return Err(check("roles.json isn't the current root's"));
         }
+        if list.updater != self.updater.as_str() {
+            return Err(check(
+                "tauri-updater.pub isn't the updater key that the root key signed for",
+            ));
+        }
         if !self
             .current
             .epochs()
@@ -444,15 +442,15 @@ impl Snapshot {
     }
 
     /// A live release key has an authorisation from the current root, for its
-    /// own channel and nothing else; a role with no live key has none.
+    /// own channel and nothing else. Both roles always have one: a folder
+    /// without would make hubs that refuse that channel.
     fn check_auth(&self, role: Role) -> Result<(), Error> {
         let name = role.name();
         let (signed, epoch, key) = match (self.auths.get(&role), self.live(role)) {
-            (None, None) => return Ok(()),
             (Some(signed), Some((epoch, key))) => (signed, epoch, key),
             _ => {
                 return Err(check(format!(
-                    "the {name} key and key-auth/{name}.json don't match"
+                    "the {name} key or its key-auth/{name}.json is missing"
                 )));
             }
         };
@@ -568,7 +566,12 @@ impl Snapshot {
         &self.revoked
     }
 
-    pub(crate) fn set_updater(mut self, updater: PublicKey) -> Result<Self, Error> {
+    pub(crate) fn set_updater(
+        mut self,
+        root: &SigningKey,
+        updater: PublicKey,
+    ) -> Result<Self, Error> {
+        self.roles_doc = sign_roles(root, &self.current, &self.roles, &updater);
         self.updater = updater;
         self.checked()
     }

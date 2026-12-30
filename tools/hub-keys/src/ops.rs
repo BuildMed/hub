@@ -14,8 +14,8 @@ use zeroize::Zeroizing;
 use crate::snapshot::{NextRoot, Snapshot, check, pretty};
 use crate::store::{Extra, KeyStore};
 use crate::{
-    COPY_DIR, DAY, DEFAULT_VALID_DAYS, Error, FIRST_EPOCH, KEYS_DIR, MAX_VALID_DAYS,
-    MIN_PASSPHRASE_LEN, PRODUCTS, Role, Secret, files,
+    COPY_DIR, DAY, DEFAULT_VALID_DAYS, DEVELOPMENT_DAYS, Error, FIRST_EPOCH, KEYS_DIR,
+    MAX_VALID_DAYS, MIN_PASSPHRASE_LEN, PRODUCTS, Role, Secret, files,
 };
 
 /// Tells the person at the keyboard what just happened.
@@ -97,19 +97,40 @@ pub fn ceremony(
             .map(|role| (role, PRODUCTS.map(str::to_owned).to_vec()))
             .into();
         let snapshot = Snapshot::sign(None, next, &[&root], updater, &products, now)?;
-        for extra in extras {
-            let stored = keys.keep(extra.as_ref())?;
-            say(format!("Saved \"{}\"", extra.title()));
-            extra.prove(&stored)?;
-            say("  read back, and it matches its public line.".into());
-            files::write_public(
-                &out.join(extra.public_file()),
-                extra.public_line().as_bytes(),
-            )?;
-        }
+        save_extras(keys, out, extras, say)?;
         snapshot.write(&out.join(KEYS_DIR))?;
         Ok(snapshot)
     })
+}
+
+fn save_extras(
+    keys: &dyn KeyStore,
+    out: &Path,
+    extras: &[Box<dyn Extra>],
+    say: Say,
+) -> Result<(), Error> {
+    for extra in extras {
+        let stored = keys.keep(extra.as_ref())?;
+        say(format!("Saved \"{}\"", extra.title()));
+        extra.prove(&stored)?;
+        say("  read back, and it matches its public line.".into());
+        files::write_public(
+            &out.join(extra.public_file()),
+            extra.public_line().as_bytes(),
+        )?;
+    }
+    Ok(())
+}
+
+/// Makes keys for other services alone, to replace one. `out` gets their
+/// public lines.
+pub fn service_keys(
+    keys: &dyn KeyStore,
+    out: &Path,
+    extras: &[Box<dyn Extra>],
+    say: Say,
+) -> Result<(), Error> {
+    files::with_output(out, || save_extras(keys, out, extras, say))
 }
 
 impl Change {
@@ -151,13 +172,18 @@ impl Change {
                 "Sign root version {next}, valid until {} (UTC)",
                 crate::utc_date(expiry)
             ));
+            plan.push(format!(
+                "Sign both release keys' permissions again: Development until {} (UTC), Release as \
+                 long as the root",
+                crate::utc_date(expiry.min(now + DEVELOPMENT_DAYS * DAY))
+            ));
         }
         for role in &self.replace {
             let name = role.name();
             plan.push(match (role, from.live(*role), self.why) {
                 (Role::Root, ..) => format!("Make a new root key; the old one signs version {} and then nothing", from.root().version() + 1),
                 (Role::Updater, ..) => "Make a new updater key. Hubs already installed trust it only after an update that the OLD key signs (docs/keys.md)".into(),
-                (_, None, _) => format!("Make a {name} key"),
+                (_, None, _) => return Err(check(format!("there is no live {name} key"))),
                 (_, Some((epoch, _)), Why::Planned) => format!("Make a new {name} key and retire epoch {epoch}: builds it signed keep starting"),
                 (_, Some((epoch, _)), Why::Leaked) => format!("Make a new {name} key and REVOKE epoch {epoch}: builds it signed STOP starting"),
             });
@@ -192,18 +218,15 @@ impl Change {
     ) -> Result<Snapshot, Error> {
         self.check(&from, now)?;
         // Prove the current root key opens before making anything.
-        let old_root = match self.signs_root() {
-            true => Some(open(keys, &from, Role::Root)?),
-            false => None,
-        };
+        let old_root = open(keys, &from, Role::Root)?;
         let mut made = BTreeMap::new();
         for role in &self.replace {
             made.insert(*role, new_key(keys, *role, say)?);
         }
         let updater = made.remove(&Role::Updater).map(|(_, public)| public);
-        let Some(old_root) = old_root else {
-            return from.set_updater(updater.expect("something to replace"));
-        };
+        if !self.signs_root() {
+            return from.set_updater(&old_root, updater.expect("something to replace"));
+        }
         let (new_root, own) = match made.remove(&Role::Root) {
             Some((key, public)) => (Some(key), public),
             None => (None, from.root().key().clone()),
@@ -350,20 +373,39 @@ pub fn second_copy(
     })
 }
 
-/// Puts the keys in a second copy back into 1Password, each under a new
-/// password of its own, and tests them there.
+/// Puts the keys of a second copy that 1Password no longer has back into it,
+/// each under a new password of its own, and tests all of them there. A key
+/// that is still there stays as it is: a second item with its title would
+/// block both.
 pub fn restore(
     copy: &dyn KeyStore,
     vault: &dyn KeyStore,
     snapshot: &Snapshot,
     say: Say,
 ) -> Result<(), Error> {
-    // All of them, before saving any.
-    test_keys(copy, snapshot, &COPIED, &mut |_| ())?;
+    // Everything is checked before anything is saved.
+    let mut missing = Vec::new();
     for (role, public) in copied(snapshot) {
+        let id = public.key_id().to_string();
+        if !vault.has(role, &id)? {
+            copy.load(role, &id)?.prove(public)?;
+            missing.push((role, public));
+        } else if let Err(e) = vault.load(role, &id).and_then(|k| k.prove(public)) {
+            return Err(Error::Vault(format!(
+                "1Password has \"{}\", but it can't be used ({e}). Nothing was saved. Archive every \
+                 item with that title, then run this again",
+                role.title(&id)
+            )));
+        } else {
+            say(format!("{:<12} {id}  is still in 1Password", role.name()));
+        }
+    }
+    for (role, public) in missing {
         let secret = copy.load(role, &public.key_id().to_string())?;
         vault.save(&secret.with_password(Secret::password()?)?, public)?;
+        say(format!("{:<12} {}  is back", role.name(), public.key_id()));
     }
+    say(String::new());
     test_keys(vault, snapshot, &COPIED, say)
 }
 
