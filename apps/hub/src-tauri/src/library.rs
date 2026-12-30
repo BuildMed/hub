@@ -379,6 +379,10 @@ fn no_pass(why: NoPass) -> UiError {
             K::LicenceCheck,
             "The download service didn't accept your licence. Try again later; if it keeps happening, tell BuildMed.",
         ),
+        NoPass::NotCovered => UiError::new(
+            K::LicenceCheck,
+            "Your licence doesn't cover this download any more, usually because a newer version is out. Try again; if it keeps happening, tell BuildMed.",
+        ),
     }
 }
 
@@ -534,7 +538,7 @@ fn is_withdrawn(error: &DownloadError) -> bool {
     matches!(
         error,
         DownloadError::Source {
-            error: SourceError::NotFound | SourceError::Refused { status: 403, .. },
+            error: SourceError::NotFound | SourceError::NoPass(NoPass::NotCovered),
             ..
         }
     )

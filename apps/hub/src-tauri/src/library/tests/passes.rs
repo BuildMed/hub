@@ -115,10 +115,33 @@ fn an_account_without_a_pass_is_told_why() {
     assert!(server.keys_seen.lock().unwrap().is_empty());
 }
 
-/// The installed build's parts are gone from the service, or outside the pass.
+/// This account has no tester key, so nothing may speak of one.
 #[test]
-fn repair_installs_the_current_release_once_the_old_one_is_withdrawn() {
-    let (world, _server) = served("pass-repair");
+fn a_pass_the_service_refuses_is_about_the_licence() {
+    let (world, server) = served("pass-not-taken");
+    let (lib, _) = licensed(&world, MemoryStore::new());
+    for (status, code) in [(401, "pass_invalid"), (403, "pass_scope")] {
+        *server.mode.lock().unwrap() = Mode::Refuse(status, code);
+        let error = rt().block_on(lib.offer(PRODUCT, None, None)).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::LicenceCheck, "{code}");
+        assert!(error.message.contains("licence"), "{}", error.message);
+        assert!(!error.message.contains("key"), "{}", error.message);
+    }
+}
+
+#[test]
+fn repair_installs_the_current_release_once_the_old_one_is_deleted() {
+    repair_after_withdrawal("pass-repair-deleted", Mode::Serve);
+}
+
+#[test]
+fn repair_installs_the_current_release_once_the_old_one_is_outside_the_pass() {
+    repair_after_withdrawal("pass-repair-scope", Mode::ServeMembers);
+}
+
+fn repair_after_withdrawal(label: &str, mode: Mode) {
+    let (world, server) = served(label);
+    *server.mode.lock().unwrap() = mode;
     let (lib, _) = licensed(&world, MemoryStore::new());
     install(&lib, Version::Release);
     std::fs::remove_dir_all(world.publish.join("chunks")).unwrap();

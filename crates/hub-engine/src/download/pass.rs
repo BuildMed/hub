@@ -42,6 +42,10 @@ pub enum NoPass {
     /// The Worker refused a pass the portal had just made.
     #[error("the download service didn't accept the licence")]
     NotAccepted,
+    /// The Worker took the pass, but it doesn't cover this object: it isn't
+    /// part of a release the track still offers.
+    #[error("the licence doesn't cover this file")]
+    NotCovered,
 }
 
 /// A pass as an `Authorization` header, marked sensitive.

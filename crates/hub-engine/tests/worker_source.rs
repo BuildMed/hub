@@ -239,6 +239,43 @@ async fn a_worker_that_takes_no_passes_is_asked_twice_and_no_more() {
     assert!(!shown.contains("pass.x"), "{shown}");
 }
 
+/// Neither another host nor another port of this one, whichever way it's asked.
+#[tokio::test]
+async fn a_pass_is_never_sent_anywhere_but_the_origin() {
+    for status in [301, 302, 303, 307, 308] {
+        for marked in [true, false] {
+            let elsewhere = Server::start(|_| Response::new(200, "stolen").marked());
+            let location = format!("{}/chunks/x", elsewhere.origin);
+            let server = Server::start(move |_| {
+                let r = Response::new(status, "").header("location", &location);
+                if marked { r.marked() } else { r }
+            });
+            let mut buf = Vec::new();
+            let source = with_passes(&server, &Portal::default());
+            let result = source.fetch(&object("chunks/x"), &mut buf, 10).await;
+            assert!(result.is_err() && buf.is_empty(), "{status}: {result:?}");
+            assert!(elsewhere.requests().is_empty(), "{status}");
+            let sent = server.requests();
+            assert_eq!(sent.len(), 1, "{status}");
+            assert_eq!(sent[0].header("authorization"), Some("Bearer n1.pass.x"));
+            // Nowhere in the address either, which proxies and logs keep.
+            assert_eq!(sent[0].path, "/chunks/x");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_object_outside_the_pass_is_no_tester_key_problem() {
+    let server = Server::start(|_| Response::worker_error(403, "pass_scope"));
+    let portal = Portal::default();
+    let source = with_passes(&server, &portal);
+    let result = source.fetch(&object("chunks/x"), &mut Vec::new(), 10).await;
+    assert_eq!(result, Err(SourceError::NoPass(NoPass::NotCovered)));
+    // Another pass would cover no more.
+    assert_eq!(server.requests().len(), 1);
+    assert_eq!(portal.0.load(Ordering::SeqCst), 1);
+}
+
 /// An answer from Cloudflare's edge says nothing about the pass.
 #[tokio::test]
 async fn an_unmarked_refusal_doesnt_cost_a_pass() {

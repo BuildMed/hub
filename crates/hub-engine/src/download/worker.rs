@@ -96,7 +96,7 @@ impl WorkerSource {
     }
 
     /// Sends one request. A pass the Worker refuses, because it ended or this
-    /// PC slept, is replaced once.
+    /// PC slept, is replaced once. One that doesn't cover the object isn't.
     async fn send(&self, url: Url, offset: u64) -> Result<reqwest::Response, SourceError> {
         let mut refused = None;
         loop {
@@ -117,12 +117,14 @@ impl WorkerSource {
             }
             // reqwest's errors name the URL (origin and object key), never headers.
             let response = request.send().await.map_err(unavailable)?;
-            let by_pass = matches!(self.credential, Credential::Pass(..));
-            if !(by_pass && response.status() == StatusCode::UNAUTHORIZED && marked(&response)) {
+            if matches!(self.credential, Credential::Key(_)) || !marked(&response) {
                 return Ok(response);
             }
-            if refused.replace(authorization).is_some() {
-                return Err(NoPass::NotAccepted.into());
+            match response.status() {
+                StatusCode::UNAUTHORIZED if refused.is_none() => refused = Some(authorization),
+                StatusCode::UNAUTHORIZED => return Err(NoPass::NotAccepted.into()),
+                StatusCode::FORBIDDEN => return Err(NoPass::NotCovered.into()),
+                _ => return Ok(response),
             }
         }
     }
