@@ -310,6 +310,11 @@ impl Hub {
         demo::remember(data, state);
     }
 
+    fn demo_state(&self) -> String {
+        let demo = self.shell.demo.get_untracked();
+        demo.map(|(_, state)| state).unwrap_or_default()
+    }
+
     fn demo_data(&self) -> Option<Data> {
         self.shell.demo.get_untracked().map(|(data, _)| data)
     }
@@ -728,8 +733,9 @@ pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
         _ => 0,
     };
 
-    let button = move || {
-        match phase.get() {
+    let button =
+        move || {
+            match phase.get() {
         Phase::Loading => view! {
             <button id=ACTION_ID class="action" type="button" disabled>"Checking…"</button>
         }
@@ -744,9 +750,15 @@ pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
         Phase::Failed {
             folder: None,
             partial: Some(job),
-            ..
+            error,
         } => view! {
-            <button id=ACTION_ID class="action action--resume" type="button" on:click=move |_| hub.resume(job)>
+            <button
+                id=ACTION_ID
+                class="action action--resume"
+                type="button"
+                disabled=!can_retry(&error.kind)
+                on:click=move |_| hub.resume(job)
+            >
                 {icon(RESUME_ICON)}
                 "Resume"
             </button>
@@ -854,7 +866,7 @@ pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
         }
         .into_any(),
     }
-    };
+        };
 
     view! {
         <VersionPicker hub=hub phase=phase />
@@ -1216,6 +1228,12 @@ enum Next {
     Uninstall,
 }
 
+/// Whether the same request could work now. Until the hub is updated, a build
+/// that needs a newer one is refused every time: no Try again, no Resume.
+fn can_retry(kind: &str) -> bool {
+    kind != "hub_too_old"
+}
+
 /// The next step an installed product's error offers.
 fn next_step(kind: &str, action: Option<Action>) -> Next {
     match (kind, action) {
@@ -1261,6 +1279,7 @@ fn ErrorBox(hub: Hub, error: HubError, installed: bool, partial: Option<Job>) ->
     } else {
         Next::Nothing
     };
+    let can_retry = can_retry(&error.kind);
     let next_button = match next {
         Next::Nothing => None,
         Next::Repair => Some(
@@ -1313,7 +1332,7 @@ fn ErrorBox(hub: Hub, error: HubError, installed: bool, partial: Option<Job>) ->
                             </button>
                         }
                     })}
-                {(!installed && partial.is_none())
+                {(!installed && partial.is_none() && can_retry)
                     .then(|| {
                         view! {
                             <button class="status__button" type="button" on:click=move |_| hub.shell.dialog.set(true)>
@@ -1334,6 +1353,7 @@ fn ErrorBox(hub: Hub, error: HubError, installed: bool, partial: Option<Job>) ->
                     };
                     view! {
                         {resume
+                            .filter(|_| can_retry)
                             .map(|label| {
                                 view! {
                                     <button
@@ -1516,7 +1536,10 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
                 .demo
                 .get_untracked()
                 .is_some_and(|(_, state)| state == "dialog-full");
-            show(demo::offer(hub.product.id, version, data, no_space));
+            match demo::refused_offer(hub.product.id, data, &hub.demo_state()) {
+                Some(error) => offer.set(OfferState::Failed(error)),
+                None => show(demo::offer(hub.product.id, version, data, no_space)),
+            }
             return;
         }
         spawn_local(async move {
@@ -1762,6 +1785,7 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
                             "Cancel"
                         </button>
                         {move || match offer.get() {
+                            OfferState::Failed(e) if !can_retry(&e.kind) => ().into_any(),
                             OfferState::Failed(_) => view! {
                                 <button
                                     id=DIALOG_INSTALL_ID
@@ -1908,6 +1932,8 @@ mod tests {
         for action in [None, Some(Action::Play), Some(Action::Repair)] {
             assert_eq!(next_step("hub_too_old", action), Next::Nothing);
         }
+        assert!(!can_retry("hub_too_old"));
+        assert!(can_retry("offline"));
         // An uninstall refused as unverified isn't a Repair offer.
         assert_eq!(
             next_step("verification", Some(Action::Uninstall)),

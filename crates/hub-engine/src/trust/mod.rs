@@ -327,7 +327,6 @@ impl<S: TrustStore> Trust<S> {
     ) -> Result<AuthorisedLaunch, TrustError> {
         let (record, descriptor) =
             self.verify_build_evidence(evidence, descriptor, Mode::Launch)?;
-        self.check_hub(&record)?;
         Ok(AuthorisedLaunch { record, descriptor })
     }
 
@@ -355,6 +354,11 @@ impl<S: TrustStore> Trust<S> {
         mode: Mode,
     ) -> Result<(ReleaseRecord, BuildDescriptor), TrustError> {
         let (record, _) = self.judge(evidence, mode)?;
+        // Before the descriptor: a newer build may have one in a format this
+        // hub can't read, and that isn't damage that a repair would fix.
+        if matches!(mode, Mode::Launch) {
+            self.check_hub(&record)?;
+        }
         let expected = record.descriptor();
         let digest = Blake3Digest::from(*blake3::hash(descriptor).as_bytes());
         if descriptor.len() as u64 != expected.size() || digest != expected.blake3() {

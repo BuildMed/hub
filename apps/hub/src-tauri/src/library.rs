@@ -355,7 +355,7 @@ pub fn trust_error(error: &TrustError) -> UiError {
         return UiError::new(
             ErrorKind::HubTooOld,
             format!(
-                "This version needs BuildMed Hub {needed} or newer. Update BuildMed Hub, then try again."
+                "This version needs BuildMed Hub {needed} or newer. Update BuildMed Hub first."
             ),
         )
         .with(error);
