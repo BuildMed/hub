@@ -209,7 +209,7 @@ fn library(world: &World, keys: MemoryStore) -> (Arc<Library<Recorder>>, Views, 
     let launcher =
         Launcher::with_spawner(recorder.clone()).with_elevation(|| Ok(Elevation::Standard));
     let store: Box<dyn KeyStore> = Box::new(keys);
-    let lib = Library::with_launcher(
+    let mut lib = Library::with_launcher(
         Config {
             setup: Ok(world.setup.clone()),
         },
@@ -226,6 +226,8 @@ fn library(world: &World, keys: MemoryStore) -> (Arc<Library<Recorder>>, Views, 
         },
         now,
     );
+    // Whatever this machine has: a Mac's processor has neither.
+    lib.avx2_fma = || true;
     (Arc::new(lib), views, recorder)
 }
 
