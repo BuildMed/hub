@@ -261,6 +261,8 @@ pub enum ErrorKind {
     Setup,
     /// Installs aren't set up in this build.
     Unavailable,
+    /// The build needs a newer hub: update BuildMed Hub.
+    HubTooOld,
     Other,
 }
 
@@ -349,6 +351,15 @@ fn quota(resume_at: u64) -> UiError {
 }
 
 pub fn trust_error(error: &TrustError) -> UiError {
+    if let TrustError::HubTooOld { needed, .. } = error {
+        return UiError::new(
+            ErrorKind::HubTooOld,
+            format!(
+                "This version needs BuildMed Hub {needed} or newer. Update BuildMed Hub, then try again."
+            ),
+        )
+        .with(error);
+    }
     let message = match error {
         TrustError::Expired(_) => {
             "This release has expired, so it can't be installed. Try again later."
@@ -417,7 +428,9 @@ pub fn launch_error(error: &LaunchError) -> UiError {
         // The hub's own trust state failed, not the build: Repair can't fix
         // it. `trust_error` words a hub-store failure; the rest are said
         // for a launch, not as a failed download, and never offer Repair.
-        LaunchError::Trust(e @ TrustError::Store { .. }) => return trust_error(e),
+        LaunchError::Trust(e @ (TrustError::Store { .. } | TrustError::HubTooOld { .. })) => {
+            return trust_error(e);
+        }
         LaunchError::Trust(_) => UiError::new(
             K::Other,
             "BuildMed Hub couldn't check this product against its own security records, so it wasn't started. Restart BuildMed Hub and try again; if it keeps happening, tell BuildMed.",

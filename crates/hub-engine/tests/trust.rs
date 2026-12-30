@@ -253,6 +253,48 @@ fn development_needs_its_own_authorisation_and_keeps_its_own_floor() {
     ));
 }
 
+// ---- The hub version a build needs ----
+
+#[test]
+fn a_build_that_needs_a_newer_hub_neither_installs_nor_starts() {
+    use hub_engine::record::HubVersion;
+    let p = Publisher::new();
+    let store = MemStore::default();
+    let hub = |version: &str| trust(&p, 1, &store).as_hub(HubVersion::parse(version).unwrap());
+    let release = TestKey::new("release-1");
+    let needs = |version: &str, sequence| {
+        let mut record = record_value(&release, 1, sequence);
+        record["min_hub_version"] = json!(version);
+        p.evidence_with(&release, key_auth_json(1, 1, &release), record, 1, 1)
+    };
+    let new = needs("0.10.0", 2);
+    // Compared as numbers: 0.9 is older than 0.10.
+    let refused = TrustError::HubTooOld {
+        needed: HubVersion::parse("0.10.0").unwrap(),
+        hub: HubVersion::parse("0.9.9").unwrap(),
+    };
+    let old = hub("0.9.9");
+    assert_eq!(old.accept(&test_track(), &new, NOW), Err(refused.clone()));
+    assert_eq!(old.authorise_launch(&new, DESCRIPTOR), Err(refused));
+    // A refused build raises no floor: the one this hub can run still installs.
+    old.accept(&test_track(), &needs("0.9.9", 1), NOW).unwrap();
+    // It can still be removed.
+    old.verify_managed_evidence(&new, DESCRIPTOR).unwrap();
+
+    for version in ["0.10.0", "1.0.0"] {
+        let hub = hub(version);
+        hub.accept(&test_track(), &new, NOW).unwrap();
+        hub.authorise_launch(&new, DESCRIPTOR).unwrap();
+    }
+    // A record nobody signed is refused for that, not for its version.
+    let mut unsigned = needs("0.10.0", 3);
+    unsigned.record.signature = new.record.signature.clone();
+    assert!(matches!(
+        old.accept(&test_track(), &unsigned, NOW),
+        Err(TrustError::Signature { .. })
+    ));
+}
+
 // ---- Root rotation ----
 
 #[test]

@@ -30,7 +30,7 @@ use thiserror::Error;
 use crate::descriptor::BuildDescriptor;
 use crate::digest::Blake3Digest;
 use crate::error::DocumentError;
-use crate::record::{Position, ReleaseRecord};
+use crate::record::{HubVersion, Position, ReleaseRecord};
 // The publisher and key ceremony also validate these signed documents.
 pub use documents::{EpochStatus, KeyAuthorisation, MAX_TRUST_DOC_LEN, Root};
 use sig::{Purpose, SigError};
@@ -176,6 +176,10 @@ pub enum TrustError {
     Expired(&'static str),
     #[error("position {position:?} is below the accepted floor {floor:?}")]
     BelowFloor { floor: Position, position: Position },
+    /// The build needs something this hub doesn't have yet. Nothing is wrong
+    /// with the build: updating the hub is the only fix.
+    #[error("this build needs BuildMed Hub {needed} or newer, and this is {hub}")]
+    HubTooOld { needed: HubVersion, hub: HubVersion },
     #[error("the build descriptor doesn't match the release record's digest and size")]
     DescriptorMismatch,
 }
@@ -248,6 +252,7 @@ impl VerifiedManaged {
 pub struct Trust<S> {
     embedded: Embedded,
     store: S,
+    hub: HubVersion,
 }
 
 #[derive(Clone, Copy)]
@@ -265,7 +270,31 @@ enum Mode {
 
 impl<S: TrustStore> Trust<S> {
     pub fn new(embedded: Embedded, store: S) -> Self {
-        Self { embedded, store }
+        Self {
+            embedded,
+            store,
+            hub: HubVersion::current(),
+        }
+    }
+
+    /// For tests: judges as another hub version would.
+    #[doc(hidden)]
+    pub fn as_hub(mut self, hub: HubVersion) -> Self {
+        self.hub = hub;
+        self
+    }
+
+    /// Refuses a build whose signed record asks for a newer hub, to install,
+    /// start or repair. Uninstalling it is still allowed.
+    fn check_hub(&self, record: &ReleaseRecord) -> Result<(), TrustError> {
+        let needed = record.min_hub_version();
+        if self.hub < needed {
+            return Err(TrustError::HubTooOld {
+                needed,
+                hub: self.hub,
+            });
+        }
+        Ok(())
     }
 
     /// Checks release metadata before it is installed or updated to, at Unix
@@ -280,6 +309,7 @@ impl<S: TrustStore> Trust<S> {
         if &track(&record) != expected {
             return Err(TrustError::WrongTrack);
         }
+        self.check_hub(&record)?;
         local.kept.raise_position(expected, record.position());
         self.save(&mut local)?;
         Ok(AcceptedRelease {
@@ -297,6 +327,7 @@ impl<S: TrustStore> Trust<S> {
     ) -> Result<AuthorisedLaunch, TrustError> {
         let (record, descriptor) =
             self.verify_build_evidence(evidence, descriptor, Mode::Launch)?;
+        self.check_hub(&record)?;
         Ok(AuthorisedLaunch { record, descriptor })
     }
 

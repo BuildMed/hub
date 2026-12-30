@@ -1192,6 +1192,7 @@ fn error_title(kind: &str, installed: bool, action: Option<Action>) -> &'static 
         "busy" => "Busy",
         "folder" => "Can't use this folder",
         "setup" => "Setup needs repairing",
+        "hub_too_old" => "Update BuildMed Hub",
         _ => match action {
             Some(Action::Repair) => "Couldn't repair",
             Some(Action::Uninstall) => "Couldn't uninstall",
@@ -1219,8 +1220,8 @@ enum Next {
 fn next_step(kind: &str, action: Option<Action>) -> Next {
     match (kind, action) {
         ("needs_reinstall", _) => Next::Uninstall,
-        // A key problem is fixed in Settings, not by trying again.
-        ("no_key" | "key_revoked", _) => Next::Nothing,
+        // Fixed in Settings, or by updating the hub, not by trying again.
+        ("no_key" | "key_revoked" | "hub_too_old", _) => Next::Nothing,
         ("verification", Some(Action::Repair)) => Next::Retry(Action::Repair),
         ("verification", Some(Action::Play) | None) => Next::Repair,
         (_, Some(Action::Repair)) => Next::Retry(Action::Repair),
@@ -1904,6 +1905,9 @@ mod tests {
             Next::Uninstall
         );
         assert_eq!(next_step("no_key", Some(Action::Repair)), Next::Nothing);
+        for action in [None, Some(Action::Play), Some(Action::Repair)] {
+            assert_eq!(next_step("hub_too_old", action), Next::Nothing);
+        }
         // An uninstall refused as unverified isn't a Repair offer.
         assert_eq!(
             next_step("verification", Some(Action::Uninstall)),

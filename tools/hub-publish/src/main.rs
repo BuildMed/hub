@@ -21,7 +21,7 @@ Usage: hub-publish --build <folder> --out <folder> --key <minisign secret key fi
          --build-id <id> --version <text> --epoch <n> --sequence <n> --entry <path>
          [--arg <argument>]... [--working-dir <path>]
          [--container-mode <full-hash|iostore-runtime-verified>]
-         [--min-hub-version <x.y.z>] [--issued-at <unix seconds>] [--expires-in-days <n>]
+         --min-hub-version <x.y.z> [--issued-at <unix seconds>] [--expires-in-days <n>]
          [--upload --usage <file> [--evidence <folder>] [--credentials <file>]]
        hub-publish upload --out <folder> --product <id> --channel <id> --os <os> --arch <arch>
          --usage <file> [--evidence <folder>] [--credentials <file>]
@@ -34,7 +34,7 @@ build descriptor, and signs the release record with the release key. The key fil
 password-protected minisign Ed25519 secret key outside any Git working tree; the password is
 asked for on the terminal and never shown or logged.
 
-Defaults: --container-mode full-hash, --min-hub-version 0.1.0, --issued-at now,
+Defaults: --container-mode full-hash, --issued-at now,
 --expires-in-days 7. Give --issued-at to reproduce a publish byte for byte.
 
 --upload also uploads the release to R2 (the bucket buildmed-hub-builds): chunks R2 already
@@ -127,13 +127,13 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
     let epoch = number("epoch", required("epoch")?)?;
     let sequence = number("sequence", required("sequence")?)?;
     let executable = required("entry")?;
+    let min_hub_version = required("min-hub-version")?;
     let working_directory = one("working-dir")?;
     let container_mode = match one("container-mode")?.as_deref() {
         None | Some("full-hash") => ContainerMode::FullHash,
         Some("iostore-runtime-verified") => ContainerMode::IostoreRuntimeVerified,
         Some(other) => return Err(format!("`--container-mode` doesn't accept `{other}`")),
     };
-    let min_hub_version = one("min-hub-version")?.unwrap_or_else(|| "0.1.0".into());
     let issued_at = match one("issued-at")? {
         Some(v) => number("issued-at", v)?,
         None => SystemTime::now()
@@ -547,7 +547,7 @@ mod tests {
 
     const BASE: &str = "--build b --out o --key k --product hub-test-app --channel stable \
         --os windows --arch x86_64 --build-id 2026.12.19-v1 --version 1.0.0 --epoch 1 \
-        --sequence 2 --entry hub-test-app.exe";
+        --sequence 2 --entry hub-test-app.exe --min-hub-version 0.1.0";
 
     #[test]
     fn parses_the_required_options_and_defaults() {
@@ -570,6 +570,11 @@ mod tests {
     #[test]
     fn refuses_bad_input() {
         assert!(args("--build b").unwrap_err().contains("--out"));
+        assert!(
+            args(&BASE.replace("--min-hub-version 0.1.0", ""))
+                .unwrap_err()
+                .contains("--min-hub-version")
+        );
         assert!(
             args(&format!("{BASE} --os Windows"))
                 .unwrap_err()
