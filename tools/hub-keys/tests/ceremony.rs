@@ -113,6 +113,24 @@ impl KeyStore for Memory {
 
 /// The keys for other services: the launch key, and the backup key where age
 /// is installed.
+/// 1Password as it is once locked: it lists its items and opens none.
+struct Locked<'a>(&'a Memory);
+
+impl KeyStore for Locked<'_> {
+    fn save(&self, _: &Secret, _: &PublicKey) -> Result<(), Error> {
+        panic!("nothing may be saved")
+    }
+    fn load(&self, _: Role, _: &str) -> Result<Secret, Error> {
+        Err(Error::Vault("1Password is locked".into()))
+    }
+    fn has(&self, role: Role, key_id: &str) -> Result<bool, Error> {
+        self.0.has(role, key_id)
+    }
+    fn keep(&self, _: &dyn Extra) -> Result<Zeroizing<String>, Error> {
+        panic!("nothing may be saved")
+    }
+}
+
 fn extras() -> Vec<Box<dyn Extra>> {
     let mut extras: Vec<Box<dyn Extra>> = vec![Box::new(LaunchKey::make("launch-test").unwrap())];
     if has_age() {
@@ -461,6 +479,36 @@ fn each_release_key_publishes_its_own_channel_and_no_other() {
     }
 }
 
+/// `hub-publish --key` takes an item's `key file` as `hub-keys` saved it, and
+/// the plain minisign file inside it.
+#[test]
+fn hub_publish_signs_with_a_key_as_it_is_stored() {
+    let (tmp, keys, public) = made("stored-key");
+    let id = Snapshot::read(&public).unwrap();
+    let id = id.key(Role::Development).unwrap().key_id().to_string();
+    let secret = keys.load(Role::Development, &id).unwrap();
+    let plain = Base64::decode_to_vec(secret.file.trim(), None).unwrap();
+    for (name, file) in [
+        ("stored", secret.file.as_bytes().to_vec()),
+        (
+            "with-line-break",
+            format!("{}\n", *secret.file).into_bytes(),
+        ),
+        ("plain", plain),
+    ] {
+        let path = tmp.join(name);
+        fs::write(&path, file).unwrap();
+        let key = SigningKey::from_file(&path, &secret.password).unwrap();
+        assert_eq!(key.key_id(), id);
+        let release = build(&public, &key, Role::Development, "development");
+        let machine = Machine::default();
+        hub(&public, &machine)
+            .accept(&track("development"), &release, NOW + 60)
+            .unwrap();
+        assert!(SigningKey::from_file(&path, "another").is_err());
+    }
+}
+
 #[test]
 fn development_permission_always_lapses_within_ninety_days() {
     let (tmp, keys, public) = made("lapses");
@@ -757,13 +805,12 @@ fn a_leak_found_late_revokes_every_epoch_of_that_role() {
         &one,
     )
     .unwrap();
-    let next = apply(
-        &change(&[Role::Stable], Why::Leaked, Some(3)),
-        &one,
-        &keys,
-        &two,
-    )
-    .unwrap();
+    let leaked = change(&[Role::Stable], Why::Leaked, Some(3));
+    // Whoever says yes sees both.
+    let plan = leaked.check(&Snapshot::read(&one).unwrap(), NOW + 60);
+    let plan = plan.unwrap().join("\n");
+    assert!(plan.contains("REVOKE epochs 2 and 4"), "{plan}");
+    let next = apply(&leaked, &one, &keys, &two).unwrap();
     let status: Vec<_> = next
         .root()
         .epochs()
@@ -781,17 +828,24 @@ fn a_leak_found_late_revokes_every_epoch_of_that_role() {
 fn the_updater_key_crosses_over_with_a_bridge_release() {
     let (tmp, keys, public) = made("updater");
     let out = tmp.join("next");
-    // No root lists this key, so none is signed.
-    let numbered = change(&[Role::Updater], Why::Planned, Some(2));
-    assert!(apply(&numbered, &public, &keys, &out).is_err());
     apply(
-        &change(&[Role::Updater], Why::Planned, None),
+        &change(&[Role::Updater], Why::Planned, Some(2)),
         &public,
         &keys,
         &out,
     )
     .unwrap();
-    assert_eq!(roots(&out).len(), 1);
+    assert_eq!(roots(&out).len(), 2);
+
+    // The role list that named the old key is the old root's, so the two
+    // can't be put back together.
+    let old = tmp.join("old-key-back");
+    Snapshot::read(&out).unwrap().write(&old).unwrap();
+    for name in ["roles.json", "roles.sig", "tauri-updater.pub"] {
+        fs::copy(public.join(name), old.join(name)).unwrap();
+    }
+    let error = Snapshot::read(&old).err().unwrap().to_string();
+    assert!(error.contains("isn't the current root's"), "{error}");
 
     // As tauri-cli signs: decode the stored line, open the box, sign.
     let sign = |dir: &Path, installer: &[u8]| {
@@ -1013,9 +1067,15 @@ fn a_second_copy_brings_the_keys_back_into_an_empty_vault() {
         &mut good,
     );
     let error = restore(&copy, &empty, &snapshot, &mut quiet()).unwrap_err();
-    assert!(error.to_string().contains("Nothing was saved"), "{error}");
+    assert!(error.to_string().contains("Archive that item"), "{error}");
     assert!(!empty.keys.borrow().contains_key(&at));
     empty.keys.borrow_mut().get_mut(&root).unwrap().password = good;
+    // A good key behind a locked app must not be thrown away.
+    let error = restore(&copy, &Locked(&empty), &snapshot, &mut quiet()).unwrap_err();
+    let error = error.to_string();
+    assert!(error.contains("Leave the item alone"), "{error}");
+    assert!(!error.contains("Archive"), "{error}");
+    assert!(!empty.keys.borrow().contains_key(&at));
     restore(&copy, &empty, &snapshot, &mut quiet()).unwrap();
 
     // The root key is back, so a lost Development key can be replaced.
@@ -1325,7 +1385,14 @@ mod command {
         let tool = pc.0.join("tool");
         fs::create_dir(&tool).unwrap();
         let exe = tool.join("hub-keys");
-        fs::copy(env!("CARGO_BIN_EXE_hub-keys"), &exe).unwrap();
+        // Copied by another process: a program can't start while anyone has it
+        // open for writing, and the other tests' children would inherit ours.
+        let copied = Command::new("cp")
+            .arg(env!("CARGO_BIN_EXE_hub-keys"))
+            .arg(&exe)
+            .status()
+            .unwrap();
+        assert!(copied.success());
         fs::write(tool.join("op"), b"planted").unwrap();
         let run = |path: String| {
             Command::new(&exe)

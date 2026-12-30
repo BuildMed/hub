@@ -520,6 +520,16 @@ impl Snapshot {
             .map(|e| (e.epoch, &e.key))
     }
 
+    /// Every epoch of `role` whose builds still start.
+    pub(crate) fn unrevoked_epochs(&self, role: Role) -> Vec<u64> {
+        let epochs = self.current.epochs().iter();
+        epochs
+            .filter(|e| e.status != EpochStatus::Revoked)
+            .map(|e| e.epoch)
+            .filter(|epoch| self.roles.get(epoch) == Some(&role))
+            .collect()
+    }
+
     /// The release key `role` signs with now, and its epoch.
     pub fn live(&self, role: Role) -> Option<(u64, &PublicKey)> {
         self.live_epochs(role).next()
@@ -564,16 +574,6 @@ impl Snapshot {
 
     pub(crate) fn revoked(&self) -> &BTreeSet<u64> {
         &self.revoked
-    }
-
-    pub(crate) fn set_updater(
-        mut self,
-        root: &SigningKey,
-        updater: PublicKey,
-    ) -> Result<Self, Error> {
-        self.roles_doc = sign_roles(root, &self.current, &self.roles, &updater);
-        self.updater = updater;
-        self.checked()
     }
 
     pub(crate) fn rechecked(self) -> Result<Self, Error> {

@@ -134,50 +134,41 @@ pub fn service_keys(
 }
 
 impl Change {
-    /// Whether it needs a new root version.
-    fn signs_root(&self) -> bool {
-        self.valid_days.is_some() || self.replace.iter().any(|r| *r != Role::Updater)
-    }
-
-    /// Checks it against `from` and says, in words, what it will do.
+    /// Checks it against `from` and says, in words, what it will do. Every
+    /// change signs a new root version, also for the updater key, which no root
+    /// names: the signed role list is tied to the version, so an earlier list
+    /// with a replaced key can't be put back.
     pub fn check(&self, from: &Snapshot, now: u64) -> Result<Vec<String>, Error> {
-        let mut plan = Vec::new();
-        if !self.signs_root() {
-            if self.replace.is_empty() {
-                return Err(Error::Options("name a key to replace, or renew".into()));
-            }
-            if self.version.is_some() {
-                return Err(Error::Options(
-                    "replacing only the updater key signs no root; leave out --version".into(),
-                ));
-            }
-        } else {
-            let root = from.root();
-            let next = root.version() + 1;
-            if self.version != Some(next) {
-                return Err(Error::Options(format!(
-                    "this folder's newest root is version {}, so the next is --version {next}. If \
-                     you expected another number, the folder is out of date: stop",
-                    root.version()
-                )));
-            }
-            if from.is_full() {
-                return Err(check("the root history is full"));
-            }
-            if now < root.issued_at() {
-                return Err(check("the current root isn't valid yet; check the clock"));
-            }
-            let expiry = self.expiry(from, now)?;
-            plan.push(format!(
+        if self.replace.is_empty() && self.valid_days.is_none() {
+            return Err(Error::Options("name a key to replace, or renew".into()));
+        }
+        let root = from.root();
+        let next = root.version() + 1;
+        if self.version != Some(next) {
+            return Err(Error::Options(format!(
+                "this folder's newest root is version {}, so the next is --version {next}. If \
+                 you expected another number, the folder is out of date: stop",
+                root.version()
+            )));
+        }
+        if from.is_full() {
+            return Err(check("the root history is full"));
+        }
+        if now < root.issued_at() {
+            return Err(check("the current root isn't valid yet; check the clock"));
+        }
+        let expiry = self.expiry(from, now)?;
+        let mut plan = vec![
+            format!(
                 "Sign root version {next}, valid until {} (UTC)",
                 crate::utc_date(expiry)
-            ));
-            plan.push(format!(
+            ),
+            format!(
                 "Sign both release keys' permissions again: Development until {} (UTC), Release as \
                  long as the root",
                 crate::utc_date(expiry.min(now + DEVELOPMENT_DAYS * DAY))
-            ));
-        }
+            ),
+        ];
         for role in &self.replace {
             let name = role.name();
             plan.push(match (role, from.live(*role), self.why) {
@@ -185,7 +176,12 @@ impl Change {
                 (Role::Updater, ..) => "Make a new updater key. Hubs already installed trust it only after an update that the OLD key signs (docs/keys.md)".into(),
                 (_, None, _) => return Err(check(format!("there is no live {name} key"))),
                 (_, Some((epoch, _)), Why::Planned) => format!("Make a new {name} key and retire epoch {epoch}: builds it signed keep starting"),
-                (_, Some((epoch, _)), Why::Leaked) => format!("Make a new {name} key and REVOKE epoch {epoch}: builds it signed STOP starting"),
+                (_, Some(_), Why::Leaked) => {
+                    let epochs = from.unrevoked_epochs(*role);
+                    let these = if epochs.len() == 1 { "epoch" } else { "epochs" };
+                    let list: Vec<_> = epochs.iter().map(u64::to_string).collect();
+                    format!("Make a new {name} key and REVOKE {these} {}: every build signed under {} STOPS starting", list.join(" and "), if epochs.len() == 1 { "it" } else { "them" })
+                }
             });
         }
         Ok(plan)
@@ -224,9 +220,6 @@ impl Change {
             made.insert(*role, new_key(keys, *role, say)?);
         }
         let updater = made.remove(&Role::Updater).map(|(_, public)| public);
-        if !self.signs_root() {
-            return from.set_updater(&old_root, updater.expect("something to replace"));
-        }
         let (new_root, own) = match made.remove(&Role::Root) {
             Some((key, public)) => (Some(key), public),
             None => (None, from.root().key().clone()),
@@ -390,15 +383,24 @@ pub fn restore(
         if !vault.has(role, &id)? {
             copy.load(role, &id)?.prove(public)?;
             missing.push((role, public));
-        } else if let Err(e) = vault.load(role, &id).and_then(|k| k.prove(public)) {
-            return Err(Error::Vault(format!(
-                "1Password has \"{}\", but it can't be used ({e}). Nothing was saved. Archive every \
-                 item with that title, then run this again",
-                role.title(&id)
-            )));
-        } else {
-            say(format!("{:<12} {id}  is still in 1Password", role.name()));
+            continue;
         }
+        let title = role.title(&id);
+        // It may be a good key behind a locked app: nothing to throw away.
+        let secret = vault.load(role, &id).map_err(|e| {
+            Error::Vault(format!(
+                "1Password has \"{title}\", but it couldn't be read ({e}). Nothing was saved. \
+                 Unlock 1Password and run this again. Leave the item alone; if it keeps failing, \
+                 tell the captain"
+            ))
+        })?;
+        secret.prove(public).map_err(|e| {
+            Error::Vault(format!(
+                "1Password has \"{title}\", but its key is damaged ({e}). Nothing was saved. \
+                 Archive that item, then run this again"
+            ))
+        })?;
+        say(format!("{:<12} {id}  is still in 1Password", role.name()));
     }
     for (role, public) in missing {
         let secret = copy.load(role, &public.key_id().to_string())?;

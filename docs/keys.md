@@ -85,8 +85,10 @@ The commands below start from the same folder and check as above. `<next>` is th
 
 1. **Captain:** open the pull request that replaces `keys/`, and the updater line in `tauri.conf.json` if that key changed.
 2. **For each release key that was replaced,** sign the channel's current build again with the new key: `hub-publish` with the same build, `--epoch <new epoch> --sequence 1`, then upload it with `--evidence keys`. The old release can't be uploaded with the new folder, because its key may not sign any more. After a leak, do the leaked key's channel first.
+
+   Whatever publishes that channel does this, because it is what may read the key: the daily job for Development, and the signing step on the owner's PC for Release. **Neither exists yet.** Until one does, nothing published is signed with these keys, so there is nothing to sign again.
 3. **For each release key that stayed,** upload the channel's current release again with `--evidence keys`. Nothing is signed.
-4. **If the root, stable or updater key was replaced,** make a new second copy at once, test it, and destroy the old one. The old copy can't bring back a key it never had.
+4. **If the root, stable or updater key was replaced,** make a new second copy at once, test it with `.\hub-keys.exe test --public keys --copy <folder>\private-keys`, and destroy the old one. The old copy can't bring back a key it never had.
 5. **Archive the replaced keys' items** in 1Password. Leave the updater's until its bridge release is out.
 
 An upload is what brings installed hubs the new root, the next time they check that product. Any one channel is enough for a hub that follows it.
@@ -134,10 +136,10 @@ Bring it back with `restore`. Without a second copy, no installed hub can be mov
 
 ### The updater key: leaked, or a planned change
 
-1. The owner runs the command below. No root lists this key, so it takes no `--version`, but the root key signs for it.
+1. The owner runs the command below. The root key signs for this key too, in a new root version, so that an earlier updater key can't be put back.
 
    ```powershell
-   .\hub-keys.exe replace --role updater --why planned --public keys --out new-keys
+   .\hub-keys.exe replace --role updater --why planned --version <next> --public keys --out new-keys
    ```
 
 2. **Bridge release:** build the hub with the new line in `plugins.updater.pubkey` and sign it with the **old** key. Installed hubs trust it because the old key signed it, and trust the new key once they run it.
@@ -158,5 +160,5 @@ Then [After any change to the keys](#after-any-change-to-the-keys) and the bridg
 ## Using the keys
 
 - **Development builds:** the daily job reads its key from its own vault.
-- **Release builds:** a separate step on the owner's PC signs a prepared release. It is being built. Until then nothing is signed as Release, so only a Development build can bring hubs a new root.
+- **Release builds:** a separate step on the owner's PC signs a prepared release. It is being built. Until then nothing is signed as Release, so only a Development build can bring hubs a new root, and the daily job that signs those is being built too.
 - **Hub updates:** Tauri's signer takes the item's `key file` and `password` as they are, and signs with `--app-version` so `requireSignedVersion` can check it (#25).

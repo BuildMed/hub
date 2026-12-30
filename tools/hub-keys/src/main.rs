@@ -19,7 +19,7 @@ Usage:
                        [--backup-key]
   hub-keys test        --public <folder> [--role <role>]... [--copy <folder>]
   hub-keys replace     --public <folder> --out <new folder> --role <role>...
-                       --why planned|leaked [--version <next>] [--valid-days <n>]
+                       --why planned|leaked --version <next> [--valid-days <n>]
   hub-keys renew       --public <folder> --out <new folder> --version <next> --valid-days <n>
   hub-keys authorise   --public <folder> --out <new folder> --role stable|development
                        [--days <n>] [--product <id>]...
@@ -483,10 +483,12 @@ fn run(command: Command, vaults: &Vaults, now: u64) -> Result<(), Error> {
         } => {
             check_out(&out)?;
             let snapshot = Snapshot::read(&public)?;
-            let plan = change.check(&snapshot, now)?;
+            let changes = change.check(&snapshot, now)?;
             let mut roles: Vec<Role> = change.replace.iter().copied().collect();
             roles.push(Role::Root);
             let keys = vaults.open(&roles)?;
+            let mut plan = vec![account(&keys)?];
+            plan.extend(changes);
             confirm(&plan)?;
             let next = change.apply(snapshot, &keys, now, say)?;
             next.write(&out)?;
@@ -507,10 +509,13 @@ fn run(command: Command, vaults: &Vaults, now: u64) -> Result<(), Error> {
                 (None, Role::Development) => format!("{DEVELOPMENT_DAYS} days from now"),
                 (None, _) => "as long as the root".into(),
             };
-            let mut plan = vec![format!(
-                "Let the {} key publish for {lasts}, in place of its current permission",
-                role.name()
-            )];
+            let mut plan = vec![
+                account(&keys)?,
+                format!(
+                    "Let the {} key publish for {lasts}, in place of its current permission",
+                    role.name()
+                ),
+            ];
             if let Some(products) = &products {
                 plan.push(format!("Let it publish only {}", products.join(" and ")));
             }
@@ -523,11 +528,14 @@ fn run(command: Command, vaults: &Vaults, now: u64) -> Result<(), Error> {
             check_out(&out)?;
             let snapshot = Snapshot::read(&public)?;
             let keys = vaults.open(&COPIED)?;
-            confirm(&[format!(
-                "Copy the root, stable and updater keys from 1Password to {}, under a passphrase \
-                 you choose",
-                out.display()
-            )])?;
+            confirm(&[
+                account(&keys)?,
+                format!(
+                    "Copy the root, stable and updater keys from 1Password to {}, under a \
+                     passphrase you choose",
+                    out.display()
+                ),
+            ])?;
             let lockdown = second_copy(&keys, &snapshot, &out, new_passphrase()?, say)?;
             if let Lockdown::NotApplied(why) = lockdown {
                 println!(
@@ -541,9 +549,11 @@ fn run(command: Command, vaults: &Vaults, now: u64) -> Result<(), Error> {
             let snapshot = Snapshot::read(&public)?;
             let keys = vaults.open(&COPIED)?;
             confirm(&[
-                "Check the root, stable and updater keys in the copy and in 1Password".into(),
+                account(&keys)?,
+                "Check the root, stable and updater keys in 1Password".into(),
                 format!(
-                    "Save those that 1Password no longer has in your own vault \"{}\"",
+                    "Check those it no longer has in the copy, and save them in your own vault \
+                     \"{}\"",
                     vaults.private
                 ),
             ])?;
