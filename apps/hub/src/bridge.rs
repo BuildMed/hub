@@ -131,6 +131,10 @@ pub enum Status {
     /// Removing the installed files (#22).
     Uninstalling,
     Paused {
+        /// What was being downloaded.
+        version: Version,
+        /// Set if a build is installed, so Play still works.
+        folder: Option<String>,
         done: u64,
         total: u64,
         /// Set when the daily download quota paused it (Unix seconds).
@@ -271,6 +275,10 @@ impl ProductView {
             },
             "uninstalling" => Status::Uninstalling,
             "paused" => Status::Paused {
+                version: text(value, "version")
+                    .and_then(|v| Version::parse(&v))
+                    .unwrap_or(Version::Release),
+                folder: text(value, "folder"),
                 done: n("done_bytes"),
                 total: n("total_bytes"),
                 resume_at: number(value, "resume_at"),

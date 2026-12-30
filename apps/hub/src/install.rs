@@ -208,8 +208,21 @@ impl Hub {
 
     /// The version picked instead of the installed one, if it is another.
     fn switching_to(&self) -> Option<Version> {
-        let installed = self.installed.with(|i| i.as_ref().map(|i| i.version))?;
-        Some(self.version()).filter(|v| *v != installed)
+        match self.installed.with(|i| i.as_ref().map(|i| i.version)) {
+            Some(installed) => Some(self.version()).filter(|v| *v != installed),
+            // Its record can't be read: any pick replaces it.
+            None if self.status.with(has_build) => self.picked.get(),
+            None => None,
+        }
+    }
+
+    /// Whether the player could go back to the version they have now.
+    fn can_switch_back(&self) -> bool {
+        let installed = self.installed.with(|i| i.as_ref().map(|i| i.version));
+        self.versions
+            .get()
+            .zip(installed)
+            .is_some_and(|(v, installed)| v.get(installed) == Availability::Available)
     }
 
     /// Every new status goes through here. A change of phase (Downloading
@@ -227,6 +240,14 @@ impl Hub {
             }
             if !Done::fits(&next) {
                 self.done.set(None);
+            }
+            // The pick went into the stopped download, which Resume continues.
+            // Play is about the version that is installed.
+            if matches!(
+                next,
+                Status::Paused { .. } | Status::Failed { partial: true, .. }
+            ) {
+                self.picked.set(None);
             }
         }
         self.status.set(Some(next));
@@ -427,6 +448,25 @@ impl Hub {
     }
 }
 
+/// Whether a build is installed, whatever else is going on.
+fn has_build(status: &Option<Status>) -> bool {
+    matches!(
+        status,
+        Some(
+            Status::Installed { .. }
+                | Status::Running { .. }
+                | Status::Paused {
+                    folder: Some(_),
+                    ..
+                }
+                | Status::Failed {
+                    folder: Some(_),
+                    ..
+                }
+        )
+    )
+}
+
 // ---- The action area under the hero title ----
 
 fn progress_line(step: Step, done: u64, total: u64) -> String {
@@ -513,6 +553,8 @@ enum Phase {
     Paused {
         quota: Option<u64>,
         repair: bool,
+        /// A build is installed, so Play is offered beside Resume.
+        installed: bool,
     },
     /// `repaired`: a repair just finished.
     Installed {
@@ -544,10 +586,14 @@ fn phase_of(status: Option<Status>, action: Option<Action>) -> Phase {
         },
         Some(Status::Uninstalling) => Phase::Uninstalling,
         Some(Status::Paused {
-            resume_at, repair, ..
+            resume_at,
+            repair,
+            folder,
+            ..
         }) => Phase::Paused {
             quota: resume_at,
             repair,
+            installed: folder.is_some(),
         },
         Some(Status::Installed { folder, repaired }) => Phase::Installed { folder, repaired },
         Some(Status::Running { .. }) => Phase::Running,
@@ -578,10 +624,12 @@ fn announcement(phase: &Phase, name: &str) -> String {
         Phase::Paused {
             quota: None,
             repair: false,
+            ..
         } => "Download paused.".into(),
         Phase::Paused {
             quota: None,
             repair: true,
+            ..
         } => "Repair paused.".into(),
         Phase::Paused { quota: Some(_), .. } => {
             "Today's download limit is used up. It resumes by itself.".into()
@@ -738,7 +786,7 @@ pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
             </div>
         }
         .into_any(),
-        Phase::Paused { repair, .. } => view! {
+        Phase::Paused { repair, installed, .. } => view! {
             <button
                 id=ACTION_ID
                 class="action action--progress action--resume"
@@ -749,9 +797,10 @@ pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
                 <span class="action__fill" aria-hidden="true"></span>
                 <span class="action__label">{icon(RESUME_ICON)} "Resume"</span>
             </button>
+            {installed.then(|| play_button(hub, None))}
         }
         .into_any(),
-        Phase::Installed { .. } | Phase::Failed { folder: Some(_), .. }
+        Phase::Installed { .. } | Phase::Failed { folder: Some(_), partial: false, .. }
             if switching.get().is_some() =>
         {
             let to = switching.get_untracked().map_or("", Version::label);
@@ -769,19 +818,9 @@ pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
             }
             .into_any()
         }
-        Phase::Installed { .. } | Phase::Failed { folder: Some(_), .. } => view! {
-            <button
-                id=ACTION_ID
-                class="action action--play"
-                type="button"
-                disabled=move || !hub.cpu_supported.get()
-                on:click=move |_| hub.play()
-            >
-                {icon(PLAY_ICON)}
-                "Play"
-            </button>
+        Phase::Installed { .. } | Phase::Failed { folder: Some(_), .. } => {
+            play_button(hub, Some(ACTION_ID)).into_any()
         }
-        .into_any(),
         Phase::Running => view! {
             <button id=ACTION_ID class="action action--soon" type="button" disabled>
                 "Running"
@@ -809,6 +848,21 @@ pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
             {move || hub.notice.get().map(|n| view! { <p class="status__notice" role="status">{n}</p> })}
         </div>
         <span class="visually-hidden" aria-live="polite">{move || announcement(&phase.get(), &name.get())}</span>
+    }
+}
+
+fn play_button(hub: Hub, id: Option<&'static str>) -> impl IntoView {
+    view! {
+        <button
+            id=id
+            class="action action--play"
+            type="button"
+            disabled=move || !hub.cpu_supported.get()
+            on:click=move |_| hub.play()
+        >
+            {icon(PLAY_ICON)}
+            "Play"
+        </button>
     }
 }
 
@@ -978,10 +1032,17 @@ fn StatusDetail(hub: Hub, phase: Memo<Phase>, name: Signal<String>) -> impl Into
             total,
             resume_at: None,
             repair,
+            version,
+            folder,
         }) => {
-            let what = if repair { "Repair paused" } else { "Paused" };
+            // Beside an installed build, say what is waiting.
+            let what = match (repair, folder) {
+                (true, _) => "Repair paused".to_owned(),
+                (false, Some(_)) => format!("{} download paused", version.label()),
+                (false, None) => "Paused".to_owned(),
+            };
             if total == 0 {
-                what.to_owned()
+                what
             } else {
                 format!(
                     "{what} · {} of {}",
@@ -1040,6 +1101,7 @@ fn StatusDetail(hub: Hub, phase: Memo<Phase>, name: Signal<String>) -> impl Into
         Phase::Paused {
             quota: None,
             repair,
+            ..
         } => view! {
             <p class="status__line">{line}</p>
             {controls(hub, false, repair)}
@@ -1048,6 +1110,7 @@ fn StatusDetail(hub: Hub, phase: Memo<Phase>, name: Signal<String>) -> impl Into
         Phase::Paused {
             quota: Some(at),
             repair,
+            ..
         } => view! {
             <p class="status__line is-warning">
                 {format!(
@@ -1107,6 +1170,7 @@ fn error_title(kind: &str, installed: bool, action: Option<Action>) -> &'static 
         _ => match action {
             Some(Action::Repair) => "Couldn't repair",
             Some(Action::Uninstall) => "Couldn't uninstall",
+            Some(Action::Install) => "Couldn't install",
             _ if installed => "Couldn't start",
             _ => "Couldn't install",
         },
@@ -1233,7 +1297,28 @@ fn ErrorBox(hub: Hub, error: HubError, installed: bool, partial: bool) -> impl I
                     })}
                 {next_button}
             </div>
-            {partial.then(|| controls(hub, false, action == Some(Action::Repair)))}
+            {partial
+                .then(|| {
+                    let repair = action == Some(Action::Repair);
+                    // Without a build, Resume is the big button; a repair
+                    // offers "Try again".
+                    let resume = installed && !repair;
+                    view! {
+                        {resume
+                            .then(|| {
+                                view! {
+                                    <button
+                                        class="status__button"
+                                        type="button"
+                                        on:click=move |_| hub.install(None, None, None)
+                                    >
+                                        "Resume download"
+                                    </button>
+                                }
+                            })}
+                        {controls(hub, false, repair)}
+                    }
+                })}
             {details(error.detail.clone())}
         </div>
     }
@@ -1499,7 +1584,11 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
                     </Show>
                     <Show when=move || switching.get().is_some()>
                         <p class="dialog__hint">
-                            "This replaces the version you have now. You can switch back."
+                            {move || if hub.can_switch_back() {
+                                "This replaces the version you have now. You can switch back."
+                            } else {
+                                "This replaces the version you have now."
+                            }}
                         </p>
                     </Show>
                     {move || match offer.get() {

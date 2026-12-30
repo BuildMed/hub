@@ -478,6 +478,15 @@ fn a_processor_that_cant_run_a_product_stops_it_before_any_download() {
         assert_eq!(error.kind, ErrorKind::Unavailable);
         assert_eq!(error.message, CPU_UNSUPPORTED);
     }
+    // Nor does a repair that would have to download it again.
+    std::fs::create_dir_all(world.library.join("medsim")).unwrap();
+    let (target, run) = lib.start_repair("medsim").unwrap();
+    rt().block_on(lib.clone().run_repair("medsim".into(), target, run));
+    let medsim = lib.products().into_iter().find(|v| v.product == "medsim");
+    let Some(ProductState::Failed { error, .. }) = medsim.map(|v| v.state) else {
+        panic!("the repair should have been refused");
+    };
+    assert_eq!(error.message, CPU_UNSUPPORTED);
     // The test app needs neither.
     install(&lib, Version::Release);
 }
@@ -585,7 +594,7 @@ fn a_paused_download_keeps_its_version() {
     let refused = lib
         .start_install(PRODUCT, Some(Version::Release), None, None)
         .unwrap_err();
-    assert_eq!(refused.message, OTHER_VERSION_PAUSED);
+    assert_eq!(refused.message, STOPPED_FIRST);
     assert!(matches!(state(&lib), ProductState::Paused { .. }));
 
     // Resume names no version.
@@ -595,6 +604,204 @@ fn a_paused_download_keeps_its_version() {
         installed(&lib).map(|(version, _)| version),
         Some(Version::Development)
     );
+}
+
+/// Starts a run and pauses it once everything is downloaded.
+fn stop_after_download(lib: &Arc<Library<Recorder>>, (target, run): (PathBuf, u64), kind: JobKind) {
+    let job = |lib: &Library<Recorder>| {
+        let mut entries = lib.entries();
+        let job = entries.get_mut(PRODUCT).unwrap().job.as_mut().unwrap();
+        assert_eq!(job.kind, kind);
+        job.stop = Stop::Pause;
+    };
+    job(lib);
+    let lib = lib.clone();
+    match kind {
+        JobKind::Install => rt().block_on(lib.run_install(PRODUCT.into(), target, run)),
+        JobKind::Repair => rt().block_on(lib.run_repair(PRODUCT.into(), target, run)),
+    }
+}
+
+/// Release installed, and a stopped download of Development.
+fn stopped_switch(world: &World) -> Arc<Library<Recorder>> {
+    let (lib, _, _) = library(world, MemoryStore::new());
+    install(&lib, Version::Release);
+    let started = lib
+        .start_install(PRODUCT, Some(Version::Development), None, None)
+        .unwrap();
+    stop_after_download(&lib, started, JobKind::Install);
+    assert_paused_switch(&lib);
+    lib
+}
+
+fn assert_paused_switch(lib: &Library<Recorder>) {
+    let ProductState::Paused {
+        version,
+        folder,
+        repair,
+        ..
+    } = state(lib)
+    else {
+        panic!("{:?}", state(lib));
+    };
+    assert_eq!(version, Version::Development);
+    assert!(folder.is_some(), "Release is still installed");
+    assert!(!repair);
+}
+
+fn staged(world: &World) -> usize {
+    std::fs::read_dir(world.staging()).map_or(0, |d| d.count())
+}
+
+#[test]
+fn a_paused_switch_leaves_the_installed_version_playable() {
+    let world = World::new("switch-paused").with_development("2026.12.30-dev", "2.0.0-dev");
+    let lib = stopped_switch(&world);
+    lib.play(PRODUCT).unwrap();
+    // Once it has closed, the stopped download shows again.
+    wait_for(&lib, |s| matches!(s, ProductState::Paused { .. }));
+    assert_paused_switch(&lib);
+    assert_eq!(installed(&lib), Some((Version::Release, "1.0.0".into())));
+
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
+    rt().block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+    assert_eq!(
+        installed(&lib),
+        Some((Version::Development, "2.0.0-dev".into()))
+    );
+    assert_eq!(staged(&world), 0);
+}
+
+#[test]
+fn a_cancelled_switch_keeps_the_installed_version_and_no_files() {
+    let world = World::new("switch-cancelled").with_development("2026.12.30-dev", "2.0.0-dev");
+    let lib = stopped_switch(&world);
+    assert_eq!(staged(&world), 1);
+    rt().block_on(lib.cancel(PRODUCT)).unwrap();
+    assert!(matches!(state(&lib), ProductState::Installed { .. }));
+    assert_eq!(installed(&lib), Some((Version::Release, "1.0.0".into())));
+    assert_eq!(staged(&world), 0);
+    lib.play(PRODUCT).unwrap();
+}
+
+#[test]
+fn a_failed_switch_can_be_played_past_and_cancelled_later() {
+    let world = World::new("switch-failed").with_development("2026.12.30-dev", "2.0.0-dev");
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    install(&lib, Version::Release);
+    std::fs::remove_dir_all(world.publish.join("chunks")).unwrap();
+    let (target, run) = lib
+        .start_install(PRODUCT, Some(Version::Development), None, None)
+        .unwrap();
+    rt().block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+    assert!(matches!(
+        state(&lib),
+        ProductState::Failed {
+            folder: Some(_),
+            partial: true,
+            ..
+        }
+    ));
+    assert_eq!(installed(&lib), Some((Version::Release, "1.0.0".into())));
+
+    lib.play(PRODUCT).unwrap();
+    wait_for(&lib, |s| matches!(s, ProductState::Paused { .. }));
+    assert_paused_switch(&lib);
+    rt().block_on(lib.cancel(PRODUCT)).unwrap();
+    assert!(matches!(state(&lib), ProductState::Installed { .. }));
+    assert_eq!(staged(&world), 0);
+}
+
+#[test]
+fn repair_leaves_a_stopped_switch_alone() {
+    let world = World::new("switch-repair").with_development("2026.12.30-dev", "2.0.0-dev");
+    let lib = stopped_switch(&world);
+    let refused = lib.start_repair(PRODUCT).unwrap_err();
+    assert_eq!(refused.message, STOPPED_FIRST);
+    assert_paused_switch(&lib);
+    assert_eq!(staged(&world), 1);
+}
+
+#[test]
+fn a_repair_deletes_an_older_download_of_the_same_version() {
+    let world = World::new("repair-leftover");
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    install(&lib, Version::Release);
+    // A newer Release, stopped once it was downloaded.
+    let build = world.root.join("build");
+    std::fs::write(build.join("data").join("greeting.txt"), b"hello again").unwrap();
+    let newer = Release {
+        sequence: 2,
+        ..release(Version::Release, "2026.12.20-0002", "1.1.0")
+    };
+    publish(
+        &build,
+        &world.publish,
+        &newer,
+        &launch(),
+        world.keys.release(),
+    )
+    .unwrap();
+    let started = lib
+        .start_install(PRODUCT, Some(Version::Release), None, None)
+        .unwrap();
+    stop_after_download(&lib, started, JobKind::Install);
+    assert_eq!(staged(&world), 1);
+
+    let (target, run) = lib.start_repair(PRODUCT).unwrap();
+    rt().block_on(lib.clone().run_repair(PRODUCT.into(), target, run));
+    assert!(matches!(
+        state(&lib),
+        ProductState::Installed { repaired: true, .. }
+    ));
+    assert_eq!(
+        staged(&world),
+        0,
+        "nothing is left without a way to cancel it"
+    );
+}
+
+/// The version to reinstall comes from files any local user can change.
+#[test]
+fn repair_never_installs_a_version_the_player_cant_have() {
+    let mut world = World::new("repair-licence").with_development("2026.12.30-dev", "2.0.0-dev");
+    world.setup.development.clear();
+    std::fs::write(
+        world.root.join("settings.json"),
+        format!(r#"{{"versions":{{"{PRODUCT}":"development"}}}}"#),
+    )
+    .unwrap();
+    std::fs::create_dir_all(world.library.join(PRODUCT)).unwrap();
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    assert_eq!(lib.current_version(PRODUCT), Version::Development);
+    let (target, run) = lib.start_repair(PRODUCT).unwrap();
+    rt().block_on(lib.clone().run_repair(PRODUCT.into(), target, run));
+    let ProductState::Failed { error, .. } = state(&lib) else {
+        panic!("{:?}", state(&lib));
+    };
+    assert_eq!(error.message, NOT_INCLUDED);
+    assert!(!world.library.join(PRODUCT).join("receipt.json").exists());
+}
+
+#[test]
+fn repair_reinstalls_the_version_that_was_installed() {
+    let world = World::new("repair-development").with_development("2026.12.30-dev", "2.0.0-dev");
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    install(&lib, Version::Development);
+    let hub = world
+        .library
+        .join(PRODUCT)
+        .join("builds")
+        .join("2026.12.30-dev")
+        .join(".hub");
+    std::fs::remove_file(hub.join("release.sig")).unwrap();
+    let (target, run) = lib.start_repair(PRODUCT).unwrap();
+    rt().block_on(lib.clone().run_repair(PRODUCT.into(), target, run));
+    assert_eq!(
+        installed(&lib),
+        Some((Version::Development, "2.0.0-dev".into()))
+    );
+    lib.play(PRODUCT).unwrap();
 }
 
 #[test]
@@ -1075,6 +1282,8 @@ fn errors_map_to_the_kinds_the_ui_shows() {
     let view = ProductView {
         product: PRODUCT.into(),
         state: ProductState::Paused {
+            version: Version::Release,
+            folder: None,
             done_bytes: 1,
             total_bytes: 2,
             resume_at: Some(3),
@@ -1094,7 +1303,7 @@ fn errors_map_to_the_kinds_the_ui_shows() {
     assert_eq!(
         serde_json::to_value(&view).unwrap(),
         serde_json::json!({
-            "product": PRODUCT, "state": "paused", "done_bytes": 1, "total_bytes": 2,
+            "product": PRODUCT, "state": "paused", "version": "release", "folder": null, "done_bytes": 1, "total_bytes": 2,
             "resume_at": 3, "repair": false, "auto_update": true,
             "versions": { "release": "not_yet", "development": "not_included" },
             "installed": { "version": "development", "label": "1.0.0" },

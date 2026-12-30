@@ -394,8 +394,6 @@ h3 {
   background-image: url(assets/tile-test-app.svg);
 }
 
-/* "Soon": a quiet second line under the name, not a pill. */
-
 .rail__gear {
   position: relative;
   display: grid;

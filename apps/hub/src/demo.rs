@@ -28,7 +28,7 @@ impl Data {
 }
 
 /// The states the switcher offers, by URL key and label.
-pub const STATES: [(&str, &str); 45] = [
+pub const STATES: [(&str, &str); 47] = [
     ("empty", "Empty library"),
     ("not-installed", "Not installed"),
     ("dialog", "Install to"),
@@ -62,6 +62,8 @@ pub const STATES: [(&str, &str); 45] = [
     ("not-included", "Development: not in licence"),
     ("development", "Development installed"),
     ("switch", "Switch version"),
+    ("switch-paused", "Switch version: paused"),
+    ("switch-failed", "Switch version: failed"),
     ("dialog-switch", "Switch version: dialog"),
     ("no-avx2", "Processor not supported"),
     // Sign-in (#120): the product states above are all signed in.
@@ -180,6 +182,10 @@ pub fn versions(
         Status::Installed { .. }
             | Status::Running { .. }
             | Status::Repairing { .. }
+            | Status::Paused {
+                folder: Some(_),
+                ..
+            }
             | Status::Failed {
                 folder: Some(_),
                 ..
@@ -284,12 +290,34 @@ pub fn status(product: &str, data: Data, state: &str) -> (Status, bool) {
             total,
         },
         "paused" => Status::Paused {
+            version: Version::Development,
+            folder: None,
             done,
             total,
             resume_at: None,
             repair: false,
         },
+        "switch-paused" => Status::Paused {
+            version: Version::Development,
+            folder: Some(folder(product, data)),
+            done,
+            total,
+            resume_at: None,
+            repair: false,
+        },
+        "switch-failed" => Status::Failed {
+            error: error(
+                product,
+                "offline",
+                "BuildMed Hub can't reach the download service. Check your internet connection, then try again.",
+                data,
+            ),
+            folder: Some(folder(product, data)),
+            partial: true,
+        },
         "quota" => Status::Paused {
+            version: Version::Development,
+            folder: None,
             done,
             total,
             resume_at: Some(resume_at),
@@ -301,6 +329,8 @@ pub fn status(product: &str, data: Data, state: &str) -> (Status, bool) {
             total,
         },
         "repair-paused" => Status::Paused {
+            version: Version::Release,
+            folder: Some(folder(product, data)),
             done,
             total,
             resume_at: None,
@@ -384,6 +414,7 @@ pub fn scene(product: &str, data: Data, state: &str) -> Scene {
         }
         "in-use" | "uninstalling" | "uninstalled" => Some(Action::Uninstall),
         "launch-failed" => Some(Action::Play),
+        "switch-failed" => Some(Action::Install),
         _ => None,
     };
     let done = match state {
