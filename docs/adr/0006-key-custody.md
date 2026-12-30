@@ -39,6 +39,8 @@ The first keys were made on the build PC, where agents work, and all three share
 
 Attestations are "available in public repositories for all current GitHub plans" ([actions/attest](https://github.com/actions/attest)), and each one is also written to a public log ([GitHub](https://docs.github.com/en/actions/concepts/security/artifact-attestations)). An attestation says where a program was built, not that its code is good, so the commit is still read first.
 
+The same sitting makes two keys for other services, because the same person stores them in the same vault: the **launch pass key** (Ed25519) and the **backup key** (age). The backup key is made by `age-keygen` itself, through pipes, so no code of ours handles age's format. The `age` crate would have added its whole dependency tree to the program that handles the root key, and the owner needs the `age` program anyway to open a backup.
+
 ## Risks accepted for the tester stage
 
 - **The Development key isn't safe from an agent with administrator rights on the build PC.** Agents there have them, so they can read whatever the publishing job can. A second user account or service account on the same PC would not change that. What limits the damage is the key's scope, the 90 days and revocation: whoever takes it can publish a Development build that hubs install, and nothing else.
@@ -56,6 +58,8 @@ Attestations are "available in public repositories for all current GitHub plans"
 | **The Development key, or the build PC** | The root key replaces it | The same |
 | **The stick with the second copy** | – | Make another. If it may have been taken, its passphrase is what protects the keys, so also replace them |
 | **The second copy's passphrase** | – | Make another copy |
+| **The backup key** | Backups made for it can't be opened any more. Make a new key and a new backup at once | The same: it isn't in the second copy |
+| **The launch pass key** | Make another, and give its public line to the service that uses it | The same |
 | **1Password and the second copy together** | As for the account, above | As for the account, above |
 
 ## Before going public

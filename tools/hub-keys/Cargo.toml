@@ -15,7 +15,7 @@ repository.workspace = true
 [dependencies]
 blake3 = "1.8.9"
 ct-codecs = "1.1.8"
-ed25519-compact = { version = "2.6.1", default-features = false, features = ["std", "x25519"] }
+ed25519-compact = { version = "2.6.1", default-features = false, features = ["std"] }
 getrandom = "0.4.4"
 hub-engine = { path = "../../crates/hub-engine" }
 hub-publish = { path = "../hub-publish" }

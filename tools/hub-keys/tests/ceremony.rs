@@ -107,12 +107,28 @@ impl KeyStore for Memory {
     }
 }
 
-/// The keys for other services.
+/// The keys for other services: the launch key, and the backup key where age
+/// is installed.
 fn extras() -> Vec<Box<dyn Extra>> {
-    vec![
-        Box::new(LaunchKey::make("launch-test").unwrap()),
-        Box::new(BackupKey::make(NOW).unwrap()),
-    ]
+    let mut extras: Vec<Box<dyn Extra>> = vec![Box::new(LaunchKey::make("launch-test").unwrap())];
+    if has_age() {
+        extras.push(Box::new(BackupKey::make("age-keygen".into()).unwrap()));
+    }
+    extras
+}
+
+/// Whether this PC has age. CI's Linux job installs it and says so, and then
+/// a missing one is a failure, not a skipped check.
+fn has_age() -> bool {
+    let found = std::process::Command::new("age-keygen")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    assert!(found || std::env::var_os("HUB_KEYS_NEEDS_AGE").is_none());
+    if !found {
+        eprintln!("age isn't installed: the backup key isn't tested");
+    }
+    found
 }
 
 fn quiet() -> impl FnMut(String) {
@@ -284,11 +300,15 @@ fn the_ceremony_makes_four_separate_keys_and_only_public_files() {
     let snapshot = ceremony(&keys, &out, &extras(), NOW, &mut quiet()).unwrap();
 
     let written = tree(&out);
-    let names: Vec<&str> = written.keys().map(String::as_str).collect();
+    let names: Vec<&str> = written
+        .keys()
+        .map(String::as_str)
+        .filter(|name| *name != "backup-key.public.txt")
+        .collect();
+    assert_eq!(written.len() - names.len(), usize::from(has_age()));
     assert_eq!(
         names,
         [
-            "backup-key.public.txt",
             "keys/embedded.json",
             "keys/key-auth/development.json",
             "keys/key-auth/development.sig",
@@ -325,7 +345,7 @@ fn the_ceremony_makes_four_separate_keys_and_only_public_files() {
     for file in keys.extras.borrow().iter() {
         private.push(file.lines().last().unwrap().as_bytes().to_vec());
     }
-    assert_eq!(private.len(), 2);
+    assert_eq!(private.len(), extras().len());
     for secret in kept.values() {
         private.push(secret.password.as_bytes().to_vec());
         private.push(secret.file.as_bytes().to_vec());
@@ -954,8 +974,10 @@ mod command {
     #[test]
     fn a_whole_rehearsal_shows_and_leaves_no_secret() {
         let pc = Pc::new("rehearsal");
-        let mut shown =
-            pc.ok("ceremony --out one --development-vault Publishing --launch-key launch-test --backup-key");
+        let backup = if has_age() { "--backup-key" } else { "" };
+        let mut shown = pc.ok(&format!(
+            "ceremony --out one --development-vault Publishing --launch-key launch-test {backup}"
+        ));
         shown += &pc.ok("test --public one/keys --development-vault Publishing");
         shown += &pc.ok("authorise --public one/keys --out two --role development --days 60");
         shown += &pc.ok(
@@ -975,7 +997,7 @@ mod command {
 
         let secrets = pc.secrets();
         // 4 + 1 + 4 signing keys with a password each, and two other keys.
-        assert_eq!(secrets.len(), 9 * 2 + 2);
+        assert_eq!(secrets.len(), 9 * 2 + extras().len());
         let job = secrets.iter().filter(|(v, _)| v == "vault-job").count();
         assert_eq!(job, 3 * 2, "only the development keys");
         let arguments = fs::read_to_string(pc.0.join("1password/log")).unwrap();
@@ -993,6 +1015,48 @@ mod command {
                 }
             }
         }
+    }
+
+    /// The ordinary age program encrypts to the public line, and opens the
+    /// file with the key read back from the vault.
+    #[test]
+    fn a_backup_opens_with_the_key_from_the_vault() {
+        if !has_age() {
+            return;
+        }
+        let pc = Pc::new("backup");
+        pc.ok("ceremony --out one --development-vault Publishing --backup-key");
+        let age = |args: &[&str], input: &[u8]| {
+            let mut child = Command::new("age")
+                .args(args)
+                .current_dir(&pc.0.0)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(input).unwrap();
+            child.wait_with_output().unwrap()
+        };
+        let made = age(
+            &["-R", "one/backup-key.public.txt", "-o", "dump.age"],
+            b"a small dump",
+        );
+        assert!(made.status.success());
+        let own: Vec<String> = pc
+            .secrets()
+            .into_iter()
+            .filter(|(vault, value)| vault == "vault-own" && value.contains("# public key: age1"))
+            .map(|(_, value)| value)
+            .collect();
+        let [key] = &own[..] else {
+            panic!("one backup key, in the owner's vault")
+        };
+        let opened = age(&["-d", "-i", "-", "dump.age"], key.as_bytes());
+        assert_eq!(opened.stdout, b"a small dump");
+        let other = BackupKey::make("age-keygen".into()).unwrap();
+        let refused = age(&["-d", "-i", "-", "dump.age"], other.file().as_bytes());
+        assert!(!refused.status.success() && refused.stdout.is_empty());
     }
 
     #[test]

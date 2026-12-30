@@ -31,7 +31,7 @@ repo's keys/, or the keys folder an earlier command wrote.
 
 ceremony     Makes the four signing keys and the first root, once. With --launch-key it also
              makes the launch pass key, and with --backup-key the accounts service's
-             backup key.
+             backup key, which needs age installed.
 test         Opens every stored key, checks it against the public folder and has it sign.
 replace      Makes new keys for the roles named. planned: what the old key signed keeps
              starting. leaked: it stops starting.
@@ -363,7 +363,7 @@ fn run(command: Command, vaults: &Vaults, now: u64) -> Result<(), Error> {
                 extras.push(Box::new(LaunchKey::make(kid)?));
             }
             if backup {
-                extras.push(Box::new(BackupKey::make(now)?));
+                extras.push(Box::new(BackupKey::make("age-keygen".into())?));
             }
             for extra in &extras {
                 plan.push(format!(
