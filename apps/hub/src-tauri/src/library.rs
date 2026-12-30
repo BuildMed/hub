@@ -49,10 +49,12 @@ use crate::trust_store::HubTrustStore;
 
 mod folders;
 mod throttle;
+mod updates;
 mod version;
 
 pub use folders::{DownloadPrefs, LibraryInfo};
 use throttle::Throttled;
+use updates::Update;
 pub use version::{Availability, InstalledVersion, Version, Versions};
 
 /// The products the hub can install.
@@ -72,8 +74,10 @@ pub struct ProductView {
     pub product: String,
     #[serde(flatten)]
     pub state: ProductState,
-    /// The player's auto-update choice, stored for #20.
+    /// Whether the player lets it update by itself.
     pub auto_update: bool,
+    /// The version text of an update that can be installed.
+    pub update: Option<String>,
     /// What the player can choose between.
     pub versions: Versions,
     /// The version installed now, if any and if its record can be read.
@@ -168,7 +172,8 @@ pub struct InstallOffer {
     pub library: String,
     /// The product's own folder in it.
     pub folder: String,
-    /// What a fresh install downloads (each distinct chunk once, as stored).
+    /// What it downloads: each distinct chunk once, as stored, apart from
+    /// those the installed build has.
     pub download_bytes: u64,
     /// What the installed build holds.
     pub installed_bytes: u64,
@@ -687,6 +692,8 @@ struct Entry {
     discarding: bool,
     /// Uninstall is removing the product.
     uninstalling: bool,
+    /// An update found for the installed build.
+    update: Option<Update>,
 }
 
 #[derive(Clone, Debug)]
@@ -724,6 +731,8 @@ struct Job {
     /// Cancel are refused from here on.
     activating: bool,
     places: Vec<Place>,
+    /// It started by itself, so a failure isn't shown (`updates`).
+    quiet: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -776,6 +785,8 @@ pub struct Library<P: Spawn = OsSpawner> {
     /// Serialises this hub's trust-state reads and writes (accepting a
     /// release, learning roots, authorising a launch).
     trust_lock: Mutex<()>,
+    /// One update check at a time.
+    checking: tokio::sync::Mutex<()>,
     emit: Emit,
 }
 
@@ -861,6 +872,7 @@ impl<P: Spawn + 'static> Library<P> {
             closing: AtomicBool::new(false),
             job_finished: Notify::new(),
             trust_lock: Mutex::new(()),
+            checking: tokio::sync::Mutex::default(),
             emit,
         }
     }
@@ -884,6 +896,10 @@ impl<P: Spawn + 'static> Library<P> {
         self.options = options;
         self.now = now;
         self
+    }
+
+    fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::Relaxed)
     }
 
     fn entries(&self) -> MutexGuard<'_, BTreeMap<String, Entry>> {
@@ -1217,6 +1233,7 @@ impl<P: Spawn + 'static> Library<P> {
             product: product.to_owned(),
             state: entry.state.clone()?,
             auto_update: self.auto_update(product),
+            update: entry.update.as_ref().map(|u| u.label.clone()),
             versions: self.versions(product),
             installed: entry.installed_version.clone(),
             target: entry
@@ -1382,6 +1399,9 @@ impl<P: Spawn + 'static> Library<P> {
         let (installed, version) = installed.unzip();
         let version = version.flatten();
         let changed = entry.installed_version != version;
+        if changed {
+            entry.update = None;
+        }
         entry.installed = installed;
         entry.installed_version = version;
         if changed || entry.state.as_ref() != Some(&state) {
@@ -1428,7 +1448,8 @@ impl<P: Spawn + 'static> Library<P> {
         let (descriptor, _) = download::fetch_descriptor(&source, &accepted, &self.options)
             .await
             .map_err(|e| download_error(&e))?;
-        let download_bytes = download::download_size(&descriptor);
+        let reuse = self.machine(&setup).reusable(&library, &id);
+        let download_bytes = download::download_size(&descriptor, reuse.as_ref());
         let installed_bytes = descriptor.total_length();
         // Staging holds the download, then activation moves or links it into
         // place, and the engine keeps a reserve free.
@@ -1515,7 +1536,7 @@ impl<P: Spawn + 'static> Library<P> {
         let current = self.current_version(product);
         let mut entries = self.entries();
         let entry = entries.entry(product.to_owned()).or_default();
-        if self.closing.load(Ordering::Relaxed)
+        if self.is_closing()
             || entry.job.is_some()
             || entry.launching
             || entry.discarding
@@ -1570,6 +1591,7 @@ impl<P: Spawn + 'static> Library<P> {
             activating: false,
             // What it left in another Library goes once this run is done.
             places: partial.map(|p| p.places).unwrap_or_default(),
+            quiet: false,
         });
         if entry.progress.is_some() && !matches!(entry.state, Some(ProductState::Paused { .. })) {
             entry.progress = None;
@@ -1595,7 +1617,7 @@ impl<P: Spawn + 'static> Library<P> {
         kind: JobKind,
         result: Result<String, Failure>,
     ) {
-        let (stop, version, places, previous) = {
+        let (stop, version, places, quiet, previous) = {
             let entries = self.entries();
             let entry = entries.get(&product);
             let job = entry
@@ -1605,6 +1627,7 @@ impl<P: Spawn + 'static> Library<P> {
                 job.map_or(Stop::None, |j| j.stop),
                 job.map(|j| j.version),
                 job.map(|j| j.places.clone()).unwrap_or_default(),
+                job.is_some_and(|j| j.quiet),
                 entry.and_then(|e| e.installed.clone()),
             )
         };
@@ -1670,6 +1693,14 @@ impl<P: Spawn + 'static> Library<P> {
                 },
                 Some(stopped),
             ),
+            // What arrived stays in staging for the next check.
+            Err(_) if quiet && let Some(folder) = &previous_folder => (
+                ProductState::Installed {
+                    folder: folder.clone(),
+                    repaired: false,
+                },
+                None,
+            ),
             Err(Failure::Download(DownloadError::DailyQuota { resume_at })) => {
                 quota_at = Some(resume_at);
                 (
@@ -1734,6 +1765,9 @@ impl<P: Spawn + 'static> Library<P> {
             if let Some(library) = installed {
                 entry.installed = Some(library);
                 entry.installed_version = installed_version;
+                entry.update = None;
+            } else if stop == Stop::Cancel {
+                entry.cancelled(kind, version);
             }
             entry.state = Some(state);
             self.settle_failure(&product, entry, signed_out);
@@ -1768,7 +1802,7 @@ impl<P: Spawn + 'static> Library<P> {
                 installed.is_none_or(|i| i.version != job.version),
             )
         };
-        let options = Options {
+        let mut options = Options {
             cancel,
             ..self.options.clone()
         };
@@ -1792,6 +1826,7 @@ impl<P: Spawn + 'static> Library<P> {
         let staging = machine
             .prepare_staging(&lock, library)
             .map_err(|e| Failure::from(&e))?;
+        options.reuse = machine.reusable(library, &id);
 
         let (tx, mut rx) = mpsc::channel(16);
         let staged = {
@@ -1805,6 +1840,8 @@ impl<P: Spawn + 'static> Library<P> {
             let (staged, ()) = tokio::join!(stage, forward);
             staged?
         };
+        // It holds the installed build open, which activation replaces.
+        options.reuse = None;
 
         // A Pause or Cancel that arrived while the files were checked wins;
         // otherwise activation begins and can no longer be stopped.
@@ -1839,6 +1876,11 @@ impl<P: Spawn + 'static> Library<P> {
             } else {
                 machine.activate(&lock, &library_owned, &staged, &accepted, &running)
             };
+            // Nothing here can be resumed any more. What can't go now goes
+            // at a later check.
+            if result.is_ok() {
+                let _ = machine.collect_staging(&lock, &library_owned, &[]);
+            }
             drop(lock);
             result
         })
@@ -1954,12 +1996,7 @@ impl<P: Spawn + 'static> Library<P> {
                 );
             let playing =
                 entry.launching || matches!(entry.state, Some(ProductState::Running { .. }));
-            if self.closing.load(Ordering::Relaxed)
-                || !stopped
-                || playing
-                || entry.uninstalling
-                || entry.discarding
-            {
+            if self.is_closing() || !stopped || playing || entry.uninstalling || entry.discarding {
                 return Ok(());
             }
             // Bumping the generation stops a pending quota timer; nothing
@@ -1967,6 +2004,9 @@ impl<P: Spawn + 'static> Library<P> {
             entry.generation += 1;
             entry.discarding = true;
             entry.progress = None;
+            if let Some((kind, version)) = entry.partial.as_ref().map(|p| (p.kind, p.version)) {
+                entry.cancelled(kind, version);
+            }
             entry.partial.take()
         };
         let result = match &partial {
@@ -2334,7 +2374,7 @@ impl<P: Spawn + 'static> Library<P> {
         let known = {
             let mut entries = self.entries();
             let entry = entries.entry(product.to_owned()).or_default();
-            if self.closing.load(Ordering::Relaxed)
+            if self.is_closing()
                 || entry.job.is_some()
                 || entry.launching
                 || entry.discarding
@@ -2401,6 +2441,7 @@ impl<P: Spawn + 'static> Library<P> {
                     entry.generation += 1;
                     entry.installed = None;
                     entry.installed_version = None;
+                    entry.update = None;
                     stopped = entry.partial.take();
                     entry.progress = None;
                     entry.state = Some(ProductState::NotInstalled);
@@ -2736,7 +2777,7 @@ impl<P: Spawn + 'static> Play<P> {
     }
 
     /// The product has exited: its state is what's on the disk again.
-    fn stopped(&self) {
+    fn stopped(self) {
         {
             let mut entries = self.hub.entries();
             if let Some(entry) = entries.get_mut(&self.product)
@@ -2751,6 +2792,7 @@ impl<P: Spawn + 'static> Play<P> {
             }
         }
         self.hub.refresh(&self.product, true);
+        self.hub.check_after_play(self.product);
     }
 }
 

@@ -1,0 +1,307 @@
+//! Product updates (#20).
+//!
+//! A check fetches the installed version's release and accepts it like any
+//! install would, so an older one is refused here too. A different build is an
+//! update. It installs by itself if the player lets the product update
+//! automatically and it isn't running; otherwise the view offers it.
+//!
+//! Such a run never shows an error: the installed build still plays, what was
+//! downloaded stays for the next check, and Update is offered, which says what
+//! is wrong if it fails too.
+//!
+//! A check also clears `staging\` of what nothing will use again, such as a
+//! stopped download of a build that has been replaced.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use hub_engine::digest::Blake3Digest;
+use hub_engine::download::{DownloadError, SourceError};
+use hub_engine::id::ProductId;
+use hub_engine::launch::{Spawn, installed_record};
+use hub_engine::trust::AcceptedRelease;
+
+use super::{
+    Availability, Entry, Failure, INSTALLABLE, JobKind, Library, ProductState, UiError, Version,
+};
+use crate::config::Setup;
+
+/// How often a hub that stays open looks for updates.
+const EVERY: u64 = 60 * 60;
+/// How often it looks whether that is due: the PC may have slept. A check that
+/// got no answer is repeated this soon.
+const TICK: Duration = Duration::from_secs(5 * 60);
+
+/// An update found for the installed version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Update {
+    /// Its version text, such as `1.0.1`.
+    pub label: String,
+    descriptor: Blake3Digest,
+    /// The player cancelled it, so it waits for them until the hub restarts.
+    skipped: bool,
+}
+
+/// The release of a version, or that it has none.
+type Newest = Result<Option<AcceptedRelease>, Failure>;
+
+impl Entry {
+    /// The version whose build is installed, if known.
+    fn on(&self) -> Option<Version> {
+        self.installed_version.as_ref().map(|i| i.version)
+    }
+
+    /// Notes that the player cancelled an install of `version`: if that was an
+    /// update, it doesn't start again by itself.
+    pub(super) fn cancelled(&mut self, kind: JobKind, version: Version) {
+        if kind == JobKind::Install
+            && self.on() == Some(version)
+            && let Some(update) = &mut self.update
+        {
+            update.skipped = true;
+        }
+    }
+
+    /// Whether an update may start by itself now. A download the player
+    /// paused goes on only after they played, which is what they paused it for.
+    fn takes_update(&self, after_play: bool) -> bool {
+        let idle = matches!(
+            self.state,
+            Some(
+                ProductState::Installed { .. }
+                    | ProductState::Paused { .. }
+                    | ProductState::Failed { .. }
+            )
+        );
+        let paused = self.partial.as_ref().is_none_or(|p| {
+            after_play
+                && p.kind == JobKind::Install
+                && Some(p.version) == self.on()
+                && p.resume_at.is_none()
+        });
+        idle && paused && self.update.as_ref().is_some_and(|u| !u.skipped)
+    }
+}
+
+impl<P: Spawn + 'static> Library<P> {
+    /// Looks for updates for as long as the hub runs.
+    pub async fn keep_updated(self: Arc<Self>) {
+        let mut checked = None;
+        loop {
+            let now = (self.now)();
+            // A clock set back counts as due.
+            if checked.is_none_or(|at| now.checked_sub(at).is_none_or(|passed| passed >= EVERY)) {
+                checked = self.check_updates().await.then_some(now);
+            }
+            tokio::time::sleep(TICK).await;
+        }
+    }
+
+    /// Checks every product. `false` if one got no answer.
+    pub async fn check_updates(self: &Arc<Self>) -> bool {
+        let mut answered = true;
+        for product in INSTALLABLE {
+            answered &= self.check_update(product, false).await;
+        }
+        answered
+    }
+
+    /// The product has exited: its update can go in.
+    pub(super) fn check_after_play(self: &Arc<Self>, product: String) {
+        let this = Arc::clone(self);
+        tauri::async_runtime::spawn(async move { this.check_update(&product, true).await });
+    }
+
+    /// Stores whether `product` updates by itself, and starts at once if so.
+    pub fn set_auto_update(self: &Arc<Self>, product: &str, on: bool) -> Result<(), UiError> {
+        self.product(product)?;
+        self.save_settings(|s| {
+            s.auto_update.insert(product.to_owned(), on);
+        });
+        let mut entries = self.entries();
+        if on && let Some(update) = entries.get_mut(product).and_then(|e| e.update.as_mut()) {
+            update.skipped = false;
+        }
+        self.emit(product, &entries);
+        drop(entries);
+        if on {
+            let (this, product) = (Arc::clone(self), product.to_owned());
+            tauri::async_runtime::spawn(async move { this.check_update(&product, false).await });
+        }
+        Ok(())
+    }
+
+    /// Checks `product`, clears its staging and starts its update if it may.
+    /// `false` if the source couldn't be asked.
+    pub(super) async fn check_update(self: &Arc<Self>, product: &str, after_play: bool) -> bool {
+        let _one = self.checking.lock().await;
+        let (Ok(setup), Ok(id)) = (self.setup().cloned(), self.product(product)) else {
+            return true;
+        };
+        self.refresh(product, false);
+        let on = self.entries().get(product).and_then(Entry::on);
+        let newest = match on {
+            Some(version) if self.check_version(product, version).is_ok() => {
+                Some((version, self.newest(&setup, &id, version).await))
+            }
+            _ => None,
+        };
+        let answered = !matches!(newest, Some((_, Err(Failure::Download(_)))));
+        let found = newest.as_ref().and_then(|(version, newest)| {
+            let release = newest.as_ref().ok()?;
+            Some((*version, self.update_in(&setup, &id, release.as_ref())))
+        });
+        self.clear_staging(&setup, &id, newest).await;
+
+        let mut changed = false;
+        if let Some(entry) = self.entries().get_mut(product) {
+            let before = entry.update.clone();
+            match found {
+                // Something was installed meanwhile: this answer is about
+                // another build.
+                Some((version, _)) if entry.job.is_some() || entry.on() != Some(version) => {}
+                Some((_, update)) => {
+                    let skipped = before.as_ref().filter(|u| u.skipped).map(|u| u.descriptor);
+                    entry.update = update.map(|u| Update {
+                        skipped: skipped == Some(u.descriptor),
+                        ..u
+                    });
+                }
+                // Not theirs to update any more. A failed check changes nothing.
+                None if answered && entry.job.is_none() => entry.update = None,
+                None => {}
+            }
+            changed = entry.update != before;
+        }
+        if !self.start_update(product, after_play) && changed {
+            self.emit(product, &self.entries());
+        }
+        answered
+    }
+
+    /// Starts the update found for `product`, if it may start by itself.
+    fn start_update(self: &Arc<Self>, product: &str, after_play: bool) -> bool {
+        let version = {
+            let entries = self.entries();
+            let entry = entries.get(product).filter(|e| e.takes_update(after_play));
+            match entry.and_then(Entry::on) {
+                Some(version) if self.auto_update(product) => version,
+                _ => return false,
+            }
+        };
+        // Refused if anything else has started, the product included.
+        let Ok((library, run)) = self.claim(product, Some(version), None, JobKind::Install, None)
+        else {
+            return false;
+        };
+        if let Some(job) = self
+            .entries()
+            .get_mut(product)
+            .and_then(|e| e.job.as_mut())
+            .filter(|j| j.generation == run)
+        {
+            job.quiet = true;
+        }
+        let this = Arc::clone(self);
+        tauri::async_runtime::spawn(this.run_install(product.to_owned(), library, run));
+        true
+    }
+
+    /// The release of `version` now, accepted, or `None` if it has none.
+    async fn newest(&self, setup: &Setup, id: &ProductId, version: Version) -> Newest {
+        let track = Self::track(id, version)?;
+        let source = self.source(setup, &track)?;
+        match self.release(setup, &source, &track, &self.options).await {
+            Ok(release) => Ok(Some(release)),
+            Err(Failure::Download(DownloadError::Source {
+                error: SourceError::NotFound,
+                ..
+            })) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `release` as an update, if it is another build than the installed one.
+    fn update_in(
+        &self,
+        setup: &Setup,
+        id: &ProductId,
+        release: Option<&AcceptedRelease>,
+    ) -> Option<Update> {
+        let library = self.entries().get(id.as_str())?.installed.clone()?;
+        let installed = installed_record(&self.machine(setup), &library, id)?;
+        let newest = release?.record();
+        let descriptor = newest.descriptor().blake3();
+        (installed.descriptor().blake3() != descriptor).then(|| Update {
+            label: newest.version().to_owned(),
+            descriptor,
+            skipped: false,
+        })
+    }
+
+    /// Removes the downloads that nothing will use again from `id`'s staging
+    /// folders. What the current release of a version left stays, so it can
+    /// go on after a restart; if one can't be asked for, everything stays.
+    /// `known` is a release already fetched.
+    async fn clear_staging(&self, setup: &Setup, id: &ProductId, known: Option<(Version, Newest)>) {
+        let product = id.as_str();
+        let machine = self.machine(setup);
+        let mut libraries = self.libraries(setup);
+        libraries.retain(|library| machine.has_staging(library, id));
+        if libraries.is_empty() {
+            return;
+        }
+        let mut keep = Vec::new();
+        let mut known = known;
+        for version in [Version::Release, Version::Development] {
+            match self.versions(product).get(version) {
+                Availability::Available => {}
+                Availability::Unchecked => return,
+                Availability::NotYet | Availability::NotIncluded | Availability::NoLicence => {
+                    continue;
+                }
+            }
+            let newest = match known.take_if(|(of, _)| *of == version) {
+                Some((_, newest)) => newest,
+                None => self.newest(setup, id, version).await,
+            };
+            match newest {
+                Ok(Some(release)) => keep.push(release.record().descriptor().blake3()),
+                Ok(None) => {}
+                Err(_) => return,
+            }
+        }
+        {
+            let mut entries = self.entries();
+            let entry = entries.entry(product.to_owned()).or_default();
+            if self.is_closing()
+                || entry.job.is_some()
+                || entry.launching
+                || entry.discarding
+                || entry.uninstalling
+            {
+                return;
+            }
+            entry.discarding = true;
+            keep.extend(
+                entry
+                    .partial
+                    .iter()
+                    .flat_map(|p| p.places.iter().map(|(_, digest)| *digest)),
+            );
+        }
+        let id = id.clone();
+        // What can't be removed now is tried again at the next check.
+        let _ = tokio::task::spawn_blocking(move || {
+            let lock = machine.lock(&id)?;
+            libraries
+                .iter()
+                .try_for_each(|library| machine.collect_staging(&lock, library, &keep).map(drop))
+        })
+        .await;
+        if let Some(entry) = self.entries().get_mut(product) {
+            entry.discarding = false;
+        }
+        self.job_finished.notify_one();
+    }
+}

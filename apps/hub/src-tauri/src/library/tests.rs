@@ -26,6 +26,7 @@ use super::*;
 use crate::config::{Config, Setup, SourceConfig, plain};
 
 mod passes;
+mod updates;
 
 const PRODUCT: &str = "hub-test-app";
 
@@ -1597,6 +1598,7 @@ fn errors_map_to_the_kinds_the_ui_shows() {
             repair: false,
         },
         auto_update: true,
+        update: Some("1.0.1".into()),
         versions: Versions {
             release: Availability::NotYet,
             development: Availability::NotIncluded,
@@ -1612,7 +1614,7 @@ fn errors_map_to_the_kinds_the_ui_shows() {
         serde_json::to_value(&view).unwrap(),
         serde_json::json!({
             "product": PRODUCT, "state": "paused", "version": "release", "folder": null, "done_bytes": 1, "total_bytes": 2,
-            "resume_at": 3, "repair": false, "auto_update": true,
+            "resume_at": 3, "repair": false, "auto_update": true, "update": "1.0.1",
             "versions": { "release": "not_yet", "development": "not_included" },
             "target": "release",
             "installed": { "version": "development", "label": "1.0.0" },

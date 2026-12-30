@@ -72,6 +72,16 @@ pub fn product_play_cancel(library: State<'_, Lib>, product: String) -> Result<(
     library.cancel_play(&product)
 }
 
+/// Turns updating by itself on or off for one product.
+#[tauri::command(async)]
+pub fn product_auto_update(
+    library: State<'_, Lib>,
+    product: String,
+    on: bool,
+) -> Result<(), UiError> {
+    library.set_auto_update(&product, on)
+}
+
 /// Repairs an installed product's active build (#21). Progress and the
 /// outcome arrive as `hub://product` events, consistent with install.
 #[tauri::command(async)]

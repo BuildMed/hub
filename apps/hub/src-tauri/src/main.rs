@@ -73,12 +73,17 @@ fn main() {
                 library.licensed_products(),
                 {
                     let library = Arc::clone(&library);
-                    Box::new(move |list| library.set_licences(list))
+                    Box::new(move |list| {
+                        library.set_licences(list);
+                        let library = Arc::clone(&library);
+                        tauri::async_runtime::spawn(async move { library.check_updates().await });
+                    })
                 },
                 Box::new(move |view| {
                     let _ = handle.emit(licences::EVENT, view);
                 }),
             ));
+            tauri::async_runtime::spawn(Arc::clone(&library).keep_updated());
             app.manage(library);
             app.manage(Arc::clone(&licences));
             // A Start with Windows value from before `--minimized` gains it.
@@ -131,6 +136,7 @@ fn main() {
             commands::install_cancel,
             commands::product_play,
             commands::product_play_cancel,
+            commands::product_auto_update,
             commands::product_repair,
             commands::product_uninstall,
             commands::library_folders,
