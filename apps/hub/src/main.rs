@@ -66,7 +66,7 @@ fn App() -> impl IntoView {
         let phase = Memo::new(move |_| account.phase());
         Effect::new(move |_| match phase.get() {
             account::Phase::SignedIn => licences.read_email(),
-            _ => licences.email.set(None),
+            _ => licences.forget_email(),
         });
     }
     let gate = Memo::new(move |_| match account.phase() {

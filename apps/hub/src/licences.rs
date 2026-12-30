@@ -116,6 +116,9 @@ fn key_refused(code: &str) -> &'static str {
 pub struct Licences {
     pub view: RwSignal<Option<View>>,
     pub email: RwSignal<Option<String>>,
+    /// Counts reads of the email, so a slow one can't bring back the address
+    /// of an account that has signed out since.
+    email_read: RwSignal<u32>,
 }
 
 impl Licences {
@@ -123,6 +126,7 @@ impl Licences {
         Self {
             view: RwSignal::new(None),
             email: RwSignal::new(None),
+            email_read: RwSignal::new(0),
         }
     }
 
@@ -137,7 +141,19 @@ impl Licences {
     }
 
     pub fn read_email(self) {
-        spawn_local(async move { self.email.set(bridge::account_email().await) });
+        self.forget_email();
+        let read = self.email_read.get_untracked();
+        spawn_local(async move {
+            let email = bridge::account_email().await;
+            if self.email_read.get_untracked() == read {
+                self.email.set(email);
+            }
+        });
+    }
+
+    pub fn forget_email(self) {
+        self.email_read.update_untracked(|n| *n += 1);
+        self.email.set(None);
     }
 
     pub fn show_demo(self, data: demo::Data, state: &str) {

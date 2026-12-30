@@ -58,7 +58,7 @@ pub fn resume_time(unix: u64) -> String {
     }
 }
 
-/// "30 March 2027", in the player's language and time zone.
+/// "30 March 2027", in the hub's English and the player's time zone.
 pub fn date(unix: i64) -> String {
     let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(unix as f64 * 1000.0));
     let options = js_sys::Object::new();

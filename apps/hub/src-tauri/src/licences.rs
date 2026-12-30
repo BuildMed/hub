@@ -58,7 +58,10 @@ struct Known {
     error: Option<SignInError>,
 }
 
-/// Passes the list on whenever it changes; `None` is "not known".
+type Applied = (Option<Vec<Licence>>, Vec<ProductLicence>);
+
+/// Passes the list on whenever it, or what it says today, changes; `None` is
+/// "not known".
 pub type Apply = Box<dyn Fn(Option<Vec<Licence>>) + Send + Sync>;
 pub type Emit = Box<dyn Fn(&LicencesView) + Send + Sync>;
 
@@ -68,6 +71,9 @@ pub struct Licences {
     /// The products that need one.
     products: Vec<String>,
     known: Mutex<Known>,
+    /// What was passed on last. Held through each change, so that changes are
+    /// passed on in the order they were made.
+    applied: Mutex<Applied>,
     /// Counts sessions, so an answer for one account never shows for the next.
     session: AtomicU64,
     /// One check at a time.
@@ -83,15 +89,18 @@ impl Licences {
         apply: Apply,
         emit: Emit,
     ) -> Self {
-        Self {
+        let this = Self {
             source,
             products,
             known: Mutex::default(),
+            applied: Mutex::default(),
             session: AtomicU64::new(0),
             check: tokio::sync::Mutex::default(),
             apply,
             emit,
-        }
+        };
+        *this.applied.lock().expect("just made") = (None, this.view().products);
+        this
     }
 
     fn known(&self) -> MutexGuard<'_, Known> {
@@ -129,16 +138,23 @@ impl Licences {
     }
 
     fn update(&self, change: impl FnOnce(&mut Known)) {
+        self.update_at(unix_now() as i64, change);
+    }
+
+    fn update_at(&self, now: i64, change: impl FnOnce(&mut Known)) {
+        let mut applied = self.applied.lock().unwrap_or_else(|e| e.into_inner());
         let list = {
             let mut known = self.known();
-            let before = known.list.clone();
             change(&mut known);
-            (known.list != before).then(|| known.list.clone())
+            known.list.clone()
         };
-        if let Some(list) = list {
+        let view = self.view_at(now);
+        // The same list says something else once a licence has ended.
+        if applied.0 != list || applied.1 != view.products {
+            *applied = (list.clone(), view.products.clone());
             (self.apply)(list);
         }
-        (self.emit)(&self.view());
+        (self.emit)(&view);
     }
 
     /// Whether it's time to look again.
@@ -284,10 +300,10 @@ mod tests {
         }
     }
 
-    type Applied = Arc<Mutex<Vec<Option<Vec<Licence>>>>>;
+    type Passed = Arc<Mutex<Vec<Option<Vec<Licence>>>>>;
 
-    fn kept(fake: Fake) -> (Arc<Licences>, Applied) {
-        let applied = Applied::default();
+    fn kept(fake: Fake) -> (Arc<Licences>, Passed) {
+        let applied = Passed::default();
         let record = applied.clone();
         let licences = Licences::new(
             Some(Arc::new(fake)),
@@ -376,6 +392,51 @@ mod tests {
         licences.follow(Status::SignedOut);
         assert_eq!(state(&licences), LicenceState::Unknown);
         assert_eq!(applied.lock().unwrap().last(), Some(&None));
+    }
+
+    /// Signed out while the list of the account is just being passed on.
+    #[test]
+    fn a_sign_out_is_passed_on_last() {
+        let (reached, at_apply) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let passed = Passed::default();
+        let record = passed.clone();
+        let licences = Arc::new(Licences::new(
+            None,
+            vec!["medsim".into()],
+            Box::new(move |list| {
+                if list.is_some() {
+                    reached.send(()).unwrap();
+                    wait.lock().unwrap().recv().unwrap();
+                }
+                record.lock().unwrap().push(list);
+            }),
+            Box::new(|_| {}),
+        ));
+        std::thread::scope(|s| {
+            s.spawn(|| licences.update(|known| known.list = Some(vec![licence(true, None)])));
+            at_apply.recv().unwrap();
+            let out = s.spawn(|| licences.follow(Status::SignedOut));
+            // Long enough for a sign-out that doesn't wait to overtake.
+            std::thread::sleep(Duration::from_millis(100));
+            go.send(()).unwrap();
+            out.join().unwrap();
+        });
+        assert_eq!(state(&licences), LicenceState::Unknown);
+        assert_eq!(passed.lock().unwrap().last(), Some(&None));
+    }
+
+    #[test]
+    fn a_licence_that_ends_while_the_hub_is_open_is_passed_on() {
+        let (licences, passed) = kept(Fake::default());
+        licences.update_at(NOW, |known| {
+            known.list = Some(vec![licence(true, Some(NOW + 10))]);
+        });
+        licences.update_at(NOW + 9, |_| {});
+        assert_eq!(passed.lock().unwrap().len(), 1);
+        licences.update_at(NOW + 10, |_| {});
+        assert_eq!(passed.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

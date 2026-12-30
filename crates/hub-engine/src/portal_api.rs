@@ -141,7 +141,8 @@ pub(crate) mod testing {
     pub(crate) async fn serve(listener: &TcpListener, replies: &[&str]) -> Vec<String> {
         let mut seen = Vec::new();
         for reply in replies {
-            let (mut stream, _) = listener.accept().await.unwrap();
+            let next = tokio::time::timeout(Duration::from_secs(10), listener.accept());
+            let (mut stream, _) = next.await.expect("one more request").unwrap();
             let mut got = Vec::new();
             let mut buffer = [0; 4096];
             // A body is JSON, so its last byte is the closing brace.
