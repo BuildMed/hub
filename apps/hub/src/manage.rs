@@ -126,8 +126,8 @@ pub fn ManageMenu(hub: Hub, running: Signal<bool>, name: Signal<String>) -> impl
     let escape = window_event_listener(ev::keydown, move |ev| {
         if open.get_untracked()
             && ev.key() == "Escape"
-            && !hub.dialog.get_untracked()
-            && !hub.settings_open.get_untracked()
+            && !hub.shell.dialog.get_untracked()
+            && !hub.shell.settings_open.get_untracked()
         {
             ev.prevent_default();
             close(true);

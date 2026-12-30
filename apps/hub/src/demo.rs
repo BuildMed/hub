@@ -7,8 +7,8 @@
 
 use crate::account::{Code, Message, Model, Phase};
 use crate::bridge::{
-    DownloadPrefs, HubError, Kept, KeptKind, LibraryInfo, Offer, Prefs, Status, Step,
-    UninstallReport,
+    Availability, DownloadPrefs, HubError, InstalledVersion, Kept, KeptKind, LibraryInfo, Offer,
+    Prefs, Status, Step, UninstallReport, Version, Versions,
 };
 use crate::install::{Action, Done};
 
@@ -28,7 +28,7 @@ impl Data {
 }
 
 /// The states the switcher offers, by URL key and label.
-pub const STATES: [(&str, &str); 40] = [
+pub const STATES: [(&str, &str); 45] = [
     ("empty", "Empty library"),
     ("not-installed", "Not installed"),
     ("dialog", "Install to"),
@@ -58,6 +58,12 @@ pub const STATES: [(&str, &str); 40] = [
     ("needs-reinstall", "Needs reinstall"),
     ("uninstalling", "Uninstalling"),
     ("uninstalled", "Uninstalled"),
+    // Versions.
+    ("not-included", "Development: not in licence"),
+    ("development", "Development installed"),
+    ("switch", "Switch version"),
+    ("dialog-switch", "Switch version: dialog"),
+    ("no-avx2", "Processor not supported"),
     // Sign-in (#120): the product states above are all signed in.
     ("signed-out", "Sign-in: signed out"),
     ("signing-in", "Sign-in: waiting for browser"),
@@ -99,12 +105,22 @@ pub fn initial() -> (Data, String) {
     (data, state)
 }
 
+/// The product whose tile the demo starts on (`?product=medsim`).
+pub fn initial_product() -> String {
+    query()
+        .get("product")
+        .unwrap_or_else(|| "hub-test-app".to_owned())
+}
+
 /// Keeps the choice in the URL, so a reload shows the same state.
 pub fn remember(data: Data, state: &str) {
     let Some(window) = web_sys::window() else {
         return;
     };
     let mut url = format!("?data={}&state={state}", data.key());
+    if let Some(product) = query().get("product") {
+        url.push_str(&format!("&product={product}"));
+    }
     if let Some(section) = settings_section() {
         url.push_str(&format!("&settings={section}"));
     }
@@ -124,19 +140,75 @@ pub fn product_name(data: Data) -> Option<&'static str> {
     }
 }
 
-fn folder(data: Data) -> String {
+fn folder(product: &str, data: Data) -> String {
     match data {
-        Data::Demo => r"C:\Program Files\BuildMed\Library\hub-test-app".into(),
-        Data::Worst => r"D:\Users\Aleksandra Wiśniewska-Kowalczyk\Documents\BuildMed Library on the external SSD (Samsung T7 Shield 4TB)\hub-test-app".into(),
+        Data::Demo => format!(r"C:\Program Files\BuildMed\Library\{product}"),
+        Data::Worst => format!(
+            r"D:\Users\Aleksandra Wiśniewska-Kowalczyk\Documents\BuildMed Library on the external SSD (Samsung T7 Shield 4TB)\{product}"
+        ),
     }
 }
 
-pub fn offer(data: Data, no_space: bool) -> Offer {
-    let path = folder(data);
-    let library = path.trim_end_matches(r"\hub-test-app").to_owned();
+/// The versions on offer and the one installed. MedSim has no Release yet;
+/// the test app has both.
+pub fn versions(
+    product: &str,
+    data: Data,
+    state: &str,
+    status: &Status,
+) -> (Versions, Option<InstalledVersion>) {
+    let medsim = product == "medsim";
+    let versions = Versions {
+        release: if medsim {
+            Availability::NotYet
+        } else {
+            Availability::Available
+        },
+        development: if state == "not-included" {
+            Availability::NotIncluded
+        } else {
+            Availability::Available
+        },
+    };
+    let version = if medsim || state == "development" {
+        Version::Development
+    } else {
+        Version::Release
+    };
+    let on_disk = matches!(
+        status,
+        Status::Installed { .. }
+            | Status::Running { .. }
+            | Status::Repairing { .. }
+            | Status::Failed {
+                folder: Some(_),
+                ..
+            }
+    );
+    let installed = on_disk.then(|| InstalledVersion {
+        version,
+        label: label(version, data).to_owned(),
+    });
+    (versions, installed)
+}
+
+fn label(version: Version, data: Data) -> &'static str {
+    match (data, version) {
+        (Data::Demo, Version::Release) => "1.0.0",
+        (Data::Demo, Version::Development) => "2026.12.30",
+        (Data::Worst, _) => "12.104.3-rc.17+build.2026.12.19-0001",
+    }
+}
+
+pub fn offer(product: &str, version: Version, data: Data, no_space: bool) -> Offer {
+    let path = folder(product, data);
+    let library = path
+        .trim_end_matches(product)
+        .trim_end_matches('\\')
+        .to_owned();
     match data {
         Data::Demo => Offer {
-            version: "1.0.0".into(),
+            version: label(version, data).into(),
             library,
             folder: path,
             download_bytes: 2_412_544,
@@ -150,7 +222,7 @@ pub fn offer(data: Data, no_space: bool) -> Offer {
             auto_update: true,
         },
         Data::Worst => Offer {
-            version: "12.104.3-rc.17+build.2026.12.19-0001".into(),
+            version: label(version, data).into(),
             library,
             folder: path,
             // MedSim-sized and larger: a 180 GB download into a 1.2 TB install.
@@ -163,33 +235,33 @@ pub fn offer(data: Data, no_space: bool) -> Offer {
     }
 }
 
-fn error(kind: &str, message: &str, data: Data) -> HubError {
+fn error(product: &str, kind: &str, message: &str, data: Data) -> HubError {
     let mut e = HubError::new(kind, message);
     if data == Data::Worst {
         e.detail = Some(format!(
             r"chunks/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08 couldn't be fetched: the download service is unavailable: error sending request for url (https://buildmed-hub-worker.example.workers.dev/chunks/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08) at {}",
-            folder(data)
+            folder(product, data)
         ));
     }
     e
 }
 
 /// The product's status for a switcher state, and whether the dialog opens.
-pub fn status(data: Data, state: &str) -> (Status, bool) {
+pub fn status(product: &str, data: Data, state: &str) -> (Status, bool) {
     let total = match data {
         Data::Demo => 6_815_744,
         Data::Worst => 1_319_413_953_331,
     };
     let done = total / 100 * 37 + 1;
     let failed = |kind, message| Status::Failed {
-        error: error(kind, message, data),
+        error: error(product, kind, message, data),
         folder: None,
         partial: false,
     };
     // An installed product's failure: Play still works.
     let failed_installed = |kind, message| Status::Failed {
-        error: error(kind, message, data),
-        folder: Some(folder(data)),
+        error: error(product, kind, message, data),
+        folder: Some(folder(product, data)),
         partial: false,
     };
     let resume_at = {
@@ -253,11 +325,11 @@ pub fn status(data: Data, state: &str) -> (Status, bool) {
         "uninstalling" => Status::Uninstalling,
         "uninstalled" => Status::NotInstalled,
         "menu" | "uninstall-confirm" | "repaired" => Status::Installed {
-            folder: folder(data),
+            folder: folder(product, data),
             repaired: state == "repaired",
         },
         "running-menu" => Status::Running {
-            folder: folder(data),
+            folder: folder(product, data),
         },
         "no-key" => failed(
             "no_key",
@@ -279,12 +351,13 @@ pub fn status(data: Data, state: &str) -> (Status, bool) {
             "verification",
             "A download failed its security check, so nothing was installed. Try again; if it keeps happening, tell BuildMed.",
         ),
-        "installed" | "sign-out-failed" | "no-accounts" => Status::Installed {
-            folder: folder(data),
+        "installed" | "development" | "switch" | "dialog-switch" | "sign-out-failed"
+        | "no-accounts" => Status::Installed {
+            folder: folder(product, data),
             repaired: false,
         },
         "running" => Status::Running {
-            folder: folder(data),
+            folder: folder(product, data),
         },
         _ => Status::NotInstalled,
     };
@@ -300,9 +373,11 @@ pub struct Scene {
     pub done: Option<Done>,
     /// What the player last asked for, which titles the error.
     pub action: Option<Action>,
+    /// The version picked but not installed.
+    pub picked: Option<Version>,
 }
 
-pub fn scene(data: Data, state: &str) -> Scene {
+pub fn scene(product: &str, data: Data, state: &str) -> Scene {
     let action = match state {
         "repairing" | "repair-paused" | "repaired" | "repair-failed" | "needs-reinstall" => {
             Some(Action::Repair)
@@ -313,8 +388,8 @@ pub fn scene(data: Data, state: &str) -> Scene {
     };
     let done = match state {
         "uninstalled" => Some(Done {
-            report: uninstall_report(data),
-            folder: Some(folder(data)),
+            report: uninstall_report(product, data),
+            folder: Some(folder(product, data)),
         }),
         _ => None,
     };
@@ -323,13 +398,14 @@ pub fn scene(data: Data, state: &str) -> Scene {
         armed: state == "uninstall-confirm",
         done,
         action,
+        picked: (state.ends_with("switch") && product != "medsim").then_some(Version::Development),
     }
 }
 
 /// What an uninstall reports: the demo keeps a saves folder the player
 /// made; the worst case keeps many entries with long, non-Latin paths and a
 /// warning.
-pub fn uninstall_report(data: Data) -> UninstallReport {
+pub fn uninstall_report(product: &str, data: Data) -> UninstallReport {
     // The kind as the hub classifies the engine's reason.
     let kept = |path: String, reason: &str| Kept {
         path,
@@ -342,7 +418,7 @@ pub fn uninstall_report(data: Data) -> UninstallReport {
         },
         reason: reason.to_owned(),
     };
-    let root = folder(data);
+    let root = folder(product, data);
     match data {
         Data::Demo => UninstallReport {
             folder_removed: false,

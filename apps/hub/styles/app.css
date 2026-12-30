@@ -395,11 +395,6 @@ h3 {
 }
 
 /* "Soon": a quiet second line under the name, not a pill. */
-.tile__badge {
-  margin-top: -4px;
-  color: var(--text-3);
-  font-size: 10.5px;
-}
 
 .rail__gear {
   position: relative;
@@ -525,6 +520,78 @@ h3 {
   align-items: flex-start;
   flex-wrap: wrap;
   gap: 16px 20px;
+}
+
+/* Release or Development: two radios as one joined control, on a row of
+   its own above the button. */
+.versions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  flex: 1 0 100%;
+  max-width: 420px;
+  min-width: 0;
+  margin: 0;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: calc(var(--radius) + 4px);
+  background: var(--surface);
+}
+
+.versions__option {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 8px 12px;
+  border: 1px solid transparent;
+  border-radius: var(--radius);
+  cursor: pointer;
+}
+
+.versions__option.is-chosen {
+  border-color: var(--border-strong);
+  background: var(--surface-3);
+}
+
+.versions__option.is-off {
+  cursor: default;
+}
+
+/* The label is the control; the radio keeps focus, arrow keys and its name
+   for screen readers. */
+.versions__input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: 0;
+  opacity: 0;
+}
+
+.versions__option:has(:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+.versions__name {
+  font-size: 13.5px;
+  font-weight: 600;
+}
+
+.versions__note {
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.versions__option.is-off:not(.is-chosen) .versions__name,
+.versions__option.is-off:not(.is-chosen) .versions__note {
+  color: var(--text-3);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .versions__option:hover:not(.is-off):not(.is-chosen) {
+    background: var(--surface-2);
+  }
 }
 
 .hero__meta {
@@ -1839,6 +1906,11 @@ p.gate__message {
   font-size: 12px;
 }
 
+/* The note above the first field, not the hint under one. */
+.dialog__caution + .dialog__hint {
+  margin: 0 0 12px;
+}
+
 .dialog__sizes {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1883,6 +1955,31 @@ p.gate__message {
 
 .dialog__warning:empty {
   display: none;
+}
+
+.dialog__needs {
+  margin: 0 0 14px;
+  color: var(--text-2);
+  font-size: 13px;
+}
+
+.dialog__needs p {
+  margin: 0;
+}
+
+.dialog__needs ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
+
+.dialog__checked {
+  color: var(--text);
+}
+
+.dialog__caution {
+  margin: 0 0 12px;
+  color: var(--warning-text);
+  font-size: 13px;
 }
 
 .dialog__check {

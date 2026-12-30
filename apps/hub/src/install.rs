@@ -1,5 +1,6 @@
-//! Install, progress and Play for the Hub Test App (#18), with Repair and
-//! Uninstall from its Manage menu (#117, `manage`).
+//! Install, progress and Play for each product (#18), its version (Release
+//! or Development), and Repair and Uninstall from its Manage menu (#117,
+//! `manage`).
 //!
 //! The big button follows the product's state: Install opens the "Install
 //! to" dialog, a download or a repair shows as a filling bar with Pause and
@@ -11,14 +12,17 @@ use leptos::ev;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
-use crate::bridge::{self, HubError, Kept, KeptKind, Offer, Status, Step, UninstallReport};
+use crate::bridge::{
+    self, Availability, HubError, InstalledVersion, Kept, KeptKind, Offer, Status, Step,
+    UninstallReport, Version, Versions,
+};
 use crate::confirm::{self, TwoPress};
 use crate::demo::{self, Data};
 use crate::focus_by_id;
 use crate::format;
 use crate::manage::{self, ManageMenu};
+use crate::products::{PRODUCTS, Product};
 
-pub const PRODUCT: &str = "hub-test-app";
 const DIALOG_INSTALL_ID: &str = "install-dialog-install";
 const DIALOG_FOLDER_ID: &str = "install-dialog-folder";
 const ACTION_ID: &str = "hero-action";
@@ -53,14 +57,52 @@ impl Done {
     }
 }
 
-/// The Hub Test App's state and the actions on it, shared by the hero, the
+/// What every product shares: which view is open, and the demo.
+#[derive(Clone, Copy)]
+pub struct Shell {
+    /// The selected product's "Install to" dialog is open.
+    pub dialog: RwSignal<bool>,
+    /// Set in a plain browser: the fixture data and state shown.
+    pub demo: RwSignal<Option<(Data, String)>>,
+    pub settings_open: RwSignal<bool>,
+    pub settings_section: RwSignal<usize>,
+}
+
+impl Shell {
+    pub fn new(settings_open: RwSignal<bool>, settings_section: RwSignal<usize>) -> Self {
+        Self {
+            dialog: RwSignal::new(false),
+            demo: RwSignal::new((!bridge::in_tauri()).then(demo::initial)),
+            settings_open,
+            settings_section,
+        }
+    }
+
+    pub fn open_account(&self) {
+        // The Account section, where the tester key lives.
+        self.settings_section
+            .set(crate::settings::section_index("account").unwrap_or(0));
+        self.settings_open.set(true);
+    }
+}
+
+/// One product's state and the actions on it, shared by the hero, the
 /// dialog and the demo switcher.
 #[derive(Clone, Copy)]
 pub struct Hub {
+    pub product: &'static Product,
+    pub shell: Shell,
+    /// The versions the player can choose between, once the hub has said.
+    pub versions: RwSignal<Option<Versions>>,
+    pub installed: RwSignal<Option<InstalledVersion>>,
+    /// Whether this PC's processor can run it.
+    pub cpu_supported: RwSignal<bool>,
+    /// The version picked but not installed yet. It is only a choice on
+    /// screen: the hub learns it when Install or Switch is confirmed.
+    pub picked: RwSignal<Option<Version>>,
     /// `None` until the hub has answered.
     pub status: RwSignal<Option<Status>>,
     pub auto_update: RwSignal<bool>,
-    pub dialog: RwSignal<bool>,
     /// A one-off message about the last action (a refused Pause, say).
     pub notice: RwSignal<Option<String>>,
     /// Cancel asks once more before it discards a download (#108). It
@@ -74,51 +116,100 @@ pub struct Hub {
     pub action: RwSignal<Option<Action>>,
     /// The last uninstall's outcome, while it still applies.
     pub done: RwSignal<Option<Done>>,
-    /// Set in a plain browser: the fixture data and state shown.
-    pub demo: RwSignal<Option<(Data, String)>>,
-    pub settings_open: RwSignal<bool>,
-    pub settings_section: RwSignal<usize>,
     /// The demo's progress ticker, so "Downloading" moves as a real one does.
     ticker: StoredValue<Option<IntervalHandle>>,
 }
 
 impl Hub {
-    pub fn new(settings_open: RwSignal<bool>, settings_section: RwSignal<usize>) -> Self {
-        let hub = Self {
+    /// One for every product in the rail, in its order.
+    pub fn all(shell: Shell) -> [Self; PRODUCTS.len()] {
+        let hubs = std::array::from_fn(|i| Self::new(&PRODUCTS[i], shell));
+        if bridge::in_tauri() {
+            spawn_local(async move {
+                let apply = move |view: bridge::ProductView| {
+                    if let Some(hub) = hubs.iter().find(|h| h.product.id == view.product) {
+                        hub.apply(view);
+                    }
+                };
+                bridge::listen(apply).await;
+                match bridge::products().await {
+                    Ok(views) => views.into_iter().for_each(apply),
+                    Err(e) => {
+                        for hub in hubs {
+                            hub.set_status(Status::Unavailable(e.message.clone()));
+                        }
+                    }
+                }
+            });
+        } else if let Some((data, state)) = shell.demo.get_untracked() {
+            for hub in hubs {
+                hub.show_demo(data, &state);
+            }
+        }
+        hubs
+    }
+
+    fn new(product: &'static Product, shell: Shell) -> Self {
+        Self {
+            product,
+            shell,
+            versions: RwSignal::new(None),
+            installed: RwSignal::new(None),
+            cpu_supported: RwSignal::new(true),
+            picked: RwSignal::new(None),
             status: RwSignal::new(None),
             auto_update: RwSignal::new(true),
-            dialog: RwSignal::new(false),
             notice: RwSignal::new(None),
             confirm_cancel: TwoPress::new(),
             menu_open: RwSignal::new(false),
             confirm_uninstall: TwoPress::new(),
             action: RwSignal::new(None),
             done: RwSignal::new(None),
-            demo: RwSignal::new(None),
-            settings_open,
-            settings_section,
             ticker: StoredValue::new(None),
-        };
-        if bridge::in_tauri() {
-            spawn_local(async move {
-                bridge::listen(move |view| hub.apply(view)).await;
-                match bridge::products().await {
-                    Ok(views) => views.into_iter().for_each(|v| hub.apply(v)),
-                    Err(e) => hub.set_status(Status::Unavailable(e.message)),
-                }
-            });
-        } else {
-            let (data, state) = demo::initial();
-            hub.show_demo(data, &state);
         }
-        hub
     }
 
     fn apply(&self, view: bridge::ProductView) {
-        if view.product == PRODUCT {
-            self.auto_update.set(view.auto_update);
-            self.set_status(view.status);
+        self.auto_update.set(view.auto_update);
+        self.cpu_supported.set(view.cpu_supported);
+        self.set_versions(view.versions, view.installed);
+        self.set_status(view.status);
+    }
+
+    /// A new installed version settles the choice that led to it.
+    fn set_versions(&self, versions: Versions, installed: Option<InstalledVersion>) {
+        self.versions.set(Some(versions));
+        if self.installed.with_untracked(|now| *now != installed) {
+            self.installed.set(installed);
+            self.picked.set(None);
         }
+    }
+
+    /// The version the big button is about: the player's pick, else the
+    /// installed one, else the first the product offers.
+    pub fn version(&self) -> Version {
+        self.picked
+            .get()
+            .or_else(|| self.installed.with(|i| i.as_ref().map(|i| i.version)))
+            .or_else(|| self.versions.get().map(Versions::first))
+            .unwrap_or(Version::Release)
+    }
+
+    fn availability(&self) -> Availability {
+        self.versions
+            .get()
+            .map_or(Availability::Available, |v| v.get(self.version()))
+    }
+
+    /// Whether the version shown can be installed on this PC.
+    fn installable(&self) -> bool {
+        self.cpu_supported.get() && self.availability() == Availability::Available
+    }
+
+    /// The version picked instead of the installed one, if it is another.
+    fn switching_to(&self) -> Option<Version> {
+        let installed = self.installed.with(|i| i.as_ref().map(|i| i.version))?;
+        Some(self.version()).filter(|v| *v != installed)
     }
 
     /// Every new status goes through here. A change of phase (Downloading
@@ -142,7 +233,8 @@ impl Hub {
     }
 
     pub fn show_demo(&self, data: Data, state: &str) {
-        let (status, dialog) = demo::status(data, state);
+        let (status, dialog) = demo::status(self.product.id, data, state);
+        let (versions, installed) = demo::versions(self.product.id, data, state, &status);
         if let Some(handle) = self.ticker.get_value() {
             handle.clear();
         }
@@ -166,9 +258,13 @@ impl Hub {
             );
             self.ticker.set_value(handle.ok());
         }
-        let scene = demo::scene(data, state);
+        let scene = demo::scene(self.product.id, data, state);
+        self.cpu_supported
+            .set(state != "no-avx2" || self.product.needs.is_empty());
+        self.set_versions(versions, installed);
+        self.picked.set(scene.picked);
         self.set_status(status);
-        self.dialog.set(dialog);
+        self.shell.dialog.set(dialog);
         self.notice.set(None);
         self.confirm_cancel.disarm();
         self.confirm_uninstall.disarm();
@@ -178,12 +274,12 @@ impl Hub {
         if scene.armed {
             self.confirm_uninstall.press();
         }
-        self.demo.set(Some((data, state.to_owned())));
+        self.shell.demo.set(Some((data, state.to_owned())));
         demo::remember(data, state);
     }
 
     fn demo_data(&self) -> Option<Data> {
-        self.demo.get_untracked().map(|(data, _)| data)
+        self.shell.demo.get_untracked().map(|(data, _)| data)
     }
 
     /// Shows a refused action's reason beside the button, unless the hub
@@ -208,24 +304,25 @@ impl Hub {
         })
     }
 
-    pub fn open_account(&self) {
-        // The Account section, where the tester key lives.
-        self.settings_section
-            .set(crate::settings::section_index("account").unwrap_or(0));
-        self.settings_open.set(true);
-    }
-
-    pub fn install(&self, folder: Option<String>, auto_update: Option<bool>) {
+    /// Installs or switches to `version`; `None` resumes a stopped download.
+    pub fn install(
+        &self,
+        version: Option<Version>,
+        folder: Option<String>,
+        auto_update: Option<bool>,
+    ) {
         let hub = *self;
-        hub.dialog.set(false);
+        hub.shell.dialog.set(false);
         hub.notice.set(None);
         hub.action.set(Some(Action::Install));
         if let Some(data) = hub.demo_data() {
-            let (status, _) = demo::status(data, "downloading");
+            let (status, _) = demo::status(hub.product.id, data, "downloading");
             hub.set_status(status);
             return;
         }
-        spawn_local(async move { hub.report(bridge::install(PRODUCT, folder, auto_update).await) });
+        spawn_local(async move {
+            hub.report(bridge::install(hub.product.id, version, folder, auto_update).await)
+        });
     }
 
     pub fn pause(&self) {
@@ -237,10 +334,10 @@ impl Hub {
             } else {
                 "paused"
             };
-            hub.set_status(demo::status(data, state).0);
+            hub.set_status(demo::status(hub.product.id, data, state).0);
             return;
         }
-        spawn_local(async move { hub.report(bridge::pause(PRODUCT).await) });
+        spawn_local(async move { hub.report(bridge::pause(hub.product.id).await) });
     }
 
     /// The first press arms Cancel; a second, later press discards.
@@ -256,10 +353,10 @@ impl Hub {
             } else {
                 "not-installed"
             };
-            hub.set_status(demo::status(data, state).0);
+            hub.set_status(demo::status(hub.product.id, data, state).0);
             return;
         }
-        spawn_local(async move { hub.report(bridge::cancel(PRODUCT).await) });
+        spawn_local(async move { hub.report(bridge::cancel(hub.product.id).await) });
     }
 
     pub fn play(&self) {
@@ -267,10 +364,10 @@ impl Hub {
         hub.notice.set(None);
         hub.action.set(Some(Action::Play));
         if let Some(data) = hub.demo_data() {
-            hub.set_status(demo::status(data, "running").0);
+            hub.set_status(demo::status(hub.product.id, data, "running").0);
             return;
         }
-        spawn_local(async move { hub.report(bridge::play(PRODUCT).await) });
+        spawn_local(async move { hub.report(bridge::play(hub.product.id).await) });
     }
 
     /// Checks every installed file and restores damaged ones (#21).
@@ -281,10 +378,10 @@ impl Hub {
         hub.notice.set(None);
         hub.action.set(Some(Action::Repair));
         if let Some(data) = hub.demo_data() {
-            hub.set_status(demo::status(data, "repairing").0);
+            hub.set_status(demo::status(hub.product.id, data, "repairing").0);
             return;
         }
-        spawn_local(async move { hub.report(bridge::repair(PRODUCT).await) });
+        spawn_local(async move { hub.report(bridge::repair(hub.product.id).await) });
     }
 
     /// Uninstalls the product (#22). Call it only once the player has
@@ -313,7 +410,7 @@ impl Hub {
                 move || {
                     hub.set_status(Status::NotInstalled);
                     hub.done.set(Some(Done {
-                        report: demo::uninstall_report(data),
+                        report: demo::uninstall_report(hub.product.id, data),
                         folder,
                     }));
                 },
@@ -322,7 +419,7 @@ impl Hub {
             return;
         }
         spawn_local(async move {
-            match bridge::uninstall(PRODUCT).await {
+            match bridge::uninstall(hub.product.id).await {
                 Ok(report) => hub.done.set(Some(Done { report, folder })),
                 Err(e) => hub.report(Err(e)),
             }
@@ -467,7 +564,7 @@ fn phase_of(status: Option<Status>, action: Option<Action>) -> Phase {
 }
 
 /// What a screen reader hears when the phase changes (never per byte).
-fn announcement(phase: &Phase) -> String {
+fn announcement(phase: &Phase, name: &str) -> String {
     match phase {
         Phase::Loading | Phase::NotInstalled => String::new(),
         Phase::Unavailable(message) => message.clone(),
@@ -491,7 +588,7 @@ fn announcement(phase: &Phase) -> String {
         }
         Phase::Installed { repaired: true, .. } => "Repaired. Ready to play.".into(),
         Phase::Installed { .. } => "Installed. Ready to play.".into(),
-        Phase::Running => "Hub Test App is running.".into(),
+        Phase::Running => format!("{name} is running."),
         Phase::Failed { error, .. } => error.message.clone(),
     }
 }
@@ -510,10 +607,11 @@ fn offers_menu(phase: &Phase) -> bool {
     )
 }
 
-/// The big button and what goes beside it, for the Hub Test App.
+/// The version picker, the big button and what goes beside it.
 #[component]
 pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
     let phase = Memo::new(move |_| phase_of(hub.status.get(), hub.action.get()));
+    let switching = Memo::new(move |_| hub.switching_to());
     let has_menu = Memo::new(move |_| offers_menu(&phase.get()));
     let running = Signal::derive(move || phase.get() == Phase::Running);
     // A notice is about one moment: it goes when the phase moves on.
@@ -539,8 +637,8 @@ pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
     let handle = window_event_listener(ev::keydown, move |ev| {
         if ev.key() == "Escape"
             && hub.confirm_cancel.armed_untracked()
-            && !hub.dialog.get_untracked()
-            && !hub.settings_open.get_untracked()
+            && !hub.shell.dialog.get_untracked()
+            && !hub.shell.settings_open.get_untracked()
         {
             ev.prevent_default();
             hub.confirm_cancel.disarm();
@@ -574,14 +672,20 @@ pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
             partial: true,
             ..
         } => view! {
-            <button id=ACTION_ID class="action action--resume" type="button" on:click=move |_| hub.install(None, None)>
+            <button id=ACTION_ID class="action action--resume" type="button" on:click=move |_| hub.install(None, None, None)>
                 {icon(RESUME_ICON)}
                 "Resume"
             </button>
         }
         .into_any(),
         Phase::NotInstalled | Phase::Failed { folder: None, .. } => view! {
-            <button id=ACTION_ID class="action" type="button" on:click=move |_| hub.dialog.set(true)>
+            <button
+                id=ACTION_ID
+                class="action"
+                type="button"
+                disabled=move || !hub.installable()
+                on:click=move |_| hub.shell.dialog.set(true)
+            >
                 {icon(DOWNLOAD_ICON)}
                 "Install"
             </button>
@@ -640,15 +744,39 @@ pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
                 class="action action--progress action--resume"
                 type="button"
                 style=move || fill(percent())
-                on:click=move |_| if repair { hub.repair() } else { hub.install(None, None) }
+                on:click=move |_| if repair { hub.repair() } else { hub.install(None, None, None) }
             >
                 <span class="action__fill" aria-hidden="true"></span>
                 <span class="action__label">{icon(RESUME_ICON)} "Resume"</span>
             </button>
         }
         .into_any(),
+        Phase::Installed { .. } | Phase::Failed { folder: Some(_), .. }
+            if switching.get().is_some() =>
+        {
+            let to = switching.get_untracked().map_or("", Version::label);
+            view! {
+                <button
+                    id=ACTION_ID
+                    class="action"
+                    type="button"
+                    disabled=move || !hub.installable()
+                    on:click=move |_| hub.shell.dialog.set(true)
+                >
+                    {icon(DOWNLOAD_ICON)}
+                    {format!("Switch to {to}")}
+                </button>
+            }
+            .into_any()
+        }
         Phase::Installed { .. } | Phase::Failed { folder: Some(_), .. } => view! {
-            <button id=ACTION_ID class="action action--play" type="button" on:click=move |_| hub.play()>
+            <button
+                id=ACTION_ID
+                class="action action--play"
+                type="button"
+                disabled=move || !hub.cpu_supported.get()
+                on:click=move |_| hub.play()
+            >
                 {icon(PLAY_ICON)}
                 "Play"
             </button>
@@ -664,6 +792,7 @@ pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
     };
 
     view! {
+        <VersionPicker hub=hub phase=phase />
         <div class="action-row">
             {button}
             <Show when=move || has_menu.get()>
@@ -671,12 +800,127 @@ pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
             </Show>
         </div>
         <div class="hero__status">
-            <StatusDetail hub=hub phase=phase />
+            <Show when=move || !hub.cpu_supported.get()>
+                <p class="status__line is-warning" role="status">
+                    {move || format!("This PC can't run {}. {CPU_REASON}", name.get())}
+                </p>
+            </Show>
+            <StatusDetail hub=hub phase=phase name=name />
             {move || hub.notice.get().map(|n| view! { <p class="status__notice" role="status">{n}</p> })}
         </div>
-        <span class="visually-hidden" aria-live="polite">{move || announcement(&phase.get())}</span>
+        <span class="visually-hidden" aria-live="polite">{move || announcement(&phase.get(), &name.get())}</span>
     }
 }
+
+/// Whether the version can be changed now: not while files are moving, the
+/// product is running, or a stopped download still holds its place.
+fn can_pick(phase: &Phase) -> bool {
+    matches!(
+        phase,
+        Phase::NotInstalled | Phase::Installed { .. } | Phase::Failed { partial: false, .. }
+    )
+}
+
+/// What a version is, or why it can't be chosen.
+fn version_note(version: Version, availability: Availability) -> &'static str {
+    match (availability, version) {
+        (Availability::NotYet, _) => "Not available yet",
+        (Availability::NotIncluded, _) => "Not in your licence",
+        (Availability::Available, Version::Release) => "Finished and tested",
+        (Availability::Available, Version::Development) => "Unfinished, changes often",
+    }
+}
+
+/// Release or Development, as a pair of radio buttons. A version the player
+/// can't have stays visible and says why.
+#[component]
+fn VersionPicker(hub: Hub, phase: Memo<Phase>) -> impl IntoView {
+    let shown = Memo::new(move |_| {
+        hub.versions
+            .get()
+            .filter(|_| !matches!(phase.get(), Phase::Loading | Phase::Unavailable(_)))
+    });
+    move || {
+        shown.get().map(|versions| {
+            view! {
+                <fieldset class="versions">
+                    <legend class="visually-hidden">"Version"</legend>
+                    {Version::ALL
+                        .map(|version| {
+                            let availability = versions.get(version);
+                            let chosen = move || hub.version() == version;
+                            let off = move || {
+                                availability != Availability::Available
+                                    || (!can_pick(&phase.get()) && !chosen())
+                            };
+                            view! {
+                                <label
+                                    class="versions__option"
+                                    class:is-chosen=move || {
+                                        chosen() && availability == Availability::Available
+                                    }
+                                    class:is-off=off
+                                >
+                                    <input
+                                        class="versions__input"
+                                        type="radio"
+                                        name="version"
+                                        value=version.key()
+                                        prop:checked=chosen
+                                        disabled=off
+                                        on:change=move |_| hub.picked.set(Some(version))
+                                    />
+                                    <span class="versions__name">{version.label()}</span>
+                                    <span class="versions__note">
+                                        {version_note(version, availability)}
+                                    </span>
+                                </label>
+                            }
+                        })
+                        .collect_view()}
+                </fieldset>
+            }
+        })
+    }
+}
+
+const CPU_REASON: &str =
+    "Its processor doesn't have the AVX2 and FMA instructions the program needs to start.";
+
+/// What the product needs from the PC. The hub checks the processor; the
+/// graphics card is for the player to judge.
+fn needs(hub: Hub) -> impl IntoView {
+    (!hub.product.needs.is_empty()).then(|| {
+        view! {
+            <div class="dialog__needs">
+                <p class="dialog__label">"Your PC needs"</p>
+                <ul>
+                    {hub
+                        .product
+                        .needs
+                        .iter()
+                        .map(|need| {
+                            view! {
+                                <li>
+                                    {need.text}
+                                    {need
+                                        .checked
+                                        .then(|| {
+                                            view! { <span class="dialog__checked">" · This PC has it"</span> }
+                                        })}
+                                </li>
+                            }
+                        })
+                        .collect_view()}
+                </ul>
+            </div>
+        }
+    })
+}
+
+/// Shown wherever Development is about to be installed.
+const DEVELOPMENT_WARNING: &str =
+    "Development is unfinished. Expect bugs and missing parts, and a new build often.";
 
 /// Pause (when it can) and Cancel, which asks once more before it discards.
 /// `repair`: the run is a repair, which leaves the installed files as they
@@ -725,7 +969,7 @@ fn controls(hub: Hub, pausable: bool, repair: bool) -> impl IntoView {
 /// The text and small controls beside the big button. Rebuilt only when the
 /// phase changes; the byte counts update in place.
 #[component]
-fn StatusDetail(hub: Hub, phase: Memo<Phase>) -> impl IntoView {
+fn StatusDetail(hub: Hub, phase: Memo<Phase>, name: Signal<String>) -> impl IntoView {
     let line = move || match hub.status.get() {
         Some(Status::Installing { step, done, total }) => progress_line(step, done, total),
         Some(Status::Repairing { step, done, total }) => repair_line(step, done, total),
@@ -756,7 +1000,19 @@ fn StatusDetail(hub: Hub, phase: Memo<Phase>) -> impl IntoView {
             None => ().into_any(),
         },
         Phase::Loading | Phase::NotInstalled => {
-            view! { <p class="hero__meta">"Windows · For testers"</p> }.into_any()
+            let meta = hub.product.meta;
+            view! {
+                <p class="hero__meta">
+                    {move || match hub.availability() {
+                        Availability::Available => meta.to_owned(),
+                        Availability::NotYet => format!("{} has no Release version yet.", name.get()),
+                        Availability::NotIncluded => {
+                            "You need a licence that includes Development.".to_owned()
+                        }
+                    }}
+                </p>
+            }
+            .into_any()
         }
         Phase::Unavailable(message) => view! { <p class="hero__meta">{message}</p> }.into_any(),
         Phase::Preparing { repair } => view! {
@@ -812,12 +1068,18 @@ fn StatusDetail(hub: Hub, phase: Memo<Phase>) -> impl IntoView {
                         </p>
                     }
                 })}
-            <p class="hero__meta">"Installed in"</p>
+            <p class="hero__meta">
+                {move || match hub.installed.get() {
+                    Some(i) => format!("{} {}, installed in", i.version.label(), i.label),
+                    None => "Installed in".to_owned(),
+                }}
+            </p>
             <p class="status__folder" title=folder.clone()>{folder.clone()}</p>
         }
         .into_any(),
         Phase::Running => {
-            view! { <p class="status__line">"Hub Test App is running."</p> }.into_any()
+            view! { <p class="status__line">{move || format!("{} is running.", name.get())}</p> }
+                .into_any()
         }
         Phase::Failed {
             error,
@@ -956,7 +1218,7 @@ fn ErrorBox(hub: Hub, error: HubError, installed: bool, partial: bool) -> impl I
                 {needs_key
                     .then(|| {
                         view! {
-                            <button class="status__button" type="button" on:click=move |_| hub.open_account()>
+                            <button class="status__button" type="button" on:click=move |_| hub.shell.open_account()>
                                 "Open Settings"
                             </button>
                         }
@@ -964,7 +1226,7 @@ fn ErrorBox(hub: Hub, error: HubError, installed: bool, partial: bool) -> impl I
                 {(!installed && !partial)
                     .then(|| {
                         view! {
-                            <button class="status__button" type="button" on:click=move |_| hub.dialog.set(true)>
+                            <button class="status__button" type="button" on:click=move |_| hub.shell.dialog.set(true)>
                                 "Try again"
                             </button>
                         }
@@ -1116,7 +1378,10 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
         });
     };
 
+    let version = Memo::new(move |_| hub.version());
+    let switching = Memo::new(move |_| hub.switching_to());
     let load = move |folder: Option<String>| {
+        let version = version.get_untracked();
         offer.set(OfferState::Loading);
         asked.set(folder.clone());
         let this = request.get_value() + 1;
@@ -1133,16 +1398,17 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
         };
         if let Some(data) = hub.demo_data() {
             let no_space = hub
+                .shell
                 .demo
                 .get_untracked()
                 .is_some_and(|(_, state)| state == "dialog-full");
-            show(demo::offer(data, no_space));
+            show(demo::offer(hub.product.id, version, data, no_space));
             return;
         }
         spawn_local(async move {
-            let answer = bridge::offer(PRODUCT, folder).await;
+            let answer = bridge::offer(hub.product.id, version, folder).await;
             // A closed dialog, or a newer request, ignores this answer.
-            if request.get_value() != this || !hub.dialog.get_untracked() {
+            if request.get_value() != this || !hub.shell.dialog.get_untracked() {
                 return;
             }
             match answer {
@@ -1168,14 +1434,14 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
     };
 
     let close = move || {
-        hub.dialog.set(false);
+        hub.shell.dialog.set(false);
         request.set_value(request.get_value() + 1);
         request_animation_frame(|| focus_by_id(ACTION_ID));
     };
 
     // Opening loads the figures for the default Library.
     Effect::new(move |_| {
-        if hub.dialog.get() {
+        if hub.shell.dialog.get() {
             editing.set(false);
             touched.set(false);
             last_ready.set_value(None);
@@ -1186,7 +1452,7 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
     });
 
     let handle = window_event_listener(ev::keydown, move |ev| {
-        if hub.dialog.get_untracked() && ev.key() == "Escape" {
+        if hub.shell.dialog.get_untracked() && ev.key() == "Escape" {
             ev.prevent_default();
             close();
         }
@@ -1202,13 +1468,17 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
         if let OfferState::Ready(o) = offer.get_untracked()
             && o.enough_space
         {
-            hub.install(Some(o.library), Some(auto_update.get_untracked()));
+            hub.install(
+                Some(version.get_untracked()),
+                Some(o.library),
+                Some(auto_update.get_untracked()),
+            );
             request_animation_frame(|| focus_by_id(ACTION_ID));
         }
     };
 
     view! {
-        <Show when=move || hub.dialog.get()>
+        <Show when=move || hub.shell.dialog.get()>
             <div class="dialog-backdrop" on:click=move |_| close()>
                 <div
                     id=DIALOG_ID
@@ -1220,9 +1490,18 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
                     on:click=|ev| ev.stop_propagation()
                 >
                     <h2 id="install-dialog-title" class="dialog__title">
-                        "Install "
+                        {move || if switching.get().is_some() { "Switch " } else { "Install " }}
                         <span class="dialog__product">{move || product_name.get()}</span>
+                        {move || switching.get().map(|to| format!(" to {}", to.label()))}
                     </h2>
+                    <Show when=move || version.get() == Version::Development>
+                        <p class="dialog__caution">{DEVELOPMENT_WARNING}</p>
+                    </Show>
+                    <Show when=move || switching.get().is_some()>
+                        <p class="dialog__hint">
+                            "This replaces the version you have now. You can switch back."
+                        </p>
+                    </Show>
                     {move || match offer.get() {
                         OfferState::Loading => {
                             view! { <p class="dialog__loading" role="status">"Checking the release…"</p> }.into_any()
@@ -1240,7 +1519,7 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
                                                 type="button"
                                                 on:click=move |_| {
                                                     close();
-                                                    hub.open_account();
+                                                    hub.shell.open_account();
                                                 }
                                             >
                                                 "Open Settings"
@@ -1270,6 +1549,8 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
                                                         <button
                                                             class="status__button"
                                                             type="button"
+                                                            // A switch stays in the folder the product is in.
+                                                            hidden=move || switching.get().is_some()
                                                             on:click=move |_| {
                                                                 typed.set(library.clone());
                                                                 editing.set(true);
@@ -1311,7 +1592,10 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
                                             {move || folder_error.get()}
                                         </p>
                                         <p class="dialog__hint">
-                                            "A Library folder on a local drive. The product goes in a hub-test-app folder inside it. Press Use folder to check it."
+                                            {format!(
+                                                "A Library folder on a local drive. The product goes in a {} folder inside it. Press Use folder to check it.",
+                                                hub.product.id,
+                                            )}
                                         </p>
                                     </Show>
                                 </div>
@@ -1339,6 +1623,7 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
                                             "There isn't enough free space on this drive. Free some space or choose another folder."
                                         </p>
                                     })}
+                                {needs(hub)}
                                 <label class="dialog__check">
                                     <input
                                         type="checkbox"
@@ -1381,7 +1666,7 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
                                         disabled=move || !ready || editing.get()
                                         on:click=confirm
                                     >
-                                        "Install"
+                                        {move || if switching.get().is_some() { "Switch" } else { "Install" }}
                                     </button>
                                 }
                                 .into_any()
@@ -1401,7 +1686,7 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
 #[component]
 pub fn DemoSwitcher(hub: Hub) -> impl IntoView {
     move || {
-        hub.demo.get().map(|(data, state)| {
+        hub.shell.demo.get().map(|(data, state)| {
             let current = state.clone();
             let segment = move |d: Data, label: &'static str| {
                 let state = state.clone();

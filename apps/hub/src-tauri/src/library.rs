@@ -29,10 +29,12 @@ use hub_engine::download::{
     self, Cancel, DownloadError, Event, FolderSource, ObjectKey, Options, Phase, Progress, Source,
     SourceError, Track, WorkerSource,
 };
-use hub_engine::id::{Channel, ProductId};
+use hub_engine::id::ProductId;
 use hub_engine::install::fs::{Fs, FsError, OsFs};
 use hub_engine::install::{InstallError, Machine, SPACE_RESERVE};
-use hub_engine::launch::{LaunchError, Launcher, OsSpawner, Spawn, this_platform};
+use hub_engine::launch::{
+    LaunchError, Launcher, OsSpawner, Spawn, installed_record, this_platform,
+};
 use hub_engine::repair::{self, RepairError};
 use hub_engine::tester_key::{KeyStore, StoreError, TesterKeys};
 use hub_engine::trust::{AcceptedRelease, Signed, Trust, TrustError};
@@ -45,13 +47,18 @@ use crate::trust_store::HubTrustStore;
 
 mod folders;
 mod throttle;
+mod version;
 
 pub use folders::{DownloadPrefs, LibraryInfo};
 use throttle::Throttled;
+pub use version::{Availability, InstalledVersion, Version, Versions};
 
-/// The products the hub can install now. MedSim is "Coming soon" and lives
-/// only in the UI's catalog.
-pub const INSTALLABLE: [&str; 1] = ["hub-test-app"];
+/// The products the hub can install.
+pub const INSTALLABLE: [&str; 2] = ["medsim", "hub-test-app"];
+/// The ones with a Release version. MedSim has only Development so far.
+const RELEASED: [&str; 1] = ["hub-test-app"];
+/// The ones whose program needs AVX2 and FMA, and can't start without them.
+const NEEDS_AVX2_FMA: [&str; 1] = ["medsim"];
 /// The event every [`ProductView`] change goes out on.
 pub const EVENT: &str = "hub://product";
 
@@ -65,6 +72,12 @@ pub struct ProductView {
     pub state: ProductState,
     /// The player's auto-update choice, stored for #20.
     pub auto_update: bool,
+    /// What the player can choose between.
+    pub versions: Versions,
+    /// The version installed now, if any and if its record can be read.
+    pub installed: Option<InstalledVersion>,
+    /// Whether this PC's processor can run the product at all.
+    pub cpu_supported: bool,
 }
 
 /// What a product is doing. Tagged by `state` on the wire.
@@ -272,6 +285,13 @@ const OFFLINE: &str = "BuildMed Hub can't reach the download service. Check your
 const DISK_FULL: &str =
     "There isn't enough free space in this Library. Free some space or choose another folder.";
 const VERIFICATION: &str = "A download failed its security check, so nothing was installed. Try again; if it keeps happening, tell BuildMed.";
+const CPU_UNSUPPORTED: &str = "This PC's processor can't run this product: it needs the AVX2 and FMA instructions, which this processor doesn't have.";
+const NOT_YET: &str = "This version isn't available yet.";
+const NOT_INCLUDED: &str = "Your licence doesn't include the Development version of this product.";
+const ALREADY_INSTALLED: &str =
+    "This product is already installed in another Library. Uninstall it there first.";
+const OTHER_VERSION_PAUSED: &str =
+    "A download of the other version is paused. Resume or cancel it first.";
 const NOT_FOUND: &str = "This product isn't available for download yet.";
 const BUSY: &str = "BuildMed Hub is already working on this product. Wait for it to finish.";
 const SETUP: &str =
@@ -502,6 +522,9 @@ impl Source for AnySource {
 struct Settings {
     /// Per product; a product not listed updates automatically.
     auto_update: BTreeMap<String, bool>,
+    /// The version last installed, per product: what Repair reinstalls when
+    /// the build's own record can't be read.
+    versions: BTreeMap<String, Version>,
     /// Libraries the player installed into or added, besides the default one.
     libraries: Vec<PathBuf>,
     /// The Library new installs go to, if not `%ProgramFiles%\BuildMed\Library`.
@@ -525,6 +548,8 @@ struct Entry {
     job: Option<Job>,
     /// The Library the product is installed in, if it is.
     installed: Option<PathBuf>,
+    /// The version installed there.
+    installed_version: Option<InstalledVersion>,
     /// The last progress seen, shown while paused.
     progress: Option<(u64, u64)>,
     /// A stopped download's Library and staging folders, for Resume and
@@ -544,6 +569,7 @@ struct Entry {
 #[derive(Clone, Debug)]
 struct Partial {
     library: PathBuf,
+    version: Version,
     /// Every staging folder (descriptor digest) this download may have left.
     digests: Vec<Blake3Digest>,
 }
@@ -556,6 +582,7 @@ enum JobKind {
 
 struct Job {
     kind: JobKind,
+    version: Version,
     generation: u64,
     cancel: Cancel,
     stop: Stop,
@@ -598,6 +625,8 @@ pub struct Library<P: Spawn = OsSpawner> {
     launcher: Launcher<P>,
     options: Options,
     now: fn() -> u64,
+    /// Whether the processor has AVX2 and FMA.
+    avx2_fma: fn() -> bool,
     entries: Mutex<BTreeMap<String, Entry>>,
     closing: AtomicBool,
     job_finished: Notify,
@@ -611,6 +640,18 @@ fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
+}
+
+/// Asks the processor, and whether the OS lets programs use them.
+fn avx2_fma() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
 }
 
 fn display(path: &Path) -> String {
@@ -665,6 +706,7 @@ impl<P: Spawn + 'static> Library<P> {
             launcher,
             options: Options::default(),
             now: unix_now,
+            avx2_fma,
             entries: Mutex::new(BTreeMap::new()),
             closing: AtomicBool::new(false),
             job_finished: Notify::new(),
@@ -782,7 +824,70 @@ impl<P: Spawn + 'static> Library<P> {
         }
     }
 
-    fn track(product: &ProductId) -> Result<Track, UiError> {
+    fn cpu_supported(&self, product: &str) -> bool {
+        !NEEDS_AVX2_FMA.contains(&product) || (self.avx2_fma)()
+    }
+
+    /// Which versions of `product` this player can install.
+    fn versions(&self, product: &str) -> Versions {
+        let licensed = self
+            .setup
+            .as_ref()
+            .is_ok_and(|s| s.development.iter().any(|p| p == product));
+        Versions {
+            release: if RELEASED.contains(&product) {
+                Availability::Available
+            } else {
+                Availability::NotYet
+            },
+            development: if licensed {
+                Availability::Available
+            } else {
+                Availability::NotIncluded
+            },
+        }
+    }
+
+    /// Refuses what this player or this PC can't have, whatever the webview sent.
+    fn check_version(&self, product: &str, version: Version) -> Result<(), UiError> {
+        if !self.cpu_supported(product) {
+            return Err(UiError::new(ErrorKind::Unavailable, CPU_UNSUPPORTED));
+        }
+        match self.versions(product).get(version) {
+            Availability::Available => Ok(()),
+            Availability::NotYet => Err(UiError::new(ErrorKind::Unavailable, NOT_YET)),
+            Availability::NotIncluded => Err(UiError::new(ErrorKind::Unavailable, NOT_INCLUDED)),
+        }
+    }
+
+    /// The version `product` is on: the installed build's, else the one last
+    /// installed here, else the default.
+    fn current_version(&self, product: &str) -> Version {
+        let installed = self
+            .entries()
+            .get(product)
+            .and_then(|e| e.installed_version.as_ref().map(|i| i.version));
+        installed
+            .or_else(|| self.settings().versions.get(product).copied())
+            .unwrap_or_else(|| self.versions(product).default_version())
+    }
+
+    /// The version of the active build in `library`, from its own record.
+    /// For display and for choosing a track: nothing is trusted because of it.
+    fn read_installed_version(
+        &self,
+        setup: &Setup,
+        library: &Path,
+        product: &ProductId,
+    ) -> Option<InstalledVersion> {
+        let record = installed_record(&self.machine(setup), library, product)?;
+        Some(InstalledVersion {
+            version: Version::of(record.channel())?,
+            label: record.version().to_owned(),
+        })
+    }
+
+    fn track(product: &ProductId, version: Version) -> Result<Track, UiError> {
         let (os, arch) = this_platform().ok_or_else(|| {
             UiError::new(
                 ErrorKind::Unavailable,
@@ -791,7 +896,7 @@ impl<P: Spawn + 'static> Library<P> {
         })?;
         Ok(Track {
             product: product.clone(),
-            channel: Channel::release(),
+            channel: version.channel(),
             os,
             arch,
         })
@@ -835,11 +940,14 @@ impl<P: Spawn + 'static> Library<P> {
     }
 
     fn view(&self, product: &str, entries: &BTreeMap<String, Entry>) -> Option<ProductView> {
-        let state = entries.get(product)?.state.clone()?;
+        let entry = entries.get(product)?;
         Some(ProductView {
             product: product.to_owned(),
-            state,
+            state: entry.state.clone()?,
             auto_update: self.auto_update(product),
+            versions: self.versions(product),
+            installed: entry.installed_version.clone(),
+            cpu_supported: self.cpu_supported(product),
         })
     }
 
@@ -901,18 +1009,18 @@ impl<P: Spawn + 'static> Library<P> {
         }
         let (state, installed) = match self.setup() {
             Err(e) => (ProductState::Unavailable { message: e.message }, None),
-            Ok(setup) => match self
-                .product(product)
-                .and_then(|id| self.find_installed(setup, &id))
-            {
-                Ok(Some(library)) => {
+            Ok(setup) => match self.product(product).and_then(|id| {
+                let library = self.find_installed(setup, &id)?;
+                Ok(library.map(|l| (self.read_installed_version(setup, &l, &id), l)))
+            }) {
+                Ok(Some((version, library))) => {
                     let folder = display(&library.join(product));
                     (
                         ProductState::Installed {
                             folder,
                             repaired: false,
                         },
-                        Some(library),
+                        Some((library, version)),
                     )
                 }
                 Ok(None) => (ProductState::NotInstalled, None),
@@ -947,8 +1055,12 @@ impl<P: Spawn + 'static> Library<P> {
             },
             (state, _) => state,
         };
+        let (installed, version) = installed.unzip();
+        let version = version.flatten();
+        let changed = entry.installed_version != version;
         entry.installed = installed;
-        if entry.state.as_ref() != Some(&state) {
+        entry.installed_version = version;
+        if changed || entry.state.as_ref() != Some(&state) {
             entry.state = Some(state);
             self.emit(product, &entries);
         }
@@ -956,23 +1068,31 @@ impl<P: Spawn + 'static> Library<P> {
 
     // ---- Install to ----
 
-    /// The "Install to" dialog's figures for `product` in `library` (the
-    /// default Library if `None`). Nothing is kept: Install checks the
+    /// The "Install to" dialog's figures for `product` in `library` (if
+    /// `None`, the Library it is in, else the default one). Nothing is kept: Install checks the
     /// release again against the trust state of that moment.
     pub async fn offer(
         &self,
         product: &str,
+        version: Option<Version>,
         library: Option<String>,
     ) -> Result<InstallOffer, UiError> {
         let setup = self.setup()?.clone();
         let id = self.product(product)?;
+        let version = version.unwrap_or_else(|| self.current_version(product));
+        self.check_version(product, version)?;
+        let installed = self
+            .entries()
+            .get(product)
+            .and_then(|e| e.installed.clone());
         let library = match library {
-            None => self.default_library(&setup),
+            // Switching version stays where the product is.
+            None => installed.unwrap_or_else(|| self.default_library(&setup)),
             Some(raw) => check_library(&raw, &setup, &self.libraries(&setup))?,
         };
         let free_bytes = probe_library(&library)?;
         let source = self.source(&setup)?;
-        let track = Self::track(&id)?;
+        let track = Self::track(&id, version)?;
         let failure = |f: Failure| match f {
             Failure::Download(e) => download_error(&e),
             Failure::Ui(e) => e,
@@ -1031,11 +1151,13 @@ impl<P: Spawn + 'static> Library<P> {
     }
 
     /// Checks an install can start and claims it. Run [`Library::run_install`]
-    /// with what it returns. `library` is `None` to resume where a stopped
-    /// download was, or to use the default Library.
+    /// with what it returns. `version` and `library` are `None` to resume
+    /// where a stopped download was; otherwise they default to the version
+    /// and Library the product is in, then to the player's defaults.
     pub fn start_install(
         &self,
         product: &str,
+        version: Option<Version>,
         library: Option<String>,
         auto_update: Option<bool>,
     ) -> Result<(PathBuf, u64), UiError> {
@@ -1045,7 +1167,7 @@ impl<P: Spawn + 'static> Library<P> {
             None => None,
             Some(raw) => Some(check_library(&raw, setup, &self.libraries(setup))?),
         };
-        let claimed = self.claim(product, typed, JobKind::Install, None)?;
+        let claimed = self.claim(product, version, typed, JobKind::Install, None)?;
         if let Some(choice) = auto_update {
             self.save_settings(|s| {
                 s.auto_update.insert(product.to_owned(), choice);
@@ -1060,11 +1182,13 @@ impl<P: Spawn + 'static> Library<P> {
     fn claim(
         &self,
         product: &str,
+        version: Option<Version>,
         library: Option<PathBuf>,
         kind: JobKind,
         expect: Option<u64>,
     ) -> Result<(PathBuf, u64), UiError> {
         let setup = self.setup()?;
+        let current = self.current_version(product);
         let mut entries = self.entries();
         let entry = entries.entry(product.to_owned()).or_default();
         if self.closing.load(Ordering::Relaxed)
@@ -1090,9 +1214,26 @@ impl<P: Spawn + 'static> Library<P> {
         {
             return Err(UiError::new(ErrorKind::Busy, BUSY));
         }
+        let version = version
+            .or_else(|| entry.partial.as_ref().map(|p| p.version))
+            .unwrap_or(current);
+        if kind == JobKind::Install {
+            self.check_version(product, version)?;
+            // A second copy would leave the first one behind, unlisted.
+            if let (Some(asked), Some(installed)) = (&library, &entry.installed)
+                && !same_path(asked, installed)
+            {
+                return Err(UiError::new(ErrorKind::Folder, ALREADY_INSTALLED));
+            }
+            // Its staging folder would be forgotten, not reused.
+            if entry.partial.as_ref().is_some_and(|p| p.version != version) {
+                return Err(UiError::new(ErrorKind::Busy, OTHER_VERSION_PAUSED));
+            }
+        }
         let partial = entry.partial.take();
         let library = library
             .or_else(|| partial.as_ref().map(|p| p.library.clone()))
+            .or_else(|| entry.installed.clone())
             .unwrap_or_else(|| self.default_library(setup));
         // A stopped download in another Library is left for Cancel.
         let (digests, leftover) = match partial {
@@ -1104,6 +1245,7 @@ impl<P: Spawn + 'static> Library<P> {
         let generation = entry.generation;
         entry.job = Some(Job {
             kind,
+            version,
             generation,
             cancel: Cancel::default(),
             stop: Stop::None,
@@ -1134,7 +1276,7 @@ impl<P: Spawn + 'static> Library<P> {
         kind: JobKind,
         result: Result<String, Failure>,
     ) {
-        let (stop, digests, previous) = {
+        let (stop, version, digests, previous) = {
             let entries = self.entries();
             let entry = entries.get(&product);
             let job = entry
@@ -1142,10 +1284,12 @@ impl<P: Spawn + 'static> Library<P> {
                 .filter(|j| j.generation == generation);
             (
                 job.map_or(Stop::None, |j| j.stop),
+                job.map(|j| j.version),
                 job.map(|j| j.digests.clone()).unwrap_or_default(),
                 entry.and_then(|e| e.installed.clone()),
             )
         };
+        let version = version.unwrap_or_else(|| self.current_version(&product));
         let previous_folder = previous.as_ref().map(|l| display(&l.join(&product)));
         let progress = self.entries().get(&product).and_then(|e| e.progress);
         let (done_bytes, total_bytes) = progress.unwrap_or((0, 0));
@@ -1153,6 +1297,7 @@ impl<P: Spawn + 'static> Library<P> {
         // so Resume (manual or the quota timer) goes back to the player's choice.
         let stopped = Partial {
             library: library.clone(),
+            version,
             digests: digests.clone(),
         };
         let partial = (!digests.is_empty()).then(|| stopped.clone());
@@ -1224,8 +1369,16 @@ impl<P: Spawn + 'static> Library<P> {
                 partial,
             ),
         };
+        let mut installed_version = None;
         if installed.is_some() {
+            installed_version = self
+                .setup()
+                .ok()
+                .zip(self.product(&product).ok())
+                .and_then(|(setup, id)| self.read_installed_version(setup, &library, &id));
+            let now = installed_version.as_ref().map_or(version, |i| i.version);
             self.save_settings(|s| {
+                s.versions.insert(product.clone(), now);
                 if !s.libraries.iter().any(|l| same_path(l, &library)) {
                     s.libraries.push(library.clone());
                 }
@@ -1250,6 +1403,7 @@ impl<P: Spawn + 'static> Library<P> {
             }
             if let Some(library) = installed {
                 entry.installed = Some(library);
+                entry.installed_version = installed_version;
             }
             entry.state = Some(state);
             self.emit(&product, &entries);
@@ -1267,20 +1421,26 @@ impl<P: Spawn + 'static> Library<P> {
     ) -> Result<String, Failure> {
         let setup = self.setup()?.clone();
         let id = self.product(product)?;
-        let cancel = {
+        let (cancel, version, switching) = {
             let entries = self.entries();
-            let job = entries
-                .get(product)
+            let entry = entries.get(product);
+            let job = entry
                 .and_then(|e| e.job.as_ref())
-                .filter(|j| j.generation == generation);
-            job.map(|j| j.cancel.clone()).unwrap_or_default()
+                .filter(|j| j.generation == generation)
+                .ok_or(DownloadError::Cancelled)?;
+            let installed = entry.and_then(|e| e.installed_version.as_ref());
+            (
+                job.cancel.clone(),
+                job.version,
+                installed.is_some_and(|i| i.version != job.version),
+            )
         };
         let options = Options {
             cancel,
             ..self.options.clone()
         };
         let source = self.source(&setup)?;
-        let track = Self::track(&id)?;
+        let track = Self::track(&id, version)?;
         // Checked again here, against the trust state of this moment.
         let accepted = self.release(&setup, &source, &track, &options).await?;
         let digest = accepted.record().descriptor().blake3();
@@ -1345,7 +1505,14 @@ impl<P: Spawn + 'static> Library<P> {
         let running = self.launcher.running().builds(&lock);
         let library_owned = library.to_owned();
         let activated = tokio::task::spawn_blocking(move || {
-            let result = machine.activate(&lock, &library_owned, &staged, &accepted, &running);
+            // Both versions may be the same build, once a Development build is
+            // released as it is. The build must then carry the new version's
+            // record, so it is put in place again rather than left as active.
+            let result = if switching {
+                machine.reactivate(&lock, &library_owned, &staged, &accepted, &running)
+            } else {
+                machine.activate(&lock, &library_owned, &staged, &accepted, &running)
+            };
             drop(lock);
             result
         })
@@ -1546,7 +1713,7 @@ impl<P: Spawn + 'static> Library<P> {
                     return;
                 }
             }
-            if let Ok((library, run)) = self.claim(&product, None, kind, Some(generation)) {
+            if let Ok((library, run)) = self.claim(&product, None, None, kind, Some(generation)) {
                 match kind {
                     JobKind::Install => self.run_install(product, library, run).await,
                     JobKind::Repair => self.run_repair(product, library, run).await,
@@ -1599,7 +1766,7 @@ impl<P: Spawn + 'static> Library<P> {
         let setup = self.setup()?.clone();
         let id = self.product(product)?;
         let library = self.locate_installed(&setup, product, &id)?;
-        let claimed = self.claim(product, Some(library.clone()), JobKind::Repair, None)?;
+        let claimed = self.claim(product, None, Some(library.clone()), JobKind::Repair, None)?;
         // Remember the installed folder so a cancelled or failed repair keeps
         // pointing at the product folder.
         if let Some(entry) = self.entries().get_mut(product) {
@@ -1721,7 +1888,7 @@ impl<P: Spawn + 'static> Library<P> {
         options: &Options,
     ) -> Result<String, Failure> {
         let source = self.source(setup)?;
-        let track = Self::track(id)?;
+        let track = Self::track(id, self.current_version(product))?;
         let accepted = self.release(setup, &source, &track, options).await?;
         let digest = accepted.record().descriptor().blake3();
         {
@@ -1878,6 +2045,7 @@ impl<P: Spawn + 'static> Library<P> {
                 Ok(uninstalled) => {
                     entry.generation += 1;
                     entry.installed = None;
+                    entry.installed_version = None;
                     entry.partial = None;
                     entry.progress = None;
                     entry.state = Some(ProductState::NotInstalled);
@@ -1921,6 +2089,10 @@ impl<P: Spawn + 'static> Library<P> {
     pub fn play(self: &Arc<Self>, product: &str) -> Result<(), UiError> {
         let setup = self.setup()?.clone();
         let id = self.product(product)?;
+        // A Library can move to another PC with its drive.
+        if !self.cpu_supported(product) {
+            return Err(UiError::new(ErrorKind::Unavailable, CPU_UNSUPPORTED));
+        }
         let known = {
             let mut entries = self.entries();
             let entry = entries.entry(product.to_owned()).or_default();
@@ -2101,7 +2273,7 @@ fn check_library(raw: &str, setup: &Setup, libraries: &[PathBuf]) -> Result<Path
         .any(|part| INSTALLABLE.iter().any(|id| part.eq_ignore_ascii_case(id)))
     {
         return Err(folder_error(
-            "That folder is inside an installed product. Choose another one.",
+            "BuildMed Hub uses that folder name for a product. Choose another folder.",
         ));
     }
     for library in libraries {

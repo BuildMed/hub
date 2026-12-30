@@ -56,6 +56,7 @@ struct World {
     library: PathBuf,
     setup: Setup,
     files_len: u64,
+    keys: DevKeys,
 }
 
 impl Drop for World {
@@ -74,6 +75,32 @@ fn track() -> Track {
         channel: Channel::parse("stable").unwrap(),
         os: this_platform().unwrap().0,
         arch: this_platform().unwrap().1,
+    }
+}
+
+fn release(version: Version, build_id: &str, label: &str) -> Release {
+    let t = track();
+    Release {
+        product: PRODUCT.into(),
+        channel: version.channel().to_string(),
+        os: t.os,
+        arch: t.arch,
+        build_id: build_id.into(),
+        version: label.into(),
+        epoch: 1,
+        sequence: 1,
+        issued_at: now() - 60,
+        expires_at: now() + 86_400,
+        min_hub_version: "0.1.0".into(),
+    }
+}
+
+fn launch() -> Launch {
+    Launch {
+        executable: "hub-test-app.exe".into(),
+        arguments: Vec::new(),
+        working_directory: None,
+        container_mode: ContainerMode::FullHash,
     }
 }
 
@@ -104,30 +131,15 @@ impl World {
         let publish_dir = root.join("publish");
         let keys = DevKeys::generate();
         let t = track();
-        let release = Release {
-            product: PRODUCT.into(),
-            channel: "stable".into(),
-            os: t.os,
-            arch: t.arch,
-            build_id: "2026.12.19-0001".into(),
-            version: "1.0.0".into(),
-            epoch: 1,
-            sequence: 1,
-            issued_at: now() - 60,
-            expires_at: now() + 86_400,
-            min_hub_version: "0.1.0".into(),
-        };
-        let launch = Launch {
-            executable: "hub-test-app.exe".into(),
-            arguments: Vec::new(),
-            working_directory: None,
-            container_mode: ContainerMode::FullHash,
-        };
-        publish(&build, &publish_dir, &release, &launch, keys.release()).unwrap();
+        let release = release(Version::Release, "2026.12.19-0001", "1.0.0");
+        publish(&build, &publish_dir, &release, &launch(), keys.release()).unwrap();
         let embedded = keys
             .write_trust(
                 &publish_dir,
-                std::slice::from_ref(&t),
+                &[Version::Release, Version::Development].map(|v| Track {
+                    channel: v.channel(),
+                    ..t.clone()
+                }),
                 now() - 60,
                 now() + 86_400,
             )
@@ -146,6 +158,7 @@ impl World {
             state,
             embedded: Embedded::parse(&embedded).unwrap(),
             trust: crate::trust_store::HubTrustStore::development(trust),
+            development: Vec::new(),
         };
         Self {
             root,
@@ -153,7 +166,28 @@ impl World {
             library,
             setup,
             files_len,
+            keys,
         }
+    }
+
+    /// Publishes a Development version too, for a player who may have it. A
+    /// new build ID gets a changed file; the released one is the same build.
+    fn with_development(mut self, build_id: &str, version: &str) -> Self {
+        let build = self.root.join("build");
+        if build_id != "2026.12.19-0001" {
+            std::fs::write(build.join("data").join("greeting.txt"), b"hello, dev").unwrap();
+        }
+        let release = release(Version::Development, build_id, version);
+        publish(
+            &build,
+            &self.publish,
+            &release,
+            &launch(),
+            self.keys.release(),
+        )
+        .unwrap();
+        self.setup.development = vec![PRODUCT.into()];
+        self
     }
 
     fn with_source(mut self, source: SourceConfig) -> Self {
@@ -202,12 +236,15 @@ fn rt() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-fn state(lib: &Library<Recorder>) -> ProductState {
+fn view(lib: &Library<Recorder>) -> ProductView {
     lib.products()
         .into_iter()
         .find(|v| v.product == PRODUCT)
         .unwrap()
-        .state
+}
+
+fn state(lib: &Library<Recorder>) -> ProductState {
+    view(lib).state
 }
 
 fn fake_key() -> String {
@@ -353,24 +390,185 @@ fn without_a_setup_nothing_installs() {
             message: crate::config::NOT_SET_UP.to_owned()
         }
     );
-    let err = rt().block_on(lib.offer(PRODUCT, None)).unwrap_err();
+    let err = rt().block_on(lib.offer(PRODUCT, None, None)).unwrap_err();
     assert_eq!(err.kind, ErrorKind::Unavailable);
     assert_eq!(
-        lib.start_install(PRODUCT, None, None).unwrap_err().kind,
+        lib.start_install(PRODUCT, None, None, None)
+            .unwrap_err()
+            .kind,
         ErrorKind::Unavailable
     );
     assert_eq!(lib.play(PRODUCT).unwrap_err().kind, ErrorKind::Unavailable);
 }
 
 #[test]
-fn medsim_and_unknown_products_are_refused() {
+fn unknown_products_are_refused() {
     let world = World::new("unknown");
     let (lib, _, _) = library(&world, MemoryStore::new());
-    for product in ["medsim", "../hub-test-app", ""] {
-        assert!(rt().block_on(lib.offer(product, None)).is_err());
-        assert!(lib.start_install(product, None, None).is_err());
+    for product in ["../hub-test-app", "med", ""] {
+        assert!(rt().block_on(lib.offer(product, None, None)).is_err());
+        assert!(lib.start_install(product, None, None, None).is_err());
         assert!(lib.play(product).is_err());
     }
+}
+
+// ---- Versions ----
+
+fn installed(lib: &Library<Recorder>) -> Option<(Version, String)> {
+    view(lib).installed.map(|i| (i.version, i.label))
+}
+
+fn install(lib: &Arc<Library<Recorder>>, version: Version) {
+    let (target, run) = lib
+        .start_install(PRODUCT, Some(version), None, None)
+        .unwrap();
+    rt().block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+    let after = state(lib);
+    assert!(matches!(after, ProductState::Installed { .. }), "{after:?}");
+}
+
+#[test]
+fn a_version_the_player_cant_have_is_refused_whatever_the_webview_asks() {
+    let world = World::new("versions-refused");
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    let views = lib.products();
+    let versions = |product| {
+        let view: &ProductView = views.iter().find(|v| v.product == product).unwrap();
+        (view.versions.release, view.versions.development)
+    };
+    use Availability as A;
+    assert_eq!(versions("medsim"), (A::NotYet, A::NotIncluded));
+    assert_eq!(versions(PRODUCT), (A::Available, A::NotIncluded));
+    for (product, version, message) in [
+        ("medsim", Some(Version::Release), NOT_YET),
+        ("medsim", Some(Version::Development), NOT_INCLUDED),
+        // Unasked, MedSim means Development until it has a Release.
+        ("medsim", None, NOT_INCLUDED),
+        (PRODUCT, Some(Version::Development), NOT_INCLUDED),
+    ] {
+        let offer = rt()
+            .block_on(lib.offer(product, version, None))
+            .unwrap_err();
+        let start = lib.start_install(product, version, None, None).unwrap_err();
+        for error in [offer, start] {
+            assert_eq!(error.kind, ErrorKind::Unavailable);
+            assert_eq!(error.message, message);
+        }
+    }
+    assert!(!world.library.join("medsim").exists());
+}
+
+#[test]
+fn a_processor_that_cant_run_a_product_stops_it_before_any_download() {
+    let mut world = World::new("cpu");
+    world.setup.development = vec!["medsim".into(), PRODUCT.into()];
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    let mut lib = Arc::into_inner(lib).unwrap();
+    lib.avx2_fma = || false;
+    let lib = Arc::new(lib);
+    for view in lib.products() {
+        assert_eq!(view.cpu_supported, view.product == PRODUCT);
+    }
+    let errors = [
+        rt().block_on(lib.offer("medsim", None, None)).unwrap_err(),
+        lib.start_install("medsim", None, None, None).unwrap_err(),
+        lib.play("medsim").unwrap_err(),
+    ];
+    for error in errors {
+        assert_eq!(error.kind, ErrorKind::Unavailable);
+        assert_eq!(error.message, CPU_UNSUPPORTED);
+    }
+    // The test app needs neither.
+    install(&lib, Version::Release);
+}
+
+#[test]
+fn switching_version_replaces_the_build_and_keeps_the_library() {
+    let world = World::new("versions-switch").with_development("2026.12.30-dev", "2.0.0-dev");
+    let (lib, _, recorder) = library(&world, MemoryStore::new());
+    let custom = world.root.join("Custom");
+    let (target, run) = lib
+        .start_install(
+            PRODUCT,
+            Some(Version::Release),
+            Some(custom.display().to_string()),
+            None,
+        )
+        .unwrap();
+    rt().block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+    assert_eq!(installed(&lib), Some((Version::Release, "1.0.0".into())));
+
+    // No folder given: the switch stays where the product is.
+    install(&lib, Version::Development);
+    let development = Some((Version::Development, "2.0.0-dev".into()));
+    assert_eq!(installed(&lib), development);
+    let builds = custom.join(PRODUCT).join("builds");
+    let names = || {
+        std::fs::read_dir(&builds)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(), ["2026.12.30-dev"]);
+    assert!(!world.library.join(PRODUCT).exists());
+    lib.play(PRODUCT).unwrap();
+    wait_for(&lib, |s| matches!(s, ProductState::Installed { .. }));
+    assert_eq!(recorder.0.lock().unwrap().len(), 1);
+
+    // Another hub, another player's settings: the build itself says which it is.
+    std::fs::remove_file(world.root.join("settings.json")).unwrap();
+    let (other, _, _) = library(&world, MemoryStore::new());
+    assert_eq!(installed(&other), development);
+
+    // Never a second copy in another Library.
+    let elsewhere = Some(world.root.join("Elsewhere").display().to_string());
+    let refused = other
+        .start_install(PRODUCT, Some(Version::Release), elsewhere, None)
+        .unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::Folder);
+
+    // And back, though Release is an older build on its own sequence.
+    install(&other, Version::Release);
+    assert_eq!(installed(&other), Some((Version::Release, "1.0.0".into())));
+    assert_eq!(names(), ["2026.12.19-0001"]);
+}
+
+/// A Development build released as it is has the same build ID on both tracks.
+#[test]
+fn switching_between_versions_of_one_build_takes_the_new_record() {
+    let world = World::new("versions-same").with_development("2026.12.19-0001", "1.0.0");
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    for version in [Version::Release, Version::Development, Version::Release] {
+        install(&lib, version);
+        assert_eq!(installed(&lib), Some((version, "1.0.0".into())));
+    }
+    lib.play(PRODUCT).unwrap();
+}
+
+#[test]
+fn a_paused_download_keeps_its_version() {
+    let world = World::new("versions-paused").with_development("2026.12.30-dev", "2.0.0-dev");
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    let (target, run) = lib
+        .start_install(PRODUCT, Some(Version::Development), None, None)
+        .unwrap();
+    lib.pause(PRODUCT).unwrap();
+    rt().block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+    assert!(matches!(state(&lib), ProductState::Paused { .. }));
+
+    let refused = lib
+        .start_install(PRODUCT, Some(Version::Release), None, None)
+        .unwrap_err();
+    assert_eq!(refused.message, OTHER_VERSION_PAUSED);
+    assert!(matches!(state(&lib), ProductState::Paused { .. }));
+
+    // Resume names no version.
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
+    rt().block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+    assert_eq!(
+        installed(&lib).map(|(version, _)| version),
+        Some(Version::Development)
+    );
 }
 
 #[test]
@@ -380,7 +578,7 @@ fn install_to_then_play() {
     assert_eq!(state(&lib), ProductState::NotInstalled);
 
     let rt = rt();
-    let offer = rt.block_on(lib.offer(PRODUCT, None)).unwrap();
+    let offer = rt.block_on(lib.offer(PRODUCT, None, None)).unwrap();
     assert_eq!(offer.version, "1.0.0");
     assert_eq!(offer.installed_bytes, world.files_len);
     assert!(offer.download_bytes > 0 && offer.download_bytes < offer.installed_bytes);
@@ -392,11 +590,13 @@ fn install_to_then_play() {
         "auto-update is on until the player turns it off"
     );
 
-    let (target, run) = lib.start_install(PRODUCT, None, Some(false)).unwrap();
+    let (target, run) = lib.start_install(PRODUCT, None, None, Some(false)).unwrap();
     assert_eq!(target, world.library);
     // A second Install while one runs is refused.
     assert_eq!(
-        lib.start_install(PRODUCT, None, None).unwrap_err().kind,
+        lib.start_install(PRODUCT, None, None, None)
+            .unwrap_err()
+            .kind,
         ErrorKind::Busy
     );
     rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
@@ -417,28 +617,34 @@ fn install_to_then_play() {
             ..
         }
     )));
-    assert!(seen.iter().all(|v| v.product == PRODUCT));
+    // MedSim's tile reports that it isn't installed, and nothing else.
+    assert!(
+        seen.iter()
+            .all(|v| v.product == PRODUCT || v.state == ProductState::NotInstalled)
+    );
     // The choice is stored for #20 and survives a restart.
-    assert!(!lib.products()[0].auto_update);
+    assert!(!view(&lib).auto_update);
     let settings = std::fs::read_to_string(world.root.join("settings.json")).unwrap();
     assert!(settings.contains("\"hub-test-app\": false"), "{settings}");
 
     // A fresh hub reads the install back from the index.
     let (again, _, _) = library(&world, MemoryStore::new());
     assert_eq!(
-        again.products()[0].state,
+        state(&again),
         ProductState::Installed {
             folder,
             repaired: false,
         }
     );
-    assert!(!again.products()[0].auto_update);
+    assert!(!view(&again).auto_update);
 
     lib.play(PRODUCT).unwrap();
     assert!(matches!(state(&lib), ProductState::Running { .. }));
     // Installing again while it runs is refused: close it first.
     assert_eq!(
-        lib.start_install(PRODUCT, None, None).unwrap_err().kind,
+        lib.start_install(PRODUCT, None, None, None)
+            .unwrap_err()
+            .kind,
         ErrorKind::InUse
     );
     let after = wait_for(&lib, |s| matches!(s, ProductState::Installed { .. }));
@@ -455,9 +661,11 @@ fn a_custom_library_is_used_and_remembered() {
     let custom = world.root.join("Other Library");
     let raw = display(&custom);
     let rt = rt();
-    let offer = rt.block_on(lib.offer(PRODUCT, Some(raw.clone()))).unwrap();
+    let offer = rt
+        .block_on(lib.offer(PRODUCT, None, Some(raw.clone())))
+        .unwrap();
     assert_eq!(offer.folder, display(&custom.join(PRODUCT)));
-    let (target, run) = lib.start_install(PRODUCT, Some(raw), None).unwrap();
+    let (target, run) = lib.start_install(PRODUCT, None, Some(raw), None).unwrap();
     rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
     let folder = display(&plain(&custom).join(PRODUCT));
     assert_eq!(
@@ -469,7 +677,7 @@ fn a_custom_library_is_used_and_remembered() {
     );
     let (again, _, _) = library(&world, MemoryStore::new());
     assert_eq!(
-        again.products()[0].state,
+        state(&again),
         ProductState::Installed {
             folder,
             repaired: false,
@@ -490,7 +698,7 @@ fn bad_folders_are_refused_before_anything_starts() {
         state_dir.as_str(),
     ] {
         let err = lib
-            .start_install(PRODUCT, Some(raw.into()), None)
+            .start_install(PRODUCT, None, Some(raw.into()), None)
             .unwrap_err();
         assert_eq!(err.kind, ErrorKind::Folder, "{raw:?}");
     }
@@ -505,7 +713,7 @@ fn shutdown_interrupts_stalled_requests_and_leaves_staging_reusable() {
         let stub = stub(&world.publish, Mode::Hold(prefix, tx));
         let world = world.with_source(SourceConfig::Worker(stub.origin.clone()));
         let (lib, _, _) = library(&world, keyed());
-        let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+        let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
         rt().block_on(async {
             let install = tokio::spawn(lib.clone().run_install(PRODUCT.into(), target, run));
             let _pending = tokio::time::timeout(Duration::from_secs(10), rx.recv())
@@ -526,7 +734,7 @@ fn shutdown_interrupts_stalled_requests_and_leaves_staging_reusable() {
 
         *stub.mode.lock().unwrap() = Mode::Serve;
         let (reopened, _, _) = library(&world, keyed());
-        let (target, run) = reopened.start_install(PRODUCT, None, None).unwrap();
+        let (target, run) = reopened.start_install(PRODUCT, None, None, None).unwrap();
         rt().block_on(reopened.clone().run_install(PRODUCT.into(), target, run));
         assert!(matches!(state(&reopened), ProductState::Installed { .. }));
     }
@@ -547,7 +755,7 @@ fn shutdown_waits_for_jobs_and_preserves_their_stop_policy() {
     for phase in ["downloading", "activating", "cancelling"] {
         let world = World::new(phase);
         let (lib, _, _) = library(&world, MemoryStore::new());
-        let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+        let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
         rt().block_on(async {
             match phase {
                 "activating" => {
@@ -581,7 +789,9 @@ fn shutdown_waits_for_jobs_and_preserves_their_stop_policy() {
                 _ => assert!(matches!(state(&lib), ProductState::Paused { .. })),
             }
             assert_eq!(
-                lib.start_install(PRODUCT, None, None).unwrap_err().kind,
+                lib.start_install(PRODUCT, None, None, None)
+                    .unwrap_err()
+                    .kind,
                 ErrorKind::Busy
             );
         });
@@ -593,7 +803,7 @@ fn pause_then_resume() {
     let world = World::new("pause");
     let (lib, _, _) = library(&world, MemoryStore::new());
     let rt = rt();
-    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
     lib.pause(PRODUCT).unwrap();
     assert!(matches!(
         state(&lib),
@@ -612,7 +822,7 @@ fn pause_then_resume() {
         }
     ));
     // Resume goes on in the same Library.
-    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
     assert_eq!(target, world.library);
     rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
     assert!(matches!(state(&lib), ProductState::Installed { .. }));
@@ -634,7 +844,7 @@ fn a_tampered_chunk_fails_verification_and_nothing_is_installed() {
     std::fs::write(&first, bytes).unwrap();
     let (lib, _, _) = library(&world, MemoryStore::new());
     let rt = rt();
-    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
     rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
     let ProductState::Failed { error, folder, .. } = state(&lib) else {
         panic!("{:?}", state(&lib))
@@ -654,7 +864,7 @@ fn a_tampered_record_fails_verification() {
     let text = std::fs::read_to_string(&record).unwrap();
     std::fs::write(&record, text.replace("1.0.0", "9.0.0")).unwrap();
     let (lib, _, _) = library(&world, MemoryStore::new());
-    let err = rt().block_on(lib.offer(PRODUCT, None)).unwrap_err();
+    let err = rt().block_on(lib.offer(PRODUCT, None, None)).unwrap_err();
     assert_eq!(err.kind, ErrorKind::Verification);
 }
 
@@ -663,7 +873,7 @@ fn a_missing_source_folder_is_not_found() {
     let world = World::new("offline-folder");
     std::fs::remove_dir_all(&world.publish).unwrap();
     let (lib, _, _) = library(&world, MemoryStore::new());
-    let err = rt().block_on(lib.offer(PRODUCT, None)).unwrap_err();
+    let err = rt().block_on(lib.offer(PRODUCT, None, None)).unwrap_err();
     assert_eq!(err.kind, ErrorKind::NotFound);
 }
 
@@ -675,15 +885,15 @@ fn a_worker_source_needs_a_key_and_never_shows_it() {
 
     // No key: asked for one, and nothing is sent.
     let (lib, _, _) = library(&world, MemoryStore::new());
-    let err = rt().block_on(lib.offer(PRODUCT, None)).unwrap_err();
+    let err = rt().block_on(lib.offer(PRODUCT, None, None)).unwrap_err();
     assert_eq!(err.kind, ErrorKind::NoKey);
     assert!(stub.keys_seen.lock().unwrap().is_empty());
 
     // With a key, the Worker gets it and the webview never does.
     let (lib, views, _) = library(&world, keyed());
     let rt = rt();
-    let offer = rt.block_on(lib.offer(PRODUCT, None)).unwrap();
-    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    let offer = rt.block_on(lib.offer(PRODUCT, None, None)).unwrap();
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
     rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
     assert!(matches!(state(&lib), ProductState::Installed { .. }));
     let key = fake_key();
@@ -715,11 +925,11 @@ fn worker_refusals_become_clear_errors() {
         (502, "storage_unavailable", ErrorKind::Offline),
     ] {
         *stub.mode.lock().unwrap() = Mode::Refuse(status, code);
-        let err = rt.block_on(lib.offer(PRODUCT, None)).unwrap_err();
+        let err = rt.block_on(lib.offer(PRODUCT, None, None)).unwrap_err();
         assert_eq!(err.kind, kind, "{status} {code}: {err:?}");
         assert!(!err.message.is_empty());
         // And the same through Install: the failure shows on the product.
-        let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+        let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
         rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
         let ProductState::Failed { error, .. } = state(&lib) else {
             panic!("{status} {code}: {:?}", state(&lib))
@@ -739,7 +949,7 @@ fn an_unreachable_worker_is_offline() {
         .port();
     let world = world.with_source(SourceConfig::Worker(format!("http://127.0.0.1:{port}")));
     let (lib, _, _) = library(&world, keyed());
-    let err = rt().block_on(lib.offer(PRODUCT, None)).unwrap_err();
+    let err = rt().block_on(lib.offer(PRODUCT, None, None)).unwrap_err();
     assert_eq!(err.kind, ErrorKind::Offline);
 }
 
@@ -750,7 +960,7 @@ fn the_daily_quota_pauses_until_midnight_and_cancel_discards() {
     let world = world.with_source(SourceConfig::Worker(stub.origin.clone()));
     let (lib, _, _) = library(&world, keyed());
     let rt = rt();
-    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
     rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
     let ProductState::Paused {
         resume_at: Some(resume_at),
@@ -773,7 +983,7 @@ fn the_daily_quota_pauses_until_midnight_and_cancel_discards() {
 
     // Once the quota is back, Install works.
     *stub.mode.lock().unwrap() = Mode::Serve;
-    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
     rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
     assert!(matches!(state(&lib), ProductState::Installed { .. }));
 }
@@ -845,12 +1055,24 @@ fn errors_map_to_the_kinds_the_ui_shows() {
             repair: false,
         },
         auto_update: true,
+        versions: Versions {
+            release: Availability::NotYet,
+            development: Availability::NotIncluded,
+        },
+        installed: Some(InstalledVersion {
+            version: Version::Development,
+            label: "1.0.0".into(),
+        }),
+        cpu_supported: true,
     };
     assert_eq!(
         serde_json::to_value(&view).unwrap(),
         serde_json::json!({
             "product": PRODUCT, "state": "paused", "done_bytes": 1, "total_bytes": 2,
-            "resume_at": 3, "repair": false, "auto_update": true
+            "resume_at": 3, "repair": false, "auto_update": true,
+            "versions": { "release": "not_yet", "development": "not_included" },
+            "installed": { "version": "development", "label": "1.0.0" },
+            "cpu_supported": true
         })
     );
 }
@@ -862,7 +1084,7 @@ fn a_stop_after_the_last_engine_check_still_wins_over_activation() {
     let world = World::new("late-stop");
     let (lib, _, _) = library(&world, MemoryStore::new());
     let rt = rt();
-    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
     // As if Pause arrived after the engine stopped looking at its token.
     lib.entries()
         .get_mut(PRODUCT)
@@ -879,7 +1101,7 @@ fn a_stop_after_the_last_engine_check_still_wins_over_activation() {
     );
     assert!(!world.library.join(PRODUCT).join("receipt.json").exists());
     // Resume installs.
-    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
     rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
     assert!(matches!(state(&lib), ProductState::Installed { .. }));
 }
@@ -888,7 +1110,7 @@ fn a_stop_after_the_last_engine_check_still_wins_over_activation() {
 fn activation_cant_be_paused_or_cancelled() {
     let world = World::new("activating");
     let (lib, _, _) = library(&world, MemoryStore::new());
-    lib.start_install(PRODUCT, None, None).unwrap();
+    lib.start_install(PRODUCT, None, None, None).unwrap();
     lib.entries()
         .get_mut(PRODUCT)
         .unwrap()
@@ -908,7 +1130,7 @@ fn activation_cant_be_paused_or_cancelled() {
 fn a_superseded_run_publishes_nothing() {
     let world = World::new("superseded");
     let (lib, _, _) = library(&world, MemoryStore::new());
-    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
     // Another run owns the product by the time this one ends.
     lib.entries()
         .get_mut(PRODUCT)
@@ -928,7 +1150,7 @@ fn a_quota_timer_cant_resume_after_cancel_or_a_newer_run() {
     let world = world.with_source(SourceConfig::Worker(stub.origin.clone()));
     let (lib, _, _) = library(&world, keyed());
     let rt = rt();
-    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
     rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
     assert!(matches!(
         state(&lib),
@@ -939,12 +1161,12 @@ fn a_quota_timer_cant_resume_after_cancel_or_a_newer_run() {
     ));
     // The timer's claim works while its quota pause stands...
     let (target, resumed) = lib
-        .claim(PRODUCT, None, JobKind::Install, Some(run))
+        .claim(PRODUCT, None, None, JobKind::Install, Some(run))
         .unwrap();
     rt.block_on(lib.clone().run_install(PRODUCT.into(), target, resumed));
     // ...an older timer's doesn't...
     assert_eq!(
-        lib.claim(PRODUCT, None, JobKind::Install, Some(run))
+        lib.claim(PRODUCT, None, None, JobKind::Install, Some(run))
             .unwrap_err()
             .kind,
         ErrorKind::Busy
@@ -953,7 +1175,7 @@ fn a_quota_timer_cant_resume_after_cancel_or_a_newer_run() {
     rt.block_on(lib.cancel(PRODUCT)).unwrap();
     assert_eq!(state(&lib), ProductState::NotInstalled);
     assert_eq!(
-        lib.claim(PRODUCT, None, JobKind::Install, Some(resumed))
+        lib.claim(PRODUCT, None, None, JobKind::Install, Some(resumed))
             .unwrap_err()
             .kind,
         ErrorKind::Busy
@@ -967,12 +1189,12 @@ fn a_failed_resume_keeps_the_partial_download_for_cancel() {
     let world = world.with_source(SourceConfig::Worker(stub.origin.clone()));
     let (lib, _, _) = library(&world, keyed());
     let rt = rt();
-    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
     rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
     assert_eq!(std::fs::read_dir(world.staging()).unwrap().count(), 1);
     // Resume while the service is down: it fails, and the partial stays.
     *stub.mode.lock().unwrap() = Mode::Refuse(502, "storage_unavailable");
-    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
     rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
     let ProductState::Failed { partial, .. } = state(&lib) else {
         panic!("{:?}", state(&lib))
@@ -989,7 +1211,7 @@ fn play_twice_starts_one_instance() {
     let world = World::new("play-twice");
     let (lib, _, recorder) = library(&world, MemoryStore::new());
     let rt = rt();
-    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
     rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
     lib.play(PRODUCT).unwrap();
     assert_eq!(lib.play(PRODUCT).unwrap_err().kind, ErrorKind::Busy);
@@ -1011,13 +1233,13 @@ fn library_paths_are_checked_as_text_without_case() {
     }
     for raw in &bad {
         let err = lib
-            .start_install(PRODUCT, Some(raw.clone()), None)
+            .start_install(PRODUCT, None, Some(raw.clone()), None)
             .unwrap_err();
         assert_eq!(err.kind, ErrorKind::Folder, "{raw:?}");
     }
     // A name with two dots is a name, not a parent step.
     let dotted = display(&world.root.join("Old..Library"));
-    assert!(lib.start_install(PRODUCT, Some(dotted), None).is_ok());
+    assert!(lib.start_install(PRODUCT, None, Some(dotted), None).is_ok());
 }
 
 #[cfg(windows)]
@@ -1037,10 +1259,12 @@ fn a_library_through_a_junction_is_refused_and_nothing_is_written() {
     let (lib, _, _) = library(&world, MemoryStore::new());
     let through = display(&link.join("Library"));
     let err = rt()
-        .block_on(lib.offer(PRODUCT, Some(through.clone())))
+        .block_on(lib.offer(PRODUCT, None, Some(through.clone())))
         .unwrap_err();
     assert_eq!(err.kind, ErrorKind::Folder, "{err:?}");
-    let (path, run) = lib.start_install(PRODUCT, Some(through), None).unwrap();
+    let (path, run) = lib
+        .start_install(PRODUCT, None, Some(through), None)
+        .unwrap();
     rt().block_on(lib.clone().run_install(PRODUCT.into(), path, run));
     let ProductState::Failed { error, .. } = state(&lib) else {
         panic!("{:?}", state(&lib))
@@ -1061,13 +1285,13 @@ fn a_pause_before_the_release_is_known_resumes_in_the_chosen_library() {
     let custom = world.root.join("Chosen Library");
     let rt = rt();
     let (target, run) = lib
-        .start_install(PRODUCT, Some(display(&custom)), None)
+        .start_install(PRODUCT, None, Some(display(&custom)), None)
         .unwrap();
     // Paused before any evidence arrived: no staging exists yet.
     lib.pause(PRODUCT).unwrap();
     rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
     assert!(matches!(state(&lib), ProductState::Paused { .. }));
-    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
     assert_eq!(target, custom, "Resume goes back to the chosen Library");
     rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
     assert_eq!(
@@ -1091,7 +1315,7 @@ fn a_quota_stop_before_the_release_is_known_keeps_the_chosen_library() {
     let custom = world.root.join("Chosen Library");
     let rt = rt();
     let (target, run) = lib
-        .start_install(PRODUCT, Some(display(&custom)), None)
+        .start_install(PRODUCT, None, Some(display(&custom)), None)
         .unwrap();
     rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
     let ProductState::Paused {
@@ -1102,7 +1326,7 @@ fn a_quota_stop_before_the_release_is_known_keeps_the_chosen_library() {
     };
     // The timer's resume claims the chosen Library.
     let (target, _) = lib
-        .claim(PRODUCT, None, JobKind::Install, Some(run))
+        .claim(PRODUCT, None, None, JobKind::Install, Some(run))
         .unwrap();
     assert_eq!(target, custom);
 }
@@ -1122,7 +1346,7 @@ fn settings_lists_the_libraries_from_the_hub_index_with_their_space() {
     assert!(before[0].products.is_empty());
 
     let rt = rt();
-    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
     rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
     let after = lib.library_folders().unwrap();
     assert_eq!(after[0].products, [PRODUCT]);
@@ -1204,9 +1428,9 @@ fn the_default_library_chosen_in_settings_takes_new_installs() {
     assert!(!list[0].is_default && list[1].is_default);
 
     let rt = rt();
-    let offer = rt.block_on(lib.offer(PRODUCT, None)).unwrap();
+    let offer = rt.block_on(lib.offer(PRODUCT, None, None)).unwrap();
     assert_eq!(offer.folder, display(&added.join(PRODUCT)));
-    let (target, _) = lib.start_install(PRODUCT, None, None).unwrap();
+    let (target, _) = lib.start_install(PRODUCT, None, None, None).unwrap();
     assert!(same_path(&target, &added));
 
     // It survives a restart, and the machine Library can be the default again.
@@ -1282,9 +1506,13 @@ fn download_choices_are_stored_and_apply_to_new_installs() {
         5 * 1024 * 1024
     );
     // A product with no choice of its own follows the default.
-    assert!(!lib.products()[0].auto_update);
+    assert!(!view(&lib).auto_update);
     let rt = rt();
-    assert!(!rt.block_on(lib.offer(PRODUCT, None)).unwrap().auto_update);
+    assert!(
+        !rt.block_on(lib.offer(PRODUCT, None, None))
+            .unwrap()
+            .auto_update
+    );
 
     // Out of range is refused and changes nothing.
     for limit in [0, folders::MIN_LIMIT - 1, folders::MAX_LIMIT + 1] {
@@ -1322,7 +1550,7 @@ fn a_speed_limit_still_installs() {
     })
     .unwrap();
     let rt = rt();
-    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
     rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
     assert!(matches!(state(&lib), ProductState::Installed { .. }));
 }
@@ -1333,7 +1561,7 @@ fn repair_restores_corrupted_file_emits_progress_and_launches() {
     let (lib, views, _recorder) = library(&world, MemoryStore::new());
     let rt = rt();
 
-    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
     rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
     assert!(matches!(state(&lib), ProductState::Installed { .. }));
 
@@ -1414,7 +1642,7 @@ fn a_paused_repair_says_it_is_a_repair_and_resumes_as_one() {
     let world = World::new("tauri-repair-pause");
     let (lib, _, _) = library(&world, MemoryStore::new());
     let rt = rt();
-    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
     rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
 
     let (target, run) = lib.start_repair(PRODUCT).unwrap();
@@ -1442,7 +1670,7 @@ fn a_cancelled_repair_leaves_the_product_installed_but_not_repaired() {
     let world = World::new("tauri-repair-cancel");
     let (lib, views, _) = library(&world, MemoryStore::new());
     let rt = rt();
-    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
     rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
 
     views.lock().unwrap().clear();
@@ -1525,7 +1753,7 @@ fn repair_reinstalls_when_hub_evidence_is_damaged() {
     let (lib, _, _) = library(&world, MemoryStore::new());
     let rt = rt();
 
-    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
     rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
     assert!(matches!(state(&lib), ProductState::Installed { .. }));
 
@@ -1554,7 +1782,7 @@ fn uninstall_removes_product_updates_index_and_emits_events() {
     let (lib, views, _) = library(&world, MemoryStore::new());
     let rt = rt();
 
-    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
     rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
     assert!(matches!(state(&lib), ProductState::Installed { .. }));
 
@@ -1630,7 +1858,7 @@ fn repair_and_uninstall_refuse_while_product_is_running() {
         ),
     );
     let rt = rt();
-    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
     rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
 
     lib.play(PRODUCT).unwrap();
@@ -1669,7 +1897,7 @@ fn headless_remove_products_obeys_elevation_table_and_clears_state() {
     let world = World::new("headless-remove");
     let (lib, _, _) = library(&world, MemoryStore::new());
     let rt = rt();
-    let (target, run) = lib.start_install(PRODUCT, None, None).unwrap();
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
     rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
     assert!(world.library.join(PRODUCT).is_dir());
 
