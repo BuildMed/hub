@@ -61,7 +61,7 @@ E:\BuildMed-keys\
     READ-ME.txt
 ```
 
-Root version 1 and the key authorisation are valid for **two years** (the tool prints the date). The authorisation lets the release key publish `hub-test-app` and `medsim` on the `stable` channel. To change these, pass `--product`, `--channel` (each can be repeated) or `--valid-days`.
+Root version 1 and the key authorisation are valid for **two years** (the tool prints the date). The authorisation lets the release key publish `hub-test-app` and `medsim` on the `stable` and `development` channels. (The 2026-12-19 ceremony predates `development`: see "Adding the development channel".) To change these, pass `--product`, `--channel` (each can be repeated) or `--valid-days`.
 
 ## 2. Store the keys
 
@@ -130,14 +130,26 @@ Start at least three months before expiry. A root can be renewed earlier. The ne
 
 ```powershell
 .\target\release\hub-keys.exe next-root --public keys --private E:\BuildMed-keys\private-keys --version 2 --valid-days 730 --out E:\renewed-root
-.\target\release\hub-keys.exe authorise --public E:\renewed-root --private E:\BuildMed-keys\private-keys --epoch 1 --product hub-test-app --product medsim --channel stable --out E:\renewed-public
+.\target\release\hub-keys.exe authorise --public E:\renewed-root --private E:\BuildMed-keys\private-keys --epoch 1 --product hub-test-app --product medsim --channel stable --channel development --out E:\renewed-public
 ```
 
-To renew only an authorisation or change its scope, sign against the current root. For example, this also allows the beta channel for both products for 90 days. Choose a duration that fits inside the remaining root lifetime.
+To renew only an authorisation or change its scope, sign against the current root. For example, this also allows a beta channel for both products for 90 days. Choose a duration that fits inside the remaining root lifetime.
 
 ```powershell
-.\target\release\hub-keys.exe authorise --public keys --private E:\BuildMed-keys\private-keys --epoch 1 --product hub-test-app --product medsim --channel stable --channel beta --valid-days 90 --out E:\new-scope
+.\target\release\hub-keys.exe authorise --public keys --private E:\BuildMed-keys\private-keys --epoch 1 --product hub-test-app --product medsim --channel stable --channel development --channel beta --valid-days 90 --out E:\new-scope
 ```
+
+### Adding the development channel
+
+The authorisation signed on 2026-12-19 covers `stable` only, so no hub accepts a `development` release until this is signed. It needs the root key and changes nothing else: no new root, no new release key and no hub update, because the hub downloads the authorisation with each release. `authorise` **replaces** the whole scope, so name both channels every time.
+
+```sh
+cargo build -p hub-keys --release --locked
+./target/release/hub-keys authorise --public keys --private <private-keys folder> --epoch 1 \
+  --product hub-test-app --product medsim --channel stable --channel development --out <new folder outside every clone>
+```
+
+Without `--valid-days` it expires with root 1. Then copy the output's `key-auth.json` and `key-auth.sig` into `keys/`, change the channels `crates/hub-engine/tests/real_keys.rs` expects, update `keys/README.md` (it says these are the ceremony's files, unchanged), and open a pull request. Upload with `--evidence keys` from then on. A `stable` upload replaces that track's authorisation too.
 
 ## Recovery runbooks
 
@@ -167,7 +179,7 @@ Choose **one** of these next-root commands. Each adds the next available epoch, 
 In either case, sign the authorisation for the new epoch.
 
 ```powershell
-.\target\release\hub-keys.exe authorise --public E:\root-2 --private E:\BuildMed-keys\private-keys --epoch 2 --product hub-test-app --product medsim --channel stable --out E:\epoch-2-public
+.\target\release\hub-keys.exe authorise --public E:\root-2 --private E:\BuildMed-keys\private-keys --epoch 2 --product hub-test-app --product medsim --channel stable --channel development --out E:\epoch-2-public
 ```
 
 [Make the replacement current](#making-a-replacement-key-current) by copying `E:\release-2\private-keys\product-release.key` to the main USB folder and updating 1Password. Check all three keys against the new public folder.
@@ -186,7 +198,7 @@ Make and back up the new root pair. The next version needs the old root's signat
 .\target\release\hub-keys.exe generate-key --kind root --private E:\BuildMed-keys\private-keys --out E:\replacement-root
 .\target\release\hub-keys.exe verify-restore --kind root --private E:\replacement-root\private-keys --public E:\replacement-root\public-keys
 .\target\release\hub-keys.exe next-root --public keys --private E:\BuildMed-keys\private-keys --version 2 --new-root E:\replacement-root --out E:\rotated
-.\target\release\hub-keys.exe authorise --public E:\rotated --private E:\replacement-root\private-keys --epoch 1 --product hub-test-app --product medsim --channel stable --out E:\rotated-public
+.\target\release\hub-keys.exe authorise --public E:\rotated --private E:\replacement-root\private-keys --epoch 1 --product hub-test-app --product medsim --channel stable --channel development --out E:\rotated-public
 ```
 
 Re-sign every live authorisation. [Make the replacement current](#making-a-replacement-key-current) by copying `E:\replacement-root\private-keys\product-root.key` to the main USB folder and updating 1Password. Check all three keys against the new public folder.

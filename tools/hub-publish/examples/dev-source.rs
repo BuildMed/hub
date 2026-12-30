@@ -83,7 +83,7 @@ fn run(build: &Path, scratch: &Path, library: Option<&Path>) -> Result<(), Strin
     let summary =
         publish(build, &out, &release, &launch, keys.release()).map_err(|e| e.to_string())?;
     let embedded = keys
-        .write_trust(&out, &track, now - 60, now + 30 * 86_400)
+        .write_trust(&out, &[track], now - 60, now + 30 * 86_400)
         .map_err(|e| e.to_string())?;
     std::fs::write(scratch.join("embedded.json"), embedded).map_err(|e| e.to_string())?;
     let mut config = json!({

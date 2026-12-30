@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::http::MAX_SAFE;
 
-const TRACK: &str = "stable/windows-x86_64";
+/// The tracks a pass may name. Each pass opens only the one it was signed for,
+/// so a `stable` pass can't read `development`, or the reverse.
+const TRACKS: [&str; 2] = ["stable/windows-x86_64", "development/windows-x86_64"];
 
 // Borrowed strings refuse escapes. Serializing in declaration order and comparing
 // bytes also rules out whitespace, reordered members and alternate numeric forms.
@@ -45,6 +47,7 @@ fn id_byte(b: u8) -> bool {
 
 pub struct Scope {
     product: String,
+    track: &'static str,
 }
 
 pub fn verify(token: &str, now: u64, pinned: impl FnOnce(&str) -> Option<String>) -> Option<Scope> {
@@ -82,9 +85,9 @@ pub fn verify(token: &str, now: u64, pinned: impl FnOnce(&str) -> Option<String>
 
     let bytes = URL_SAFE_NO_PAD.decode(payload).ok()?;
     let c: Claims = serde_json::from_slice(&bytes).ok()?;
+    let track = TRACKS.into_iter().find(|known| *known == c.track)?;
     if c.iss != "buildmed-portal"
         || c.aud != "buildmed-download"
-        || c.track != TRACK
         || !uuid(c.sub)
         || !uuid(c.jti)
         || c.jti.as_bytes()[14] != b'4'
@@ -106,6 +109,7 @@ pub fn verify(token: &str, now: u64, pinned: impl FnOnce(&str) -> Option<String>
     }
     Some(Scope {
         product: c.product.to_owned(),
+        track,
     })
 }
 
@@ -131,7 +135,7 @@ impl Scope {
                 let (product, path) = name.split_once('/')?;
                 let (track, file) = path.rsplit_once('/')?;
                 (product == self.product
-                    && track == TRACK
+                    && track == self.track
                     && matches!(
                         file,
                         "release.json" | "release.sig" | "key-auth.json" | "key-auth.sig"
@@ -148,7 +152,11 @@ impl Scope {
                     *byte = u8::from_str_radix(&name[i * 2..i * 2 + 2], 16).ok()?;
                 }
                 Some(Access::Member {
-                    shard: crate::index::key(&format!("{}/{TRACK}", self.product), kind, digest[0]),
+                    shard: crate::index::key(
+                        &format!("{}/{}", self.product, self.track),
+                        kind,
+                        digest[0],
+                    ),
                     digest,
                 })
             }

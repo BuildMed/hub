@@ -207,6 +207,52 @@ fn refuses_a_product_or_channel_outside_the_keys_scope() {
     }
 }
 
+/// An authorisation signed before `development` existed doesn't cover it, and
+/// one that names both keeps the two tracks apart.
+#[test]
+fn development_needs_its_own_authorisation_and_keeps_its_own_floor() {
+    use hub_engine::id::Channel;
+    let p = Publisher::new();
+    let store = MemStore::default();
+    let t = trust(&p, 1, &store);
+    let release = TestKey::new("release-1");
+    let mut development = test_track();
+    development.channel = Channel::development();
+    let evidence = |channel: &str, sequence, channels| {
+        let mut auth = key_auth_json(1, 1, &release);
+        auth["channels"] = channels;
+        let mut record = record_value(&release, 1, sequence);
+        record["channel"] = json!(channel);
+        p.evidence_with(&release, auth, record, 1, 1)
+    };
+    assert_eq!(
+        t.accept(
+            &development,
+            &evidence("development", 1, json!(["stable"])),
+            NOW
+        )
+        .unwrap_err(),
+        TrustError::OutOfScope
+    );
+    let both = json!(["development", "stable"]);
+    t.accept(&test_track(), &evidence("stable", 9, both.clone()), NOW)
+        .unwrap();
+    // `stable` at 9 doesn't hold `development` back, and neither track takes
+    // the other's record.
+    let first = evidence("development", 1, both.clone());
+    t.accept(&development, &first, NOW).unwrap();
+    assert_eq!(
+        t.accept(&test_track(), &first, NOW),
+        Err(TrustError::WrongTrack)
+    );
+    t.accept(&development, &evidence("development", 7, both), NOW)
+        .unwrap();
+    assert!(matches!(
+        t.accept(&development, &first, NOW),
+        Err(TrustError::BelowFloor { .. })
+    ));
+}
+
 // ---- Root rotation ----
 
 #[test]
