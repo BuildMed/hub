@@ -1,12 +1,13 @@
-//! Launching an installed product, offline (#13; ADR 0002, "Build
+//! Launching an installed product (#13; ADR 0002, "Build
 //! descriptor" and "Checks before writing anything"; ADR 0004, "Elevation
 //! check", "Safe path handling" and "What protects products in a writable
 //! Library"; ADR 0005).
 //!
 //! [`Launcher::launch`] starts the active build's entry point. Nothing on
 //! this path touches the network: it reads the receipt, the build's `.hub\`
-//! evidence and local trust state only, so an installed product always
-//! launches offline (`docs/decisions.md`). In order, it:
+//! evidence and local trust state only. A product that has the launch check
+//! ([`pass`]) then waits for [`Launched::answer`], which does; any other
+//! always launches offline (`docs/decisions.md`). In order, it:
 //!
 //! 1. refuses if this process is elevated (ADR 0004's table, [`crate::elevation`]);
 //! 2. takes the product's lock, so no activation or collection runs while
@@ -45,10 +46,14 @@
 
 mod cmdline;
 mod integrity;
+pub mod pass;
+mod portal;
 #[cfg(unix)]
 mod unix;
 #[cfg(windows)]
 mod windows;
+
+pub use portal::Portal;
 
 pub use cmdline::{CommandLineError, MAX_COMMAND_LINE, command_line};
 
@@ -57,12 +62,13 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use thiserror::Error;
 
 use crate::descriptor::{BuildDescriptor, FileEntry, HUB_FOLDER, MAX_DESCRIPTOR_LEN};
 use crate::digest::Blake3Digest;
+use crate::download::{Cancel, Track};
 use crate::elevation::{self, Elevation};
 use crate::id::{BuildId, ProductId};
 use crate::install::fs::{EntryKind, Fs, FsError};
@@ -72,6 +78,8 @@ use crate::trust::documents::MAX_TRUST_DOC_LEN;
 use crate::trust::sig::MAX_SIGNATURE_FILE_LEN;
 use crate::trust::state::MAX_ROOTS;
 use crate::trust::{Evidence, Signed, Trust, TrustError, TrustStore};
+
+use pass::{Answered, CHECKED_PRODUCTS, Limits, PassIssuer, Pipes};
 
 const BUILDS: &str = "builds";
 pub(crate) const ROOTS: &str = "roots";
@@ -164,6 +172,9 @@ pub enum LaunchError {
     Io { path: PathBuf, message: String },
     #[error("the product couldn't be started: {0}")]
     Spawn(String),
+    /// The player cancelled before the product was started.
+    #[error("the start was cancelled")]
+    Cancelled,
 }
 
 impl LaunchError {
@@ -201,7 +212,8 @@ impl LaunchError {
             | Self::PathTooLong { .. }
             | Self::CommandLine(_)
             | Self::Io { .. }
-            | Self::Spawn(_) => false,
+            | Self::Spawn(_)
+            | Self::Cancelled => false,
         }
     }
 }
@@ -320,6 +332,9 @@ pub struct Plan {
     pub working_directory: PathBuf,
     /// The `PATH` the product gets: the hub's, cleaned. `None` unsets it.
     pub path: Option<OsString>,
+    /// Start it with pipes for the launch check ([`pass`]) as its standard
+    /// input and output.
+    pub check: bool,
 }
 
 /// How a product exited.
@@ -336,11 +351,39 @@ pub trait Process: Send {
     fn wait(&mut self) -> io::Result<ExitCode>;
     /// Whether any of them is still running.
     fn is_running(&mut self) -> io::Result<bool>;
+    /// Ends all of them now.
+    fn stop(&mut self) -> io::Result<()>;
+}
+
+/// What a spawner started.
+pub struct Started {
+    pub process: Box<dyn Process>,
+    /// The hub's ends, exactly when [`Plan::check`] asks for them.
+    pub pipes: Option<Pipes>,
+}
+
+impl Started {
+    /// A product without the launch check.
+    pub fn unchecked(process: impl Process + 'static) -> Self {
+        Self {
+            process: Box::new(process),
+            pipes: None,
+        }
+    }
 }
 
 /// Starts processes. [`OsSpawner`] is the real one; tests record plans.
 pub trait Spawn: Send + Sync {
-    fn spawn(&self, plan: &Plan) -> io::Result<Box<dyn Process>>;
+    fn spawn(&self, plan: &Plan) -> io::Result<Started>;
+}
+
+/// Held while a process that inherits handles is started. The product's ends
+/// of its pipes can be inherited for that moment, and another process started
+/// then could keep them open. So whatever else starts one in this process
+/// takes this first.
+pub fn starting_a_process() -> MutexGuard<'static, ()> {
+    static STARTING: Mutex<()> = Mutex::new(());
+    STARTING.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The real process starter: on Windows `CreateProcessW`, suspended, put in
@@ -351,14 +394,14 @@ pub struct OsSpawner;
 
 #[cfg(windows)]
 impl Spawn for OsSpawner {
-    fn spawn(&self, plan: &Plan) -> io::Result<Box<dyn Process>> {
+    fn spawn(&self, plan: &Plan) -> io::Result<Started> {
         windows::spawn(plan)
     }
 }
 
 #[cfg(unix)]
 impl Spawn for OsSpawner {
-    fn spawn(&self, plan: &Plan) -> io::Result<Box<dyn Process>> {
+    fn spawn(&self, plan: &Plan) -> io::Result<Started> {
         unix::spawn(plan)
     }
 }
@@ -451,6 +494,15 @@ pub struct Launched {
     library: PathBuf,
     process: Option<Box<dyn Process>>,
     active: Option<ActiveRun>,
+    check: Option<Check>,
+}
+
+/// A started product's launch check, until it is answered. Dropping it closes
+/// the pipes, which the product takes as a refusal.
+struct Check {
+    /// What the build's signed record says it is.
+    track: Track,
+    pipes: Pipes,
 }
 
 impl std::fmt::Debug for Launched {
@@ -470,6 +522,43 @@ impl Launched {
 
     pub fn build(&self) -> &BuildId {
         &self.build
+    }
+
+    /// Whether the product waits for [`Launched::answer`] before it starts.
+    pub fn is_waiting(&self) -> bool {
+        self.check.is_some()
+    }
+
+    /// Answers the product's launch check with a pass from `issuer`, or tells
+    /// it there is none. Returns `None` if it isn't waiting for an answer.
+    pub async fn answer(
+        &mut self,
+        issuer: &dyn PassIssuer,
+        cancel: &Cancel,
+        limits: &Limits,
+    ) -> Option<Answered> {
+        let check = self.check.take()?;
+        let process = self.process.as_mut()?;
+        Some(
+            pass::answer(
+                process.as_mut(),
+                check.pipes,
+                &check.track,
+                issuer,
+                cancel,
+                limits,
+            )
+            .await,
+        )
+    }
+
+    /// Ends the product and everything it started. [`Launched::wait`] still
+    /// says when they are gone.
+    pub fn stop(&mut self) -> io::Result<()> {
+        match &mut self.process {
+            Some(process) => process.stop(),
+            None => Ok(()),
+        }
     }
 
     pub fn is_running(&mut self) -> io::Result<bool> {
@@ -546,6 +635,7 @@ pub struct Launcher<P: Spawn = OsSpawner> {
     spawner: P,
     elevation: fn() -> io::Result<Elevation>,
     running: RunningBuilds,
+    also_checked: Vec<ProductId>,
 }
 
 impl Default for Launcher<OsSpawner> {
@@ -566,7 +656,19 @@ impl<P: Spawn> Launcher<P> {
             spawner,
             elevation: elevation::elevation,
             running: RunningBuilds::default(),
+            also_checked: Vec::new(),
         }
+    }
+
+    /// Gives more products the launch check than [`CHECKED_PRODUCTS`], for
+    /// trying it out. There is no way to take it from one.
+    pub fn with_checked(mut self, products: Vec<ProductId>) -> Self {
+        self.also_checked = products;
+        self
+    }
+
+    fn is_checked(&self, product: &ProductId) -> bool {
+        CHECKED_PRODUCTS.contains(&product.as_str()) || self.also_checked.contains(product)
     }
 
     /// Replaces the token check, for tests.
@@ -580,9 +682,26 @@ impl<P: Spawn> Launcher<P> {
         &self.running
     }
 
-    /// Launches `product`'s active build from `library`, offline.
+    /// Launches `product`'s active build from `library`. One with the launch
+    /// check then waits for [`Launched::answer`].
     pub fn launch<F: Fs, S: TrustStore>(
         &self,
+        machine: &Machine<F>,
+        trust: &Trust<S>,
+        library: &Path,
+        product: &ProductId,
+    ) -> Result<Launched, LaunchError>
+    where
+        F::Dir: 'static,
+    {
+        self.launch_unless(&Cancel::default(), machine, trust, library, product)
+    }
+
+    /// [`Launcher::launch`], unless `cancel` is cancelled first: then nothing
+    /// is started, however far the build has been checked.
+    pub fn launch_unless<F: Fs, S: TrustStore>(
+        &self,
+        cancel: &Cancel,
         machine: &Machine<F>,
         trust: &Trust<S>,
         library: &Path,
@@ -631,6 +750,10 @@ impl<P: Spawn> Launcher<P> {
             .authorise_launch(&evidence, &descriptor)
             .map_err(LaunchError::Trust)?;
         check_record(authorised.record(), product, &build, receipt.descriptor())?;
+        let record = authorised.record();
+        // The signed record decides, never the build's own files.
+        let check = self.is_checked(record.product());
+        let track = Track::of(record);
         let descriptor = authorised.descriptor();
 
         // Steps 2 and 3 of "Before every launch".
@@ -682,9 +805,15 @@ impl<P: Spawn> Launcher<P> {
         let pinned = fs
             .open_pinned(parent_dir, exe_name)
             .map_err(at(&exe_path))?;
-        verify_entry(&pinned, exe_entry, &exe_path)?;
-        let pins =
-            integrity::verify_files(fs, &build_dir, &build_path, descriptor, Some(exe_entry))?;
+        verify_entry(&pinned, exe_entry, &exe_path, cancel)?;
+        let pins = integrity::verify_files(
+            fs,
+            &build_dir,
+            &build_path,
+            descriptor,
+            Some(exe_entry),
+            cancel,
+        )?;
         // Hashing a large build takes a while: list the tree and `.hub\` again,
         // so a file planted meanwhile (a DLL beside the executable, or an extra
         // entry in `.hub\`) is still refused.
@@ -706,18 +835,26 @@ impl<P: Spawn> Launcher<P> {
             working_directory: spawnable(working_directory, true)?,
             path: forbidden_roots(machine, library, &lib)
                 .and_then(|forbidden| clean_path(std::env::var_os("PATH").as_deref(), &forbidden)),
+            check,
         };
         #[cfg(windows)]
         command_line(&plan.program.to_string_lossy(), &plan.arguments)
             .map_err(LaunchError::CommandLine)?;
 
+        if cancel.is_cancelled() {
+            return Err(LaunchError::Cancelled);
+        }
         // Counted as running before the lock is released, so no activation or
         // collection can remove the build between here and the start.
         let running = self.running.add(product, &build);
-        let process = self
+        let Started { mut process, pipes } = self
             .spawner
             .spawn(&plan)
             .map_err(|e| LaunchError::Spawn(e.to_string()))?;
+        if check != pipes.is_some() {
+            let _ = process.stop();
+            return Err(LaunchError::Spawn("the launch check has no pipes".into()));
+        }
         // Release file pins once the process has started so the product isn't
         // blocked from opening its own files; keep folder pins in `Launched`
         // until exit to protect the build root and descriptor subfolders
@@ -742,6 +879,7 @@ impl<P: Spawn> Launcher<P> {
             build,
             library: library.to_owned(),
             process: Some(process),
+            check: pipes.map(|pipes| Check { track, pipes }),
             active: Some(ActiveRun {
                 _running: running,
                 _folder_pins: folder_pins,
@@ -1216,9 +1354,16 @@ fn verify_entry(
     pinned: &(File, crate::install::fs::FileMeta),
     entry: &FileEntry,
     path: &Path,
+    cancel: &Cancel,
 ) -> Result<(), LaunchError> {
     let (file, meta) = pinned;
-    integrity::check_file(file, meta, entry, path, &mut vec![0u8; 1024 * 1024])
+    let wanted = || !cancel.is_cancelled();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    if integrity::check_file_while(file, meta, entry, path, &mut buffer, &wanted)? {
+        Ok(())
+    } else {
+        Err(LaunchError::Cancelled)
+    }
 }
 
 /// Every folder whose `PATH` entries are dropped: the Libraries known
@@ -1330,6 +1475,16 @@ fn spawnable(path: PathBuf, _directory: bool) -> Result<PathBuf, LaunchError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn medsim_always_has_the_launch_check() {
+        let id = |id| ProductId::parse(id).unwrap();
+        let (medsim, test_app) = (id("medsim"), id("hub-test-app"));
+        let launcher = Launcher::new();
+        assert!(launcher.is_checked(&medsim) && !launcher.is_checked(&test_app));
+        let launcher = launcher.with_checked(vec![test_app.clone()]);
+        assert!(launcher.is_checked(&medsim) && launcher.is_checked(&test_app));
+    }
 
     #[test]
     fn root_files_are_plain_version_numbers() {

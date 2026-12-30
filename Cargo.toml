@@ -6,6 +6,7 @@ members = [
     "apps/hub/src-tauri",
     "apps/hub-anchor",
     "apps/hub-test-app",
+    "tools/checked-app",
     "tools/hub-keys",
     "tools/hub-publish",
 ]

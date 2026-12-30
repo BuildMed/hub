@@ -3,7 +3,9 @@
 //! - **`CreateProcessW` directly,** with the absolute path of the pinned
 //!   executable as `lpApplicationName` (no search), the command line quoted
 //!   by [`command_line`], the build's folder as `lpCurrentDirectory`, the
-//!   hub's environment with `PATH` cleaned, and **no inherited handles**.
+//!   hub's environment with `PATH` cleaned, and **no inherited handles**. A
+//!   product with the launch check inherits exactly three, named in a handle
+//!   list: its two pipe ends and the null device.
 //! - **A job object of its own:** the process is created suspended, put in a
 //!   new job, then resumed, so it can't start anything outside the job before
 //!   it is in. No limit allows breaking away, so every process the product
@@ -13,6 +15,7 @@
 //!   I/O completion port with a timeout in case Windows drops the notification.
 
 use std::ffi::{OsString, c_void};
+use std::fs::File;
 use std::io;
 use std::mem::size_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -22,7 +25,7 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
     ERROR_BAD_NETPATH, ERROR_DEV_NOT_EXIST, ERROR_INVALID_DRIVE, ERROR_NOT_READY, HANDLE,
-    INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::IO::{
     CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED,
@@ -31,14 +34,18 @@ use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
     JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JobObjectAssociateCompletionPortInformation,
     JobObjectBasicAccountingInformation, QueryInformationJobObject, SetInformationJobObject,
+    TerminateJobObject,
 };
 use windows_sys::Win32::System::Threading::{
-    CREATE_DEFAULT_ERROR_MODE, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-    GetExitCodeProcess, INFINITE, PROCESS_INFORMATION, ResumeThread, STARTUPINFOW,
-    TerminateProcess, WaitForSingleObject,
+    CREATE_DEFAULT_ERROR_MODE, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+    CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+    GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
-use super::{ExitCode, LaunchError, Plan, Process, command_line};
+use super::pass::Pipes;
+use super::{ExitCode, LaunchError, Plan, Process, Started, command_line, starting_a_process};
 
 /// Completion key attached to a job object's I/O completion port.
 const JOB_COMPLETION_KEY: usize = 1;
@@ -174,7 +181,104 @@ fn completion_port() -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(iocp as _) })
 }
 
-pub(super) fn spawn(plan: &Plan) -> io::Result<Box<dyn Process>> {
+fn set_inheritable(handle: &impl AsRawHandle, on: bool) -> io::Result<()> {
+    let flag = if on { HANDLE_FLAG_INHERIT } else { 0 };
+    // SAFETY: an open handle of ours.
+    check(unsafe {
+        SetHandleInformation(handle.as_raw_handle() as HANDLE, HANDLE_FLAG_INHERIT, flag)
+    })
+}
+
+/// The product's ends of the launch check's pipes, and the null device: all it
+/// inherits.
+struct Inherited {
+    input: OwnedHandle,
+    output: OwnedHandle,
+    error: OwnedHandle,
+}
+
+impl Inherited {
+    /// Its handles can be inherited from here until it is dropped, so the
+    /// caller holds [`starting_a_process`] for as long.
+    fn new() -> io::Result<(Self, Pipes)> {
+        let (their_input, input) = io::pipe()?;
+        let (output, their_output) = io::pipe()?;
+        let ours = Pipes { output, input };
+        let theirs = Self {
+            input: their_input.into(),
+            output: their_output.into(),
+            error: File::options().write(true).open("NUL")?.into(),
+        };
+        // The standard library doesn't say which it makes them.
+        set_inheritable(&ours.input, false)?;
+        set_inheritable(&ours.output, false)?;
+        for handle in [&theirs.input, &theirs.output, &theirs.error] {
+            set_inheritable(handle, true)?;
+        }
+        Ok((theirs, ours))
+    }
+
+    fn handles(&self) -> [HANDLE; 3] {
+        [&self.input, &self.output, &self.error].map(|h| h.as_raw_handle() as HANDLE)
+    }
+}
+
+/// An attribute list that lets a process inherit the handles it names and no
+/// others.
+struct HandleList<'a> {
+    // Pointer-aligned, as the opaque list needs.
+    list: Vec<usize>,
+    // Windows reads them until the list is deleted.
+    _handles: &'a [HANDLE; 3],
+}
+
+impl<'a> HandleList<'a> {
+    fn new(handles: &'a [HANDLE; 3]) -> io::Result<Self> {
+        let mut size = 0usize;
+        // SAFETY: a size query, which fails by design and sets `size`.
+        unsafe { InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size) };
+        if size == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut list = vec![0usize; size.div_ceil(size_of::<usize>())];
+        // SAFETY: `list` has at least `size` bytes.
+        check(unsafe {
+            InitializeProcThreadAttributeList(list.as_mut_ptr().cast(), 1, 0, &mut size)
+        })?;
+        // From here on, dropping it deletes the list.
+        let mut made = Self {
+            list,
+            _handles: handles,
+        };
+        // SAFETY: an initialised list with room for one attribute, and an
+        // array of open, inheritable handles that outlives it.
+        check(unsafe {
+            UpdateProcThreadAttribute(
+                made.as_ptr(),
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                handles.as_ptr().cast(),
+                size_of_val(handles),
+                null_mut(),
+                null(),
+            )
+        })?;
+        Ok(made)
+    }
+
+    fn as_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.list.as_mut_ptr().cast()
+    }
+}
+
+impl Drop for HandleList<'_> {
+    fn drop(&mut self) {
+        // SAFETY: initialised in `new`, and deleted once.
+        unsafe { DeleteProcThreadAttributeList(self.as_ptr()) };
+    }
+}
+
+pub(super) fn spawn(plan: &Plan) -> io::Result<Started> {
     let application = wide_nul(plan.program.as_os_str())?;
     let line = command_line(&plan.program.to_string_lossy(), &plan.arguments)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
@@ -206,28 +310,56 @@ pub(super) fn spawn(plan: &Plan) -> io::Result<Box<dyn Process>> {
         )
     })?;
 
-    let startup = STARTUPINFOW {
-        cb: size_of::<STARTUPINFOW>() as u32,
-        ..Default::default()
+    let mut startup = STARTUPINFOEXW {
+        StartupInfo: STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            ..Default::default()
+        },
+        lpAttributeList: null_mut(),
     };
+    let mut flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_DEFAULT_ERROR_MODE;
+    // Dropped in the reverse order: the list, its handles, then the lock.
+    let starting = starting_a_process();
+    let (theirs, pipes) = match plan.check {
+        true => Inherited::new().map(|(theirs, ours)| (Some(theirs), Some(ours)))?,
+        false => (None, None),
+    };
+    let handles = theirs.as_ref().map(Inherited::handles);
+    let mut list = handles.as_ref().map(HandleList::new).transpose()?;
+    if let (Some([input, output, error]), Some(list)) = (handles, &mut list) {
+        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.StartupInfo.hStdInput = input;
+        startup.StartupInfo.hStdOutput = output;
+        startup.StartupInfo.hStdError = error;
+        startup.lpAttributeList = list.as_ptr();
+        flags |= EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW;
+    }
     let mut info = PROCESS_INFORMATION::default();
     // SAFETY: every string is NUL-terminated and outlives the call; the
     // command line buffer is writable, as CreateProcessW requires; the
-    // environment block is double-NUL-terminated UTF-16.
+    // environment block is double-NUL-terminated UTF-16. `startup` begins with
+    // a STARTUPINFOW of the size in `cb`; the flags say whether the rest of it,
+    // with a live attribute list, counts.
     check(unsafe {
         CreateProcessW(
             application.as_ptr(),
             line.as_mut_ptr(),
             null(),
             null(),
-            0,
-            CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT | CREATE_DEFAULT_ERROR_MODE,
+            i32::from(list.is_some()),
+            flags,
             environment.as_ptr().cast(),
             directory.as_ptr(),
-            &startup,
+            (&raw const startup).cast(),
             &mut info,
         )
     })?;
+    // The product has its own copies now. Closing these lets each side see
+    // when the other closes.
+    drop(list);
+    drop(theirs);
+    drop(starting);
     // SAFETY: CreateProcessW succeeded, so both handles are ours.
     let process = unsafe { OwnedHandle::from_raw_handle(info.hProcess as _) };
     let thread = unsafe { OwnedHandle::from_raw_handle(info.hThread as _) };
@@ -248,12 +380,15 @@ pub(super) fn spawn(plan: &Plan) -> io::Result<Box<dyn Process>> {
         unsafe { TerminateProcess(raw(&process), 1) };
         return Err(e);
     }
-    Ok(Box::new(JobProcess {
-        job,
-        iocp,
-        process,
-        exit: None,
-    }))
+    Ok(Started {
+        process: Box::new(JobProcess {
+            job,
+            iocp,
+            process,
+            exit: None,
+        }),
+        pipes,
+    })
 }
 
 struct JobProcess {
@@ -312,6 +447,11 @@ impl Process for JobProcess {
 
     fn is_running(&mut self) -> io::Result<bool> {
         Ok(self.active()? > 0)
+    }
+
+    fn stop(&mut self) -> io::Result<()> {
+        // SAFETY: our job, which holds only what this product started.
+        check(unsafe { TerminateJobObject(self.job.as_raw_handle() as HANDLE, 1) })
     }
 }
 
@@ -417,5 +557,48 @@ mod tests {
             .filter(|v| v.to_ascii_uppercase().starts_with("PATH="))
             .collect();
         assert_eq!(paths, [r"Path=C:\Windows"]);
+    }
+
+    fn ping(times: u32, check: bool) -> Plan {
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        Plan {
+            program: system.join("PING.EXE"),
+            arguments: ["-n", &times.to_string(), "127.0.0.1"]
+                .map(str::to_owned)
+                .into(),
+            working_directory: system,
+            path: None,
+            check,
+        }
+    }
+
+    #[test]
+    fn a_checked_product_gets_its_pipes_and_no_other_handle() {
+        use std::io::Read;
+        // Something else in this process that could be inherited.
+        let (mut reader, writer) = io::pipe().unwrap();
+        set_inheritable(&writer, true).unwrap();
+        let mut started = spawn(&ping(30, true)).unwrap();
+        drop(writer);
+        // Had the product inherited it too, this would wait for its exit.
+        assert_eq!(reader.read(&mut [0]).unwrap(), 0);
+        assert!(started.process.is_running().unwrap());
+
+        let mut pipes = started.pipes.take().unwrap();
+        drop(pipes.input);
+        let mut first = [0u8; 1];
+        pipes.output.read_exact(&mut first).unwrap();
+        started.process.stop().unwrap();
+        // Nothing here still holds the product's end of its output.
+        pipes.output.read_to_end(&mut Vec::new()).unwrap();
+        assert_eq!(started.process.wait().unwrap().code, Some(1));
+        assert!(!started.process.is_running().unwrap());
+    }
+
+    #[test]
+    fn a_product_without_the_check_gets_no_pipes() {
+        let mut started = spawn(&ping(1, false)).unwrap();
+        assert!(started.pipes.is_none());
+        started.process.wait().unwrap();
     }
 }
