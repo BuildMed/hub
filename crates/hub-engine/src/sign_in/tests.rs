@@ -11,7 +11,10 @@ use super::*;
 const SITE: &str = "http://localhost:5173";
 
 #[derive(Default, Clone)]
-struct Memory(Arc<Mutex<Option<(String, Option<String>)>>>);
+struct Memory(Arc<Mutex<Option<Session>>>);
+
+/// The refresh token and the email beside it.
+type Session = (String, Option<String>);
 
 impl SessionStore for Memory {
     fn load(&self) -> Result<Option<String>, SignInError> {

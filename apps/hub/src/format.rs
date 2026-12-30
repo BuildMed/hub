@@ -58,6 +58,16 @@ pub fn resume_time(unix: u64) -> String {
     }
 }
 
+/// "30 March 2027", in the player's language and time zone.
+pub fn date(unix: i64) -> String {
+    let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(unix as f64 * 1000.0));
+    let options = js_sys::Object::new();
+    for (name, value) in [("day", "numeric"), ("month", "long"), ("year", "numeric")] {
+        let _ = js_sys::Reflect::set(&options, &name.into(), &value.into());
+    }
+    date.to_locale_date_string("en-GB", &options).into()
+}
+
 /// A count of things, with separators past 999: 1,284.
 pub fn count(n: u64) -> String {
     grouped(n)

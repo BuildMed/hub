@@ -20,6 +20,7 @@ use crate::confirm::{self, TwoPress};
 use crate::demo::{self, Data};
 use crate::focus_by_id;
 use crate::format;
+use crate::licences::Licences;
 use crate::manage::{self, ManageMenu};
 use crate::products::{PRODUCTS, Product};
 
@@ -66,6 +67,7 @@ pub struct Shell {
     pub demo: RwSignal<Option<(Data, String)>>,
     pub settings_open: RwSignal<bool>,
     pub settings_section: RwSignal<usize>,
+    pub licences: Licences,
 }
 
 impl Shell {
@@ -75,6 +77,7 @@ impl Shell {
             demo: RwSignal::new((!bridge::in_tauri()).then(demo::initial)),
             settings_open,
             settings_section,
+            licences: Licences::new(),
         }
     }
 
@@ -947,6 +950,8 @@ fn version_note(version: Version, availability: Availability) -> &'static str {
     match (availability, version) {
         (Availability::NotYet, _) => "Not available yet",
         (Availability::NotIncluded, _) => "Not in your licence",
+        (Availability::NoLicence, _) => "Needs a licence",
+        (Availability::Unchecked, _) => "Licence not checked yet",
         (Availability::Available, Version::Release) => "Finished and tested",
         (Availability::Available, Version::Development) => "Unfinished, changes often",
     }
@@ -1128,6 +1133,7 @@ fn StatusDetail(hub: Hub, phase: Memo<Phase>, name: Signal<String>) -> impl Into
         },
         Phase::Loading | Phase::NotInstalled => {
             let meta = hub.product.meta;
+            let licences = hub.shell.licences;
             view! {
                 <p class="hero__meta">
                     {move || match hub.availability() {
@@ -1136,8 +1142,40 @@ fn StatusDetail(hub: Hub, phase: Memo<Phase>, name: Signal<String>) -> impl Into
                         Availability::NotIncluded => {
                             "You need a licence that includes Development.".to_owned()
                         }
+                        Availability::NoLicence => {
+                            format!("You need a licence to install {}.", name.get())
+                        }
+                        Availability::Unchecked if licences.checking() => {
+                            "Checking your licence…".to_owned()
+                        }
+                        Availability::Unchecked => {
+                            "BuildMed Hub couldn't check your licence. Check your internet connection."
+                                .to_owned()
+                        }
                     }}
                 </p>
+                {move || match hub.availability() {
+                    Availability::NotIncluded | Availability::NoLicence => {
+                        let open = move |_| hub.shell.open_account();
+                        Some(("Open Account", Callback::new(open)))
+                    }
+                    Availability::Unchecked if !licences.checking() => {
+                        let again = move |_| licences.check_again();
+                        Some(("Check again", Callback::new(again)))
+                    }
+                    _ => None,
+                }
+                    .map(|(label, act)| {
+                        view! {
+                            <button
+                                class="status__button hero__licence"
+                                type="button"
+                                on:click=move |_| act.run(())
+                            >
+                                {label}
+                            </button>
+                        }
+                    })}
             }
             .into_any()
         }

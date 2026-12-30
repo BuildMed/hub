@@ -584,6 +584,8 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Updates | **On by default and switchable per product**, applied while the product is closed. |
 | Player files | **MedSim keeps settings and recordings outside its install folder**, in `%LOCALAPPDATA%\BuildMed\MedSim\` (captain). The hub's refusal of extra files in a build stays as strict as it is. |
 | Launch check | **MedSim starts only with a pass that the account service signs for that start.** The hub asks for it as the signed-in account, passes it on through a private pipe, and never logs or stores it. MedSim checks the signature itself. No setting turns this off: a hub build without accounts can't start MedSim. If the check fails, the hub says why and the product stays installed. Cancel stops a start that is still waiting. |
+| Licences in the hub | **Settings, Account shows each product's licence, and takes a licence key.** The hub reads the list when the player signs in, every 15 minutes, after a key is entered and on request. It decides what the hub offers to install, and it isn't kept on disk; the check at each start is what counts. Access is requested on the account site, which the hub opens. |
+| Account email | **The hub shows who is signed in.** It takes the address from the sign-in's ID token and keeps it beside the session in Windows Credential Manager. It is for display and decides nothing. |
 | Hub 0.2.0 | **The first hub with the launch check.** MedSim builds ask for at least this version in their signed record. |
 | Order | **The Hub Test App proves each step before MedSim uses it** (captain). |
 | Windows certificate | **Not yet.** |

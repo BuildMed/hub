@@ -446,25 +446,101 @@ fn a_version_the_player_cant_have_is_refused_whatever_the_webview_asks() {
         (view.versions.release, view.versions.development)
     };
     use Availability as A;
-    assert_eq!(versions("medsim"), (A::NotYet, A::NotIncluded));
+    // This library has no accounts, so nobody has a licence.
+    assert_eq!(versions("medsim"), (A::NotYet, A::NoLicence));
     assert_eq!(versions(PRODUCT), (A::Available, A::NotIncluded));
     for (product, version, message) in [
         ("medsim", Some(Version::Release), NOT_YET),
-        ("medsim", Some(Version::Development), NOT_INCLUDED),
+        ("medsim", Some(Version::Development), NO_LICENCE),
         // Unasked, MedSim means Development until it has a Release.
-        ("medsim", None, NOT_INCLUDED),
+        ("medsim", None, NO_LICENCE),
         (PRODUCT, Some(Version::Development), NOT_INCLUDED),
     ] {
+        let kind = match message {
+            NOT_YET => ErrorKind::Unavailable,
+            _ => ErrorKind::Licence,
+        };
         let offer = rt()
             .block_on(lib.offer(product, version, None))
             .unwrap_err();
         let start = lib.start_install(product, version, None, None).unwrap_err();
         for error in [offer, start] {
-            assert_eq!(error.kind, ErrorKind::Unavailable);
+            assert_eq!(error.kind, kind);
             assert_eq!(error.message, message);
         }
     }
     assert!(!world.library.join("medsim").exists());
+}
+
+/// What a product with the launch check offers follows the account's licences.
+#[test]
+fn a_licence_decides_what_can_be_installed() {
+    use Availability as A;
+    let world = World::new("licences");
+    let c = checked(&world, &[], None);
+    let versions = |product: &str| {
+        let views = c.lib.products();
+        let view = views.into_iter().find(|v| v.product == product).unwrap();
+        (view.versions.release, view.versions.development)
+    };
+    let refused = |version| {
+        let error = c.lib.start_install(PRODUCT, Some(version), None, None);
+        error.err().map(|e| e.kind)
+    };
+    let licence = |product: &str, development, ends_at, revoked| Licence {
+        product: product.into(),
+        development,
+        ends_at,
+        revoked,
+    };
+    let now = unix_now() as i64;
+
+    // Not read yet: nothing is promised, and trying again may help.
+    assert_eq!(versions(PRODUCT), (A::Unchecked, A::Unchecked));
+    assert_eq!(refused(Version::Release), Some(ErrorKind::LicenceCheck));
+    for (licences, expected) in [
+        (vec![], (A::NoLicence, A::NoLicence)),
+        (
+            vec![licence(PRODUCT, false, None, false)],
+            (A::Available, A::NotIncluded),
+        ),
+        (
+            vec![licence(PRODUCT, true, Some(now + 1000), false)],
+            (A::Available, A::Available),
+        ),
+        // Over, taken back, or for something else.
+        (
+            vec![licence(PRODUCT, true, Some(now), false)],
+            (A::NoLicence, A::NoLicence),
+        ),
+        (
+            vec![licence(PRODUCT, true, None, true)],
+            (A::NoLicence, A::NoLicence),
+        ),
+        (
+            vec![licence("medsim", true, None, false)],
+            (A::NoLicence, A::NoLicence),
+        ),
+    ] {
+        c.shown();
+        c.lib.set_licences(Some(licences));
+        assert!(!c.views.lock().unwrap().is_empty(), "the webview hears it");
+        assert_eq!(versions(PRODUCT), expected);
+        for (version, availability) in [
+            (Version::Release, expected.0),
+            (Version::Development, expected.1),
+        ] {
+            if availability != A::Available {
+                assert_eq!(refused(version), Some(ErrorKind::Licence));
+            }
+        }
+    }
+    // A licence for MedSim doesn't make its Release exist.
+    assert_eq!(versions("medsim"), (A::NotYet, A::Available));
+    // Signed out: nothing is known about whoever signs in next.
+    c.lib.set_licences(None);
+    assert_eq!(versions(PRODUCT), (A::Unchecked, A::Unchecked));
+    assert_eq!(c.lib.licensed_products(), ["medsim", PRODUCT]);
 }
 
 #[test]
