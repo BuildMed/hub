@@ -580,7 +580,7 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Access | **An account and a licence are required, and a licence says whether it includes Development.** |
 | Licence check | **Online at every start.** This replaces "always launch offline" (2026-12-18) for products that need a licence. Losing the connection during play doesn't stop a running session (captain). |
 | Copied folders | **The product itself also refuses to start without a signed pass from the hub.** That stops casual copying, not someone who modifies the program. |
-| Builds | **Published automatically once a day**, skipping unchanged builds, and a bad build can be pulled back (captain). |
+| Builds | **Each build and each publish happens only after the owner says yes to that one** (owner, 2026-12-30). Nothing is scheduled. The publish command is run by hand for one named version, and a bad build can be pulled back (captain). |
 | Updates | **On by default and switchable per product**, applied while the product is closed. |
 | Player files | **MedSim keeps settings and recordings outside its install folder**, in `%LOCALAPPDATA%\BuildMed\MedSim\` (captain). The hub's refusal of extra files in a build stays as strict as it is. |
 | Launch check | **MedSim starts only with a pass that the account service signs for that start.** The hub asks for it as the signed-in account, passes it on through a private pipe, and never logs or stores it. MedSim checks the signature itself. No setting turns this off: a hub build without accounts can't start MedSim. If the check fails, the hub says why and the product stays installed. Cancel stops a start that is still waiting. |
