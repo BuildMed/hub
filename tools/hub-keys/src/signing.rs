@@ -389,18 +389,21 @@ impl RootChange {
 }
 
 /// Append exactly one dual-signed version and rebuild the embedded values.
+/// `release_password` opens the new release key when it has its own password,
+/// so whoever publishes with that key never holds the root key's.
 pub fn next_root(
     public: &Path,
     private: &Path,
     out: &Path,
     password: &str,
+    release_password: Option<&str>,
     now: u64,
     change: &RootChange,
 ) -> Result<Root, Error> {
     let (mut history, bytes, parsed) = change.prepare(public, private, now)?;
     let old = history.signer(private, password)?;
     if let Some(dir) = &change.new_release {
-        let release = replacement(dir, Kind::Release, password)?;
+        let release = replacement(dir, Kind::Release, release_password.unwrap_or(password))?;
         if parsed
             .epochs()
             .last()
@@ -464,6 +467,7 @@ impl Authorisation {
             return Err(check("the authorisation would outlive the root"));
         }
         let scope = |ids: &[String]| ids.iter().cloned().collect::<BTreeSet<_>>();
+        crate::check_channels(&scope(&self.channels).into_iter().collect::<Vec<_>>())?;
         let bytes = pretty(&json!({
             "schema": 1, "root_version": root.version(), "epoch": self.epoch,
             "key": key.as_str(), "products": scope(&self.products), "channels": scope(&self.channels),

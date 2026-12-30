@@ -570,6 +570,8 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Product | **MedSim is the first real product in the hub**, product ID `medsim`. It is now a Rust program for Windows; the Unreal version the older sections and `docs/handoff.md` describe is no longer the one that ships. |
 | Versions | **Each product offers Release and Development.** Release shows "Not available yet" until one exists. Development is unfinished, and the hub says so. |
 | Tracks | **`development/windows-x86_64` beside `stable/windows-x86_64`** (captain). "Release" in the hub is the `stable` channel. This replaces "One track for now" (2026-12-02). Each track has its own release sequence, rollback floor and download permission; stored chunks are shared. |
+| Development key | **Development builds have a release key of their own** (captain; ADR 0005, "One key per channel"): epoch 2, `development` only, its own password, renewed every 180 days. The release key made on 2026-12-19 keeps signing `stable` only. |
+| Best practice | **Follow established practice for secure code, authentication and nearly everything else, and check it instead of assuming** (owner). A security choice links the primary source it rests on, or says there is none. |
 | Access | **An account and a licence are required, and a licence says whether it includes Development.** |
 | Licence check | **Online at every start.** This replaces "always launch offline" (2026-12-18) for products that need a licence. Losing the connection during play doesn't stop a running session (captain). |
 | Copied folders | **The product itself also refuses to start without a signed pass from the hub.** That stops casual copying, not someone who modifies the program. |

@@ -8,7 +8,7 @@ mod common;
 use common::*;
 use hub_engine::record::Position;
 use hub_engine::trust::sig::SigError;
-use hub_engine::trust::{Embedded, Source, Trust, TrustError};
+use hub_engine::trust::{Embedded, Evidence, Source, Track, Trust, TrustError};
 use serde_json::json;
 
 fn pos(epoch: u64, sequence: u64) -> Position {
@@ -251,6 +251,162 @@ fn development_needs_its_own_authorisation_and_keeps_its_own_floor() {
         t.accept(&development, &first, NOW),
         Err(TrustError::BelowFloor { .. })
     ));
+}
+
+// ---- One release key per channel ----
+
+/// Root 2 adds a second release key beside the first, under the same root key.
+fn two_keys() -> Publisher {
+    let mut p = Publisher::new();
+    p.push_root(
+        "root-1",
+        &[
+            (1, "release-1", "authorised"),
+            (2, "release-2", "authorised"),
+        ],
+    );
+    p
+}
+
+fn on(channel: &str) -> Track {
+    let mut track = test_track();
+    track.channel = hub_engine::id::Channel::parse(channel).unwrap();
+    track
+}
+
+/// A `channel` release at (epoch, sequence), signed by that epoch's key, whose
+/// authorisation from root `auth_root` names only `scope`.
+fn one_channel(
+    p: &Publisher,
+    (epoch, sequence): (u64, u64),
+    channel: &str,
+    scope: &str,
+    auth_root: usize,
+) -> Evidence {
+    let release = TestKey::new(&format!("release-{epoch}"));
+    let mut auth = key_auth_json(auth_root as u64, epoch, &release);
+    auth["channels"] = json!([scope]);
+    let mut record = record_value(&release, epoch, sequence);
+    record["channel"] = json!(channel);
+    p.evidence_with(&release, auth, record, auth_root, p.roots.len())
+}
+
+#[test]
+fn two_live_keys_each_sign_only_their_own_channel() {
+    let p = two_keys();
+    let store = MemStore::default();
+    // A hub that shipped with root 1 learns root 2 from the download.
+    let t = trust(&p, 1, &store);
+    let (stable, development) = (on("stable"), on("development"));
+    // The first key's authorisation from root 1 still counts under root 2.
+    let first = one_channel(&p, (1, 5), "stable", "stable", 1);
+    let second = one_channel(&p, (2, 1), "development", "development", 2);
+    t.accept(&stable, &first, NOW).unwrap();
+    t.accept(&development, &second, NOW).unwrap();
+    t.authorise_launch(&first, DESCRIPTOR).unwrap();
+    t.authorise_launch(&second, DESCRIPTOR).unwrap();
+
+    for (track, at, scope, auth_root) in [
+        (&development, (1, 6), "stable", 1),
+        (&stable, (2, 6), "development", 2),
+    ] {
+        let crossed = one_channel(&p, at, track.channel.as_str(), scope, auth_root);
+        assert_eq!(
+            t.accept(track, &crossed, NOW).unwrap_err(),
+            TrustError::OutOfScope
+        );
+        assert_eq!(
+            t.authorise_launch(&crossed, DESCRIPTOR).unwrap_err(),
+            TrustError::OutOfScope
+        );
+    }
+    // Nor can the second key borrow the first one's authorisation.
+    let mut borrowed = one_channel(&p, (2, 6), "stable", "development", 2);
+    borrowed.key_auth = first.key_auth.clone();
+    assert!(matches!(
+        t.accept(&stable, &borrowed, NOW),
+        Err(TrustError::Signature { .. })
+    ));
+}
+
+#[test]
+fn revoking_the_development_key_leaves_stable_alone() {
+    let mut p = two_keys();
+    let store = MemStore::default();
+    let (stable, development) = (on("stable"), on("development"));
+    let old = one_channel(&p, (2, 40), "development", "development", 2);
+    trust(&p, 1, &store)
+        .accept(&development, &old, NOW)
+        .unwrap();
+
+    p.push_root(
+        "root-1",
+        &[
+            (1, "release-1", "authorised"),
+            (2, "release-2", "revoked"),
+            (3, "release-3", "authorised"),
+        ],
+    );
+    let t = trust(&p, 1, &store);
+    // Any track's download carries the revocation.
+    let release = one_channel(&p, (1, 5), "stable", "stable", 1);
+    t.accept(&stable, &release, NOW).unwrap();
+    t.authorise_launch(&release, DESCRIPTOR).unwrap();
+    assert_eq!(
+        t.authorise_launch(&old, DESCRIPTOR).unwrap_err(),
+        TrustError::EpochRevoked
+    );
+    let next = one_channel(&p, (2, 41), "development", "development", 2);
+    assert_eq!(
+        t.accept(&development, &next, NOW).unwrap_err(),
+        TrustError::EpochRevoked
+    );
+    // Its replacement starts again at sequence 1.
+    let new = one_channel(&p, (3, 1), "development", "development", 3);
+    t.accept(&development, &new, NOW).unwrap();
+    t.accept(&stable, &release, NOW).unwrap();
+}
+
+#[test]
+fn stable_can_stay_on_the_first_epoch_or_move_past_the_second() {
+    let mut p = two_keys();
+    let store = MemStore::default();
+    let (stable, development) = (on("stable"), on("development"));
+    let t = trust(&p, 1, &store);
+    let old = one_channel(&p, (1, 50), "stable", "stable", 1);
+    t.accept(&stable, &old, NOW).unwrap();
+    let daily = |p: &Publisher, n| one_channel(p, (2, n), "development", "development", 2);
+    t.accept(&development, &daily(&p, 90), NOW).unwrap();
+    // A higher epoch on `development` doesn't hold `stable` back.
+    t.accept(
+        &stable,
+        &one_channel(&p, (1, 51), "stable", "stable", 1),
+        NOW,
+    )
+    .unwrap();
+
+    p.push_root(
+        "root-1",
+        &[
+            (1, "release-1", "retired"),
+            (2, "release-2", "authorised"),
+            (3, "release-3", "authorised"),
+        ],
+    );
+    let moved = one_channel(&p, (3, 1), "stable", "stable", 3);
+    t.accept(&stable, &moved, NOW).unwrap();
+    assert_eq!(
+        t.accept(
+            &stable,
+            &one_channel(&p, (1, 52), "stable", "stable", 1),
+            NOW
+        )
+        .unwrap_err(),
+        TrustError::EpochRetired
+    );
+    t.authorise_launch(&old, DESCRIPTOR).unwrap();
+    // `development` keeps its epoch and its numbering.
+    t.accept(&development, &daily(&p, 91), NOW).unwrap();
 }
 
 // ---- Root rotation ----

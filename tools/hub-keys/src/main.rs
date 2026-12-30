@@ -27,14 +27,17 @@ generate        Makes the three BuildMed Hub signing keys (the Tauri updater key
                 by one password you choose. Writes <new folder>/private-keys (for the USB
                 stick and the password manager) and <new folder>/public-keys (for the repo).
                 Defaults: --product hub-test-app --product medsim --channel stable
-                --channel development --valid-days 730. Naming any --product or
+                --valid-days 730. Naming any --product or
                 --channel replaces that flag's defaults, so give the full list.
-generate-key    Makes and tests one encrypted replacement pair. With --private, checks the
-                ceremony password against the existing product-root.key first.
+generate-key    Makes and tests one encrypted pair. With --private, it takes the ceremony
+                password and checks it against the existing product-root.key first. Without
+                it, the pair gets a new password of its own.
 next-root       Checks the history, signs the next version and writes new embedded values.
                 Use --valid-days to extend expiry (required after expiry). Pair folders come from generate-key.
+                A new release key may have its own password; a new root key may not.
 authorise       Writes public evidence for hub-publish. Repeat --product and --channel for
-                the full scope. Defaults to the current root's expiry.
+                the full scope. Defaults to the current root's expiry. The
+                development channel has its own key, so it is never named with another.
 verify-restore  The restore test: opens every key in the private folder with the password,
                 checks it matches the public keys, and signs a test message with it.
 
@@ -255,6 +258,7 @@ fn main() -> ExitCode {
     }
     let prompt = match &command {
         Command::Generate { .. } => new_password(),
+        Command::GenerateKey { private: None, .. } => new_password(),
         Command::GenerateKey { .. } => ask("Ceremony password: "),
         _ => ask("Key password: "),
     };
@@ -262,7 +266,22 @@ fn main() -> ExitCode {
         Ok(p) => p,
         Err(code) => return code,
     };
-    match run(command, &password) {
+    // Asked every time, so a key with its own password never needs the root's.
+    let release_password = match &command {
+        Command::NextRoot { change, .. } if change.new_release.is_some() => {
+            match ask("The new release key's password (Enter if it is the same): ") {
+                Ok(p) if p.is_empty() => None,
+                Ok(p) => Some(p),
+                Err(code) => return code,
+            }
+        }
+        _ => None,
+    };
+    match run(
+        command,
+        &password,
+        release_password.as_ref().map(|p| p.as_str()),
+    ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => fail(&e),
     }
@@ -307,7 +326,7 @@ fn preflight(command: &Command, now: u64) -> Result<(), Error> {
     Ok(())
 }
 
-fn run(command: Command, password: &str) -> Result<(), Error> {
+fn run(command: Command, password: &str, release_password: Option<&str>) -> Result<(), Error> {
     match command {
         Command::Generate { out, options } => {
             report_generated(&generate(&out, password, &options)?);
@@ -341,7 +360,15 @@ fn run(command: Command, password: &str) -> Result<(), Error> {
             out,
             change,
         } => {
-            let root = next_root(&public, &private, &out, password, now(), &change)?;
+            let root = next_root(
+                &public,
+                &private,
+                &out,
+                password,
+                release_password,
+                now(),
+                &change,
+            )?;
             println!(
                 "Signed root {} with key {}, valid until {} (UTC).",
                 root.version(),
@@ -473,7 +500,7 @@ mod tests {
             Command::Generate { out, options } => {
                 assert_eq!(out, PathBuf::from("keys"));
                 assert_eq!(options.products, ["hub-test-app", "medsim"]);
-                assert_eq!(options.channels, ["development", "stable"]);
+                assert_eq!(options.channels, ["stable"]);
                 assert_eq!(options.valid_days, hub_keys::DEFAULT_VALID_DAYS);
                 assert_eq!(options.now, 1000);
             }

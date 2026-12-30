@@ -61,7 +61,7 @@ E:\BuildMed-keys\
     READ-ME.txt
 ```
 
-Root version 1 and the key authorisation are valid for **two years** (the tool prints the date). The authorisation lets the release key publish `hub-test-app` and `medsim` on the `stable` and `development` channels. (The 2026-12-19 ceremony predates `development`: see "Adding the development channel".) To change these, pass `--product`, `--channel` (each can be repeated) or `--valid-days`.
+Root version 1 and the key authorisation are valid for **two years** (the tool prints the date). The authorisation lets the release key publish `hub-test-app` and `medsim` on the `stable` channel. Development builds have their own key (see "The Development key"). To change these, pass `--product`, `--channel` (each can be repeated) or `--valid-days`.
 
 ## 2. Store the keys
 
@@ -112,7 +112,7 @@ Then tell the chief of staff the test passed, with the three key IDs it printed 
 Build the tool as in step 1, check the clock and disconnect from the network. Run these PowerShell examples from the repo folder. Each example starts **independently** at root 1, epoch 1. Substitute the current version, epoch and drive letter. Use the **latest trusted** public folder for `--public` and the folder holding the matching `product-root.key` for `--private`.
 
 - Use a fresh output folder outside Git for every command. Keep one signed history on the USB stick. Check the latest version against what has already been published. An offline tool can't detect a whole folder rolled back to an earlier valid snapshot. **Never sign two different roots with the same version.** If a later step fails, reuse the signed root folder.
-- Use the ceremony password for replacement pairs. Pass `--private E:\BuildMed-keys\private-keys` so the tool checks it against the current root key before generating a pair. Save the new encrypted file separately in 1Password before signing. Test both the USB and restored copies with `verify-restore --kind` using the appropriate private folder each time. Never reuse a key, including an old Tauri key. The product history only lets the tool check the **current** Tauri key.
+- Use the ceremony password for replacement pairs, except the Development key, which has its own. Pass `--private E:\BuildMed-keys\private-keys` so the tool checks it against the current root key before generating a pair. Save the new encrypted file separately in 1Password before signing. Test both the USB and restored copies with `verify-restore --kind` using the appropriate private folder each time. Never reuse a key, including an old Tauri key. The product history only lets the tool check the **current** Tauri key.
 - `next-root` writes only public files, including the complete `roots` folder and updated `embedded.json`. It omits the old authorisation. `authorise` takes that folder and writes a complete **public** folder for `hub-publish upload --evidence`. Run it once per live epoch with that epoch's entire intended product and channel lists. Every product in the list can use every listed channel.
 - For the `keys/` pull request, use the entire `authorise` output for the active release key in the main private folder, including its `product-release.pub`, `key-auth.json` and `key-auth.sig`. Other live epochs' output folders are for `--evidence` only. Keep **every** earlier root and signature byte for byte. Update the public-file checks in `crates/hub-engine/tests/real_keys.rs` for the new version and scope when replacing the original ceremony files. Ship a hub update containing the new `embedded.json`. Use the matching evidence for each product and channel when publishing (see [hub-publish](../tools/hub-publish/README.md)). Keep private folders off the network.
 
@@ -130,26 +130,45 @@ Start at least three months before expiry. A root can be renewed earlier. The ne
 
 ```powershell
 .\target\release\hub-keys.exe next-root --public keys --private E:\BuildMed-keys\private-keys --version 2 --valid-days 730 --out E:\renewed-root
-.\target\release\hub-keys.exe authorise --public E:\renewed-root --private E:\BuildMed-keys\private-keys --epoch 1 --product hub-test-app --product medsim --channel stable --channel development --out E:\renewed-public
+.\target\release\hub-keys.exe authorise --public E:\renewed-root --private E:\BuildMed-keys\private-keys --epoch 1 --product hub-test-app --product medsim --channel stable --out E:\renewed-public
 ```
 
 To renew only an authorisation or change its scope, sign against the current root. For example, this also allows a beta channel for both products for 90 days. Choose a duration that fits inside the remaining root lifetime.
 
 ```powershell
-.\target\release\hub-keys.exe authorise --public keys --private E:\BuildMed-keys\private-keys --epoch 1 --product hub-test-app --product medsim --channel stable --channel development --channel beta --valid-days 90 --out E:\new-scope
+.\target\release\hub-keys.exe authorise --public keys --private E:\BuildMed-keys\private-keys --epoch 1 --product hub-test-app --product medsim --channel stable --channel beta --valid-days 90 --out E:\new-scope
 ```
 
-### Adding the development channel
+### The Development key
 
-The authorisation signed on 2026-12-19 covers `stable` only, so no hub accepts a `development` release until this is signed. It needs the root key and changes nothing else: no new root, no new release key and no hub update, because the hub downloads the authorisation with each release. `authorise` **replaces** the whole scope, so name both channels every time.
+Development builds are published by an unattended job, so they have **a release key of their own** (owner's best-practice rule and the captain, 2026-12-30). It is epoch 2, may sign only the `development` channel, has its own password, and its authorisation lasts 180 days. If it leaks, the attacker can't sign a Release build, and revoking it doesn't touch Release. The root key is used once to set this up, then at each renewal, and never by the job.
+
+`authorise` refuses to put `development` in one authorisation with another channel. A wide authorisation can't be taken back: hubs accept it until it expires, even after a narrower one is signed.
+
+Build the tool, check the clock and disconnect from the network. Give the Development key a new password from the password manager, not the ceremony password.
 
 ```sh
 cargo build -p hub-keys --release --locked
-./target/release/hub-keys authorise --public keys --private <private-keys folder> --epoch 1 \
-  --product hub-test-app --product medsim --channel stable --channel development --out <new folder outside every clone>
+hub-keys generate-key --kind release --out <development-key>
+hub-keys next-root --public keys --private <private-keys> --version 2 --new-release <development-key> --out <root-2>
+hub-keys authorise --public <root-2> --private <private-keys> --epoch 1 \
+  --product hub-test-app --product medsim --channel stable --out <stable-public>
+hub-keys authorise --public <root-2> --private <private-keys> --epoch 2 \
+  --product hub-test-app --product medsim --channel development --valid-days 180 --out <development-public>
 ```
 
-Without `--valid-days` it expires with root 1. Then copy the output's `key-auth.json` and `key-auth.sig` into `keys/`, change the channels `crates/hub-engine/tests/real_keys.rs` expects, update `keys/README.md` (it says these are the ceremony's files, unchanged), and open a pull request. Upload with `--evidence keys` from then on. A `stable` upload replaces that track's authorisation too.
+`next-root` asks for the ceremony password, then the Development key's own. Check both keys:
+
+```sh
+hub-keys verify-restore --private <private-keys> --public <stable-public>
+hub-keys verify-restore --kind release --private <development-key>/private-keys --public <development-public>
+```
+
+Then open a pull request: `<stable-public>` replaces the files in `keys/`, and `<development-public>` becomes `keys/development/`. Update `crates/hub-engine/tests/real_keys.rs` and `keys/README.md` with it. Publish Release with `--epoch 1 --evidence keys` and Development with `--epoch 2 --evidence keys/development`. Installed hubs learn root 2 from the first download that carries it; no hub update is needed.
+
+**Renewing it:** run the second `authorise` command again with `--public keys` and a new output folder before the 180 days end. If it lapses, hubs accept no new Development builds, and installed ones keep starting.
+
+**Numbering:** epochs are shared by all channels and only go up. Release can stay on epoch 1 for as long as it likes, whatever Development does; its next key is the next free number (3 or higher), starting again at sequence 1. A number is never reused.
 
 ## Recovery runbooks
 
@@ -179,7 +198,7 @@ Choose **one** of these next-root commands. Each adds the next available epoch, 
 In either case, sign the authorisation for the new epoch.
 
 ```powershell
-.\target\release\hub-keys.exe authorise --public E:\root-2 --private E:\BuildMed-keys\private-keys --epoch 2 --product hub-test-app --product medsim --channel stable --channel development --out E:\epoch-2-public
+.\target\release\hub-keys.exe authorise --public E:\root-2 --private E:\BuildMed-keys\private-keys --epoch 2 --product hub-test-app --product medsim --channel stable --out E:\epoch-2-public
 ```
 
 [Make the replacement current](#making-a-replacement-key-current) by copying `E:\release-2\private-keys\product-release.key` to the main USB folder and updating 1Password. Check all three keys against the new public folder.
@@ -190,6 +209,16 @@ In either case, sign the authorisation for the new epoch.
 
 Publish with `E:\BuildMed-keys\private-keys\product-release.key`, epoch 2, starting at sequence 1, and `--evidence E:\epoch-2-public`. After a leak, **republish the current build of every affected product and channel immediately**.
 
+### A leaked Development key
+
+Release stays as it is. Make a new Development key as above, then revoke the old epoch and add the new one in the same root:
+
+```sh
+hub-keys next-root --public keys --private <private-keys> --version 3 --revoke 2 --new-release <development-key-2> --out <root-3>
+```
+
+Authorise epoch 1 for `stable` and epoch 3 for `development` from `<root-3>`. Upload the current Release of each product again with the new evidence folder: the release doesn't change, and the upload adds the new root. A hub learns the revocation the next time it checks for any product. From then on Development builds signed by the old key no longer start, so publish a good Development build with epoch 3 at once.
+
 ### Root rotation (planned, or a leaked root key)
 
 Make and back up the new root pair. The next version needs the old root's signature first and the new root's second. Use the **old** private folder for `next-root` and the **new** one for every subsequent authorisation.
@@ -198,7 +227,7 @@ Make and back up the new root pair. The next version needs the old root's signat
 .\target\release\hub-keys.exe generate-key --kind root --private E:\BuildMed-keys\private-keys --out E:\replacement-root
 .\target\release\hub-keys.exe verify-restore --kind root --private E:\replacement-root\private-keys --public E:\replacement-root\public-keys
 .\target\release\hub-keys.exe next-root --public keys --private E:\BuildMed-keys\private-keys --version 2 --new-root E:\replacement-root --out E:\rotated
-.\target\release\hub-keys.exe authorise --public E:\rotated --private E:\replacement-root\private-keys --epoch 1 --product hub-test-app --product medsim --channel stable --channel development --out E:\rotated-public
+.\target\release\hub-keys.exe authorise --public E:\rotated --private E:\replacement-root\private-keys --epoch 1 --product hub-test-app --product medsim --channel stable --out E:\rotated-public
 ```
 
 Re-sign every live authorisation. [Make the replacement current](#making-a-replacement-key-current) by copying `E:\replacement-root\private-keys\product-root.key` to the main USB folder and updating 1Password. Check all three keys against the new public folder.

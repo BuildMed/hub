@@ -142,11 +142,25 @@ impl Options {
     pub fn new(now: u64) -> Self {
         Self {
             products: vec!["hub-test-app".into(), "medsim".into()],
-            channels: vec!["development".into(), "stable".into()],
+            channels: vec!["stable".into()],
             valid_days: DEFAULT_VALID_DAYS,
             now,
         }
     }
+}
+
+/// `development` is published unattended, so its key signs nothing else (ADR
+/// 0005, "One key per channel"). Refused here because a signed authorisation
+/// can't be narrowed: hubs accept it until it expires.
+fn check_channels(channels: &[String]) -> Result<(), Error> {
+    if channels.len() > 1 && channels.iter().any(|c| c == "development") {
+        return Err(Error::Options(
+            "development needs a release key of its own; authorise its epoch with \
+             --channel development alone (docs/keys.md)"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// One key's public identity.
@@ -319,6 +333,7 @@ fn generate_into(
     let mut channels = options.channels.clone();
     channels.sort();
     channels.dedup();
+    check_channels(&channels)?;
 
     let root_json = pretty(&json!({
         "schema": 1,

@@ -427,6 +427,7 @@ fn the_engine_walks_renewal_rotation_retirement_and_revocation() {
         &private,
         &renewed,
         &pw,
+        None,
         now,
         &RootChange {
             version: 2,
@@ -454,6 +455,7 @@ fn the_engine_walks_renewal_rotation_retirement_and_revocation() {
         &private,
         &rotated,
         &pw,
+        None,
         now,
         &RootChange {
             version: 3,
@@ -484,6 +486,7 @@ fn the_engine_walks_renewal_rotation_retirement_and_revocation() {
         &new_private,
         &retired,
         &pw,
+        None,
         now,
         &RootChange {
             version: 4,
@@ -518,6 +521,7 @@ fn the_engine_walks_renewal_rotation_retirement_and_revocation() {
         &new_private,
         &revoked,
         &pw,
+        None,
         now,
         &RootChange {
             version: 5,
@@ -568,6 +572,7 @@ fn the_engine_walks_renewal_rotation_retirement_and_revocation() {
             &private,
             &bad,
             &pw,
+            None,
             now,
             &RootChange {
                 version: 6,
@@ -619,10 +624,10 @@ fn refuses_unsafe_changes_without_writing() {
             ..change(2)
         },
     ] {
-        assert!(next_root(&public, &private, &out, &pw, now, &bad).is_err());
+        assert!(next_root(&public, &private, &out, &pw, None, now, &bad).is_err());
         assert!(!out.exists());
     }
-    assert!(next_root(&public, &private, &out, &pw, NOW - 1, &change(2)).is_err());
+    assert!(next_root(&public, &private, &out, &pw, None, NOW - 1, &change(2)).is_err());
     for t in [NOW - 1, NOW + DEFAULT_VALID_DAYS * 86_400] {
         assert!(authorise(&public, &private, &out, &pw, t, &scope(1)).is_err());
     }
@@ -640,7 +645,7 @@ fn refuses_unsafe_changes_without_writing() {
         assert!(authorise(&public, &private, &out, &pw, now, &bad).is_err());
     }
     fs::write(public.join("roots/2.json"), b"unaccounted version").unwrap();
-    assert!(next_root(&public, &private, &out, &pw, now, &change(2)).is_err());
+    assert!(next_root(&public, &private, &out, &pw, None, now, &change(2)).is_err());
     assert!(!out.exists());
 }
 
@@ -728,6 +733,7 @@ fn even_a_correctly_signed_history_cannot_drop_an_epoch() {
         &private,
         &out,
         &password(),
+        None,
         NOW + 1,
         &RootChange {
             version: 3,
@@ -760,7 +766,7 @@ fn late_renewal_requires_explicit_days_and_skips_revoked_numbers() {
         ..Default::default()
     };
     let renewed = tmp.join("renewed");
-    let err = next_root(&public, &private, &renewed, &pw, now, &change).unwrap_err();
+    let err = next_root(&public, &private, &renewed, &pw, None, now, &change).unwrap_err();
     assert!(err.to_string().contains("--valid-days"), "{err}");
     assert!(!renewed.exists());
     assert!(scope(1).preflight(&public, &private, now).is_err());
@@ -770,7 +776,7 @@ fn late_renewal_requires_explicit_days_and_skips_revoked_numbers() {
         change.preflight(&public, &private, now).unwrap(),
         Some(expired)
     );
-    let root = next_root(&public, &private, &renewed, &pw, now, &change).unwrap();
+    let root = next_root(&public, &private, &renewed, &pw, None, now, &change).unwrap();
     assert_eq!(root.epochs().last().unwrap().epoch, 4);
     let final_dir = tmp.join("final");
     authorise(&renewed, &private, &final_dir, &pw, now, &scope(4)).unwrap();
@@ -850,4 +856,54 @@ fn replacement_password_must_open_the_existing_root_when_supplied() {
     let wrong = ["another", "ceremony", "password"].join("-");
     assert!(check_ceremony_password(&g.private_dir, &wrong).is_err());
     check_ceremony_password(&g.private_dir, &password()).unwrap();
+}
+
+/// The daily job's key: `development` only, renewed often, with a password
+/// that opens nothing else. The stable key's own authorisation is untouched.
+#[test]
+fn a_second_release_key_signs_only_development_with_its_own_password() {
+    let (tmp, private, public) = copy_of("daily");
+    let (pw, now) = (password(), NOW + 60);
+    let own = ["another", "throwaway", "password"].join("-");
+    let daily = tmp.join("daily-key");
+    generate_key(&daily, Kind::Release, &own).unwrap();
+    let change = RootChange {
+        version: 2,
+        new_release: Some(daily.clone()),
+        ..Default::default()
+    };
+    let root2 = tmp.join("root-2");
+    // The root's password doesn't open it, and nothing is written.
+    assert!(next_root(&public, &private, &root2, &pw, None, now, &change).is_err());
+    assert!(!root2.exists());
+    let root = next_root(&public, &private, &root2, &pw, Some(&own), now, &change).unwrap();
+    let live: Vec<_> = root.epochs().iter().map(|e| (e.epoch, e.status)).collect();
+    use hub_engine::trust::EpochStatus::Authorised;
+    assert_eq!(live, [(1, Authorised), (2, Authorised)]);
+
+    let request = Authorisation {
+        epoch: 2,
+        products: vec!["hub-test-app".into(), "medsim".into()],
+        channels: vec!["development".into()],
+        valid_days: Some(180),
+    };
+    let development = tmp.join("development");
+    // Once signed, a wider scope can't be taken back, so it never is.
+    let wide = Authorisation {
+        epoch: 2,
+        products: request.products.clone(),
+        channels: vec!["stable".into(), "development".into()],
+        valid_days: Some(180),
+    };
+    assert!(authorise(&root2, &private, &development, &pw, now, &wide).is_err());
+    assert!(!development.exists());
+    let auth = authorise(&root2, &private, &development, &pw, now, &request).unwrap();
+    assert_eq!(auth.epoch(), 2);
+    assert_eq!(auth.channels()[0].as_str(), "development");
+    assert_eq!(auth.expires_at(), now + 180 * 86_400);
+    let daily_private = daily.join(PRIVATE_DIR);
+    verify_key(&daily_private, &development, Kind::Release, &own).unwrap();
+    assert!(verify_key(&daily_private, &development, Kind::Release, &pw).is_err());
+    // Neither key fits the other's evidence folder.
+    assert!(verify_key(&private, &development, Kind::Release, &pw).is_err());
 }
