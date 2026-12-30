@@ -36,6 +36,7 @@ use hub_engine::launch::pass::{Answered, Limits, NoStart, PassIssuer, REFUSED_EX
 use hub_engine::launch::{
     LaunchError, Launched, Launcher, OsSpawner, Spawn, installed_record, this_platform,
 };
+use hub_engine::licences::Licence;
 use hub_engine::repair::{self, RepairError};
 use hub_engine::tester_key::{KeyStore, StoreError, TesterKeys};
 use hub_engine::trust::{AcceptedRelease, Signed, Trust, TrustError};
@@ -307,6 +308,8 @@ const VERIFICATION: &str = "A download failed its security check, so nothing was
 const CPU_UNSUPPORTED: &str = "This PC's processor can't run this product: it needs the AVX2 and FMA instructions, which this processor doesn't have.";
 const NOT_YET: &str = "This version isn't available yet.";
 const NOT_INCLUDED: &str = "Your licence doesn't include the Development version of this product.";
+const NO_LICENCE: &str = "You need a licence to install this product.";
+const NOT_CHECKED: &str = "BuildMed Hub hasn't been able to check your licence yet. Check your internet connection, then try again.";
 const ALREADY_INSTALLED: &str =
     "This product is already installed in another Library. Uninstall it there first.";
 const STOPPED_FIRST: &str = "A stopped download or repair is kept. Resume or cancel it first.";
@@ -712,6 +715,8 @@ pub struct Library<P: Spawn = OsSpawner> {
     limit: Arc<AtomicU64>,
     launcher: Launcher<P>,
     issuer: Option<Arc<dyn PassIssuer>>,
+    /// This account's licences, once read.
+    licences: Mutex<Option<Vec<Licence>>>,
     limits: Limits,
     options: Options,
     now: fn() -> u64,
@@ -726,7 +731,7 @@ pub struct Library<P: Spawn = OsSpawner> {
     emit: Emit,
 }
 
-fn unix_now() -> u64 {
+pub fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
@@ -797,6 +802,7 @@ impl<P: Spawn + 'static> Library<P> {
             limit,
             launcher,
             issuer: None,
+            licences: Mutex::default(),
             limits: Limits::default(),
             options: Options::default(),
             now: unix_now,
@@ -931,21 +937,59 @@ impl<P: Spawn + 'static> Library<P> {
 
     /// Which versions of `product` this player can install.
     fn versions(&self, product: &str) -> Versions {
-        let licensed = self
+        let stand_in = self
             .setup
             .as_ref()
             .is_ok_and(|s| s.development.iter().any(|p| p == product));
+        let licensed = |version| {
+            if !self.needs_licence(product) {
+                return match version {
+                    Version::Release => Availability::Available,
+                    Version::Development => Availability::NotIncluded,
+                };
+            }
+            // A build without accounts can't start such a product either.
+            if self.issuer.is_none() {
+                return Availability::NoLicence;
+            }
+            let licences = self.licences.lock().unwrap_or_else(|e| e.into_inner());
+            let now = (self.now)() as i64;
+            Availability::licensed(licences.as_deref(), product, version, now)
+        };
         Versions {
             release: if RELEASED.contains(&product) {
-                Availability::Available
+                licensed(Version::Release)
             } else {
                 Availability::NotYet
             },
-            development: if licensed {
+            development: if stand_in {
                 Availability::Available
             } else {
-                Availability::NotIncluded
+                licensed(Version::Development)
             },
+        }
+    }
+
+    /// The products that start only with a licence are those that need one
+    /// to be installed.
+    fn needs_licence(&self, product: &str) -> bool {
+        ProductId::parse(product).is_ok_and(|id| self.launcher.is_checked(&id))
+    }
+
+    pub fn licensed_products(&self) -> Vec<String> {
+        INSTALLABLE
+            .iter()
+            .filter(|p| self.needs_licence(p))
+            .map(|p| (*p).to_owned())
+            .collect()
+    }
+
+    /// Takes over what the account's licences are now, `None` if not known.
+    pub fn set_licences(&self, licences: Option<Vec<Licence>>) {
+        *self.licences.lock().unwrap_or_else(|e| e.into_inner()) = licences;
+        let entries = self.entries();
+        for product in entries.keys() {
+            self.emit(product, &entries);
         }
     }
 
@@ -957,7 +1001,9 @@ impl<P: Spawn + 'static> Library<P> {
         match self.versions(product).get(version) {
             Availability::Available => Ok(()),
             Availability::NotYet => Err(UiError::new(ErrorKind::Unavailable, NOT_YET)),
-            Availability::NotIncluded => Err(UiError::new(ErrorKind::Unavailable, NOT_INCLUDED)),
+            Availability::NotIncluded => Err(UiError::new(ErrorKind::Licence, NOT_INCLUDED)),
+            Availability::NoLicence => Err(UiError::new(ErrorKind::Licence, NO_LICENCE)),
+            Availability::Unchecked => Err(UiError::new(ErrorKind::LicenceCheck, NOT_CHECKED)),
         }
     }
 
