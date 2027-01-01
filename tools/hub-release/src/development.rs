@@ -104,6 +104,12 @@ struct Permission {
     epochs: Vec<Epoch>,
 }
 
+/// Whether what ends at `until` ends too soon to upload it now. The uploader's
+/// own rule: what it would refuse must not count as an upload to finish.
+fn too_late(until: u64, now: u64) -> bool {
+    now.saturating_add(upload::TO_SPARE) >= until
+}
+
 fn permission(keys: &Snapshot, product: &str, now: u64) -> Result<Permission, Error> {
     let renew = "The owner renews it with `hub-keys authorise --role development` (docs/keys.md)";
     let (epoch, key) = keys
@@ -130,11 +136,15 @@ fn permission(keys: &Snapshot, product: &str, now: u64) -> Result<Permission, Er
                 utc_date(from)
             ));
         }
-        if now >= until {
+        // The uploader refuses it from then on, so nothing is asked or signed.
+        if too_late(until, now) {
+            let ends = if now >= until {
+                format!("ended on {}", utc_date(until))
+            } else {
+                "ends within the hour".to_owned()
+            };
             return Err(refuse!(
-                "{what} ended on {}, so hubs would refuse this build. Nothing was published. \
-                 {renew}",
-                utc_date(until)
+                "{what} {ends}, so hubs would refuse this build. Nothing was published. {renew}"
             ));
         }
     }
@@ -397,8 +407,12 @@ fn finish(
 ) -> Result<Outcome, Error> {
     let Some((last, state)) = current.waiting(allowed, (services.clock)()) else {
         return Err(refuse!(
-            "nothing signed for {} waits for its upload; there is nothing to finish",
-            track.product
+            "nothing signed for {} waits for its upload; there is nothing to finish.{}",
+            track.product,
+            match current.history.last() {
+                Some(last) => format!(" {} is the current build", last.record.build_id()),
+                None => String::new(),
+            }
         ));
     };
     let build = last.record.build_id().as_str().to_owned();
@@ -449,7 +463,9 @@ fn send(
         e => refuse!(
             "{e}\nThe build is signed, but not all of it is uploaded. Finish it soon with \
                  --finish {} instead of --package or --again: if only the last file is missing, \
-                 nobody can install or update until then (#103). Installed builds keep starting",
+                 nobody can install or update until then (#103). Installed builds keep starting. \
+                 If only the bucket's last answer was lost, the build is published already, and \
+                 --finish says that nothing waits",
             track.product
         ),
     })
@@ -582,6 +598,8 @@ impl Current {
             Err("the key that signed it was replaced".to_owned())
         } else if record.expires_at() <= now {
             Err(format!("it expired on {}", utc_date(record.expires_at())))
+        } else if too_late(record.expires_at(), now) {
+            Err("it expires within the hour".to_owned())
         } else if let Err(e) = upload::check_content(&self.out, record) {
             Err(format!("it isn't all in the publish folder any more: {e}"))
         } else {

@@ -300,6 +300,13 @@ impl World {
     }
 
     fn hub_at(&self, now: u64) -> (String, Position, BTreeMap<String, Vec<u8>>) {
+        self.try_hub_at(now).unwrap()
+    }
+
+    fn try_hub_at(
+        &self,
+        now: u64,
+    ) -> Result<(String, Position, BTreeMap<String, Vec<u8>>), String> {
         let service = TempDir::new("service");
         for (key, object) in self.bucket.objects() {
             let path = service.join(&key);
@@ -318,15 +325,16 @@ impl World {
             .build()
             .unwrap();
         runtime.block_on(async {
-            let evidence = fetch_evidence(&source, &track, &options).await.unwrap();
+            let evidence = fetch_evidence(&source, &track, &options).await;
+            let evidence = evidence.map_err(|e| format!("{e:?}"))?;
             let accepted = Trust::new(Embedded::parse(&self.embedded).unwrap(), &self.floor)
                 .accept(&track, &evidence, now + 60)
-                .unwrap();
+                .map_err(|e| format!("{e:?}"))?;
             let staging = service.join("staging");
             let staged = stage(Arc::new(source), &accepted, &staging, &options, None);
             let files = common::tree(staged.await.unwrap().build_root());
             let record = accepted.record();
-            (record.build_id().to_string(), record.position(), files)
+            Ok((record.build_id().to_string(), record.position(), files))
         })
     }
 }
@@ -544,6 +552,7 @@ fn an_upload_that_stopped_is_finished_before_anything_else() {
     world.publish(&first, "0.3.0-aaaaaaa");
     let error = world.refusal(finish(), None);
     assert!(error.contains("nothing to finish"), "{error}");
+    assert!(error.contains("0.3.0-aaaaaaa is the current"), "{error}");
 
     let record = "releases/medsim/development/windows-x86_64/history/";
     world.bucket.fault("PUT", record, Action::Status(503), 100);
@@ -639,7 +648,7 @@ fn a_build_that_changes_after_its_check_is_never_signed() {
 fn a_permission_that_ends_while_1password_waits_signs_nothing() {
     let world = World::new("release-waits");
     let folder = world.package('a', "x");
-    let now = Rc::new(Cell::new(NOW + 90 * DAY - 1));
+    let now = Rc::new(Cell::new(NOW + 90 * DAY - 3601));
     let later = now.clone();
     *world.meanwhile.borrow_mut() = Some(Box::new(move |_| later.set(NOW + 90 * DAY)));
     let request = Request {
@@ -866,7 +875,7 @@ fn a_build_that_expires_during_its_upload_never_becomes_current() {
         let reads = Cell::new(0);
         let clock = || {
             reads.set(reads.get() + 1);
-            if reads.get() > after { end } else { end - 1 }
+            if reads.get() > after { end } else { end - 3601 }
         };
         let done = world.run_at(finish(), None, NOW).unwrap();
         let Outcome::Checked(code) = done else {
@@ -891,7 +900,7 @@ fn a_build_that_expires_during_its_upload_never_becomes_current() {
         if world.bucket.get(record).is_some() {
             end
         } else {
-            end - 1
+            end - 3601
         }
     };
     let Outcome::Checked(code) = world.run_at(finish(), None, NOW).unwrap() else {
@@ -944,8 +953,58 @@ fn a_build_that_expires_within_the_hour_is_not_uploaded() {
     world.bucket.clear_log();
     let late = NOW + 30 * DAY - 1800;
     let error = world.run_at(finish(), Some("0.3.0-bbbbbbb"), late);
-    assert!(error.unwrap_err().to_string().contains("about to"));
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("expires within the hour"), "{error}");
     assert!(world.bucket.log().iter().all(|l| l.method != "PUT"));
+    // One that can't be finished doesn't stand in the way either.
+    let yes = Some("0.3.0-aaaaaaa");
+    world.run_at(again("0.3.0-aaaaaaa"), yes, late).unwrap();
+    assert_eq!(world.hub_at(late).0, "0.3.0-aaaaaaa");
+}
+
+/// Nothing is asked, taken or signed for what couldn't be uploaded, and the
+/// answer is to renew the permission, whatever was asked for.
+#[test]
+fn nothing_is_published_in_the_permissions_last_hour() {
+    let world = World::new("release-last-permission");
+    let first = world.package('a', "x");
+    let signed_late = NOW + 80 * DAY;
+    let yes = Some("0.3.0-aaaaaaa");
+    world.run_at(from(&first), yes, signed_late).unwrap();
+    let (opened, objects) = (world.opened.get(), world.bucket.objects());
+    for left in [3600, 1800, 1] {
+        for what in [
+            from(&world.package('b', "y")),
+            again("0.3.0-aaaaaaa"),
+            finish(),
+        ] {
+            let error = world.run_at(what, None, NOW + 90 * DAY - left).unwrap_err();
+            let error = error.to_string();
+            assert!(error.contains("permission ends within the hour"), "{error}");
+            assert!(error.contains("hub-keys authorise"), "{error}");
+        }
+    }
+    assert_eq!(world.opened.get(), opened);
+    assert_eq!(world.bucket.objects(), objects);
+}
+
+/// The last file arrived, but the bucket's answer to that got lost.
+#[test]
+fn a_lost_last_answer_is_told_from_a_stopped_upload() {
+    let world = World::new("release-lost-answer");
+    world.publish(&world.package('a', "x"), "0.3.0-aaaaaaa");
+    let current = "releases/medsim/development/windows-x86_64/release.json";
+    world
+        .bucket
+        .fault("PUT", current, Action::ApplyThenDrop, 100);
+    let second = from(&world.package('b', "y"));
+    let error = world.run_at(second, Some("0.3.0-bbbbbbb"), NOW);
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("published already"), "{error}");
+    world.bucket.clear_faults();
+    let error = world.refusal(finish(), None);
+    assert!(error.contains("0.3.0-bbbbbbb is the current"), "{error}");
+    assert_eq!(world.hub().0, "0.3.0-bbbbbbb");
 }
 
 #[test]
@@ -1075,6 +1134,7 @@ fn a_yes_is_to_one_publish() {
 enum Then {
     Nothing,
     KeyReplaced,
+    LastHour,
     Expired,
 }
 
@@ -1088,23 +1148,40 @@ enum Stop {
     Here(usize),
 }
 
-/// The objects that publishing a second build writes, in order.
-fn written() -> Vec<String> {
+/// The objects that publishing a second build writes, in order. With
+/// `new_key`, it is the first one after the key was replaced, so the new root
+/// and permission are among them.
+fn written(new_key: bool) -> Vec<String> {
     let world = World::new("release-writes");
     world.publish(&world.package('a', "x"), "0.3.0-aaaaaaa");
+    if new_key {
+        world.replace_key();
+    }
     world.bucket.clear_log();
     world.publish(&world.package('b', "y"), "0.3.0-bbbbbbb");
     let log = world.bucket.log();
     let puts = log.iter().filter(|l| l.method == "PUT");
     let keys: Vec<String> = puts.map(|l| l.key.clone()).collect();
     assert!(keys.len() > 8, "{keys:?}");
+    for of_keys in [
+        "roots/2.sig",
+        "roots/2.json",
+        "key-auth.json",
+        "key-auth.sig",
+    ] {
+        let written = keys.iter().any(|k| k.ends_with(of_keys));
+        assert_eq!(written, new_key, "{of_keys}: {keys:?}");
+    }
+    // A root without its signature would stop every hub.
+    let root = |end: &str| keys.iter().position(|k| *k == format!("roots/2.{end}"));
+    assert!(!new_key || root("sig") < root("json"), "{keys:?}");
     keys
 }
 
 /// However publishing the second build stopped, and whatever came after, that
 /// build or the one before can be published, by what the command itself says.
-fn recovers(then: Then) {
-    let stops = written()
+fn recovers(new_key: bool, then: Then) {
+    let stops = written(new_key)
         .into_iter()
         .map(Stop::Bucket)
         .chain((1..4).map(Stop::Here));
@@ -1113,17 +1190,20 @@ fn recovers(then: Then) {
         for stop in stops {
             for way in ["the same", "the one before"] {
                 let stop = stop.clone();
-                scope.spawn(move || recovers_from(stop, then, way));
+                scope.spawn(move || recovers_from(stop, new_key, then, way));
             }
         }
     });
 }
 
-fn recovers_from(stop: Stop, then: Then, way: &str) {
-    let label = format!("{stop:?}, {then:?}, {way}");
+fn recovers_from(stop: Stop, new_key: bool, then: Then, way: &str) {
+    let label = format!("{stop:?}, new key {new_key}, {then:?}, {way}");
     let world = World::new("release-stop");
     let (first, second) = (world.package('a', "x"), world.package('b', "y"));
     world.publish(&first, "0.3.0-aaaaaaa");
+    if new_key {
+        world.replace_key();
+    }
     let track = world.track();
     let files = ["release.sig", "release.json"].map(|name| track.join(name));
     let before = files.clone().map(|path| fs::read(path).unwrap());
@@ -1135,9 +1215,20 @@ fn recovers_from(stop: Stop, then: Then, way: &str) {
     let yes = Some("0.3.0-bbbbbbb");
     world.run_at(from(&second), yes, NOW).expect_err(&label);
     world.bucket.clear_faults();
+    // Installs and updates go on with the build before, except in two cases:
+    // hubs know that its key was replaced, or the current pair is half written.
+    let has = |key: &str| world.bucket.get(key).is_some();
+    let half = matches!(&stop, Stop::Bucket(key) if key.ends_with("/release.json"));
+    let now = world.try_hub_at(NOW).map(|(build, ..)| build);
+    if half || has("roots/2.json") {
+        now.expect_err(&label);
+    } else {
+        assert_eq!(now.as_deref(), Ok("0.3.0-aaaaaaa"), "{label}");
+    }
     if let Stop::Here(written) = stop {
         if written < 2 {
-            fs::remove_file(track.join("history/3-2.json")).unwrap();
+            let record = if new_key { "4-1.json" } else { "3-2.json" };
+            fs::remove_file(track.join("history").join(record)).unwrap();
         }
         for (path, bytes) in files.iter().zip(before).skip(written.saturating_sub(2)) {
             fs::write(path, bytes).unwrap();
@@ -1145,6 +1236,7 @@ fn recovers_from(stop: Stop, then: Then, way: &str) {
     }
 
     let now = match then {
+        Then::LastHour => NOW + 30 * DAY - 1800,
         Then::Expired => NOW + 31 * DAY,
         _ => NOW,
     };
@@ -1185,15 +1277,30 @@ fn recovers_from(stop: Stop, then: Then, way: &str) {
 
 #[test]
 fn every_stop_can_be_recovered_from() {
-    recovers(Then::Nothing);
+    recovers(false, Then::Nothing);
 }
 
 #[test]
 fn every_stop_can_be_recovered_from_with_a_new_key() {
-    recovers(Then::KeyReplaced);
+    recovers(false, Then::KeyReplaced);
+}
+
+#[test]
+fn every_stop_can_be_recovered_from_in_its_last_hour() {
+    recovers(false, Then::LastHour);
 }
 
 #[test]
 fn every_stop_can_be_recovered_from_after_it_expired() {
-    recovers(Then::Expired);
+    recovers(false, Then::Expired);
+}
+
+#[test]
+fn every_stop_after_a_new_key_can_be_recovered_from() {
+    recovers(true, Then::Nothing);
+}
+
+#[test]
+fn every_stop_after_a_new_key_can_be_recovered_from_in_its_last_hour() {
+    recovers(true, Then::LastHour);
 }

@@ -41,7 +41,9 @@ Positions only go up, so the earlier build gets a new, higher one and reaches pl
 
 The build is signed by then. Run the command with `--finish <product>` instead of `--package`, `--launch-keys` and `--min-hub-version`, and then with the code it prints. Do it soon: if only the last file is missing, nobody can install or update until then (#103). Installed builds keep starting.
 
-It can't be finished once its key was replaced or its 30 days are over. `--finish` says so, and then `--package` or `--again` takes its place at a new position.
+It can't be finished once its key was replaced or less than an hour of its 30 days is left. `--finish` says so, and then `--package` or `--again` takes its place at a new position. In the last hour of the key's permission nothing can be published until the owner has renewed it.
+
+If only the bucket's last answer was lost, the build is published although the command reports an error. `--finish` then says that nothing waits, and names the current build.
 
 ## What it refuses
 
@@ -51,7 +53,7 @@ It can't be finished once its key was replaced or its 30 days are over. `--finis
 | A program built for another track, with other launch keys, with fewer than two, or with a test key (any ID with "test" in it) | It wouldn't start, or would accept what it must not |
 | A program that wasn't shown to refuse a start without a good pass | The packaging step tries that on the finished program, because it needs Windows |
 | A file with the path of somebody's home folder in it (`hub-publish`, for every product) | It would say who built it |
-| Anything once the Development key's 90 days are over, with a warning from 21 days before | Hubs would refuse the build ([ADR 0006](../../docs/adr/0006-key-custody.md)) |
+| Anything once less than an hour of the Development key's 90 days is left, with a warning from 21 days before | Hubs would refuse the build ([ADR 0006](../../docs/adr/0006-key-custody.md)) |
 | Another `--out` folder than the one the bucket's builds were published from | Only that folder has the records of what was published, and can pull a build back |
 | A position that was taken before | Each one is taken in the bucket (`locks/positions/…`) before anything is signed for it, and never given back. So no two records get the same position, whatever folder or PC they were signed from. A publish that stops after that leaves a gap, which does no harm |
 | A yes to anything else than this publish | What was checked is what gets published |
@@ -69,4 +71,4 @@ The Development key goes from 1Password to this program through a pipe and is wi
 
 ## Tests
 
-`tests/development.rs` runs the whole way with throwaway keys and an in-process fake of the bucket: package, sign, upload, then what a hub accepts and downloads. It covers an update, pulling one back, a leaked key, an upload that stops before each object it writes, with the key replaced or the build expired since or not, and a package that changes while it is being published.
+`tests/development.rs` runs the whole way with throwaway keys and an in-process fake of the bucket: package, sign, upload, then what a hub accepts and downloads. It covers an update, pulling one back, a leaked key, an upload that stops before each object it writes, with the key replaced before or since, or the build expired or about to, and a package that changes while it is being published.

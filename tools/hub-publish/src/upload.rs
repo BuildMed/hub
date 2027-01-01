@@ -574,17 +574,18 @@ fn read_local(req: &UploadRequest) -> Result<LocalTrack, UploadError> {
     for (root, json, sig) in roots {
         let n = root.version();
         let folder = evidence.join("roots");
-        small(
-            format!("roots/{n}.json"),
-            Kind::Immutable,
-            folder.join(format!("{n}.json")),
-            json,
-        );
+        // Hubs look for the JSON, and then need the signature.
         small(
             format!("roots/{n}.sig"),
             Kind::Immutable,
             folder.join(format!("{n}.sig")),
             sig,
+        );
+        small(
+            format!("roots/{n}.json"),
+            Kind::Immutable,
+            folder.join(format!("{n}.json")),
+            json,
         );
     }
     small(
