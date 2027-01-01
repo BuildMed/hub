@@ -50,6 +50,9 @@ jobs:
           rustup target add wasm32-unknown-unknown
           rustup component add rust-src rust-docs
           rustc --version
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-about@0.9.3
       # With the very Rust that builds: its standard library ships too, and its notices must be the ones in the installer.
       - name: Licences of what ships, as a release needs them
         run: python -I scripts/licences.py check --release

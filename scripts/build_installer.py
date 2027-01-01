@@ -479,6 +479,11 @@ def build(release: bool = False) -> int:
         values = release_values()
         if not values:
             return 2
+        # Trunk brings a lock file up to date before it builds, even with `--locked`. This one only looks.
+        look = ["cargo", "metadata", "--locked", "--format-version", "1"]
+        if subprocess.run(look, cwd=ROOT, stdout=subprocess.DEVNULL).returncode != 0:
+            print("build_installer: Cargo.lock isn't up to date, so the commit can't be built as it is", file=sys.stderr)
+            return 2
     for files in outputs():
         for path in files:
             path.unlink()
@@ -488,7 +493,7 @@ def build(release: bool = False) -> int:
     # From apps/hub: at the repo root, the Tauri CLI takes worker/package.json as the frontend.
     command = ["cargo", "tauri", "build"]
     if release:
-        # A lock file that isn't up to date fails, in the UI's build as well, instead of being changed.
+        # What is built is what the lock file says, in the UI as well.
         command += ["--", "--locked"]
         env["TRUNK_BUILD_LOCKED"] = "true"
     if subprocess.run(command, cwd=ROOT / "apps/hub", env=env).returncode != 0:

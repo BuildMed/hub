@@ -314,6 +314,7 @@ class Bundling(unittest.TestCase):
         self.hub = self.write("target/release/BuildMed Hub.exe")
         self.write("licenses/THIRD-PARTY-NOTICES.txt", b"checked")
         self.calls = []
+        self.stale = 0
         self.packed = {"BuildMed Hub.exe": b"", "hub-anchor.exe": b"", "uninstall.exe": b""}
         self.packed["THIRD-PARTY-NOTICES.txt"] = b"checked"
         for notice in (b.ROOT / "licenses/extra").glob("nsis*.txt"):
@@ -349,6 +350,8 @@ class Bundling(unittest.TestCase):
             if args[0] == "git":
                 # `changes` are there before the build, and `changed` is what it leaves.
                 return subprocess.CompletedProcess(args, 0, changed if self.calls else changes)
+            if args[1] == "metadata":
+                return subprocess.CompletedProcess(args, self.stale)
             self.env = env
             self.calls.append(args)
             for name, data in outputs:
@@ -461,6 +464,11 @@ class Bundling(unittest.TestCase):
         for name in ("BUILDMED_HUB_WORKER_URL", "TAURI_CONFIG", "CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS", "TRUNK_BUILD_LOCKED"):
             with mock.patch.dict(os.environ, {name: "x"}):
                 self.assertEqual(self.release(b""), 2, name)
+        self.assertEqual(self.calls, [])
+
+    def test_a_release_with_a_stale_lock_file_isnt_built(self):
+        self.stale = 101
+        self.assertEqual(self.release(b""), 2)
         self.assertEqual(self.calls, [])
 
     def test_a_release_build_changes_nothing_in_the_checkout(self):
