@@ -28,13 +28,31 @@ test("each configured key is an Ed25519 public key under a valid ID", () => {
 });
 
 test("the API runbook installs the same bindings as wrangler.toml", () => {
-  const [, json] = readFileSync(`${root}/DEPLOY.md`, "utf8").match(/```json\n(\s*\{\s*"main_module"[\s\S]*?)```/);
+  const [, json] = readFileSync(`${root}/DEPLOY.md`, "utf8").match(/```json\r?\n(\s*\{\s*"main_module"[\s\S]*?)```/);
   const metadata = JSON.parse(json);
   const bindings = Object.fromEntries(metadata.bindings.map((b) => [b.name, b]));
   assert.deepEqual(Object.keys(bindings).sort(), ["BUILDS", "LICENCE_PASS_KEYS", "TESTER_KEYS"]);
+  assert.equal(bindings.LICENCE_PASS_KEYS.type, "json");
   assert.deepEqual(bindings.LICENCE_PASS_KEYS.json, { ...keys });
   assert.equal(bindings.BUILDS.bucket_name, config.r2_buckets[0].bucket_name);
   assert.equal(metadata.compatibility_date, config.compatibility_date);
+});
+
+test("the Worker takes a pass under each configured ID from the holder of its key", async () => {
+  for (const kid of Object.keys(keys)) {
+    // A throwaway pair in the key's place: only the portal can sign for the real one.
+    const portal = issuer();
+    const control = await startWorker({ keys: { [kid]: Object.values(portal.keys)[0] } });
+    try {
+      await control.bucket.put("roots/1.json", "evidence");
+      const authorization = "Bearer " + portal.token({}, { kid });
+      const response = await control.fetch("/roots/1.json", { headers: { authorization } });
+      assert.equal(response.status, 200);
+      assert.equal(await response.text(), "evidence");
+    } finally {
+      await control.mf.dispose();
+    }
+  }
 });
 
 test("the Worker can read each key, and refuses what it didn't sign", async () => {

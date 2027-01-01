@@ -107,18 +107,27 @@ The first key, `download-2026a`, is in `wrangler.toml` and in step 4 below; `tes
 
 An upload replaces the code and every binding at once, and goes live within seconds. It needs the chief of staff's word for that one deployment.
 
-1. **Note what is live:** `GET /accounts/<account>/workers/scripts/buildmed-hub-worker/deployments` gives the version ID to go back to, and `…/settings` the bindings. They must be the ones in step 4, apart from what the update changes.
-2. **Check before.** With a tester key as in step 7, note the status, `content-length` and SHA-256 of `releases/hub-test-app/stable/windows-x86_64/release.json`, its descriptor and one chunk, plus a ranged request (`Range: bytes=0-99`) for that chunk.
+1. **Note what is live:** the first entry of `GET /accounts/<account>/workers/scripts/buildmed-hub-worker/deployments` must give one version 100% of the traffic. Its `version_id` is the one to go back to. Note `…/settings` too: the bindings must be the ones in step 4, apart from what the update changes.
+2. **Check before.** With a tester key as in step 7, every one of these must succeed, and carry `buildmed-hub-worker: 1`. Don't go on otherwise. Keep the SHA-256 of each body:
+   - `releases/hub-test-app/stable/windows-x86_64/release.json`, its descriptor and one chunk → `200`. The descriptor's and the chunk's contents are what their names say;
+   - that chunk with `Range: bytes=0-99` → `206`, `Content-Range: bytes 0-99/<size>`, and its first 100 bytes;
+   - `release.json` without a key → `401 key_missing`.
 3. **Build and upload** as in steps 3 and 4, from the commit on `main` that was approved.
-4. **Check after.** The requests of step 2 give the same answers, and without a key `release.json` still gives `401 key_missing`. For the pass support:
-   - `curl -sS -H 'Authorization: Bearer a.b.c' "$W/roots/1.json"` → `401 pass_invalid` (the version before it said `key_missing`);
-   - `…/settings` lists `LICENCE_PASS_KEYS` with exactly the keys in `wrangler.toml`;
-   - Workers Logs show no `Invalid LICENCE_PASS_KEYS`. They replace the `Authorization` header's value with `REDACTED` ([Workers Logs, "Fetch request data"](https://developers.cloudflare.com/workers/observability/logs/workers-logs/)).
-5. **Anything else than that: roll back** to the version from step 1, then look for the cause.
+4. **Check after,** once the deployments list shows the new version with 100%. Each request of step 2 must succeed again in the same way, with the same bodies. For the pass support:
+   - `…/settings` lists `LICENCE_PASS_KEYS`, of type `json`, with exactly the keys in `wrangler.toml`;
+   - a pass in the right form that nobody signed makes the Worker read the key, and is refused with `401 pass_invalid` (the version before passes said `key_missing`):
 
-A real pass is tried afterwards, with "Enabling licence passes at go-live", step 3.
+     ```sh
+     b64() { base64 -w0 | tr '+/' '-_' | tr -d '='; }
+     H=$(printf '{"alg":"EdDSA","typ":"buildmed-licence-pass+jwt","kid":"download-2026a"}' | b64)
+     curl -sS -H "Authorization: Bearer $H.$(printf '{}' | b64).$(head -c 64 /dev/zero | b64)" "$W/roots/1.json"
+     ```
+   - after that, Workers Logs show no `Invalid LICENCE_PASS_KEYS`, which an unreadable key would leave. They replace the `Authorization` header's value with `REDACTED` ([Workers Logs, "Fetch request data"](https://developers.cloudflare.com/workers/observability/logs/workers-logs/)).
+5. **Anything else than that: roll back** to the version from step 1, repeat step 2, then look for the cause.
+
+None of this shows that the portal holds the other half of the key. Only a real pass does, so try one before anybody depends on it: "Enabling licence passes at go-live", step 3.
 
 ## Rolling back
 
 - A bad new version: `GET /accounts/<account>/workers/scripts/buildmed-hub-worker/deployments` lists them; deploy the previous version with `POST` to the same path and `{"strategy": "percentage", "versions": [{"version_id": "<id>", "percentage": 100}]}` (`npx wrangler rollback <id>` does the same). A version keeps its own code and bindings, so going back before `LICENCE_PASS_KEYS` turns passes off and leaves tester keys working.
-- Stopping all downloads at once: `POST …/workers/scripts/buildmed-hub-worker/subdomain` with `{"enabled": false}`. Deleting the script (`DELETE …/workers/scripts/buildmed-hub-worker`) also works, but the KV namespace and the bucket stay either way.
+- Stopping all downloads at once: find the domain's ID with `GET /accounts/<account>/workers/domains?hostname=dl.buildmed.org`, then `DELETE /accounts/<account>/workers/domains/<id>` ([custom domains](https://developers.cloudflare.com/api/resources/workers/subresources/domains/)). `workers.dev` is off already, so nothing is left that answers. Step 5 attaches it again. Deleting the script (`DELETE …/workers/scripts/buildmed-hub-worker`) also works, but the KV namespace and the bucket stay either way.
