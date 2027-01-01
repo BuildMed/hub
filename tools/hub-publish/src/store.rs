@@ -110,6 +110,9 @@ impl std::error::Error for StoreError {}
 pub trait ObjectStore {
     /// The bucket's name.
     fn bucket(&self) -> &str;
+    /// The address it is reached at. Another account can have a bucket of the
+    /// same name.
+    fn endpoint(&self) -> &str;
     fn head(&self, key: &str) -> Result<Option<ObjectInfo>, StoreError>;
     /// The object's bytes, or `None` if nothing is stored. More than `limit`
     /// bytes is [`StoreError::TooLarge`].
@@ -474,6 +477,10 @@ impl S3Store {
 impl ObjectStore for S3Store {
     fn bucket(&self) -> &str {
         &self.config.bucket
+    }
+
+    fn endpoint(&self) -> &str {
+        self.config.endpoint.as_str()
     }
 
     fn head(&self, key: &str) -> Result<Option<ObjectInfo>, StoreError> {

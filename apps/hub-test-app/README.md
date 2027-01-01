@@ -43,7 +43,20 @@ The folder then holds `hub-test-app.exe`, that version's files and `THIRD-PARTY-
 python -I scripts/package_test_app.py v1 <new folder outside the repo>
 ```
 
-It builds the app, stages it as above, and writes `<folder>.files.txt` and `<folder>.build.json`. The build ID is the version and the commit, such as `1.0.0-0123abc`. The **Test App package** workflow does the same on GitHub's Windows machine, started by hand on `main`, and has GitHub attest the lists. Anyone signed in to GitHub can download what it keeps, so a run needs the captain's word.
+It builds the app, stages it as above, and writes `<folder>.files.txt` and `<folder>.build.json`. The build ID is the version and the commit, such as `1.0.0-0123abc`. The **Test App package** workflow does the same on GitHub's Windows machine, started by hand on `main`, and has GitHub attest the lists. Anyone signed in to GitHub can download what it keeps for 3 days, which the owner allowed for this app only (2027-01-01).
+
+**Before publishing what the workflow made, check where it comes from.** Anyone can make a run with an artifact of the same name from a fork, and `hub-release` doesn't look at the attestation:
+
+```sh
+gh run download <run> --repo BuildMed/hub --name test-app --dir packages && cd packages
+for f in v1.files.txt v1.build.json; do
+  gh attestation verify "$f" --bundle attestation.jsonl --repo BuildMed/hub \
+    --signer-workflow BuildMed/hub/.github/workflows/test-app.yml \
+    --source-ref refs/heads/main --source-digest <commit> --deny-self-hosted-runners && echo "$f is good"
+done
+```
+
+Publish only when both are good. The list names every file of the package by its SHA-256, and `hub-release` checks the files against it.
 
 ## Notices
 

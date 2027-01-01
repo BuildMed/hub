@@ -78,8 +78,8 @@ struct World {
     /// What happens while it is being opened, once.
     meanwhile: RefCell<Option<Meanwhile>>,
     bucket: FakeS3,
-    /// What the bucket is called.
-    bucket_name: Cell<&'static str>,
+    /// The bucket's address and name.
+    place: Cell<(&'static str, &'static str)>,
     public: RefCell<PathBuf>,
     /// The keys in the hub.
     embedded: Vec<u8>,
@@ -140,7 +140,7 @@ impl World {
             opened: Cell::new(0),
             meanwhile: RefCell::default(),
             bucket: FakeS3::start(),
-            bucket_name: Cell::new("builds"),
+            place: Cell::new(PLACE),
             embedded: fs::read(public.join(EMBEDDED_JSON)).unwrap(),
             public: RefCell::new(public),
             said: RefCell::default(),
@@ -238,7 +238,7 @@ impl World {
             kv_reads_today: 0,
         };
         let services = Services {
-            store: &Named(self.bucket.store(), self.bucket_name.get()),
+            store: &Named(self.bucket.store(), self.place.get()),
             usage: &usage,
             keys: &keys,
             clock,
@@ -1082,12 +1082,18 @@ fn two_folders_at_once_leave_one_that_works() {
     assert_eq!(world.hub().0, "0.3.0-ccccccc");
 }
 
-/// The fake bucket under another name.
-struct Named(S3Store, &'static str);
+/// Where the fake bucket says it is.
+const PLACE: (&str, &str) = ("https://one.example", "builds");
+
+/// The fake bucket at another address or under another name.
+struct Named(S3Store, (&'static str, &'static str));
 
 impl ObjectStore for Named {
     fn bucket(&self) -> &str {
-        self.1
+        self.1.1
+    }
+    fn endpoint(&self) -> &str {
+        self.1.0
     }
     fn head(&self, key: &str) -> Result<Option<ObjectInfo>, StoreError> {
         self.0.head(key)
@@ -1141,10 +1147,12 @@ fn a_yes_is_to_one_publish() {
         },
         &yes,
     );
-    // Another bucket.
-    world.bucket_name.set("another");
-    refused(from(&first), &yes);
-    world.bucket_name.set("builds");
+    // Another bucket, or one of that name somewhere else.
+    for place in [(PLACE.0, "another"), ("https://two.example", PLACE.1)] {
+        world.place.set(place);
+        refused(from(&first), &yes);
+    }
+    world.place.set(PLACE);
     world.publish(&first, "0.3.0-aaaaaaa");
 
     // To finish an upload, and then to publish the same build again.

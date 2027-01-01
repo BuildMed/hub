@@ -111,7 +111,11 @@ fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
 
 fn run(args: &Args) -> Result<(), String> {
     let config = R2Config::load(args.credentials.as_deref(), |name| std::env::var(name).ok())?;
-    println!("Bucket: {}", config.bucket);
+    println!(
+        "Bucket: {} at {}",
+        config.bucket,
+        config.endpoint.host_str().unwrap_or_default()
+    );
     let store = S3Store::new(config, Retry::default())?;
     let keys = || -> Result<Box<dyn KeyStore>, hub_keys::Error> {
         let op = find_program("op")?;

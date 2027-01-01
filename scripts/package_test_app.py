@@ -6,7 +6,8 @@
 It makes the folder a player gets, and beside it `<folder>.files.txt` and `<folder>.build.json`, in the form of
 tools/hub-release/README.md. Run it on Windows, where `hub-release` publishes for, and from a clean checkout: the build
 is named after the commit. rustc's `--remap-path-prefix` keeps this machine's folder names out of the program, as in
-build_installer.py, and the publishing step refuses one with a home folder in it.
+build_installer.py, and its search makes sure of it. Nothing is written beside the folder before every check has passed,
+so what a failed run leaves can't be published.
 """
 
 import hashlib
@@ -30,6 +31,21 @@ def run(*args: str, **options) -> str:
     return subprocess.run(args, cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True, **options).stdout.strip()
 
 
+def bash() -> str | None:
+    """Git's own bash on Windows, where the first one on `PATH` can be WSL's, which has other paths."""
+    if os.name != "nt":
+        return shutil.which("bash")
+    for folder in Path(run("git", "--exec-path")).parents:
+        if (folder / "bin/bash.exe").is_file():
+            return str(folder / "bin/bash.exe")
+    return None
+
+
+def unmarked(program: Path) -> bool:
+    """Whether the program says nothing about this machine."""
+    return build_installer.check([program], {what: path for path, what in build_installer.build_folders()})
+
+
 def build() -> Path:
     """The program, built afresh by this commit's sources."""
     program = ROOT / "target/release" / PROGRAM
@@ -44,6 +60,10 @@ def sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def version_of(folder: Path) -> str:
+    return (folder / "version.txt").read_text(encoding="utf-8").strip()
+
+
 def describe(folder: Path, commit: str, toolchain: str) -> None:
     """Writes the list of files and the facts beside `folder`."""
     files = {p.relative_to(folder).as_posix(): p for p in folder.rglob("*") if p.is_file()}
@@ -54,7 +74,7 @@ def describe(folder: Path, commit: str, toolchain: str) -> None:
         "track": TRACK,
         # It starts without a launch pass.
         "keys": [],
-        "version": (folder / "version.txt").read_text(encoding="utf-8").strip(),
+        "version": version_of(folder),
         "commit": commit,
         "program": {"path": PROGRAM, "sha256": sha256(files[PROGRAM]), "size": files[PROGRAM].stat().st_size},
         "toolchain": toolchain,
@@ -85,20 +105,21 @@ def main(args: list[str]) -> int:
     if run("git", "status", "--porcelain", "--untracked-files=all"):
         print("package_test_app: the build is named after a commit, and this checkout has changes", file=sys.stderr)
         return 2
-    bash = shutil.which("bash")
-    if not bash:
+    shell = bash()
+    if not shell:
         print("package_test_app: bash is needed (Git for Windows has it)", file=sys.stderr)
         return 2
     commit = run("git", "rev-parse", "HEAD")
     program = build()
-    run(bash, "scripts/stage-test-app.sh", version, program.as_posix(), folder.as_posix())
-    describe(folder, commit, run("rustc", "--version"))
-    shown = run(str(folder / PROGRAM), "--print-version")
-    facts = json.loads(beside(folder, ".build.json").read_text(encoding="utf-8"))
-    if shown != facts["version"]:
-        print(f"package_test_app: the program says it is {shown}, not {facts['version']}", file=sys.stderr)
+    run(shell, "scripts/stage-test-app.sh", version, program.as_posix(), folder.as_posix())
+    if not unmarked(folder / PROGRAM):
         return 1
-    print(f"package_test_app: {facts['version']}-{commit[:7]}, for {TRACK}")
+    shown, number = run(str(folder / PROGRAM), "--print-version"), version_of(folder)
+    if shown != number:
+        print(f"package_test_app: the program says it is {shown}, not {number}", file=sys.stderr)
+        return 1
+    describe(folder, commit, run("rustc", "--version"))
+    print(f"package_test_app: {number}-{commit[:7]}, for {TRACK}")
     return 0
 
 

@@ -19,6 +19,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import package_test_app as p
 
+REAL_BUILD, REAL_UNMARKED = p.build, p.unmarked
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 
 
@@ -29,11 +30,13 @@ class Packaging(unittest.TestCase):
         self.out = Path(folder.name).resolve() / "app"
         self.changes = ""
         self.shown = "1.0.0"
+        self.clean = True
         self.built = 0
         for patch in (
             mock.patch.object(p, "run", self.run_command),
             mock.patch.object(p, "build", self.build),
-            mock.patch.object(p.shutil, "which", lambda name: name),
+            mock.patch.object(p, "bash", lambda: "bash"),
+            mock.patch.object(p, "unmarked", lambda program: self.clean),
             mock.patch.dict(os.environ, {k: v for k, v in os.environ.items() if not k.startswith(("CARGO_", "RUSTFLAGS"))}, clear=True),
         ):
             patch.start()
@@ -88,9 +91,35 @@ class Packaging(unittest.TestCase):
             self.assertEqual(self.package("v1", str(self.out.parent / "other")), 2)
         self.assertEqual(self.built, 0)
 
-    def test_a_program_that_shows_another_version_fails(self):
-        self.shown = "2.0.0"
-        self.assertEqual(self.package(), 1)
+    def test_a_program_that_fails_a_check_cant_be_published(self):
+        for shown, clean in (("2.0.0", True), ("1.0.0", False)):
+            self.shown, self.clean = shown, clean
+            with self.subTest(shown=shown, clean=clean):
+                self.out = self.out.with_name(f"app-{shown}")
+                self.assertEqual(self.package(), 1)
+                self.assertEqual([path.name for path in self.out.parent.iterdir() if path.is_file()], [])
+
+    def test_the_build_hides_this_machines_folders_and_is_searched_for_them(self):
+        folders = [(Path("/home/quvbert/.cargo"), "cargo")]
+        with tempfile.TemporaryDirectory() as root:
+            program = Path(root) / "target/release" / p.PROGRAM
+            program.parent.mkdir(parents=True)
+            program.write_bytes(b"an earlier build")
+            seen = {}
+
+            def cargo(*args, env):
+                self.assertFalse(program.exists())
+                seen.update(env)
+
+            with mock.patch.object(p, "ROOT", Path(root)), mock.patch.object(p, "run", cargo), \
+                    mock.patch.object(p.build_installer, "build_folders", lambda: folders):
+                self.assertEqual(REAL_BUILD(), program)
+                self.assertEqual(seen["CARGO_ENCODED_RUSTFLAGS"], f"--remap-path-prefix={folders[0][0]}=cargo")
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    for held, clean in ((b"", True), (str(folders[0][0]).encode(), False)):
+                        other = Path(root) / "program"
+                        other.write_bytes(held)
+                        self.assertEqual(REAL_UNMARKED(other), clean)
 
     def test_a_failed_step_stops_it(self):
         failed = subprocess.CalledProcessError(1, "cargo")

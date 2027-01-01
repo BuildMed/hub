@@ -9,6 +9,9 @@ on:
     paths:
       - .github/workflows/test-app.yml
       - apps/hub-test-app/**
+      - Cargo.lock
+      - Cargo.toml
+      - scripts/build_installer.py
       - scripts/package_test_app.py
       - scripts/stage-test-app.sh
 
