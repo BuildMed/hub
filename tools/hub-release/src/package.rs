@@ -24,6 +24,8 @@ use crate::{Error, refuse};
 /// Products that start only with a pass, so a build must know the public keys
 /// that sign one.
 const CHECKED: [&str; 1] = ["medsim"];
+/// The fewest starts without a good pass that the packaging step tries.
+const REFUSING_RUNS: u32 = 3;
 /// What a launch key made for tests is called.
 const TEST_KEY: &str = "launch-test-";
 /// Either text file is far smaller.
@@ -62,6 +64,8 @@ pub struct Facts {
     /// The whole commit it was built from.
     pub commit: String,
     pub program: Program,
+    /// For a product with the launch check.
+    refusing_runs: Option<RefusingRuns>,
     /// For people.
     #[serde(rename = "toolchain")]
     _toolchain: serde_json::Value,
@@ -73,6 +77,17 @@ pub struct Program {
     pub path: String,
     sha256: String,
     size: u64,
+}
+
+/// The packaging step's starts of this very program without a good pass. They
+/// need the system the product runs on, so they can't be repeated here.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RefusingRuns {
+    program_sha256: String,
+    runs: u32,
+    /// How many of them ended as they must.
+    refused: u32,
 }
 
 #[derive(Debug)]
@@ -135,6 +150,16 @@ impl Package {
                 "the program accepts passes signed with the test key {}. It must never go out",
                 test.id
             ));
+        }
+        if CHECKED.contains(&facts.product.as_str()) {
+            let shown = facts.refusing_runs.as_ref().is_some_and(|r| {
+                r.program_sha256 == program.sha256 && r.runs >= REFUSING_RUNS && r.refused == r.runs
+            });
+            if !shown {
+                return Err(refuse!(
+                    "the facts don't show that this program refuses to start without a good pass"
+                ));
+            }
         }
         match launch_keys {
             Some(wanted) => {

@@ -25,6 +25,7 @@ pub mod dev;
 pub mod encode;
 pub mod key;
 pub mod output;
+mod private;
 pub mod prune;
 pub mod publish;
 pub mod roots;

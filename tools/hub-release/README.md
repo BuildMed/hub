@@ -12,7 +12,7 @@ The steps around a release that a person runs by hand. Now: publishing a Develop
    |---|---|
    | `<folder>/` | Only what a player needs |
    | `<folder>.files.txt` | A line for each file, sorted by path: SHA-256, size and path, two spaces apart |
-   | `<folder>.build.json` | `schema` (1), `product`, `track`, `keys` (the launch keys in the program, each with `id` and `public`), `version`, `commit`, `program` (`path`, `sha256`, `size`) and `toolchain` |
+   | `<folder>.build.json` | `schema` (1), `product`, `track`, `keys` (the launch keys in the program, each with `id` and `public`), `version`, `commit`, `program` (`path`, `sha256`, `size`) and `toolchain`. For a product that starts only with a pass also `refusing_runs`: `program_sha256`, `runs` and `refused` |
 
 2. **Check it.** Without `--yes` nothing is signed or uploaded:
 
@@ -47,6 +47,8 @@ The build is signed by then. Run the command with `--finish <product>` instead o
 |---|---|
 | A package with a changed, missing or extra file | It isn't what was packaged |
 | A program built for another track, with other launch keys, or with a test key | It wouldn't start, or would accept what it must not |
+| A program that wasn't shown to refuse a start without a good pass | The packaging step tries that on the finished program, because it needs Windows |
+| A file with the path of somebody's home folder in it (`hub-publish`, for every product) | It would say who built it |
 | Anything once the Development key's 90 days are over, with a warning from 21 days before | Hubs would refuse the build ([ADR 0006](../../docs/adr/0006-key-custody.md)) |
 | Another `--out` folder than last time | Positions only go up, and only that folder knows them |
 | A build ID that was published already | Use `--again` |

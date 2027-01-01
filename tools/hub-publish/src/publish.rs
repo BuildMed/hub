@@ -120,6 +120,12 @@ pub enum PublishError {
         channel: String,
         stored: Position,
     },
+    /// A build file names somebody's home folder, as a compiler leaves it in
+    /// a program. Where it is, and not whose: this may be shown in public.
+    HomeFolder {
+        file: String,
+        at: usize,
+    },
     /// The track's history has no such build to publish again.
     UnknownBuild(String),
     /// R2 couldn't be read, or holds a chunk the publisher can't adopt (#16).
@@ -157,6 +163,12 @@ impl fmt::Display for PublishError {
                  sequence {}, with another descriptor; build IDs are immutable, so give this \
                  build a new one",
                 stored.epoch, stored.sequence
+            ),
+            Self::HomeFolder { file, at } => write!(
+                f,
+                "{file} holds the path of somebody's home folder, at byte {at:#x}. Build it again \
+                 with rustc's --remap-path-prefix for the home folder, Cargo's folder and the \
+                 checkout, as scripts/build_installer.py does"
             ),
             Self::UnknownBuild(id) => write!(f, "this track never published a build `{id}`"),
             Self::Remote(why) => f.write_str(why),
@@ -199,6 +211,15 @@ pub fn publish_with_remote(
     check_locations(build, out, key)?;
     let files = list_files(build)?;
     refuse_key_copies(&files, key)?;
+    for file in &files {
+        let bytes = fs::read(&file.path).map_err(io_at(&file.path))?;
+        if let Some(at) = crate::private::home_folder(&bytes) {
+            return Err(PublishError::HomeFolder {
+                file: file.name.clone(),
+                at,
+            });
+        }
+    }
     // Check every path, the launch entry and the record's fields before
     // storing anything, using placeholders: every file empty, with the digest
     // of no bytes, except the launch file, which gets one byte in one chunk,

@@ -156,6 +156,7 @@ impl World {
             "version": "0.3.0", "commit": letter.repeat(40),
             "program": {"path": "medsim.exe", "sha256": sha256(&program), "size": program.len()},
             "toolchain": {"rustc": "rustc 1.0.0"},
+            "refusing_runs": {"program_sha256": sha256(&program), "runs": 3, "refused": 3},
         });
         change(&mut facts);
         fs::write(folder.with_file_name(format!("{name}.files.txt")), list).unwrap();
@@ -336,7 +337,16 @@ fn a_package_must_be_what_was_packaged() {
     fs::remove_file(folder.join("notes.txt")).unwrap();
 
     type Change = fn(&mut Value);
-    let changes: [(Change, &str); 8] = [
+    let changes: [(Change, &str); 11] = [
+        (|f| f["refusing_runs"] = Value::Null, "refuses to start"),
+        (
+            |f| f["refusing_runs"]["refused"] = json!(2),
+            "refuses to start",
+        ),
+        (
+            |f| f["refusing_runs"]["program_sha256"] = json!("0".repeat(64)),
+            "refuses to start",
+        ),
         (
             |f| f["track"] = json!("stable/windows-x86_64"),
             "launch keys",
@@ -371,6 +381,22 @@ fn a_package_must_be_what_was_packaged() {
         let error = world.refusal(what, Some("0.3.0-aaaaaaa"));
         assert!(error.contains(why), "{error}");
     }
+}
+
+/// Whatever the product: `hub-publish` refuses it.
+#[test]
+fn a_build_that_says_who_made_it_is_refused() {
+    let world = World::new("release-home");
+    let folder = world.package('a', "x");
+    let path = ["MZ C:", "Users", "annexample", "src", "main.rs"].join("\\");
+    fs::write(folder.join("medsim.exe"), &path).unwrap();
+    world.describe(&folder, |_| {});
+    let yes = Some("0.3.0-aaaaaaa");
+    let error = world.run_at(from(&folder), yes, NOW).unwrap_err();
+    let error = error.to_string();
+    assert!(error.contains("medsim.exe holds the path"), "{error}");
+    assert!(!error.contains("annexample"), "{error}");
+    assert!(world.bucket.objects().is_empty());
 }
 
 #[test]

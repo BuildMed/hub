@@ -56,6 +56,11 @@ multiple-versions = "allow"
 wildcards = "deny"
 allow-wildcard-paths = true
 
+# Not a dependency now. With this feature it accepts altered signatures, and one crate asking for it turns it on for all.
+[[bans.features]]
+crate = "ed25519-dalek"
+deny = ["legacy_compatibility"]
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
