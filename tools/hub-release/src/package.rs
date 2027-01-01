@@ -10,12 +10,14 @@
 //! The folder must hold exactly the listed files. A stray or changed one means
 //! that it isn't what was packaged.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use hub_publish::private::HomeFolder;
+use hub_publish::{Listed, PublishError};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -24,10 +26,10 @@ use crate::{Error, refuse};
 /// Products that start only with a pass, so a build must know the public keys
 /// that sign one.
 const CHECKED: [&str; 1] = ["medsim"];
-/// The fewest starts without a good pass that the packaging step tries.
-const REFUSING_RUNS: u32 = 3;
-/// What a launch key made for tests is called.
-const TEST_KEY: &str = "launch-test-";
+/// The fewest keys such a build holds: the one in use and the next one.
+const FEWEST_KEYS: usize = 2;
+/// What the ID of a launch key made for tests has in it.
+const TEST: &str = "test";
 /// Either text file is far smaller.
 const MAX_TEXT: u64 = 4 << 20;
 
@@ -79,23 +81,24 @@ pub struct Program {
     size: u64,
 }
 
-/// The packaging step's starts of this very program without a good pass. They
-/// need the system the product runs on, so they can't be repeated here.
+/// The packaging step's starts of this very program without a good pass: one
+/// with no answer, one for each launch key with a pass that it didn't sign, and
+/// one with a pass from a test key. They need the system the product runs on,
+/// so they can't be repeated here.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RefusingRuns {
     program_sha256: String,
-    runs: u32,
+    runs: usize,
     /// How many of them ended as they must.
-    refused: u32,
+    refused: usize,
 }
 
 #[derive(Debug)]
 pub struct Package {
     pub folder: PathBuf,
     pub facts: Facts,
-    /// By path: the SHA-256 and the size.
-    files: BTreeMap<String, (String, u64)>,
+    pub files: Listed,
 }
 
 impl Package {
@@ -145,15 +148,25 @@ impl Package {
                 program.path
             ));
         }
-        if let Some(test) = facts.keys.iter().find(|k| k.id.starts_with(TEST_KEY)) {
+        let is_test = |k: &&LaunchKey| k.id.to_ascii_lowercase().contains(TEST);
+        if let Some(test) = facts.keys.iter().find(is_test) {
             return Err(refuse!(
                 "the program accepts passes signed with the test key {}. It must never go out",
                 test.id
             ));
         }
         if CHECKED.contains(&facts.product.as_str()) {
+            let count = facts.keys.len();
+            let distinct = |of: fn(&LaunchKey) -> &String| {
+                facts.keys.iter().map(of).collect::<BTreeSet<_>>().len() == count
+            };
+            if count < FEWEST_KEYS || !distinct(|k| &k.id) || !distinct(|k| &k.public) {
+                return Err(refuse!(
+                    "the program needs at least {FEWEST_KEYS} launch keys, all different"
+                ));
+            }
             let shown = facts.refusing_runs.as_ref().is_some_and(|r| {
-                r.program_sha256 == program.sha256 && r.runs >= REFUSING_RUNS && r.refused == r.runs
+                r.program_sha256 == program.sha256 && r.runs == count + 2 && r.refused == r.runs
             });
             if !shown {
                 return Err(refuse!(
@@ -192,9 +205,14 @@ impl Package {
             let Some(file) = found.remove(path) else {
                 return Err(refuse!("{path} is listed, but isn't in the folder"));
             };
-            let (actual, length) = hash(&file).map_err(|e| refuse!("{}: {e}", file.display()))?;
+            let (actual, length, home) =
+                read(&file).map_err(|e| refuse!("{}: {e}", file.display()))?;
             if (&actual, &length) != (sha256, size) {
                 return Err(refuse!("{path} isn't the file that was packaged"));
+            }
+            if let Some(at) = home {
+                let file = path.clone();
+                return Err(PublishError::HomeFolder { file, at }.into());
             }
         }
         match found.keys().next() {
@@ -230,8 +248,8 @@ pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Error
     serde_json::from_str(&read_text(path)?).map_err(|e| refuse!("{}: {e}", path.display()))
 }
 
-fn parse_list(text: &str) -> Result<BTreeMap<String, (String, u64)>, Error> {
-    let mut files = BTreeMap::new();
+fn parse_list(text: &str) -> Result<Listed, Error> {
+    let mut files = Listed::new();
     for line in text.lines() {
         let entry = line.split_once("  ").and_then(|(sha256, rest)| {
             let (size, path) = rest.split_once("  ")?;
@@ -278,18 +296,25 @@ fn walk(root: &Path) -> Result<BTreeMap<String, PathBuf>, Error> {
     Ok(files)
 }
 
-fn hash(path: &Path) -> io::Result<(String, u64)> {
-    let mut hasher = Sha256::new();
-    let length = io::copy(&mut File::open(path)?, &mut HashWriter(&mut hasher))?;
-    let digest = hasher.finalize();
-    Ok((digest.iter().map(|b| format!("{b:02x}")).collect(), length))
+/// The file's SHA-256, its length, and where it names a home folder if it does.
+fn read(path: &Path) -> io::Result<(String, u64, Option<usize>)> {
+    let mut reading = Reading::default();
+    let length = io::copy(&mut File::open(path)?, &mut reading)?;
+    let digest = reading.sha256.finalize();
+    let hex = digest.iter().map(|b| format!("{b:02x}")).collect();
+    Ok((hex, length, reading.home.end()))
 }
 
-struct HashWriter<'a>(&'a mut Sha256);
+#[derive(Default)]
+struct Reading {
+    sha256: Sha256,
+    home: HomeFolder,
+}
 
-impl io::Write for HashWriter<'_> {
+impl io::Write for Reading {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.update(bytes);
+        self.sha256.update(bytes);
+        self.home.read(bytes);
         Ok(bytes.len())
     }
     fn flush(&mut self) -> io::Result<()> {

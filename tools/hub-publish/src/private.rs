@@ -1,6 +1,9 @@
 //! Finds personal folder paths in what is about to be published. Rust keeps
 //! its sources' paths for panic messages, and stripping leaves them there, so
 //! a program built on someone's own PC can say who built it.
+//!
+//! It errs on the side of refusing. A game's own path that looks like one,
+//! such as `/home/menu/icons`, is refused too, and has to be named otherwise.
 
 /// Folder names that say nothing about anyone: GitHub's build machines, the
 /// folders every PC has, and what documentation writes.
@@ -15,66 +18,118 @@ const NOBODY: [&str; 9] = [
     "name",
     "you",
 ];
-const LONGEST_NAME: usize = 64;
+/// No account name is longer, in characters.
+const LONGEST_NAME: usize = 256;
+/// More separators in a row than any way of escaping them writes.
+const MOST_SEPARATORS: usize = 8;
+/// The most bytes that deciding about one separator looks at after it, and
+/// before it.
+const AHEAD: usize = 2 * (2 * MOST_SEPARATORS + "Users".len() + LONGEST_NAME + 2);
+const BEHIND: usize = 4;
 
-/// Where `bytes` first names a home folder, as `C:\Users\<name>\`,
-/// `/home/<name>/` or `/Users/<name>/`, in UTF-8 or UTF-16.
-pub fn home_folder(bytes: &[u8]) -> Option<usize> {
-    bytes
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| is_separator(**b))
-        .map(|(at, _)| at)
-        .find(|at| {
-            let narrow = Text { bytes, width: 1 };
-            let wide = Text { bytes, width: 2 };
-            narrow.names_home(*at) || wide.names_home(*at)
-        })
+/// Reads a file from start to end, in pieces of any size, for the first path
+/// that names a home folder: `C:\Users\<name>`, `/home/<name>` or
+/// `/Users/<name>`, in UTF-8 or UTF-16.
+#[derive(Debug, Default)]
+pub struct HomeFolder {
+    /// What is still needed of what was read, which starts at `offset`.
+    bytes: Vec<u8>,
+    offset: usize,
+    /// How much of `bytes` has been looked at.
+    seen: usize,
+    found: Option<usize>,
 }
 
-fn is_separator(b: u8) -> bool {
-    matches!(b, b'/' | b'\\')
+impl HomeFolder {
+    pub fn read(&mut self, piece: &[u8]) {
+        if self.found.is_some() {
+            return;
+        }
+        self.bytes.extend_from_slice(piece);
+        self.look(self.bytes.len().saturating_sub(AHEAD));
+        let done = self.seen.saturating_sub(BEHIND);
+        self.bytes.drain(..done);
+        self.offset += done;
+        self.seen -= done;
+    }
+
+    /// The byte where the first one starts, if there is one.
+    pub fn end(mut self) -> Option<usize> {
+        self.look(self.bytes.len());
+        self.found
+    }
+
+    fn look(&mut self, until: usize) {
+        let bytes = &self.bytes;
+        let found = (self.seen..until).find(|&at| {
+            matches!(bytes[at], b'/' | b'\\')
+                && [1, 2]
+                    .iter()
+                    .any(|&width| Text { bytes, width }.names_home(at))
+        });
+        self.found = self.found.or(found.map(|at| self.offset + at));
+        self.seen = self.seen.max(until);
+    }
 }
 
-/// The bytes read as text whose characters are `width` bytes wide.
+fn is_separator(c: u16) -> bool {
+    c == u16::from(b'/') || c == u16::from(b'\\')
+}
+
+fn ascii(c: u16) -> Option<u8> {
+    u8::try_from(c).ok().filter(u8::is_ascii)
+}
+
+/// Whether a folder's name can hold `c`. Anything else ends a path: a zero, a
+/// quote, or what a placeholder such as `<name>` or `%s` starts with.
+fn in_name(c: u16) -> bool {
+    match ascii(c) {
+        Some(c) => c.is_ascii_alphanumeric() || b"-_. ~'()&!#@+".contains(&c),
+        None => true,
+    }
+}
+
+/// The bytes read as text whose characters are `width` bytes wide. A byte of a
+/// longer UTF-8 character counts as one that isn't ASCII.
 struct Text<'a> {
     bytes: &'a [u8],
     width: usize,
 }
 
 impl Text<'_> {
-    /// The ASCII character at byte `at`, if there is one.
-    fn at(&self, at: usize) -> Option<u8> {
-        let high_is_zero = self.width == 1 || self.bytes.get(at + 1) == Some(&0);
-        self.bytes
-            .get(at)
-            .copied()
-            .filter(|b| b.is_ascii() && high_is_zero)
+    fn at(&self, at: usize) -> Option<u16> {
+        let low = *self.bytes.get(at)?;
+        match self.width {
+            1 => Some(low.into()),
+            _ => Some(u16::from_le_bytes([low, *self.bytes.get(at + 1)?])),
+        }
     }
 
     fn before(&self, at: usize) -> Option<u8> {
-        self.at(at.checked_sub(self.width)?)
+        ascii(self.at(at.checked_sub(self.width)?)?)
     }
 
     fn skip_separators(&self, mut at: usize) -> usize {
-        while self.at(at).is_some_and(is_separator) {
+        for _ in 0..MOST_SEPARATORS {
+            if !self.at(at).is_some_and(is_separator) {
+                break;
+            }
             at += self.width;
         }
         at
     }
 
-    /// The characters from `at` up to the next separator, which must come.
-    fn part(&self, at: usize) -> Option<(String, usize)> {
-        let mut text = String::new();
-        for i in 0..=LONGEST_NAME {
-            let here = at + i * self.width;
-            match self.at(here)? {
-                b if is_separator(b) => return (!text.is_empty()).then_some((text, here)),
-                b if b.is_ascii_alphanumeric() || b"-_. ~$".contains(&b) => text.push(b.into()),
-                _ => return None,
-            }
+    /// The name from `at` on, in lowercase if it is ASCII, and where it ends.
+    fn name(&self, at: usize) -> (String, usize) {
+        let mut text = Vec::new();
+        while let Some(c) = self.at(at + text.len() * self.width)
+            && text.len() < LONGEST_NAME
+            && in_name(c)
+        {
+            text.push(c);
         }
-        None
+        let end = at + text.len() * self.width;
+        (String::from_utf16_lossy(&text), end)
     }
 
     /// Whether a path to somebody's home folder starts at the separator `at`.
@@ -85,24 +140,29 @@ impl Text<'_> {
                 .before(at - self.width)
                 .is_some_and(|b| b.is_ascii_alphabetic());
         // In the middle of a longer path or a web address otherwise.
-        let starts = before.is_none_or(|b| {
-            !b.is_ascii_alphanumeric() && !is_separator(b) && !b":.-_~%})]".contains(&b)
-        });
+        let starts =
+            before.is_none_or(|b| !b.is_ascii_alphanumeric() && !b"/\\:.-_~%})]".contains(&b));
         if !on_drive && !starts {
             return false;
         }
-        let Some((folder, end)) = self.part(self.skip_separators(at)) else {
-            return false;
-        };
+        let (folder, end) = self.name(self.skip_separators(at));
         let homes = if on_drive {
             folder.eq_ignore_ascii_case("users")
         } else {
             folder == "home" || folder == "Users"
         };
-        homes
-            && self
-                .part(self.skip_separators(end))
-                .is_some_and(|(name, _)| !NOBODY.contains(&name.to_ascii_lowercase().as_str()))
+        if !homes || !self.at(end).is_some_and(is_separator) {
+            return false;
+        }
+        let (name, end) = self.name(self.skip_separators(end));
+        // Without a folder after it, what follows a space may be a sentence.
+        let name = if self.at(end).is_some_and(is_separator) {
+            name.as_str()
+        } else {
+            name.split(' ').next().unwrap_or_default()
+        };
+        let name = name.trim_end_matches('.');
+        !name.trim().is_empty() && !NOBODY.contains(&name.to_lowercase().as_str())
     }
 }
 
@@ -114,6 +174,18 @@ mod tests {
         text.encode_utf16().flat_map(u16::to_le_bytes).collect()
     }
 
+    fn home_folder(bytes: &[u8]) -> Option<usize> {
+        let mut whole = HomeFolder::default();
+        whole.read(bytes);
+        let whole = whole.end();
+        for size in [1, 7, 600] {
+            let mut pieces = HomeFolder::default();
+            bytes.chunks(size).for_each(|piece| pieces.read(piece));
+            assert_eq!(pieces.end(), whole, "in pieces of {size}");
+        }
+        whole
+    }
+
     #[test]
     fn home_folders_are_found_however_they_are_written() {
         for path in [
@@ -122,20 +194,38 @@ mod tests {
             "C:/Users/ann/.cargo/registry/src/a.rs",
             "/home/ann/src/a.rs",
             "/Users/ann/src/a.rs",
+            "/home/ann",
+            r"C:\Users\ann",
+            r"C:\Users\Åsa\src\a.rs",
+            r"C:\Users\Zoë",
+            "/home/łukasz/a.rs",
+            r"C:\Users\Ann O'Lee (work)\a.rs",
+            r"C:\Users\李\a.rs",
         ] {
-            let mut bytes = b"MZ\x90\0 panicked at ".to_vec();
-            let at = bytes.len();
-            bytes.extend(path.bytes().chain(*b"\0more"));
-            let found = home_folder(&bytes).expect(path);
-            assert!((at..at + 3).contains(&found), "{path}: {found}");
+            for after in ["\0more", "\" is missing", ": not found", ""] {
+                let mut bytes = b"MZ\x90\0 panicked at ".to_vec();
+                let at = bytes.len();
+                bytes.extend(path.bytes().chain(after.bytes()));
+                let found = home_folder(&bytes).expect(path);
+                assert!((at..at + 3).contains(&found), "{path}: {found}");
 
-            let mut bytes = b"MZ\x90\0".to_vec();
-            bytes.extend(wide(path));
-            assert!(home_folder(&bytes).is_some(), "{path} in UTF-16");
-            // At an odd byte too.
-            bytes.insert(0, 1);
-            assert!(home_folder(&bytes).is_some(), "{path} in UTF-16");
+                let mut bytes = b"MZ\x90\0".to_vec();
+                bytes.extend(wide(path).into_iter().chain(wide(after)));
+                assert!(home_folder(&bytes).is_some(), "{path} in UTF-16");
+                // At an odd byte too.
+                bytes.insert(0, 1);
+                assert!(home_folder(&bytes).is_some(), "{path} in UTF-16");
+            }
         }
+    }
+
+    #[test]
+    fn one_far_into_a_file_is_found_where_it_is() {
+        let mut bytes = vec![b'/'; 3_000];
+        bytes.push(b' ');
+        bytes.extend(b"/home/ann/a");
+        bytes.extend(vec![0; 3_000]);
+        assert_eq!(home_folder(&bytes), Some(3_001));
     }
 
     #[test]
@@ -143,7 +233,9 @@ mod tests {
         for text in [
             r"C:\Users\runneradmin\.cargo\registry\a.rs",
             r"C:\Users\Public\Documents\a",
+            r"C:\Users\Public",
             "/home/runner/work/a.rs",
+            "such as /home/you and so on",
             "/rustc/0123456789abcdef/library/core/src/a.rs",
             "home/.cargo/registry/src/a.rs",
             "https://example.com/home/ann/",
@@ -151,8 +243,13 @@ mod tests {
             "https://example.com/Users/ann/",
             "/usr/home/ann/",
             "/home/",
-            "/home/ann",
+            "the /home/ folder",
+            "/home/../etc",
+            "/home/%s/a",
+            "/home/<name>/a",
             r"C:\Users\",
+            r"C:\Users\%USERNAME%\a",
+            r"C:\Users\{name}\a",
             "",
         ] {
             assert_eq!(home_folder(text.as_bytes()), None, "{text}");

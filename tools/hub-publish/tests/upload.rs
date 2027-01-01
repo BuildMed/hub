@@ -45,6 +45,7 @@ fn request(out: &Path) -> UploadRequest {
         out: out.to_owned(),
         track: track(),
         evidence: None,
+        record: None,
         now: NOW,
     }
 }
@@ -114,6 +115,7 @@ impl Source {
             &launch(),
             self.keys.release(),
             remote,
+            None,
         )
         .map(|_| ())
     }

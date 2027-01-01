@@ -127,6 +127,9 @@ pub struct UploadRequest {
     /// authorisation per channel), or `None` to read `roots/` from the output
     /// folder and `key-auth.json`/`.sig` from the track's.
     pub evidence: Option<PathBuf>,
+    /// The record that must be the track's current one, or `None` to upload
+    /// whichever is.
+    pub record: Option<Vec<u8>>,
     /// Unix seconds, for the budget's staleness check.
     pub now: u64,
 }
@@ -321,6 +324,85 @@ fn membership(
     Ok(result)
 }
 
+/// What a record describes, as the output folder holds it.
+struct Content {
+    descriptor_hex: String,
+    descriptor_path: PathBuf,
+    descriptor_bytes: Vec<u8>,
+    /// The chunks, each once.
+    items: Vec<Item>,
+}
+
+/// Reads and checks the descriptor `record` names. The chunks are only listed.
+fn content(out: &Path, record: &ReleaseRecord) -> Result<Content, UploadError> {
+    let reference = record.descriptor();
+    let descriptor_hex = reference.blake3().to_string();
+    let descriptor_path = out.join("descriptors").join(&descriptor_hex);
+    let descriptor_bytes = read_small(&descriptor_path, MAX_DESCRIPTOR_LEN)?;
+    if descriptor_bytes.len() as u64 != reference.size()
+        || blake3::hash(&descriptor_bytes).as_bytes() != reference.blake3().as_bytes()
+    {
+        return Err(UploadError::Invalid(format!(
+            "{} isn't the descriptor the record names",
+            descriptor_path.display()
+        )));
+    }
+    let descriptor = BuildDescriptor::parse(&descriptor_bytes)
+        .map_err(|e| UploadError::Invalid(format!("{}: {e}", descriptor_path.display())))?;
+    let mut chunks: BTreeMap<String, Kind> = BTreeMap::new();
+    for file in descriptor.files() {
+        for c in file.chunks() {
+            let kind = Kind::Chunk {
+                digest: c.blake3(),
+                length: c.length(),
+                codec: c.codec(),
+                encoded_length: c.encoded_length(),
+            };
+            if let Some(seen) = chunks.insert(c.blake3().to_string(), kind)
+                && seen != kind
+            {
+                return Err(UploadError::Invalid(format!(
+                    "the descriptor names chunk {} with two encodings",
+                    c.blake3()
+                )));
+            }
+        }
+    }
+
+    let mut items = Vec::new();
+    for (hex, kind) in chunks {
+        let Kind::Chunk { encoded_length, .. } = kind else {
+            unreachable!()
+        };
+        items.push(Item {
+            key: format!("chunks/{hex}"),
+            kind,
+            path: out.join("chunks").join(&hex),
+            bytes: None,
+            size: encoded_length,
+        });
+    }
+    Ok(Content {
+        descriptor_hex,
+        descriptor_path,
+        descriptor_bytes,
+        items,
+    })
+}
+
+/// Checks that `out` holds all of what `record` describes, unchanged.
+pub(crate) fn check_content(out: &Path, record: &ReleaseRecord) -> Result<(), UploadError> {
+    for item in content(out, record)?.items {
+        if !item.accepts(&item.bytes()?)? {
+            return Err(UploadError::Invalid(format!(
+                "{} isn't the chunk it is named for",
+                item.path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn read_local(req: &UploadRequest) -> Result<LocalTrack, UploadError> {
     let prefix = track_prefix(&req.track);
     let mut dir = req.out.clone();
@@ -335,6 +417,12 @@ fn read_local(req: &UploadRequest) -> Result<LocalTrack, UploadError> {
                 req.out.display()
             ))
         })?;
+    if req.record.as_ref().is_some_and(|r| *r != record_bytes) {
+        return Err(UploadError::Invalid(format!(
+            "{} isn't the release that was to be uploaded",
+            record_path.display()
+        )));
+    }
     let sig_bytes = read_small(&sig_path, MAX_SIGNATURE_FILE_LEN)?;
     let record = ReleaseRecord::parse(&record_bytes)
         .map_err(|e| UploadError::Invalid(format!("{}: {e}", record_path.display())))?;
@@ -443,54 +531,12 @@ fn read_local(req: &UploadRequest) -> Result<LocalTrack, UploadError> {
         ))
     })?;
 
-    // The descriptor and its chunks.
-    let reference = record.descriptor();
-    let descriptor_hex = reference.blake3().to_string();
-    let descriptor_path = req.out.join("descriptors").join(&descriptor_hex);
-    let descriptor_bytes = read_small(&descriptor_path, MAX_DESCRIPTOR_LEN)?;
-    if descriptor_bytes.len() as u64 != reference.size()
-        || blake3::hash(&descriptor_bytes).as_bytes() != reference.blake3().as_bytes()
-    {
-        return Err(UploadError::Invalid(format!(
-            "{} isn't the descriptor the record names",
-            descriptor_path.display()
-        )));
-    }
-    let descriptor = BuildDescriptor::parse(&descriptor_bytes)
-        .map_err(|e| UploadError::Invalid(format!("{}: {e}", descriptor_path.display())))?;
-    let mut chunks: BTreeMap<String, Kind> = BTreeMap::new();
-    for file in descriptor.files() {
-        for c in file.chunks() {
-            let kind = Kind::Chunk {
-                digest: c.blake3(),
-                length: c.length(),
-                codec: c.codec(),
-                encoded_length: c.encoded_length(),
-            };
-            if let Some(seen) = chunks.insert(c.blake3().to_string(), kind)
-                && seen != kind
-            {
-                return Err(UploadError::Invalid(format!(
-                    "the descriptor names chunk {} with two encodings",
-                    c.blake3()
-                )));
-            }
-        }
-    }
-
-    let mut items = Vec::new();
-    for (hex, kind) in chunks {
-        let Kind::Chunk { encoded_length, .. } = kind else {
-            unreachable!()
-        };
-        items.push(Item {
-            key: format!("chunks/{hex}"),
-            kind,
-            path: req.out.join("chunks").join(&hex),
-            bytes: None,
-            size: encoded_length,
-        });
-    }
+    let Content {
+        descriptor_hex,
+        descriptor_path,
+        descriptor_bytes,
+        mut items,
+    } = content(&req.out, &record)?;
     let mut small = |key: String, kind: Kind, path: PathBuf, bytes: Vec<u8>| {
         items.push(Item {
             key,

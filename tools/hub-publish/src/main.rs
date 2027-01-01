@@ -281,6 +281,7 @@ fn parse_command(name: &str, raw: impl Iterator<Item = String>) -> Result<Comman
                     arch: named("arch", f.required("arch")?)?,
                 },
                 evidence: f.take("evidence").map(PathBuf::from),
+                record: None,
                 now: now(),
             },
             usage: f.required("usage")?.into(),
@@ -489,6 +490,7 @@ fn main() -> ExitCode {
         &args.launch,
         &key,
         lookup,
+        None,
     ) {
         Ok(s) => {
             println!(
@@ -520,6 +522,7 @@ fn main() -> ExitCode {
             arch: args.release.arch,
         },
         evidence: r.evidence,
+        record: None,
         now: now(),
     };
     match upload::upload(&store, &UsageFile(r.usage), &Budget::default(), &request) {

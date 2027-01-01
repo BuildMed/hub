@@ -41,7 +41,7 @@ struct Args {
     account: Option<String>,
 }
 
-fn parse(mut raw: impl Iterator<Item = String>, now: u64) -> Result<Args, String> {
+fn parse(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
     match raw.next().as_deref() {
         Some("development") => {}
         Some("--help" | "-h") | None => return Err(String::new()),
@@ -89,7 +89,6 @@ fn parse(mut raw: impl Iterator<Item = String>, now: u64) -> Result<Args, String
             out: required("out")?.into(),
             public: required("public")?.into(),
             yes: None,
-            now,
         },
         usage: required("usage")?.into(),
         vault: required("vault")?,
@@ -122,6 +121,11 @@ fn run(args: &Args) -> Result<(), String> {
         store: &store,
         usage: &UsageFile(args.usage.clone()),
         keys: &keys,
+        clock: &|| {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+        },
     };
     match development::run(&args.request, &services, &mut |line| println!("{line}"))
         .map_err(|e| e.to_string())?
@@ -140,10 +144,7 @@ fn run(args: &Args) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    let args = match parse(std::env::args().skip(1), now) {
+    let args = match parse(std::env::args().skip(1)) {
         Ok(args) => args,
         Err(message) if message.is_empty() => {
             println!("{USAGE}");
@@ -170,7 +171,7 @@ mod tests {
     const REST: &str = "--out o --public keys --usage u --vault v";
 
     fn args(line: &str) -> Result<Args, String> {
-        parse(line.split_whitespace().map(str::to_owned), 1)
+        parse(line.split_whitespace().map(str::to_owned))
     }
 
     #[test]

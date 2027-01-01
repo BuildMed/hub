@@ -498,6 +498,28 @@ impl TrackLock {
     }
 }
 
+/// The highest sequence of `epoch` that `history/` in the track folder `dir`
+/// holds anything of. A publish that stopped between the two files leaves a
+/// signature alone, and that position is never signed for again.
+pub fn last_sequence(dir: &Path, epoch: u64) -> io::Result<Option<u64>> {
+    let entries = match fs::read_dir(dir.join("history")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut last = None;
+    for entry in entries {
+        let name = entry?.file_name();
+        let sequence = Path::new(&name)
+            .file_stem()
+            .and_then(|stem| stem.to_str()?.split_once('-'))
+            .filter(|(e, _)| e.parse() == Ok(epoch))
+            .and_then(|(_, sequence)| sequence.parse().ok());
+        last = last.max(sequence);
+    }
+    Ok(last)
+}
+
 /// Every published release in the track folder `dir`, by position, from
 /// `history/<epoch>-<sequence>.json` and `.sig`, each checked as
 /// [`Published`] says. `key` is the publisher's release key. Every name in

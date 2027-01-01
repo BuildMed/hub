@@ -72,7 +72,7 @@ Then one of these. Each checks the public folder's signatures, says what it will
 | **Make another backup key** | `.\hub-keys.exe service-keys --backup-key --out new-service-key` |
 
 - **Never sign two different roots with the same version.** Both would be valid, and hubs that saw one refuse the other. Start from the newest folder, and use an earlier command's result if there is one.
-- **If Development's permission lapses,** hubs take no new Development builds, and installed ones keep starting. Renew it and upload the current build again. `hub-keys test` shows the date. The Development publish step warns from 21 days before, and refuses once it has lapsed.
+- **If Development's permission lapses,** hubs take no new Development builds, and installed ones keep starting. Renew it, then sign and upload the current build again with `hub-release development --again`: its record has usually expired by then too. `hub-keys test` shows the date. The Development publish step warns from 21 days before, and refuses once it has lapsed.
 - **If the root expires,** nothing new can be published, and installed builds keep starting. `renew` still works then.
 - **The second copy** holds the root, stable and updater keys under a passphrase you choose. Keep the passphrase apart from both the copy and 1Password. `restore` saves only the keys that 1Password no longer has.
 - **Before making another backup key,** rename the old item in 1Password, such as `BuildMed backup key until 2027-03-01`. It still opens the older backups.

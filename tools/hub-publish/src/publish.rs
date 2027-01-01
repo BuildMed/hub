@@ -6,7 +6,7 @@
 //! publisher can't write something the hub would refuse. Paths are checked
 //! before any chunk is stored.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, BufReader};
@@ -18,10 +18,12 @@ use hub_engine::error::DocumentError;
 use hub_engine::record::{Arch, KeyId, Os, Position, ReleaseRecord};
 use hub_engine::trust::sig::{self, Purpose};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::chunking;
 use crate::key::SigningKey;
 use crate::output::{Output, Published, Track, TrackLock, read_history};
+use crate::private::HomeFolder;
 
 /// The descriptor and record schema versions this publisher writes.
 const SCHEMA: u64 = 1;
@@ -126,8 +128,13 @@ pub enum PublishError {
         file: String,
         at: usize,
     },
-    /// The track's history has no such build to publish again.
-    UnknownBuild(String),
+    /// A file isn't what the build's list says, or isn't on it.
+    NotAsListed(String),
+    /// The track's history has no such record.
+    UnknownRecord,
+    /// What the record to publish again describes isn't all in the output
+    /// folder, unchanged.
+    Content(String),
     /// R2 couldn't be read, or holds a chunk the publisher can't adopt (#16).
     Remote(String),
 }
@@ -170,7 +177,16 @@ impl fmt::Display for PublishError {
                  with rustc's --remap-path-prefix for the home folder, Cargo's folder and the \
                  checkout, as scripts/build_installer.py does"
             ),
-            Self::UnknownBuild(id) => write!(f, "this track never published a build `{id}`"),
+            Self::NotAsListed(file) => write!(
+                f,
+                "{file} isn't the file that was packaged: the build changed while it was being \
+                 published. Nothing was signed"
+            ),
+            Self::UnknownRecord => f.write_str("this track's history has no such record"),
+            Self::Content(why) => write!(
+                f,
+                "the build can't be published again from this folder: {why}. Nothing was signed"
+            ),
             Self::Remote(why) => f.write_str(why),
         }
     }
@@ -193,13 +209,21 @@ pub fn publish(
     launch: &Launch,
     key: &SigningKey,
 ) -> Result<Summary, PublishError> {
-    publish_with_remote(build, out, release, launch, key, None)
+    publish_with_remote(build, out, release, launch, key, None, None)
 }
+
+/// The files a build must consist of, by path: the SHA-256 in lowercase hex,
+/// and the size.
+pub type Listed = BTreeMap<String, (String, u64)>;
 
 /// [`publish`], first looking up each chunk the output folder doesn't hold
 /// in `remote` (R2, for `--upload`). A chunk R2 already holds is adopted with
 /// its stored encoding, so the descriptor names R2's codec and encoded
 /// length (ADR 0002, #16). Only reads R2; [`crate::upload`] writes.
+///
+/// With `listed`, the very bytes that are stored must be the listed files, all
+/// of them and no others. Checking the folder before this can't promise that:
+/// it may change in between.
 pub fn publish_with_remote(
     build: &Path,
     out: &Path,
@@ -207,17 +231,16 @@ pub fn publish_with_remote(
     launch: &Launch,
     key: &SigningKey,
     remote: Option<&dyn crate::store::ObjectStore>,
+    listed: Option<&Listed>,
 ) -> Result<Summary, PublishError> {
     check_locations(build, out, key)?;
     let files = list_files(build)?;
     refuse_key_copies(&files, key)?;
-    for file in &files {
-        let bytes = fs::read(&file.path).map_err(io_at(&file.path))?;
-        if let Some(at) = crate::private::home_folder(&bytes) {
-            return Err(PublishError::HomeFolder {
-                file: file.name.clone(),
-                at,
-            });
+    if let Some(listed) = listed {
+        let found: BTreeSet<&String> = files.iter().map(|f| &f.name).collect();
+        let wanted: BTreeSet<&String> = listed.keys().collect();
+        if let Some(file) = found.symmetric_difference(&wanted).next() {
+            return Err(PublishError::NotAsListed((*file).clone()));
         }
     }
     // Check every path, the launch entry and the record's fields before
@@ -303,11 +326,15 @@ pub fn publish_with_remote(
     for file in &files {
         let source = File::open(&file.path).map_err(io_at(&file.path))?;
         let mut whole = blake3::Hasher::new();
+        let mut sha256 = Sha256::new();
+        let mut home = HomeFolder::default();
         let mut length = 0u64;
         let mut chunks = Vec::new();
         for chunk in chunking::chunks(BufReader::new(source)) {
             let chunk = chunk.map_err(io_at(&file.path))?;
             whole.update(&chunk);
+            sha256.update(&chunk);
+            home.read(&chunk);
             length += chunk.len() as u64;
             let digest = blake3::hash(&chunk);
             if let Some(store) = remote {
@@ -332,6 +359,20 @@ pub fn publish_with_remote(
                 codec: stored.codec,
                 encoded_length: stored.encoded_length,
             });
+        }
+        // What was read is what is published, so this is where it is checked.
+        if let Some(at) = home.end() {
+            return Err(PublishError::HomeFolder {
+                file: file.name.clone(),
+                at,
+            });
+        }
+        if let Some((wanted, size)) = listed.and_then(|l| l.get(&file.name)) {
+            let digest = sha256.finalize();
+            let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            if (&hex, &length) != (wanted, size) {
+                return Err(PublishError::NotAsListed(file.name.clone()));
+            }
         }
         summary.total_bytes += length;
         summary.chunks += chunks.len();
@@ -365,14 +406,16 @@ pub fn publish_with_remote(
     Ok(summary)
 }
 
-/// Publishes a build that is already in `out` again, at a higher position: to
-/// put an earlier build back, or to sign one with another key. Its version
-/// and the hub it needs stay as they were; `times` are when the new record is
-/// issued and when it expires.
+/// Publishes what `record` describes again, at a higher position: to put an
+/// earlier build back, or to sign one with another key. `record` is one of the
+/// track's own, byte for byte. If another key signed it, this can't verify it,
+/// so the caller must know that it was published. Its version and the hub it
+/// needs stay as they were; `times` are when the new record is issued and when
+/// it expires. Everything it describes must still be in `out`.
 pub fn republish(
     out: &Path,
     this: &Track,
-    build_id: &str,
+    record: &[u8],
     position: Position,
     times: (u64, u64),
     key: &SigningKey,
@@ -397,15 +440,16 @@ pub fn republish(
     let history = track.history().map_err(io_at(&dir))?;
     let old = history
         .values()
-        .rev()
-        .find(|p| p.record.build_id().as_str() == build_id)
-        .ok_or_else(|| PublishError::UnknownBuild(build_id.to_owned()))?;
+        .find(|p| p.json == record)
+        .ok_or(PublishError::UnknownRecord)?;
+    crate::upload::check_content(out, &old.record)
+        .map_err(|e| PublishError::Content(e.to_string()))?;
     let release = Release {
         product: this.product.clone(),
         channel: this.channel.clone(),
         os: this.os,
         arch: this.arch,
-        build_id: build_id.to_owned(),
+        build_id: old.record.build_id().as_str().to_owned(),
         version: old.record.version().to_owned(),
         epoch: position.epoch,
         sequence: position.sequence,
@@ -416,6 +460,30 @@ pub fn republish(
     let named = old.record.descriptor();
     let digest = blake3::Hash::from_bytes(*named.blake3().as_bytes());
     sign_and_install(&release, key, &digest, named.size(), &all, &history, &track)
+}
+
+/// Makes `record`, from the track's history, its current one again. A publish
+/// that stopped after writing the history leaves the one before in its place.
+pub fn make_current(
+    out: &Path,
+    this: &Track,
+    record: &[u8],
+    key: &sig::PublicKey,
+) -> Result<(), PublishError> {
+    let output = Output::create(out).map_err(io_at(out))?;
+    let dir = output
+        .track_dir(&this.product, &this.channel, this.os, this.arch)
+        .map_err(io_at(out))?;
+    let track = TrackLock::acquire(&dir, this.clone(), key.clone()).map_err(io_at(&dir))?;
+    let history = track.history().map_err(io_at(&dir))?;
+    // Reading the history verified the ones this key signed.
+    let (at, found) = history
+        .iter()
+        .find(|(_, p)| p.json == record && p.record.key_id() == key.key_id())
+        .ok_or(PublishError::UnknownRecord)?;
+    track
+        .install(*at, &found.json, &found.sig)
+        .map_err(io_at(&dir))
 }
 
 /// Every track's history in `output`, checked.

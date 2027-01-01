@@ -70,8 +70,12 @@ struct World {
     keys: Memory,
     /// How often 1Password was opened.
     opened: Cell<usize>,
+    /// What happens while it is being opened, once.
+    meanwhile: RefCell<Option<Box<dyn FnOnce()>>>,
     bucket: FakeS3,
     public: RefCell<PathBuf>,
+    /// The keys in the hub.
+    embedded: Vec<u8>,
     said: RefCell<Vec<String>>,
     floor: Floor,
 }
@@ -117,7 +121,9 @@ impl World {
         Self {
             keys,
             opened: Cell::new(0),
+            meanwhile: RefCell::default(),
             bucket: FakeS3::start(),
+            embedded: fs::read(public.join(EMBEDDED_JSON)).unwrap(),
             public: RefCell::new(public),
             said: RefCell::default(),
             floor: Floor::default(),
@@ -156,7 +162,7 @@ impl World {
             "version": "0.3.0", "commit": letter.repeat(40),
             "program": {"path": "medsim.exe", "sha256": sha256(&program), "size": program.len()},
             "toolchain": {"rustc": "rustc 1.0.0"},
-            "refusing_runs": {"program_sha256": sha256(&program), "runs": 3, "refused": 3},
+            "refusing_runs": {"program_sha256": sha256(&program), "runs": 4, "refused": 4},
         });
         change(&mut facts);
         fs::write(folder.with_file_name(format!("{name}.files.txt")), list).unwrap();
@@ -173,18 +179,20 @@ impl World {
             out: self.dir.join("out"),
             public: self.public.borrow().clone(),
             yes: yes.map(str::to_owned),
-            now,
         };
-        self.run_request(&request)
+        self.run_request(&request, &|| now)
     }
 
-    fn run_request(&self, request: &Request) -> Result<Outcome, Error> {
+    fn run_request(&self, request: &Request, clock: &dyn Fn() -> u64) -> Result<Outcome, Error> {
         let keys = || -> Result<Box<dyn KeyStore>, hub_keys::Error> {
             self.opened.set(self.opened.get() + 1);
+            if let Some(happens) = self.meanwhile.borrow_mut().take() {
+                happens();
+            }
             Ok(Box::new(self.keys.clone()))
         };
         let usage = Usage {
-            measured_at: request.now,
+            measured_at: clock(),
             storage_bytes: 0,
             class_a_this_month: 0,
             class_b_this_month: 0,
@@ -194,11 +202,51 @@ impl World {
             store: &self.bucket.store(),
             usage: &usage,
             keys: &keys,
+            clock,
         };
         self.said.borrow_mut().clear();
         development::run(request, &services, &mut |line| {
             self.said.borrow_mut().push(line);
         })
+    }
+
+    /// Replaces the leaked Development key. The hub was released before that:
+    /// it learns the new root by itself.
+    fn replace_key(&self) {
+        let change = Change {
+            replace: BTreeSet::from([Role::Development]),
+            why: Why::Leaked,
+            version: Some(2),
+            valid_days: None,
+        };
+        let from = Snapshot::read(&self.public.borrow()).unwrap();
+        let public = self.dir.join("after-leak");
+        change
+            .apply(from, &self.keys, NOW, &mut |_| {})
+            .and_then(|next| next.write(&public))
+            .unwrap();
+        *self.public.borrow_mut() = public;
+    }
+
+    /// Publishes `folder`, whose upload stops at the track's first object whose
+    /// name starts with `part`. It is signed by then.
+    fn stopped(&self, folder: &Path, id: &str, part: &str) {
+        let part = format!("releases/medsim/development/windows-x86_64/{part}");
+        self.bucket.fault("PUT", &part, Action::Status(503), 100);
+        let stopped = self.run_at(from(folder), Some(id), NOW);
+        let error = stopped.unwrap_err().to_string();
+        assert!(error.contains("--finish medsim"), "{error}");
+        self.bucket.clear_faults();
+    }
+
+    /// The track's folder in the publish folder.
+    fn track(&self) -> PathBuf {
+        self.dir
+            .join("out/releases/medsim/development/windows-x86_64")
+    }
+
+    fn signed(&self) -> usize {
+        fs::read_dir(self.track().join("history")).map_or(0, |d| d.count())
     }
 
     fn publish(&self, folder: &Path, id: &str) {
@@ -237,8 +285,7 @@ impl World {
             .unwrap();
         runtime.block_on(async {
             let evidence = fetch_evidence(&source, &track, &options).await.unwrap();
-            let embedded = fs::read(self.public.borrow().join(EMBEDDED_JSON)).unwrap();
-            let accepted = Trust::new(Embedded::parse(&embedded).unwrap(), &self.floor)
+            let accepted = Trust::new(Embedded::parse(&self.embedded).unwrap(), &self.floor)
                 .accept(&track, &evidence, NOW + 60)
                 .unwrap();
             let staging = service.join("staging");
@@ -337,12 +384,35 @@ fn a_package_must_be_what_was_packaged() {
     fs::remove_file(folder.join("notes.txt")).unwrap();
 
     type Change = fn(&mut Value);
-    let changes: [(Change, &str); 11] = [
+    let changes: [(Change, &str); 19] = [
         (|f| f["refusing_runs"] = Value::Null, "refuses to start"),
         (
-            |f| f["refusing_runs"]["refused"] = json!(2),
+            |f| f["refusing_runs"]["refused"] = json!(3),
             "refuses to start",
         ),
+        (
+            |f| {
+                f["refusing_runs"] =
+                    json!({"program_sha256": f["program"]["sha256"], "runs": 3, "refused": 3})
+            },
+            "refuses to start",
+        ),
+        (
+            |f| {
+                f["refusing_runs"] =
+                    json!({"program_sha256": f["program"]["sha256"], "runs": 5, "refused": 5})
+            },
+            "refuses to start",
+        ),
+        (
+            |f| f["refusing_runs"].as_object_mut().unwrap().clear(),
+            "missing field",
+        ),
+        (|f| f["keys"][1]["id"] = json!("launch-a"), "all different"),
+        (|f| f["keys"][1]["public"] = json!("AAAA"), "all different"),
+        (|f| f["keys"] = json!([f["keys"][0]]), "at least 2"),
+        (|f| f["keys"][0]["id"] = json!("launch-test"), "test key"),
+        (|f| f["keys"][1]["id"] = json!("Test-1"), "test key"),
         (
             |f| f["refusing_runs"]["program_sha256"] = json!("0".repeat(64)),
             "refuses to start",
@@ -351,7 +421,7 @@ fn a_package_must_be_what_was_packaged() {
             |f| f["track"] = json!("stable/windows-x86_64"),
             "launch keys",
         ),
-        (|f| f["keys"] = json!([]), "launch keys"),
+        (|f| f["keys"] = json!([]), "at least 2"),
         (|f| f["keys"][0]["public"] = json!("CCCC"), "launch keys"),
         (|f| f["keys"][0]["id"] = json!("launch-test-a"), "test key"),
         (|f| f["program"]["size"] = json!(1), "another medsim.exe"),
@@ -391,12 +461,9 @@ fn a_build_that_says_who_made_it_is_refused() {
     let path = ["MZ C:", "Users", "annexample", "src", "main.rs"].join("\\");
     fs::write(folder.join("medsim.exe"), &path).unwrap();
     world.describe(&folder, |_| {});
-    let yes = Some("0.3.0-aaaaaaa");
-    let error = world.run_at(from(&folder), yes, NOW).unwrap_err();
-    let error = error.to_string();
+    let error = world.refusal(from(&folder), Some("0.3.0-aaaaaaa"));
     assert!(error.contains("medsim.exe holds the path"), "{error}");
     assert!(!error.contains("annexample"), "{error}");
-    assert!(world.bucket.objects().is_empty());
 }
 
 #[test]
@@ -408,8 +475,8 @@ fn the_keys_permission_warns_for_three_weeks_and_then_ends() {
             .run_at(from(&folder), None, NOW + days * DAY)
             .map(|_| world.said.borrow()[0].starts_with("WARNING"))
     };
-    assert!(!warned(69).unwrap());
-    assert!(warned(70).unwrap());
+    assert!(!warned(68).unwrap());
+    assert!(warned(69).unwrap());
     assert!(warned(89).unwrap());
     let error = warned(90).unwrap_err().to_string();
     assert!(error.contains("permission ended on"), "{error}");
@@ -470,9 +537,11 @@ fn the_folder_must_know_what_was_published() {
         out: world.dir.join("another-out"),
         public: world.public.borrow().clone(),
         yes: Some("0.3.0-bbbbbbb".into()),
-        now: NOW,
     };
-    let error = world.run_request(&request).unwrap_err().to_string();
+    let error = world
+        .run_request(&request, &|| NOW)
+        .unwrap_err()
+        .to_string();
     assert!(
         error.contains("Use the folder it was published from"),
         "{error}"
@@ -488,25 +557,175 @@ fn after_a_leak_the_current_build_is_signed_with_the_new_key() {
     world.publish(&folder, "0.3.0-aaaaaaa");
     world.hub();
 
-    let change = Change {
-        replace: BTreeSet::from([Role::Development]),
-        why: Why::Leaked,
-        version: Some(2),
-        valid_days: None,
-    };
-    let from = Snapshot::read(&world.public.borrow()).unwrap();
-    let public = world.dir.join("after-leak");
-    change
-        .apply(from, &world.keys, NOW, &mut |_| {})
-        .and_then(|next| next.write(&public))
-        .unwrap();
-    // A hub released before the leak: it learns the new root by itself.
-    let embedded = fs::read(world.public.borrow().join(EMBEDDED_JSON)).unwrap();
-    *world.public.borrow_mut() = public;
+    world.replace_key();
     world
         .run_at(again("0.3.0-aaaaaaa"), Some("0.3.0-aaaaaaa"), NOW)
         .unwrap();
-    fs::write(world.public.borrow().join(EMBEDDED_JSON), embedded).unwrap();
     let (id, position, _) = world.hub();
     assert_eq!((id.as_str(), position), ("0.3.0-aaaaaaa", at(4, 1)));
+}
+
+/// What was checked is what is signed, whatever happens in between.
+#[test]
+fn a_build_that_changes_after_its_check_is_never_signed() {
+    for what in ["changed", "extra", "gone"] {
+        let world = World::new("release-changed");
+        let folder = world.package('a', "x");
+        let data = folder.join("assets").join("baked").join("a.bin");
+        let extra = folder.join("extra.bin");
+        *world.meanwhile.borrow_mut() = Some(match what {
+            "changed" => Box::new(move || fs::write(data, "y").unwrap()),
+            "extra" => Box::new(move || fs::write(extra, "y").unwrap()),
+            _ => Box::new(move || fs::remove_file(data).unwrap()),
+        });
+        let yes = Some("0.3.0-aaaaaaa");
+        let error = world.run_at(from(&folder), yes, NOW).unwrap_err();
+        assert!(error.to_string().contains("Nothing was signed"), "{error}");
+        assert_eq!(world.signed(), 0);
+        assert!(world.bucket.objects().is_empty());
+    }
+}
+
+#[test]
+fn a_permission_that_ends_while_1password_waits_signs_nothing() {
+    let world = World::new("release-waits");
+    let folder = world.package('a', "x");
+    let now = Rc::new(Cell::new(NOW + 90 * DAY - 1));
+    let later = now.clone();
+    *world.meanwhile.borrow_mut() = Some(Box::new(move || later.set(NOW + 90 * DAY)));
+    let request = Request {
+        what: from(&folder),
+        out: world.dir.join("out"),
+        public: world.public.borrow().clone(),
+        yes: Some("0.3.0-aaaaaaa".into()),
+    };
+    let error = world.run_request(&request, &|| now.get()).unwrap_err();
+    assert!(error.to_string().contains("permission ended"), "{error}");
+    assert_eq!(world.signed(), 0);
+}
+
+/// The old key's record can't be uploaded with the new keys.
+#[test]
+fn a_key_replaced_while_an_upload_waits_leaves_a_way_on() {
+    for way in ["the same", "the one before"] {
+        let world = World::new("release-stopped-leak");
+        let (first, second) = (world.package('a', "x"), world.package('b', "y"));
+        world.publish(&first, "0.3.0-aaaaaaa");
+        world.stopped(&second, "0.3.0-bbbbbbb", "history/");
+        world.replace_key();
+
+        let error = world.refusal(finish(), Some("0.3.0-bbbbbbb"));
+        assert!(error.contains("was replaced"), "{error}");
+        let (what, id) = match way {
+            "the same" => (from(&second), "0.3.0-bbbbbbb"),
+            _ => (again("0.3.0-aaaaaaa"), "0.3.0-aaaaaaa"),
+        };
+        world.run_at(what, Some(id), NOW).unwrap();
+        let said = world.said.borrow().join("\n");
+        assert!(said.contains("It replaces 0.3.0-aaaaaaa"), "{said}");
+        let (build, position, _) = world.hub();
+        assert_eq!((build.as_str(), position), (id, at(4, 1)));
+    }
+}
+
+/// The history is written first, and what it stopped before is the current
+/// pair, which still names the build before.
+#[test]
+fn finishing_uploads_the_build_that_was_named() {
+    let world = World::new("release-half-signed");
+    let (first, second) = (world.package('a', "x"), world.package('b', "y"));
+    world.publish(&first, "0.3.0-aaaaaaa");
+    let pair = ["release.json", "release.sig"].map(|name| world.track().join(name));
+    let before = pair.clone().map(|path| fs::read(path).unwrap());
+    world.stopped(&second, "0.3.0-bbbbbbb", "history/");
+    for (path, bytes) in pair.iter().zip(before) {
+        fs::write(path, bytes).unwrap();
+    }
+    world.run_at(finish(), Some("0.3.0-bbbbbbb"), NOW).unwrap();
+    let (build, position, _) = world.hub();
+    assert_eq!((build.as_str(), position), ("0.3.0-bbbbbbb", at(3, 2)));
+}
+
+#[test]
+fn a_position_the_bucket_has_is_never_signed_again() {
+    let world = World::new("release-position");
+    let (first, second) = (world.package('a', "x"), world.package('b', "y"));
+    // Nothing is current yet, but the history has arrived.
+    world.stopped(&first, "0.3.0-aaaaaaa", "release.");
+    let request = Request {
+        what: from(&second),
+        out: world.dir.join("another-out"),
+        public: world.public.borrow().clone(),
+        yes: Some("0.3.0-bbbbbbb".into()),
+    };
+    let opened = world.opened.get();
+    let error = world.run_request(&request, &|| NOW).unwrap_err();
+    assert!(error.to_string().contains("epoch 3 sequence 1"), "{error}");
+    assert_eq!(world.opened.get(), opened);
+
+    // One that stopped between its two files left a signature alone.
+    world.run_at(finish(), Some("0.3.0-aaaaaaa"), NOW).unwrap();
+    fs::write(world.track().join("history/3-2.sig"), "half").unwrap();
+    world.publish(&second, "0.3.0-bbbbbbb");
+    assert_eq!(world.hub().1, at(3, 3));
+}
+
+#[test]
+fn a_build_that_expired_before_its_upload_is_signed_again() {
+    let world = World::new("release-expired");
+    let folder = world.package('a', "x");
+    world.stopped(&folder, "0.3.0-aaaaaaa", "history/");
+    let yes = Some("0.3.0-aaaaaaa");
+    let error = world.run_at(finish(), yes, NOW + 31 * DAY).unwrap_err();
+    assert!(error.to_string().contains("it expired on"), "{error}");
+    assert!(
+        !world
+            .bucket
+            .objects()
+            .keys()
+            .any(|k| k.contains("release."))
+    );
+    world
+        .run_at(again("0.3.0-aaaaaaa"), yes, NOW + 31 * DAY)
+        .unwrap();
+    let current = fs::read(world.track().join("release.json")).unwrap();
+    let current: Value = serde_json::from_slice(&current).unwrap();
+    assert_eq!(current["sequence"], json!(2));
+}
+
+/// Otherwise it would be signed, never uploaded, and in the way.
+#[test]
+fn a_build_that_isnt_all_here_any_more_is_not_signed_again() {
+    for part in ["descriptors", "chunks"] {
+        let world = World::new("release-missing");
+        let (first, second) = (world.package('a', "x"), world.package('b', "y"));
+        world.publish(&first, "0.3.0-aaaaaaa");
+        let parts = world.dir.join("out").join(part);
+        let before: BTreeSet<_> = common::tree(&parts).into_keys().collect();
+        world.publish(&second, "0.3.0-bbbbbbb");
+        let signed = world.signed();
+        for name in &before {
+            fs::remove_file(parts.join(name)).unwrap();
+        }
+        let yes = Some("0.3.0-aaaaaaa");
+        let error = world.run_at(again("0.3.0-aaaaaaa"), yes, NOW).unwrap_err();
+        assert!(error.to_string().contains("Nothing was signed"), "{error}");
+        assert_eq!(world.signed(), signed);
+        world.publish(&world.package('c', "z"), "0.3.0-ccccccc");
+    }
+}
+
+/// Only its key's ID can be told from a record of an earlier key.
+#[test]
+fn a_changed_record_of_an_earlier_key_is_not_signed_again() {
+    let world = World::new("release-forged");
+    let folder = world.package('a', "x");
+    world.publish(&folder, "0.3.0-aaaaaaa");
+    world.publish(&world.package('b', "y"), "0.3.0-bbbbbbb");
+    world.replace_key();
+    let record = world.track().join("history/3-1.json");
+    let text = fs::read_to_string(&record).unwrap();
+    fs::write(&record, text.replace("0.3.0-aaaaaaa", "0.3.0-ddddddd")).unwrap();
+    let error = world.refusal(again("0.3.0-ddddddd"), Some("0.3.0-ddddddd"));
+    assert!(error.contains("earlier key"), "{error}");
 }

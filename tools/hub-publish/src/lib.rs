@@ -25,7 +25,7 @@ pub mod dev;
 pub mod encode;
 pub mod key;
 pub mod output;
-mod private;
+pub mod private;
 pub mod prune;
 pub mod publish;
 pub mod roots;
@@ -34,5 +34,6 @@ pub mod store;
 pub mod upload;
 
 pub use publish::{
-    ContainerMode, Launch, PublishError, Release, Summary, publish, publish_with_remote, republish,
+    ContainerMode, Launch, Listed, PublishError, Release, Summary, make_current, publish,
+    publish_with_remote, republish,
 };
