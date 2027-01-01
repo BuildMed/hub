@@ -17,10 +17,12 @@ pub fn login(app: &tauri::App) -> Login {
         let store = provider.os_store()?;
         Account::new(config::ACCOUNT_SITE, provider, store, move |status| {
             let _ = handle.emit("hub://sign-in", status);
-            if status == Status::SignedOut
-                && let Some(library) = handle.try_state::<Arc<Library>>()
-            {
-                library.signed_out();
+            if let Some(library) = handle.try_state::<Arc<Library>>() {
+                match status {
+                    Status::SignedOut => library.signed_out(),
+                    Status::SignedIn => library.signed_in(),
+                    Status::SigningIn => {}
+                }
             }
             if let Some(licences) = handle.try_state::<Arc<Licences>>() {
                 licences.follow(status);

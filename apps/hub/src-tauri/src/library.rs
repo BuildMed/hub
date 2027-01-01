@@ -1002,6 +1002,16 @@ impl<P: Spawn + 'static> Library<P> {
     /// Takes over what the account's licences are now, `None` if not known.
     pub fn set_licences(&self, licences: Option<Vec<Licence>>) {
         *self.licences.lock().unwrap_or_else(|e| e.into_inner()) = licences;
+        self.recheck_refusals();
+    }
+
+    /// An account has just signed in. Its licences may take a while, or can't
+    /// be read now.
+    pub fn signed_in(&self) {
+        self.recheck_refusals();
+    }
+
+    fn recheck_refusals(&self) {
         let mut entries = self.entries();
         for (product, entry) in entries.iter_mut() {
             self.forget_refusal(product, entry);

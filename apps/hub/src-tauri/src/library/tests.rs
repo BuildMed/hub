@@ -2916,14 +2916,15 @@ fn a_refusal_goes_once_the_licences_change() {
     }
     // "No licence" isn't the reason any more once there is one for Release.
     let world = World::new("check-reason").with_development("2026.12.30-dev", "2.0.0-dev");
-    let c = checked(
-        &world,
-        &[Act::Refuses, Act::Refuses],
-        Some(Err(Refusal::NoLicence)),
-    );
+    let mut c = checked(&world, &[Act::Refuses], Some(Err(Refusal::NoLicence)));
+    // The test setup gives Development to everyone.
+    let setup = Arc::get_mut(&mut c.lib).unwrap().setup.as_mut().unwrap();
+    setup.development.clear();
     c.lib.play(PRODUCT).unwrap();
     assert_eq!(failed_kind(&c.settle()), ErrorKind::Licence);
     c.lib.set_licences(Some(vec![release_licence()]));
+    let development = c.lib.versions(PRODUCT).development;
+    assert_eq!(development, Availability::NotIncluded);
     assert!(matches!(c.state(), ProductState::Installed { .. }));
     // Any other failure stays.
     let world = World::new("check-stays");
@@ -2969,6 +2970,24 @@ fn a_late_refusal_isnt_said_to_the_next_account() {
             ),
         }
     }
+}
+
+/// The next account signs in without a connection, so nothing is known of its
+/// licences. "Sign in again" is done all the same.
+#[test]
+fn a_sign_in_ends_what_asked_for_it() {
+    let world = World::new("check-signs-in");
+    let c = checked(&world, &[Act::Refuses], Some(Err(Refusal::SignInRequired)));
+    c.issuer.signed_in.store(true, Ordering::SeqCst);
+    c.lib.play(PRODUCT).unwrap();
+    c.wait_asked(1);
+    c.issuer.signed_in.store(false, Ordering::SeqCst);
+    c.lib.signed_out();
+    assert_eq!(failed_kind(&c.settle()), ErrorKind::SignIn);
+    c.shown();
+    c.issuer.signed_in.store(true, Ordering::SeqCst);
+    c.lib.signed_in();
+    assert_eq!(c.shown(), ["installed"]);
 }
 
 #[test]
