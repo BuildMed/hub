@@ -16,10 +16,10 @@ use hub_keys::{KeyStore, Role, Snapshot, utc_date};
 use hub_publish::budget::{Budget, UsageSource};
 use hub_publish::output::{Published, Track, last_sequence, read_history};
 use hub_publish::store::ObjectStore;
-use hub_publish::upload::{self, UploadReport, UploadRequest, track_prefix};
+use hub_publish::upload::{self, UploadError, UploadReport, UploadRequest, track_prefix};
 use hub_publish::{ContainerMode, Launch, Release, With, make_current, publish_with, republish};
 
-use crate::package::{LaunchKeys, Package};
+use crate::package::{LaunchKeys, Package, sha256};
 use crate::{Error, refuse};
 
 const DAY: u64 = 86_400;
@@ -60,7 +60,8 @@ pub struct Request {
     /// The public keys: the repo's `keys/` folder.
     pub public: PathBuf,
     /// What the owner said yes to, as [`Outcome::Checked`] gave it: the build
-    /// ID and a part of its digest. Without it nothing is signed or uploaded.
+    /// ID and a digest of everything that was checked. Without it nothing is
+    /// signed or uploaded.
     pub yes: Option<String>,
 }
 
@@ -265,11 +266,12 @@ pub fn run(
         "It can be installed until {}, unless another is published first.",
         utc_date(expires(now, allowed.until))
     ));
-    let code = match (&package, old) {
-        (Some(package), _) => approval(&build, package.digest()),
-        (_, Some(old)) => approval(&build, &descriptor_of(old)),
+    let source = match (&package, old) {
+        (Some(package), _) => package.digest().to_owned(),
+        (_, Some(old)) => sha256(&old.json),
         (None, None) => unreachable!("it is one or the other"),
     };
+    let code = approval(req, &track, &build, &source, &current);
     if !agreed(req, &code)? {
         return Ok(Outcome::Checked(code));
     }
@@ -291,6 +293,8 @@ pub fn run(
         ));
     }
     upload::reserve(services.store, &track, position, now)?;
+    // That can take a while too, if the bucket doesn't answer at once.
+    permission(&public, &track.product, (services.clock)())?;
     let earlier = &keys_of(&allowed)[..];
     match (&req.what, &package) {
         (
@@ -344,14 +348,28 @@ pub fn run(
     send(req, services, &track, record)
 }
 
-/// What a yes to this very build is given with. The build ID alone names only
-/// the version and the commit, and a package can be made again from both.
-fn approval(build: &str, digest: &str) -> String {
+/// What a yes to this very publish is given with: the build ID, which a person
+/// can read, and a digest of everything it depends on. That is what to do with
+/// which package or signed record (`source`), the oldest hub that may take it,
+/// and what players have now. So a yes is used up once the build is published.
+fn approval(req: &Request, track: &Track, build: &str, source: &str, current: &Current) -> String {
+    let (what, min_hub_version) = match &req.what {
+        What::Package {
+            min_hub_version, ..
+        } => ("package", min_hub_version.as_str()),
+        What::Again { .. } => ("again", ""),
+        What::Finish { .. } => ("finish", ""),
+    };
+    let all = serde_json::json!([
+        what,
+        track_prefix(track),
+        build,
+        min_hub_version,
+        source,
+        current.remote.as_deref().map(sha256),
+    ]);
+    let digest = sha256(all.to_string().as_bytes());
     format!("{build}@{}", &digest[..16])
-}
-
-fn descriptor_of(published: &Published) -> String {
-    published.record.descriptor().blake3().to_string()
 }
 
 fn keys_of(allowed: &Permission) -> Vec<PublicKey> {
@@ -391,7 +409,8 @@ fn finish(
         )
     })?;
     say(format!("{build} is signed but not uploaded yet."));
-    let code = approval(&build, &descriptor_of(last));
+    let source = sha256(&last.json);
+    let code = approval(req, track, &build, &source, current);
     if !agreed(req, &code)? {
         return Ok(Outcome::Checked(code));
     }
@@ -424,13 +443,15 @@ fn send(
         services.clock,
     )
     .map(Outcome::Published)
-    .map_err(|e| {
-        refuse!(
+    .map_err(|e| match e {
+        // Trying again can't help with these.
+        UploadError::Expired { .. } | UploadError::OtherFolder { .. } => e.into(),
+        e => refuse!(
             "{e}\nThe build is signed, but not all of it is uploaded. Finish it soon with \
                  --finish {} instead of --package or --again: if only the last file is missing, \
                  nobody can install or update until then (#103). Installed builds keep starting",
             track.product
-        )
+        ),
     })
 }
 

@@ -48,10 +48,10 @@ pub fn check_kid(kid: &str) -> Result<(), Error> {
 pub fn check_public(kid: &str, public: &str) -> Result<(), Error> {
     check_kid(kid)?;
     let bytes = Base64UrlSafeNoPadding::decode_to_vec(public, None).map_err(bad)?;
-    match PublicKey::from_slice(&bytes) {
-        Ok(key) if *key != [0; PublicKey::BYTES] => Ok(()),
-        _ => Err(bad("the public key isn't 32 bytes in base64url")),
-    }
+    // Only its length is checked by `from_slice`.
+    PublicKey::from_slice(&bytes)
+        .and_then(|key| key.validate())
+        .map_err(|e| bad(format_args!("the public key: {e}")))
 }
 
 impl LaunchKey {
@@ -179,7 +179,9 @@ mod tests {
             ("Launch", key.public.as_str()),
             ("launch-a", ""),
             ("launch-a", "AAAA"),
+            // Of small order, and no point on the curve at all.
             ("launch-a", &"A".repeat(43)),
+            ("launch-a", "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"),
             ("launch-a", &format!("{}=", key.public)),
         ] {
             assert!(check_public(kid, public).is_err(), "{kid} {public}");

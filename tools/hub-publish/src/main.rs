@@ -356,7 +356,8 @@ fn run_command(command: Command) -> Result<(), String> {
             credentials,
         } => {
             let store = store(credentials.as_deref())?;
-            let r = upload::upload(&store, &UsageFile(usage), &Budget::default(), &request)
+            let usage = UsageFile(usage);
+            let r = upload::upload_at(&store, &usage, &Budget::default(), &request, &now)
                 .map_err(|e| e.to_string())?;
             report_upload(&r);
         }

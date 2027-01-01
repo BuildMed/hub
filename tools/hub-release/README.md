@@ -23,7 +23,7 @@ The steps around a release that a person runs by hand. Now: publishing a Develop
    ```
 
    It says which build would replace which, from which commit, at which position, and until when it can be installed. The usage file and the credentials are [`hub-publish`'s](../hub-publish/README.md#uploading-to-r2-16).
-3. **Ask the owner.** After their yes, run the same command with `--yes <code>`, which the check printed. The code is the build ID and the start of the package's digest, so a package made again from the same commit needs a new yes.
+3. **Ask the owner.** After their yes, run the same command with `--yes <code>`, which the check printed. The code is the build ID and a digest of everything that was checked: what to do, the package or the signed record, the oldest hub that may take it, and what players have now. So it is good for that one publish only, and a package made again from the same commit needs a new yes.
 
 Players' hubs find the build at their next check, within an hour, and download only what changed (#20).
 
@@ -54,11 +54,12 @@ It can't be finished once its key was replaced or its 30 days are over. `--finis
 | Anything once the Development key's 90 days are over, with a warning from 21 days before | Hubs would refuse the build ([ADR 0006](../../docs/adr/0006-key-custody.md)) |
 | Another `--out` folder than the one the bucket's builds were published from | Only that folder has the records of what was published, and can pull a build back |
 | A position that was taken before | Each one is taken in the bucket (`locks/positions/…`) before anything is signed for it, and never given back. So no two records get the same position, whatever folder or PC they were signed from. A publish that stops after that leaves a gap, which does no harm |
-| A yes to another package, or to what the bucket no longer holds | What was checked is what gets published |
-| A build that expires while it is being uploaded | It never becomes the current one, so the one before stays installable |
+| A yes to anything else than this publish | What was checked is what gets published |
+| A publish from another folder at the same time, once the bucket holds the other one's release | Otherwise neither folder could go on |
+| A build that expires within the hour, also during its upload | Hubs would refuse it. The one before stays the current one |
 | A build ID that was published already | Use `--again` |
 | A new publish while one is half uploaded and can still be finished | Use `--finish` |
-| An earlier build that isn't all in the publish folder, or whose record differs from the bucket's | It would be signed and could never be uploaded, or it isn't what was published |
+| An earlier build that isn't all in the publish folder, or whose record differs from the bucket's although its key has leaked | It would be signed and could never be uploaded, or it isn't what was published |
 
 The Development key goes from 1Password to this program through a pipe and is wiped after use as far as the libraries allow, as in [`hub-keys`](../hub-keys/README.md). It is read only after all of these checks have passed. Those that time can change are then made again before anything is signed. No option names another key or channel.
 

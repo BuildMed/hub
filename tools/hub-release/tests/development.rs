@@ -105,11 +105,11 @@ impl LockedCheckpoint for &Floor {
     }
 }
 
-/// 32 bytes each, in base64url.
+/// Ed25519 public keys of throwaway key pairs, in base64url.
 const PUBLIC: [&str; 3] = [
-    "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
-    "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI",
-    "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM",
+    "iojj3XQJ8ZX9UtstPLpdcspnCb8dlBIb83SIAbQPb1w",
+    "gTl3Dqh9F19Wo1Rmw0x-zMuNipG07jeiXfYPW4_Js5Q",
+    "7UkoxijRwsbq6QM4kFmVYSlZJzpcY_k2NsFGFKyHN9E",
 ];
 
 fn launch_keys() -> Value {
@@ -182,14 +182,17 @@ impl World {
         .unwrap();
     }
 
-    fn run_at(&self, what: What, yes: Option<&str>, now: u64) -> Result<Outcome, Error> {
-        let request = Request {
+    fn request(&self, what: What, yes: Option<&str>) -> Request {
+        Request {
             what,
             out: self.dir.join("out"),
             public: self.public.borrow().clone(),
             yes: yes.map(str::to_owned),
-        };
-        self.run_request(&request, &|| now)
+        }
+    }
+
+    fn run_at(&self, what: What, yes: Option<&str>, now: u64) -> Result<Outcome, Error> {
+        self.run_request(&self.request(what, yes), &|| now)
     }
 
     /// Runs `request`. If its yes only names a build, it stands for the code
@@ -903,6 +906,167 @@ fn a_build_that_expires_during_its_upload_never_becomes_current() {
     let error = world.run_request(&request, &clock).unwrap_err();
     assert!(error.to_string().contains("expired"), "{error}");
     assert_eq!(world.hub().0, "0.3.0-aaaaaaa");
+}
+
+/// Between the two files of the current pair, hubs can't install anything.
+#[test]
+fn a_build_that_expires_between_the_last_files_is_not_called_published() {
+    let world = World::new("release-between");
+    world.publish(&world.package('a', "x"), "0.3.0-aaaaaaa");
+    let pair = ["sig", "json"]
+        .map(|end| format!("releases/medsim/development/windows-x86_64/release.{end}"));
+    let before = pair.clone().map(|key| world.bucket.get(&key));
+    let end = NOW + 30 * DAY;
+    let clock = || {
+        if world.bucket.get(&pair[0]) == before[0] {
+            NOW
+        } else {
+            end
+        }
+    };
+    let request = world.request(from(&world.package('b', "y")), Some("0.3.0-bbbbbbb"));
+    let error = world.run_request(&request, &clock).unwrap_err().to_string();
+    assert!(error.contains("expired"), "{error}");
+    assert!(!error.contains("--finish"), "{error}");
+    assert_eq!(world.bucket.get(&pair[1]), before[1]);
+    world
+        .run_at(again("0.3.0-bbbbbbb"), Some("0.3.0-bbbbbbb"), end)
+        .unwrap();
+    assert_eq!(world.hub_at(end).0, "0.3.0-bbbbbbb");
+}
+
+/// So the one before isn't touched for a build with only minutes left.
+#[test]
+fn a_build_that_expires_within_the_hour_is_not_uploaded() {
+    let world = World::new("release-last-hour");
+    world.publish(&world.package('a', "x"), "0.3.0-aaaaaaa");
+    world.stopped(&world.package('b', "y"), "0.3.0-bbbbbbb", "history/");
+    world.bucket.clear_log();
+    let late = NOW + 30 * DAY - 1800;
+    let error = world.run_at(finish(), Some("0.3.0-bbbbbbb"), late);
+    assert!(error.unwrap_err().to_string().contains("about to"));
+    assert!(world.bucket.log().iter().all(|l| l.method != "PUT"));
+}
+
+#[test]
+fn nothing_is_signed_once_the_permission_ended_while_the_position_was_taken() {
+    let world = World::new("release-slow-bucket");
+    let position = "locks/positions/medsim/development/windows-x86_64/3-1";
+    let clock = || {
+        if world.bucket.get(position).is_some() {
+            NOW + 90 * DAY
+        } else {
+            NOW
+        }
+    };
+    let request = world.request(from(&world.package('a', "x")), Some("0.3.0-aaaaaaa"));
+    let error = world.run_request(&request, &clock).unwrap_err();
+    assert!(error.to_string().contains("permission ended"), "{error}");
+    assert_eq!(world.signed(), 0);
+}
+
+/// Two people publish from two folders at once, and the first has signed when
+/// the second begins. One of the folders must be able to go on.
+#[test]
+fn two_folders_at_once_leave_one_that_works() {
+    let world = World::new("release-overlap");
+    let (first, second) = (world.package('a', "x"), world.package('b', "y"));
+    let other = Request {
+        out: world.dir.join("another-out"),
+        ..world.request(from(&second), Some("0.3.0-bbbbbbb"))
+    };
+    let signed = world.track().join("history/3-1.json");
+    let begun = Cell::new(false);
+    let clock = || {
+        if signed.exists() && !begun.replace(true) {
+            let current = "releases/medsim/development/windows-x86_64/release.";
+            world.bucket.fault("PUT", current, Action::Status(503), 100);
+            world.run_request(&other, &|| NOW).unwrap_err();
+            world.bucket.clear_faults();
+        }
+        NOW
+    };
+    let request = world.request(from(&first), Some("0.3.0-aaaaaaa"));
+    let error = world.run_request(&request, &clock).unwrap_err().to_string();
+    assert!(error.contains("another folder"), "{error}");
+    assert!(!error.contains("--finish"), "{error}");
+    assert!(begun.get());
+
+    let what = finish();
+    world
+        .run_request(
+            &Request {
+                what,
+                ..other.clone()
+            },
+            &|| NOW,
+        )
+        .unwrap();
+    assert_eq!(world.hub().0, "0.3.0-bbbbbbb");
+    let what = from(&world.package('c', "z"));
+    let yes = Some("0.3.0-ccccccc".into());
+    world
+        .run_request(&Request { what, yes, ..other }, &|| NOW)
+        .unwrap();
+    assert_eq!(world.hub().0, "0.3.0-ccccccc");
+}
+
+/// Everything a yes depends on is in its code.
+#[test]
+fn a_yes_is_to_one_publish() {
+    let world = World::new("release-one-yes");
+    let (first, second) = (world.package('a', "x"), world.package('b', "y"));
+    let code = |what: &What| {
+        let done = world.run_once(&world.request(what.clone(), None), &|| NOW);
+        let Outcome::Checked(code) = done.unwrap() else {
+            panic!("it was only asked to check");
+        };
+        code
+    };
+    let refused = |what: What, yes: &str| {
+        let request = world.request(what, Some(yes));
+        let error = world.run_once(&request, &|| NOW).unwrap_err();
+        assert!(error.to_string().contains("--yes names"), "{error}");
+    };
+    // Another oldest hub.
+    let yes = code(&from(&first));
+    let What::Package {
+        folder,
+        launch_keys,
+        ..
+    } = from(&first)
+    else {
+        unreachable!()
+    };
+    refused(
+        What::Package {
+            folder,
+            launch_keys,
+            min_hub_version: "99.0.0".into(),
+        },
+        &yes,
+    );
+    world.publish(&first, "0.3.0-aaaaaaa");
+
+    // To finish an upload, and then to publish the same build again.
+    world.stopped(&second, "0.3.0-bbbbbbb", "history/");
+    let finishing = code(&finish());
+    let request = world.request(finish(), Some(&finishing));
+    world.run_once(&request, &|| NOW).unwrap();
+    refused(again("0.3.0-bbbbbbb"), &finishing);
+
+    // To replace another build than the one players have by then.
+    let third = from(&world.package('c', "z"));
+    let yes = code(&third);
+    world.publish(&world.package('d', "w"), "0.3.0-ddddddd");
+    refused(third, &yes);
+
+    // Each publish again needs its own, of the same build too.
+    let again_first = again("0.3.0-aaaaaaa");
+    let yes = code(&again_first);
+    let request = world.request(again_first.clone(), Some(&yes));
+    world.run_once(&request, &|| NOW).unwrap();
+    refused(again_first, &yes);
 }
 
 // ---- A stop at every write ----

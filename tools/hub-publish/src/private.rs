@@ -138,9 +138,12 @@ impl Text<'_> {
                 .before(at - self.width)
                 .is_some_and(|b| b.is_ascii_alphabetic());
         let (folder, end) = self.name(self.skip_separators(at));
+        // Windows doesn't tell `users` from `Users`. In a web address it is the
+        // name of an API's list.
+        let windows = on_drive || self.at(at) == Some(u16::from(b'\\'));
         let homes = folder == "home"
             || folder == "Users"
-            || (on_drive && folder.eq_ignore_ascii_case("users"));
+            || (windows && folder.eq_ignore_ascii_case("users"));
         if !homes || !self.at(end).is_some_and(is_separator) {
             return false;
         }
@@ -150,10 +153,11 @@ impl Text<'_> {
             // The end of the path: a text may close around it.
             name = name.trim_end_matches([' ', '\'', '`', ')', ']', '}', '.', ',', ';', '!']);
         }
-        // Hidden folders aren't people's, and these begin a placeholder, such
-        // as `%USERNAME%`, `{name}` or `$USER`.
-        !name.is_empty()
-            && !name.starts_with(['.', ' ', '%', '{', '$'])
+        // These begin a placeholder, such as `%USERNAME%`, `{name}` or `$USER`.
+        // On Linux a hidden folder there isn't a person's.
+        !name.trim_matches('.').is_empty()
+            && !name.starts_with([' ', '%', '{', '$'])
+            && (windows || !name.starts_with('.'))
             && !NOBODY.contains(&name.to_lowercase().as_str())
     }
 }
@@ -199,6 +203,8 @@ mod tests {
             "PATH=/bin:/home/ann/bin",
             "src/main.rs/home/ann/.cargo/src",
             r"\\server\Users\ann\a",
+            r"\\server\users\ann\src",
+            r"C:\Users\.ann\src",
             "/usr/home/ann/",
             "/home/menu/icons/play.png",
             "https://example.com/home/ann/",

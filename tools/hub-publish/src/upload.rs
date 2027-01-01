@@ -61,6 +61,14 @@ pub enum UploadError {
     },
     /// The local track or its evidence is incomplete or doesn't check out.
     Invalid(String),
+    /// What hubs would refuse by now, or within [`TO_SPARE`].
+    Expired {
+        what: &'static str,
+    },
+    /// The bucket holds a release that the output folder doesn't.
+    OtherFolder {
+        at: Position,
+    },
     Store(StoreError),
     Budget(BudgetError),
     /// R2 already holds something else under a key that is never overwritten,
@@ -83,6 +91,17 @@ impl fmt::Display for UploadError {
         match self {
             Self::Local { path, error } => write!(f, "{}: {error}", path.display()),
             Self::Invalid(why) => f.write_str(why),
+            Self::Expired { what } => write!(
+                f,
+                "{what} has expired or is about to, so hubs would refuse the build. It wasn't \
+                 made the current one; sign it again"
+            ),
+            Self::OtherFolder { at } => write!(
+                f,
+                "the bucket holds a release at epoch {} sequence {} that was published from \
+                 another folder. Nothing was uploaded; use that folder",
+                at.epoch, at.sequence
+            ),
             Self::Store(e) => write!(f, "{e}"),
             Self::Budget(e) => write!(f, "{e}"),
             Self::Conflict { key, why } => write!(f, "{key}: {why}"),
@@ -692,21 +711,44 @@ pub fn reserve(
     })
 }
 
+/// How long a release must still be valid when its current pair is replaced.
+/// Far longer than both writes take, so that it can't expire between them.
+pub const TO_SPARE: u64 = 3600;
+
 /// Hubs refuse a release once it or its key's permission has ended.
-fn still_valid(
-    record: &ReleaseRecord,
-    auth: &KeyAuthorisation,
-    now: u64,
-) -> Result<(), UploadError> {
+fn valid_at(record: &ReleaseRecord, auth: &KeyAuthorisation, at: u64) -> Result<(), UploadError> {
     for (what, until) in [
         ("the release", record.expires_at()),
         ("its key's permission", auth.expires_at()),
     ] {
-        if now >= until {
-            return Err(UploadError::Invalid(format!(
-                "{what} has expired, so no hub would accept it. The bucket's current release \
-                 stays as it was; sign the build again"
-            )));
+        if at >= until {
+            return Err(UploadError::Expired { what });
+        }
+    }
+    Ok(())
+}
+
+/// Refuses an upload after which the bucket would hold releases from two
+/// folders, and neither folder could go on. Called with the bucket lock held.
+fn one_folder(
+    store: &dyn ObjectStore,
+    req: &UploadRequest,
+    ours: Position,
+) -> Result<(), UploadError> {
+    let prefix = track_prefix(&req.track);
+    let history = req.out.join(Path::new(&prefix)).join("history");
+    for object in store.list(&format!("{prefix}/history/"))? {
+        let name = object.key.rsplit('/').next().unwrap_or_default();
+        let Some(at) = crate::output::position_of(name) else {
+            continue;
+        };
+        let known = || {
+            history
+                .join(format!("{}-{}.json", at.epoch, at.sequence))
+                .is_file()
+        };
+        if at > ours || (req.record.is_some() && !known()) {
+            return Err(UploadError::OtherFolder { at });
         }
     }
     Ok(())
@@ -736,7 +778,7 @@ pub fn upload_at(
         auth,
         mut items,
     } = read_local(req)?;
-    still_valid(&record, &auth, clock())?;
+    valid_at(&record, &auth, clock().saturating_add(TO_SPARE))?;
     let position = record.position();
     let lock = BucketLock::acquire(store, "upload", req.now)?;
 
@@ -793,6 +835,7 @@ pub fn upload_at(
             already_current = true;
         }
     }
+    one_folder(store, req, position)?;
     let auth_key = format!("{prefix}/key-auth.json");
     if let Some(bytes) = store.get(&auth_key, MAX_TRUST_DOC_LEN as u64)?
         && let Ok(theirs) = KeyAuthorisation::parse(&bytes)
@@ -820,8 +863,9 @@ pub fn upload_at(
             Some(_) => {}
         }
     }
-    // Each write may be retried once, and the lock is one more PUT.
-    planned.class_a = 2 * writes + 1;
+    // Each write may be retried once, and the lock is one more PUT. The rest is
+    // for listing what was published and for hub-release's reservation.
+    planned.class_a = 2 * writes + 1 + 16;
     // A read-back for every object, and slack for retries.
     // Also read each old shard to merge it, and compare before replacing it.
     planned.class_b = 2 * items.len() as u64 + 2 * shard_count + 16;
@@ -855,14 +899,16 @@ pub fn upload_at(
     }
 
     // 8. Membership first, then the key authorisation and current pair.
-    let mut checked = false;
+    let mut spare = TO_SPARE;
     for (item, info) in items.iter().zip(&remote) {
         if !item.kind.replaceable() {
             continue;
         }
-        if item.kind == Kind::Replaceable && !checked {
-            still_valid(&record, &auth, clock())?;
-            checked = true;
+        // With time to spare before the first of them, and not expired before
+        // each of the others.
+        if item.kind == Kind::Replaceable {
+            valid_at(&record, &auth, clock().saturating_add(spare))?;
+            spare = 0;
         }
         let body = item.bytes()?;
         let condition = match info {

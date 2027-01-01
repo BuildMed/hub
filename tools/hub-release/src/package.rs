@@ -272,6 +272,10 @@ fn parse<T: serde::de::DeserializeOwned>(text: &str, path: &Path) -> Result<T, E
     serde_json::from_str(text).map_err(|e| refuse!("{}: {e}", path.display()))
 }
 
+pub fn sha256(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
