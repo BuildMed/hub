@@ -113,6 +113,7 @@ def main(args: list[str]) -> int:
     program = build()
     run(shell, "scripts/stage-test-app.sh", version, program.as_posix(), folder.as_posix())
     if not unmarked(folder / PROGRAM):
+        print("package_test_app: the program names this machine, as said above", file=sys.stderr)
         return 1
     shown, number = run(str(folder / PROGRAM), "--print-version"), version_of(folder)
     if shown != number:
