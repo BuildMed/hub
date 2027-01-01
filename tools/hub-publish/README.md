@@ -55,9 +55,9 @@ The tool takes no credentials on the command line and never prints them. It read
 | Variable | Value |
 |---|---|
 | `HUB_R2_ENDPOINT` | `https://<account id>.r2.cloudflarestorage.com` (no path) |
-| `HUB_R2_ACCESS_KEY_ID` | an R2 API token's access key ID, scoped to Object Read & Write on `buildmed-hub-builds` only |
+| `HUB_R2_ACCESS_KEY_ID` | an R2 API token's access key ID, scoped to Object Read & Write on that one bucket |
 | `HUB_R2_SECRET_ACCESS_KEY` | its secret access key |
-| `HUB_R2_BUCKET` | optional; `buildmed-hub-builds` by default |
+| `HUB_R2_BUCKET` | the bucket, such as `buildmed-hub-builds`. Without it nothing runs, so a build can't reach another bucket by mistake |
 
 Or put the same `NAME=value` lines in a file and name it with `--credentials <file>` or `HUB_R2_CREDENTIALS`. The file must be outside every Git working tree and, on Unix, `chmod 600`. Errors name the object key and the HTTP status, never a header. Requests are signed with SigV4 over the body's real SHA-256, so R2 refuses a body that changed in transit.
 

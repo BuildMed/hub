@@ -235,10 +235,28 @@ impl Package {
                 return Err(PublishError::HomeFolder { file, at }.into());
             }
         }
-        match found.keys().next() {
-            Some(path) => Err(refuse!("{path} is in the folder, but isn't listed")),
-            None => Ok(()),
+        if let Some(path) = found.keys().next() {
+            return Err(refuse!("{path} is in the folder, but isn't listed"));
         }
+        self.check_version_file()
+    }
+
+    /// The Hub Test App's program is the same in every version, and
+    /// `version.txt` says which one it is. So the facts of one version beside
+    /// the files of another would otherwise go unnoticed.
+    fn check_version_file(&self) -> Result<(), Error> {
+        if self.facts.product != "hub-test-app" {
+            return Ok(());
+        }
+        let says = read_text(&self.folder.join("version.txt"))?;
+        if says.trim() != self.facts.version {
+            return Err(refuse!(
+                "version.txt says {:?}, and the build's facts say {:?}",
+                says.trim(),
+                self.facts.version
+            ));
+        }
+        Ok(())
     }
 }
 

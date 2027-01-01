@@ -32,7 +32,7 @@ Copy the whole `~/tracer/v1` folder to the Linux PC (for example `scp -r`), outs
 
 1. **Usage file.** Run the GraphQL query in `tools/hub-publish/README.md` ("The account budget") through Executor, and save the whole JSON answer as `~/tracer/usage.json`. It's good for 6 hours. Or, if the account is known to be idle, a hand-written file with `measured_at` set to now:
    `{ "measured_at": <unix seconds>, "storage_bytes": <bytes>, "class_a_this_month": <n>, "class_b_this_month": <n>, "kv_reads_today": <n> }`
-2. **R2 credentials** in the shell environment only (never a file in a clone): `HUB_R2_ENDPOINT=https://<account id>.r2.cloudflarestorage.com`, `HUB_R2_ACCESS_KEY_ID`, `HUB_R2_SECRET_ACCESS_KEY` (an R2 token scoped to Object Read & Write on `buildmed-hub-builds`). Or a `NAME=value` file outside every clone, mode 600, passed with `--credentials`.
+2. **R2 credentials** in the shell environment only (never a file in a clone): `HUB_R2_ENDPOINT=https://<account id>.r2.cloudflarestorage.com`, `HUB_R2_ACCESS_KEY_ID`, `HUB_R2_BUCKET=buildmed-hub-builds`, `HUB_R2_SECRET_ACCESS_KEY` (an R2 token scoped to Object Read & Write on `buildmed-hub-builds`). Or a `NAME=value` file outside every clone, mode 600, passed with `--credentials`.
 3. **Publish and upload** from the hub clone, with the repo's `keys/` as the evidence (root 1 and the key authorisation, both public):
 
    ```sh

@@ -37,7 +37,7 @@ asked for on the terminal and never shown or logged.
 Defaults: --container-mode full-hash, --issued-at now,
 --expires-in-days 7. Give --issued-at to reproduce a publish byte for byte.
 
---upload also uploads the release to R2 (the bucket buildmed-hub-builds): chunks R2 already
+--upload also uploads the release to R2 (the bucket that HUB_R2_BUCKET names): chunks R2 already
 holds are adopted with their stored encoding, every object is created with If-None-Match: *
 and read back, and the release record goes last. `upload` does the same for a track already
 published locally. --usage is the account's usage from Cloudflare's analytics (a usage JSON
@@ -45,8 +45,8 @@ file, or the README's GraphQL answer); anything that would cross the budget is r
 --evidence is the public folder hub-keys wrote, the repo's keys/ folder; without it the roots and
 the key's authorisation are read from the output folder.
 
-R2 credentials are read from HUB_R2_ENDPOINT, HUB_R2_ACCESS_KEY_ID and
-HUB_R2_SECRET_ACCESS_KEY (and HUB_R2_BUCKET), or from a NAME=value file given by
+R2 credentials are read from HUB_R2_ENDPOINT, HUB_R2_ACCESS_KEY_ID,
+HUB_R2_SECRET_ACCESS_KEY and HUB_R2_BUCKET, or from a NAME=value file given by
 --credentials or HUB_R2_CREDENTIALS, outside any Git working tree. Never on the command line.
 
 `prune` writes a dry-run plan of the chunks and descriptors no supported release needs;

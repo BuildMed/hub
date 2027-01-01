@@ -23,9 +23,6 @@ use url::Url;
 
 use crate::sigv4::{self, Credentials, Secret};
 
-/// The bucket product builds live in (ADR 0003).
-pub const DEFAULT_BUCKET: &str = "buildmed-hub-builds";
-
 /// What a HEAD says about an object.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectInfo {
@@ -111,6 +108,11 @@ impl std::error::Error for StoreError {}
 /// The operations `hub-publish` needs from a bucket. Implemented by
 /// [`S3Store`] for R2, and by the tests' fakes.
 pub trait ObjectStore {
+    /// The bucket's name.
+    fn bucket(&self) -> &str;
+    /// The address it is reached at. Another account can have a bucket of the
+    /// same name.
+    fn endpoint(&self) -> &str;
     fn head(&self, key: &str) -> Result<Option<ObjectInfo>, StoreError>;
     /// The object's bytes, or `None` if nothing is stored. More than `limit`
     /// bytes is [`StoreError::TooLarge`].
@@ -155,7 +157,7 @@ pub const ENV_CREDENTIALS_FILE: &str = "HUB_R2_CREDENTIALS";
 impl R2Config {
     /// Reads the configuration from `file` if given, else from the file
     /// `HUB_R2_CREDENTIALS` names, else from `HUB_R2_ENDPOINT`,
-    /// `HUB_R2_ACCESS_KEY_ID`, `HUB_R2_SECRET_ACCESS_KEY` and optionally
+    /// `HUB_R2_ACCESS_KEY_ID`, `HUB_R2_SECRET_ACCESS_KEY` and
     /// `HUB_R2_BUCKET`. A file holds the same names as `NAME=value` lines;
     /// it must be outside any Git working tree and, on Unix, readable by its
     /// owner only.
@@ -186,12 +188,10 @@ impl R2Config {
         let endpoint = need(ENV_ENDPOINT)?;
         let endpoint = Url::parse(&endpoint).map_err(|_| format!("{ENV_ENDPOINT} isn't a URL"))?;
         check_endpoint(&endpoint)?;
-        let bucket = get(ENV_BUCKET).unwrap_or_else(|| DEFAULT_BUCKET.to_owned());
-        if bucket.is_empty()
-            || !bucket
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        {
+        // No default: a build for one bucket must never reach another.
+        let bucket = need(ENV_BUCKET)?;
+        let named = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+        if !bucket.bytes().all(named) {
             return Err(format!("{ENV_BUCKET} isn't a bucket name"));
         }
         Ok(Self {
@@ -475,6 +475,14 @@ impl S3Store {
 }
 
 impl ObjectStore for S3Store {
+    fn bucket(&self) -> &str {
+        &self.config.bucket
+    }
+
+    fn endpoint(&self) -> &str {
+        self.config.endpoint.as_str()
+    }
+
     fn head(&self, key: &str) -> Result<Option<ObjectInfo>, StoreError> {
         let (status, headers, body) = self.send("HEAD", key, &[], &[], b"", 0)?;
         match status.as_u16() {
@@ -631,6 +639,20 @@ mod tests {
     }
 
     #[test]
+    fn a_bucket_must_be_named() {
+        for bucket in [None, Some(""), Some("a/b"), Some("A")] {
+            let mut pairs = vec![
+                (ENV_ENDPOINT, "https://acc.r2.cloudflarestorage.com"),
+                (ENV_ACCESS_KEY_ID, "id"),
+                (ENV_SECRET_ACCESS_KEY, "not-one"),
+            ];
+            pairs.extend(bucket.map(|b| (ENV_BUCKET, b)));
+            let e = R2Config::load(None, env(&pairs)).unwrap_err();
+            assert!(e.contains(ENV_BUCKET), "{bucket:?}: {e}");
+        }
+    }
+
+    #[test]
     fn loads_from_the_environment_and_refuses_plain_http_off_loopback() {
         let secret = ["not", "a", "real", "secret"].join("-");
         let c = R2Config::load(
@@ -639,10 +661,11 @@ mod tests {
                 (ENV_ENDPOINT, "https://acc.r2.cloudflarestorage.com"),
                 (ENV_ACCESS_KEY_ID, "id"),
                 (ENV_SECRET_ACCESS_KEY, &secret),
+                (ENV_BUCKET, "builds"),
             ]),
         )
         .unwrap();
-        assert_eq!(c.bucket, DEFAULT_BUCKET);
+        assert_eq!(c.bucket, "builds");
         assert!(!format!("{c:?}").contains(&secret));
         for bad in [
             "http://acc.r2.cloudflarestorage.com",
@@ -660,11 +683,9 @@ mod tests {
             .unwrap_err();
             assert!(!e.contains(&secret));
         }
-        assert!(
-            R2Config::load(None, env(&[(ENV_ENDPOINT, "http://127.0.0.1:9")]))
-                .unwrap_err()
-                .contains(ENV_ACCESS_KEY_ID)
-        );
+        let pairs = [(ENV_ENDPOINT, "http://127.0.0.1:9"), (ENV_BUCKET, "builds")];
+        let e = R2Config::load(None, env(&pairs)).unwrap_err();
+        assert!(e.contains(ENV_ACCESS_KEY_ID), "{e}");
     }
 
     #[test]

@@ -5,7 +5,7 @@ mod common;
 
 use std::path::Path;
 
-use common::fake_s3::{Action, FakeS3};
+use common::fake_s3::{Action, BUCKET, FakeS3};
 use common::*;
 use hub_engine::descriptor::{BuildDescriptor, Codec};
 use hub_engine::download::Track as EngineTrack;
@@ -590,7 +590,12 @@ fn a_lower_position_is_refused_and_a_held_lock_stops_a_second_writer() {
 
     s3.insert(LOCK_KEY, b"held");
     let e = upload::upload(&store, &usage(), &Budget::default(), &request(&a.out())).unwrap_err();
-    assert!(matches!(e, UploadError::Locked), "{e}");
+    assert!(matches!(e, UploadError::Locked { .. }), "{e}");
+    assert!(
+        e.to_string()
+            .contains(&format!("delete {BUCKET}/{LOCK_KEY}")),
+        "{e}"
+    );
     assert_eq!(
         s3.get(LOCK_KEY).as_deref(),
         Some(&b"held"[..]),
@@ -611,7 +616,7 @@ fn credentials_file_works_by_flag_or_environment_only_outside_git() {
     fs::write(
         &file,
         format!(
-            "HUB_R2_ENDPOINT={}\nHUB_R2_ACCESS_KEY_ID={}\nHUB_R2_SECRET_ACCESS_KEY={}\n",
+            "HUB_R2_ENDPOINT={}\nHUB_R2_ACCESS_KEY_ID={}\nHUB_R2_SECRET_ACCESS_KEY={}\nHUB_R2_BUCKET={BUCKET}\n",
             config.endpoint,
             config.credentials.access_key_id,
             common::fake_s3::fake_secret()
@@ -631,6 +636,7 @@ fn credentials_file_works_by_flag_or_environment_only_outside_git() {
             .args(["prune", "--plan-out", "plan.json"])
             .env_remove("HUB_R2_CREDENTIALS")
             .env_remove("HUB_R2_ENDPOINT")
+            .env_remove("HUB_R2_BUCKET")
             .env_remove("HUB_R2_ACCESS_KEY_ID")
             .env_remove("HUB_R2_SECRET_ACCESS_KEY");
         if by_flag {
