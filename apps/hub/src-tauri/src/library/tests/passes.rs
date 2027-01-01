@@ -42,24 +42,30 @@ fn licence() -> Vec<Licence> {
 
 /// The test app needing a licence, which this account has, from a Worker.
 fn licensed(world: &World, keys: MemoryStore) -> (Arc<Library<Recorder>>, Portal) {
+    let (lib, portal, _) = licensed_by(world, keys);
+    (lib, portal)
+}
+
+fn licensed_by(world: &World, keys: MemoryStore) -> (Arc<Library<Recorder>>, Portal, Arc<Issuer>) {
+    let issuer = Arc::new(Issuer {
+        signed_in: AtomicBool::new(true),
+        gate: Mutex::default(),
+        answer: None,
+        once: false,
+        asked: Mutex::default(),
+    });
+
     let portal = Portal::default();
     let (lib, _, _) = library(world, keys);
     let mut lib = Arc::into_inner(lib).unwrap();
     lib.launcher = Launcher::with_spawner(Recorder::default())
         .with_elevation(|| Ok(Elevation::Standard))
         .with_checked(vec![ProductId::parse(PRODUCT).unwrap()]);
-    let issuer = Issuer {
-        signed_in: AtomicBool::new(true),
-        gate: Mutex::default(),
-        answer: None,
-        once: false,
-        asked: Mutex::default(),
-    };
     let lib = lib
-        .with_issuer(Some(Arc::new(issuer)))
+        .with_issuer(Some(issuer.clone()))
         .with_passes(Some(Arc::new(Passes::new(portal.clone()))));
     lib.set_licences(Some(licence()));
-    (Arc::new(lib), portal)
+    (Arc::new(lib), portal, issuer)
 }
 
 fn served(label: &str) -> (World, Stub) {
@@ -114,6 +120,26 @@ fn a_download_that_ends_late_says_nothing_to_the_next_account() {
     });
     assert_eq!(state(&lib), ProductState::NotInstalled);
     install(&lib, Version::Release);
+}
+
+/// It ends before anybody else signs in, and then somebody does, without a
+/// connection to read their licences.
+#[test]
+fn a_sign_in_ends_what_a_download_asked_for() {
+    let (world, _server) = served("pass-signs-in");
+    let (lib, portal, issuer) = licensed_by(&world, MemoryStore::new());
+    *portal.refuses.lock().unwrap() = Some(NoPass::SignInRequired);
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
+    issuer.signed_in.store(false, Ordering::SeqCst);
+    lib.signed_out();
+    rt().block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+    let ProductState::Failed { error, .. } = state(&lib) else {
+        panic!("{:?}", state(&lib));
+    };
+    assert_eq!(error.kind, ErrorKind::SignIn);
+    issuer.signed_in.store(true, Ordering::SeqCst);
+    lib.signed_in();
+    assert_eq!(state(&lib), ProductState::NotInstalled);
 }
 
 #[test]
