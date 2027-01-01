@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use reqwest::{
     Client, StatusCode, Url,
     header::{CONTENT_TYPE, HeaderValue},
@@ -26,12 +28,53 @@ pub trait SignIn: Send + Sync {
 }
 
 /// Neither token can be formatted or serialized through IPC.
-#[derive(Deserialize)]
 pub struct Tokens {
     pub access_token: String,
     pub refresh_token: String,
     pub expires_in: u64,
     pub token_type: String,
+    /// The account's address, if this answer named it. For display only.
+    pub email: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Reply {
+    access_token: String,
+    refresh_token: String,
+    expires_in: u64,
+    token_type: String,
+    id_token: Option<String>,
+}
+
+/// The email in an ID token that came straight from the token endpoint, whose
+/// TLS certificate stands in for the token's signature (OpenID Connect Core
+/// 1.0, 3.1.3.7, rule 6). It is shown to the player and decides nothing.
+fn email(id_token: &str, issuer: &str, client_id: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Audience {
+        One(String),
+        Many(Vec<String>),
+    }
+    #[derive(Deserialize)]
+    struct Claims {
+        iss: String,
+        aud: Audience,
+        email: Option<String>,
+    }
+    let payload = URL_SAFE_NO_PAD.decode(id_token.split('.').nth(1)?).ok()?;
+    let claims: Claims = serde_json::from_slice(&payload).ok()?;
+    let for_us = match claims.aud {
+        Audience::One(aud) => aud == client_id,
+        Audience::Many(aud) => aud == [client_id],
+    };
+    claims.email.filter(|email| {
+        for_us
+            && claims.iss == issuer
+            && (3..=254).contains(&email.len())
+            && email.contains('@')
+            && !email.chars().any(char::is_control)
+    })
 }
 
 pub struct Supabase {
@@ -92,7 +135,17 @@ impl Supabase {
             }
             bytes.extend_from_slice(&chunk);
         }
-        serde_json::from_slice(&bytes).map_err(|_| SignInError::Unavailable)
+        let reply: Reply = serde_json::from_slice(&bytes).map_err(|_| SignInError::Unavailable)?;
+        let issuer = format!("{}/auth/v1", self.endpoint.origin().ascii_serialization());
+        Ok(Tokens {
+            email: reply
+                .id_token
+                .and_then(|token| email(&token, &issuer, &self.client_id)),
+            access_token: reply.access_token,
+            refresh_token: reply.refresh_token,
+            expires_in: reply.expires_in,
+            token_type: reply.token_type,
+        })
     }
 }
 
@@ -197,6 +250,32 @@ mod tests {
         String::from_utf8(body).unwrap()
     }
 
+    fn id_token(claims: serde_json::Value) -> String {
+        format!("e30.{}.c2ln", URL_SAFE_NO_PAD.encode(claims.to_string()))
+    }
+
+    #[test]
+    fn only_an_id_token_for_this_hub_names_the_account() {
+        let read = |claims| email(&id_token(claims), "https://api.example/auth/v1", "hub");
+        let good = serde_json::json!({
+            "iss": "https://api.example/auth/v1", "aud": "hub", "email": "ana@example.org",
+        });
+        assert_eq!(read(good.clone()).as_deref(), Some("ana@example.org"));
+        for (claim, value) in [
+            ("iss", serde_json::json!("https://other.example/auth/v1")),
+            ("aud", serde_json::json!("other")),
+            ("aud", serde_json::json!(["hub", "other"])),
+            ("email", serde_json::json!(null)),
+            ("email", serde_json::json!("not an address")),
+            ("email", serde_json::json!("ana@example.org\nx")),
+        ] {
+            let mut claims = good.clone();
+            claims[claim] = value;
+            assert_eq!(read(claims.clone()), None, "{claims}");
+        }
+        assert_eq!(email("nonsense", "", "hub"), None);
+    }
+
     #[tokio::test]
     async fn token_forms_rotation_and_error_mapping() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -210,7 +289,11 @@ mod tests {
             "access_token": format!("access-{}", 1),
             "refresh_token": format!("refresh+{}", 1),
             "expires_in": 3600,
-            "token_type": "bearer"
+            "token_type": "bearer",
+            "id_token": id_token(serde_json::json!({
+                "iss": format!("http://{}/auth/v1", listener.local_addr().unwrap()),
+                "aud": ["hub"], "email": "ana@example.org",
+            })),
         })
         .to_string();
         let (tokens, form) = tokio::join!(
@@ -222,6 +305,7 @@ mod tests {
             "client_id=hub&grant_type=authorization_code&code=a%26b&redirect_uri=http%3A%2F%2F127.0.0.1%3A47621%2Fcallback&code_verifier=test"
         );
         let tokens = tokens.unwrap();
+        assert_eq!(tokens.email.as_deref(), Some("ana@example.org"));
         for (status, expected) in [
             ("400 Bad Request", SignInError::Rejected),
             ("503 Unavailable", SignInError::Unavailable),

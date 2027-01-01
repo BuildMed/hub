@@ -61,15 +61,26 @@ pub async fn install_cancel(library: State<'_, Lib>, product: String) -> Result<
     library.cancel(&product).await
 }
 
-#[tauri::command(async)]
-pub fn product_play(library: State<'_, Lib>, product: String) -> Result<(), UiError> {
-    library.play(&product)
+#[tauri::command]
+pub async fn product_play(library: State<'_, Lib>, product: String) -> Result<(), UiError> {
+    let library = Arc::clone(&library);
+    library.play_now(&product).await
 }
 
 /// Stops a start that is still waiting for its licence check.
 #[tauri::command(async)]
 pub fn product_play_cancel(library: State<'_, Lib>, product: String) -> Result<(), UiError> {
     library.cancel_play(&product)
+}
+
+/// Turns updating by itself on or off for one product.
+#[tauri::command(async)]
+pub fn product_auto_update(
+    library: State<'_, Lib>,
+    product: String,
+    on: bool,
+) -> Result<(), UiError> {
+    library.set_auto_update(&product, on)
 }
 
 /// Repairs an installed product's active build (#21). Progress and the

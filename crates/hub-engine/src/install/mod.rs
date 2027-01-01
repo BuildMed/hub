@@ -44,6 +44,7 @@
 pub mod fs;
 mod index;
 mod receipt;
+mod reuse;
 
 use std::collections::HashMap;
 use std::fs::{File, TryLockError};

@@ -9,6 +9,7 @@ mod crash_reports;
 mod elevation;
 mod headless;
 mod library;
+mod licences;
 mod manifest;
 #[path = "../../src/panic_place.rs"]
 mod panic_place;
@@ -63,8 +64,28 @@ fn main() {
                     let _ = handle.emit(library::EVENT, view);
                 }),
             )
-            .with_issuer(config::pass_issuer(&login));
-            app.manage(Arc::new(library));
+            .with_issuer(config::pass_issuer(&login))
+            .with_passes(config::download_passes(&login));
+            let library = Arc::new(library);
+            let handle = app.handle().clone();
+            let licences = Arc::new(licences::Licences::new(
+                config::licence_source(&login),
+                library.licensed_products(),
+                {
+                    let library = Arc::clone(&library);
+                    Box::new(move |list| {
+                        library.set_licences(list);
+                        let library = Arc::clone(&library);
+                        tauri::async_runtime::spawn(async move { library.check_updates().await });
+                    })
+                },
+                Box::new(move |view| {
+                    let _ = handle.emit(licences::EVENT, view);
+                }),
+            ));
+            tauri::async_runtime::spawn(Arc::clone(&library).keep_updated());
+            app.manage(library);
+            app.manage(Arc::clone(&licences));
             // A Start with Windows value from before `--minimized` gains it.
             if let Err(e) = shell::migrate_run_value() {
                 eprintln!("BuildMed Hub: couldn't update the Start with Windows value: {e}");
@@ -76,7 +97,7 @@ fn main() {
             {
                 let _ = window.minimize();
             }
-            sign_in::setup(app, login);
+            sign_in::setup(app, login, licences);
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -100,6 +121,11 @@ fn main() {
             sign_in::sign_in,
             sign_in::sign_in_cancel,
             sign_in::sign_out,
+            licences::account_email,
+            licences::account_site_open,
+            licences::licences_get,
+            licences::licences_refresh,
+            licences::licence_redeem,
             tester_key::tester_key_status,
             tester_key::tester_key_set,
             tester_key::tester_key_remove,
@@ -110,6 +136,7 @@ fn main() {
             commands::install_cancel,
             commands::product_play,
             commands::product_play_cancel,
+            commands::product_auto_update,
             commands::product_repair,
             commands::product_uninstall,
             commands::library_folders,

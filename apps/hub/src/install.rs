@@ -20,6 +20,7 @@ use crate::confirm::{self, TwoPress};
 use crate::demo::{self, Data};
 use crate::focus_by_id;
 use crate::format;
+use crate::licences::Licences;
 use crate::manage::{self, ManageMenu};
 use crate::products::{PRODUCTS, Product};
 
@@ -66,6 +67,7 @@ pub struct Shell {
     pub demo: RwSignal<Option<(Data, String)>>,
     pub settings_open: RwSignal<bool>,
     pub settings_section: RwSignal<usize>,
+    pub licences: Licences,
 }
 
 impl Shell {
@@ -75,6 +77,7 @@ impl Shell {
             demo: RwSignal::new((!bridge::in_tauri()).then(demo::initial)),
             settings_open,
             settings_section,
+            licences: Licences::new(),
         }
     }
 
@@ -105,6 +108,8 @@ pub struct Hub {
     /// `None` until the hub has answered.
     pub status: RwSignal<Option<Status>>,
     pub auto_update: RwSignal<bool>,
+    /// The version text of an update that can be installed.
+    update: RwSignal<Option<String>>,
     /// A one-off message about the last action (a refused Pause, say).
     pub notice: RwSignal<Option<String>>,
     /// Cancel asks once more before it discards a download (#108). It
@@ -116,6 +121,9 @@ pub struct Hub {
     pub confirm_uninstall: TwoPress,
     /// What the player last asked for, if anything since the hub started.
     pub action: RwSignal<Option<Action>>,
+    /// Play was pressed and the hub hasn't answered: a download may have to
+    /// stop first, which takes a moment.
+    play_pressed: RwSignal<bool>,
     /// The last uninstall's outcome, while it still applies.
     pub done: RwSignal<Option<Done>>,
     /// The demo's progress ticker, so "Downloading" moves as a real one does.
@@ -162,11 +170,13 @@ impl Hub {
             picked: RwSignal::new(None),
             status: RwSignal::new(None),
             auto_update: RwSignal::new(true),
+            update: RwSignal::new(None),
             notice: RwSignal::new(None),
             confirm_cancel: TwoPress::new(),
             menu_open: RwSignal::new(false),
             confirm_uninstall: TwoPress::new(),
             action: RwSignal::new(None),
+            play_pressed: RwSignal::new(false),
             done: RwSignal::new(None),
             ticker: StoredValue::new(None),
         }
@@ -174,6 +184,7 @@ impl Hub {
 
     fn apply(&self, view: bridge::ProductView) {
         self.auto_update.set(view.auto_update);
+        self.update.set(view.update);
         self.cpu_supported.set(view.cpu_supported);
         self.set_versions(view.versions, view.installed);
         self.target.set(view.target);
@@ -235,13 +246,13 @@ impl Hub {
     /// to Paused, say) disarms Cancel; a progress event, which only moves
     /// the byte counts, doesn't.
     fn set_status(&self, next: Status) {
-        let moved_on = self.status.with_untracked(|now| {
-            phase_of(now.clone(), None) != phase_of(Some(next.clone()), None)
-        });
+        let moved_on = self
+            .status
+            .with_untracked(|now| phase_of(now.clone()) != phase_of(Some(next.clone())));
         if moved_on {
             self.confirm_cancel.disarm();
             self.confirm_uninstall.disarm();
-            if !offers_menu(&phase_of(Some(next.clone()), None)) {
+            if !offers_menu(&phase_of(Some(next.clone()))) {
                 self.menu_open.set(false);
             }
             if !Done::fits(&next) {
@@ -270,7 +281,7 @@ impl Hub {
             handle.clear();
         }
         self.ticker.set_value(None);
-        if matches!(state, "downloading" | "repairing") {
+        if matches!(state, "downloading" | "updating" | "repairing") {
             // A progress event every 250 ms, as the engine sends them.
             let hub = *self;
             let handle = set_interval_with_handle(
@@ -292,9 +303,11 @@ impl Hub {
         let scene = demo::scene(self.product.id, data, state);
         self.cpu_supported
             .set(state != "no-avx2" || self.product.needs.is_empty());
+        self.target
+            .set(demo::target(&status, installed.as_ref().map(|i| i.version)));
         self.set_versions(versions, installed);
-        self.target.set(demo::target(&status));
         self.picked.set(scene.picked);
+        self.update.set(scene.update);
         self.set_status(status);
         self.shell.dialog.set(dialog);
         self.notice.set(None);
@@ -405,13 +418,21 @@ impl Hub {
 
     pub fn play(&self) {
         let hub = *self;
+        if hub.play_pressed.get_untracked() {
+            return;
+        }
         hub.notice.set(None);
         hub.action.set(Some(Action::Play));
         if let Some(data) = hub.demo_data() {
             hub.set_status(demo::status(hub.product.id, data, "running").0);
             return;
         }
-        spawn_local(async move { hub.report(bridge::play(hub.product.id).await) });
+        hub.play_pressed.set(true);
+        spawn_local(async move {
+            let result = bridge::play(hub.product.id).await;
+            hub.play_pressed.set(false);
+            hub.report(result);
+        });
     }
 
     /// Stops a start before the product has its licence check. Nothing is
@@ -423,6 +444,22 @@ impl Hub {
             return;
         }
         spawn_local(async move { hub.report(bridge::cancel_play(hub.product.id).await) });
+    }
+
+    /// Whether the product updates by itself.
+    pub fn set_auto_update(&self, on: bool) {
+        let hub = *self;
+        hub.auto_update.set(on);
+        if hub.demo_data().is_some() {
+            return;
+        }
+        spawn_local(async move {
+            let result = bridge::set_auto_update(hub.product.id, on).await;
+            if result.is_err() {
+                hub.auto_update.set(!on);
+            }
+            hub.report(result);
+        });
     }
 
     /// Continues what was stopped.
@@ -614,15 +651,12 @@ enum Phase {
     },
 }
 
-/// `action`: what the player last asked for, which tells a repair's
-/// Preparing from an install's.
-fn phase_of(status: Option<Status>, action: Option<Action>) -> Phase {
-    let repair = action == Some(Action::Repair);
+fn phase_of(status: Option<Status>) -> Phase {
     match status {
         None => Phase::Loading,
         Some(Status::Unavailable(message)) => Phase::Unavailable(message),
         Some(Status::NotInstalled) => Phase::NotInstalled,
-        Some(Status::Preparing) => Phase::Preparing { repair },
+        Some(Status::Preparing { repair }) => Phase::Preparing { repair },
         Some(Status::Installing { step, .. }) => Phase::Installing {
             activating: step == Step::Installing,
         },
@@ -705,8 +739,9 @@ fn offers_menu(phase: &Phase) -> bool {
 /// The version picker, the big button and what goes beside it.
 #[component]
 pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
-    let phase = Memo::new(move |_| phase_of(hub.status.get(), hub.action.get()));
+    let phase = Memo::new(move |_| phase_of(hub.status.get()));
     let switching = Memo::new(move |_| hub.switching_to());
+    let has_update = Memo::new(move |_| hub.update.with(Option::is_some));
     let has_menu = Memo::new(move |_| offers_menu(&phase.get()));
     let running = Signal::derive(move || phase.get() == Phase::Running);
     // A notice is about one moment: it goes when the phase moves on.
@@ -804,6 +839,7 @@ pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
                 <span class="action__fill" aria-hidden="true"></span>
                 <span class="action__label">"Preparing…"</span>
             </div>
+            {(!repair).then(|| play_meanwhile(hub))}
         }
         .into_any(),
         Phase::Starting => view! {
@@ -832,7 +868,9 @@ pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
             </div>
         }
         .into_any(),
-        phase @ (Phase::Installing { .. } | Phase::Repairing { .. }) => view! {
+        phase @ (Phase::Installing { .. } | Phase::Repairing { .. }) => {
+            let downloading = phase == Phase::Installing { activating: false };
+            view! {
             <div
                 id=ACTION_ID
                 class="action action--progress"
@@ -851,8 +889,10 @@ pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
                 <span class="action__fill" aria-hidden="true"></span>
                 <span class="action__label">{move || format!("{}%", percent())}</span>
             </div>
+            {downloading.then(|| play_meanwhile(hub))}
         }
-        .into_any(),
+        .into_any()
+        }
         Phase::Paused { repair, installed, .. } => view! {
             <button
                 id=ACTION_ID
@@ -882,6 +922,23 @@ pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
                     {icon(DOWNLOAD_ICON)}
                     {format!("Switch to {to}")}
                 </button>
+            }
+            .into_any()
+        }
+        phase @ (Phase::Installed { .. } | Phase::Failed { folder: Some(_), partial: None, .. })
+            if has_update.get() && retriable(&phase) =>
+        {
+            view! {
+                <button
+                    id=ACTION_ID
+                    class="action"
+                    type="button"
+                    on:click=move |_| hub.install(None, None, None)
+                >
+                    {icon(DOWNLOAD_ICON)}
+                    "Update"
+                </button>
+                {play_button(hub, None)}
             }
             .into_any()
         }
@@ -918,17 +975,35 @@ pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
     }
 }
 
+/// Whether Update could work now: not if the last try needs a newer hub.
+fn retriable(phase: &Phase) -> bool {
+    !matches!(phase, Phase::Failed { error, .. } if !can_retry(&error.kind))
+}
+
+/// Play during a download, if a build is installed. The download stops for it
+/// and goes on afterwards.
+fn play_meanwhile(hub: Hub) -> impl IntoView {
+    move || {
+        hub.installed
+            .with(Option::is_some)
+            .then(|| play_button(hub, None))
+    }
+}
+
+/// Without an ID it is the second button, beside Resume or Update.
 fn play_button(hub: Hub, id: Option<&'static str>) -> impl IntoView {
     view! {
         <button
             id=id
-            class="action action--play"
+            class="action"
+            class:action--second=id.is_none()
             type="button"
             disabled=move || !hub.cpu_supported.get()
+            aria-disabled=move || hub.play_pressed.get().to_string()
             on:click=move |_| hub.play()
         >
             {icon(PLAY_ICON)}
-            "Play"
+            {move || if hub.play_pressed.get() { "Starting…" } else { "Play" }}
         </button>
     }
 }
@@ -947,6 +1022,8 @@ fn version_note(version: Version, availability: Availability) -> &'static str {
     match (availability, version) {
         (Availability::NotYet, _) => "Not available yet",
         (Availability::NotIncluded, _) => "Not in your licence",
+        (Availability::NoLicence, _) => "Needs a licence",
+        (Availability::Unchecked, _) => "Licence not checked yet",
         (Availability::Available, Version::Release) => "Finished and tested",
         (Availability::Available, Version::Development) => "Unfinished, changes often",
     }
@@ -1128,6 +1205,7 @@ fn StatusDetail(hub: Hub, phase: Memo<Phase>, name: Signal<String>) -> impl Into
         },
         Phase::Loading | Phase::NotInstalled => {
             let meta = hub.product.meta;
+            let licences = hub.shell.licences;
             view! {
                 <p class="hero__meta">
                     {move || match hub.availability() {
@@ -1136,8 +1214,40 @@ fn StatusDetail(hub: Hub, phase: Memo<Phase>, name: Signal<String>) -> impl Into
                         Availability::NotIncluded => {
                             "You need a licence that includes Development.".to_owned()
                         }
+                        Availability::NoLicence => {
+                            format!("You need a licence to install {}.", name.get())
+                        }
+                        Availability::Unchecked if licences.checking() => {
+                            "Checking your licence…".to_owned()
+                        }
+                        Availability::Unchecked => {
+                            "BuildMed Hub couldn't check your licence. Check your internet connection."
+                                .to_owned()
+                        }
                     }}
                 </p>
+                {move || match hub.availability() {
+                    Availability::NotIncluded | Availability::NoLicence => {
+                        let open = move |_| hub.shell.open_account();
+                        Some(("Open Account", Callback::new(open)))
+                    }
+                    Availability::Unchecked if !licences.checking() => {
+                        let again = move |_| licences.check_again();
+                        Some(("Check again", Callback::new(again)))
+                    }
+                    _ => None,
+                }
+                    .map(|(label, act)| {
+                        view! {
+                            <button
+                                class="status__button hero__licence"
+                                type="button"
+                                on:click=move |_| act.run(())
+                            >
+                                {label}
+                            </button>
+                        }
+                    })}
             }
             .into_any()
         }
@@ -1197,6 +1307,14 @@ fn StatusDetail(hub: Hub, phase: Memo<Phase>, name: Signal<String>) -> impl Into
                         </p>
                     }
                 })}
+            {move || {
+                let label = hub.update.get().filter(|_| hub.switching_to().is_none())?;
+                Some(view! {
+                    <p class="status__line">
+                        {format!("{} {label} is available.", hub.version().label())}
+                    </p>
+                })
+            }}
             <p class="hero__meta">
                 {move || match hub.installed.get() {
                     Some(i) => format!("{} {}, installed in", i.version.label(), i.label),
@@ -1281,7 +1399,7 @@ fn next_step(kind: &str, action: Option<Action>) -> Next {
         ("needs_reinstall", _) => Next::Uninstall,
         // Fixed in Settings, or by updating the hub, not by trying again.
         ("no_key" | "key_revoked" | "hub_too_old" | "sign_in" | "licence", _) => Next::Nothing,
-        ("licence_check", _) => Next::Retry(Action::Play),
+        ("licence_check", Some(Action::Play) | None) => Next::Retry(Action::Play),
         ("verification", Some(Action::Repair)) => Next::Retry(Action::Repair),
         ("verification", Some(Action::Play) | None) => Next::Repair,
         (_, Some(Action::Repair)) => Next::Retry(Action::Repair),
@@ -1312,14 +1430,18 @@ fn details(detail: Option<String>) -> impl IntoView {
     })
 }
 
-#[component]
-fn ErrorBox(hub: Hub, error: HubError, installed: bool, partial: Option<Job>) -> impl IntoView {
-    // Where the player can fix it: the key, the sign-in or the licence.
-    let settings = match error.kind.as_str() {
+/// Opens where the player can fix it: the key, the sign-in or the licence.
+fn settings_button(kind: &str) -> Option<&'static str> {
+    match kind {
         "no_key" | "key_revoked" => Some("Open Settings"),
         "sign_in" | "licence" => Some("Open Account"),
         _ => None,
-    };
+    }
+}
+
+#[component]
+fn ErrorBox(hub: Hub, error: HubError, installed: bool, partial: Option<Job>) -> impl IntoView {
+    let settings = settings_button(&error.kind);
     let action = hub.action.get_untracked();
     let next = if installed {
         next_step(&error.kind, action)
@@ -1696,12 +1818,12 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
                             view! { <p class="dialog__loading" role="status">"Checking the release…"</p> }.into_any()
                         }
                         OfferState::Failed(error) => {
-                            let needs_key = matches!(error.kind.as_str(), "no_key" | "key_revoked");
+                            let settings = settings_button(&error.kind);
                             view! {
                                 <div class="status__error dialog__error" role="alert">
                                     <p class="status__error-title">{error_title(&error.kind, false, None)}</p>
                                     <p class="status__error-text">{error_text(&error)}</p>
-                                    {needs_key.then(|| view! {
+                                    {settings.map(|label| view! {
                                         <div class="status__controls">
                                             <button
                                                 class="status__button"
@@ -1711,7 +1833,7 @@ pub fn InstallDialog(hub: Hub, product_name: Signal<String>) -> impl IntoView {
                                                     hub.shell.open_account();
                                                 }
                                             >
-                                                "Open Settings"
+                                                {label}
                                             </button>
                                         </div>
                                     })}
@@ -1978,6 +2100,10 @@ mod tests {
         );
         assert_eq!(next_step("no_key", Some(Action::Repair)), Next::Nothing);
         assert_eq!(next_step("licence", Some(Action::Play)), Next::Nothing);
+        assert_eq!(
+            next_step("licence_check", Some(Action::Install)),
+            Next::Nothing
+        );
         assert_eq!(
             next_step("licence_check", Some(Action::Play)),
             Next::Retry(Action::Play)

@@ -12,8 +12,10 @@ use common::publish::{descriptor_ref, file, noise, publish, text};
 use common::server::{Response, Server, fake_key, serve, worker};
 use common::temp::TempDir;
 use hub_engine::download::{
-    ObjectKey, Options, Source, SourceError, TesterKey, WorkerSource, stage,
+    DownloadPass, NoPass, ObjectKey, Options, PassError, PassSource, Passes, Source, SourceError,
+    TesterKey, Track, WorkerSource, stage,
 };
+use hub_engine::licences::Asked;
 
 const KIB: usize = 1024;
 
@@ -173,6 +175,116 @@ async fn errors_dont_carry_the_key_even_when_a_reply_echoes_it() {
         let err = result.unwrap_err();
         assert!(!format!("{err} {err:?}").contains(&secret[9..]), "{status}");
     }
+}
+
+// ---- Download passes ----
+
+/// Gives `n1.pass.x`, then `n2.pass.x` and so on.
+#[derive(Clone, Default)]
+struct Portal(Arc<AtomicUsize>);
+
+impl PassSource for Portal {
+    fn issue<'a>(&'a self, _: &'a Track) -> Asked<'a, DownloadPass, PassError> {
+        let n = self.0.fetch_add(1, Ordering::SeqCst) + 1;
+        Box::pin(async move { Ok(DownloadPass::parse(&format!("n{n}.pass.x")).unwrap()) })
+    }
+}
+
+fn with_passes(server: &Server, portal: &Portal) -> WorkerSource {
+    let passes = Arc::new(Passes::new(portal.clone()));
+    WorkerSource::with_passes(&server.origin, passes, common::test_track()).unwrap()
+}
+
+#[tokio::test]
+async fn a_build_downloads_with_the_accounts_licence() {
+    let p = publish(vec![file("data.pak", noise("d", 300 * KIB))], 32 * KIB);
+    let objects = p.objects.clone();
+    // The first pass ends after three objects.
+    let served = AtomicUsize::new(0);
+    let server = Server::start(move |request| {
+        let first = request.header("authorization") == Some("Bearer n1.pass.x");
+        if first && served.fetch_add(1, Ordering::SeqCst) >= 3 {
+            return Response::new(401, r#"{"error":"pass_invalid"}"#).marked();
+        }
+        Response::new(200, objects[request.path.trim_start_matches('/')].clone()).marked()
+    });
+    let portal = Portal::default();
+    let staging = TempDir::new("worker-pass");
+    let release = accepted_release(descriptor_ref(&p));
+    let staged = stage(
+        Arc::new(with_passes(&server, &portal)),
+        &release,
+        staging.path(),
+        &fast(),
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read(staged.build_root().join("data.pak")).unwrap(),
+        p.files[0].bytes
+    );
+    assert_eq!(portal.0.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn a_worker_that_takes_no_passes_is_asked_twice_and_no_more() {
+    let server = Server::start(|_| Response::new(401, r#"{"error":"pass_invalid"}"#).marked());
+    let portal = Portal::default();
+    let source = with_passes(&server, &portal);
+    let result = source.fetch(&object("chunks/x"), &mut Vec::new(), 10).await;
+    assert_eq!(result, Err(SourceError::NoPass(NoPass::NotAccepted)));
+    assert_eq!(server.requests().len(), 2);
+    let shown = format!("{source:?} {}", result.unwrap_err());
+    assert!(!shown.contains("pass.x"), "{shown}");
+}
+
+/// Neither another host nor another port of this one, whichever way it's asked.
+#[tokio::test]
+async fn a_pass_is_never_sent_anywhere_but_the_origin() {
+    for status in [301, 302, 303, 307, 308] {
+        for marked in [true, false] {
+            let elsewhere = Server::start(|_| Response::new(200, "stolen").marked());
+            let location = format!("{}/chunks/x", elsewhere.origin);
+            let server = Server::start(move |_| {
+                let r = Response::new(status, "").header("location", &location);
+                if marked { r.marked() } else { r }
+            });
+            let mut buf = Vec::new();
+            let source = with_passes(&server, &Portal::default());
+            let result = source.fetch(&object("chunks/x"), &mut buf, 10).await;
+            assert!(result.is_err() && buf.is_empty(), "{status}: {result:?}");
+            assert!(elsewhere.requests().is_empty(), "{status}");
+            let sent = server.requests();
+            assert_eq!(sent.len(), 1, "{status}");
+            assert_eq!(sent[0].header("authorization"), Some("Bearer n1.pass.x"));
+            // Nowhere in the address either, which proxies and logs keep.
+            assert_eq!(sent[0].path, "/chunks/x");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_object_outside_the_pass_is_no_tester_key_problem() {
+    let server = Server::start(|_| Response::worker_error(403, "pass_scope"));
+    let portal = Portal::default();
+    let source = with_passes(&server, &portal);
+    let result = source.fetch(&object("chunks/x"), &mut Vec::new(), 10).await;
+    assert_eq!(result, Err(SourceError::NoPass(NoPass::NotCovered)));
+    // Another pass would cover no more.
+    assert_eq!(server.requests().len(), 1);
+    assert_eq!(portal.0.load(Ordering::SeqCst), 1);
+}
+
+/// An answer from Cloudflare's edge says nothing about the pass.
+#[tokio::test]
+async fn an_unmarked_refusal_doesnt_cost_a_pass() {
+    let server = Server::start(|_| Response::new(401, "no"));
+    let portal = Portal::default();
+    let source = with_passes(&server, &portal);
+    let result = source.fetch(&object("chunks/x"), &mut Vec::new(), 10).await;
+    assert!(matches!(result, Err(SourceError::Unavailable(_))));
+    assert_eq!(portal.0.load(Ordering::SeqCst), 1);
 }
 
 // ---- Marker header and daily quota ----

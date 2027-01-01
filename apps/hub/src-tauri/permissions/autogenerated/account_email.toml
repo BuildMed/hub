@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-account-email"
+description = "Enables the account_email command without any pre-configured scope."
+commands.allow = ["account_email"]
+
+[[permission]]
+identifier = "deny-account-email"
+description = "Denies the account_email command without any pre-configured scope."
+commands.deny = ["account_email"]

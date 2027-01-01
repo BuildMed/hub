@@ -6,6 +6,7 @@
 use wasm_bindgen::prelude::*;
 
 use crate::account::{Code, Remote};
+use crate::licences;
 
 #[wasm_bindgen]
 extern "C" {
@@ -116,7 +117,9 @@ pub enum Step {
 pub enum Status {
     Unavailable(String),
     NotInstalled,
-    Preparing,
+    Preparing {
+        repair: bool,
+    },
     Installing {
         step: Step,
         done: u64,
@@ -206,6 +209,10 @@ pub enum Availability {
     Available,
     NotYet,
     NotIncluded,
+    /// No current licence for the product at all.
+    NoLicence,
+    /// The licences haven't been read yet.
+    Unchecked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,6 +243,8 @@ impl Versions {
             "available" => Some(Availability::Available),
             "not_yet" => Some(Availability::NotYet),
             "not_included" => Some(Availability::NotIncluded),
+            "no_licence" => Some(Availability::NoLicence),
+            "unchecked" => Some(Availability::Unchecked),
             _ => None,
         };
         Some(Self {
@@ -257,6 +266,8 @@ pub struct ProductView {
     pub product: String,
     pub status: Status,
     pub auto_update: bool,
+    /// The version text of an update that can be installed.
+    pub update: Option<String>,
     pub versions: Versions,
     pub installed: Option<InstalledVersion>,
     /// The version a running or stopped job is for.
@@ -276,7 +287,9 @@ impl ProductView {
         let status = match text(value, "state")?.as_str() {
             "unavailable" => Status::Unavailable(text(value, "message").unwrap_or_default()),
             "not_installed" => Status::NotInstalled,
-            "preparing" => Status::Preparing,
+            "preparing" => Status::Preparing {
+                repair: flag(value, "repair").unwrap_or(false),
+            },
             "installing" => Status::Installing {
                 step: step(),
                 done: n("done_bytes"),
@@ -323,6 +336,7 @@ impl ProductView {
             product: text(value, "product")?,
             status,
             auto_update: flag(value, "auto_update").unwrap_or(true),
+            update: text(value, "update"),
             versions: Versions::read(&field(value, "versions"))?,
             cpu_supported: flag(value, "cpu_supported").unwrap_or(true),
             target: text(value, "target").and_then(|v| Version::parse(&v)),
@@ -461,6 +475,16 @@ pub async fn cancel_play(product: &str) -> Result<(), HubError> {
     call("product_play_cancel", &[("product", product.into())])
         .await
         .map(|_| ())
+}
+
+/// Turns updating by itself on or off for one product.
+pub async fn set_auto_update(product: &str, on: bool) -> Result<(), HubError> {
+    call(
+        "product_auto_update",
+        &[("product", product.into()), ("on", on.into())],
+    )
+    .await
+    .map(|_| ())
 }
 
 /// Starts a repair (#21). Progress and the outcome arrive on `hub://product`.
@@ -726,4 +750,67 @@ pub async fn listen_sign_in(on_status: impl Fn(Remote) + 'static) -> bool {
         handler.forget();
     }
     registered
+}
+
+// ---- Licences and the account's email (#88, #128) ----
+
+impl licences::View {
+    fn read(value: &JsValue) -> Option<Self> {
+        let list: js_sys::Array = field(value, "products").dyn_into().ok()?;
+        let products = list.iter().map(|v| {
+            Some(licences::ProductLicence {
+                product: text(&v, "product")?,
+                state: licences::State::parse(&text(&v, "state")?)?,
+                development: flag(&v, "development")?,
+                ends_at: field(&v, "ends_at").as_f64().map(|n| n as i64),
+            })
+        });
+        Some(Self {
+            checking: flag(value, "checking")?,
+            error: text(value, "error").map(|code| Code::parse(&code)),
+            products: products.collect::<Option<_>>()?,
+        })
+    }
+}
+
+pub async fn licences() -> Option<licences::View> {
+    licences::View::read(&call("licences_get", &[]).await.ok()?)
+}
+
+/// Reads the list from the account service, and returns it when that's done.
+pub async fn refresh_licences() -> Option<licences::View> {
+    licences::View::read(&call("licences_refresh", &[]).await.ok()?)
+}
+
+/// Adds a key's licence. Returns the product, or the hub's code for why not.
+pub async fn redeem_licence(key: &str) -> Result<String, String> {
+    if !in_tauri() {
+        return Err("unavailable".into());
+    }
+    match tauri_invoke("licence_redeem", args(&[("key", key.into())])).await {
+        Ok(product) => Ok(product.as_string().unwrap_or_default()),
+        Err(code) => Err(code.as_string().unwrap_or_default()),
+    }
+}
+
+pub async fn account_email() -> Option<String> {
+    call("account_email", &[]).await.ok()?.as_string()
+}
+
+pub async fn open_account_site() {
+    if in_tauri() {
+        let _ = call("account_site_open", &[]).await;
+    }
+}
+
+/// Calls `on_view` with every `hub://licences` event, for the page's lifetime.
+pub async fn listen_licences(on_view: impl Fn(licences::View) + 'static) {
+    let handler = Closure::<dyn FnMut(JsValue)>::new(move |event: JsValue| {
+        if let Some(view) = licences::View::read(&field(&event, "payload")) {
+            on_view(view);
+        }
+    });
+    if tauri_listen("hub://licences", &handler).await.is_ok() {
+        handler.forget();
+    }
 }

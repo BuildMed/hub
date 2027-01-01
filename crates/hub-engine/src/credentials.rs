@@ -44,6 +44,15 @@ fn last_error() -> CredentialError {
 
 impl CredentialManager {
     pub(crate) fn read_text(&self) -> Result<Option<String>, CredentialError> {
+        Ok(self.read()?.map(|(text, _)| text))
+    }
+
+    /// The user name saved beside the text.
+    pub(crate) fn read_user(&self) -> Result<Option<String>, CredentialError> {
+        Ok(self.read()?.map(|(_, user)| user))
+    }
+
+    fn read(&self) -> Result<Option<(String, String)>, CredentialError> {
         let mut credential: *mut CREDENTIALW = ptr::null_mut();
         // SAFETY: `target` is NUL-terminated UTF-16 and outlives the call;
         // `credential` receives a buffer we free with `CredFree` below.
@@ -56,11 +65,18 @@ impl CredentialManager {
             };
         }
         // SAFETY: on success `credential` points to a valid CREDENTIALW whose
-        // blob is `CredentialBlobSize` bytes (or null when the size is 0).
+        // blob is `CredentialBlobSize` bytes (or null when the size is 0)
+        // and whose `UserName` is null or NUL-terminated UTF-16.
         // The buffer is the system's own writable allocation. The bytes are
         // copied, then wiped, before the buffer is freed, exactly once.
-        let bytes = unsafe {
+        let (bytes, user) = unsafe {
             let c = &*credential;
+            let user = if c.UserName.is_null() {
+                String::new()
+            } else {
+                let len = (0..).take_while(|&i| *c.UserName.add(i) != 0).count();
+                String::from_utf16_lossy(std::slice::from_raw_parts(c.UserName, len))
+            };
             let bytes = if c.CredentialBlob.is_null() || c.CredentialBlobSize == 0 {
                 Vec::new()
             } else {
@@ -74,10 +90,10 @@ impl CredentialManager {
                 blob
             };
             CredFree(credential.cast());
-            bytes
+            (bytes, user)
         };
         String::from_utf8(bytes)
-            .map(Some)
+            .map(|text| Some((text, user)))
             .map_err(|_| CredentialError::Corrupt)
     }
 

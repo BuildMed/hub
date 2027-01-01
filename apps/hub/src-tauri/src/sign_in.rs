@@ -5,6 +5,8 @@ use std::time::Duration;
 use hub_engine::sign_in::{Account, SignInError, Status, Supabase};
 use tauri::{Emitter, Manager, State};
 
+use crate::library::Library;
+use crate::licences::Licences;
 use crate::{config, shell};
 
 pub type Login = Result<Arc<Account<Supabase>>, SignInError>;
@@ -15,20 +17,31 @@ pub fn login(app: &tauri::App) -> Login {
         let store = provider.os_store()?;
         Account::new(config::ACCOUNT_SITE, provider, store, move |status| {
             let _ = handle.emit("hub://sign-in", status);
+            if let Some(library) = handle.try_state::<Arc<Library>>() {
+                match status {
+                    Status::SignedOut => library.signed_out(),
+                    Status::SignedIn => library.signed_in(),
+                    Status::SigningIn => {}
+                }
+            }
+            if let Some(licences) = handle.try_state::<Arc<Licences>>() {
+                licences.follow(status);
+            }
         })
         .map(Arc::new)
     })
 }
 
-pub fn setup(app: &tauri::App, login: Login) {
+pub fn setup(app: &tauri::App, login: Login, licences: Arc<Licences>) {
     if let Ok(account) = &login {
         // Restore in the background. Transient failures keep the local
         // session and retry without ever holding up startup or Play.
         let weak = Arc::downgrade(account);
         tauri::async_runtime::spawn(async move {
             while let Some(account) = weak.upgrade() {
-                let _ = account.access_token().await;
+                let session = account.access_token().await.map(drop);
                 drop(account);
+                licences.keep(session).await;
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
         });

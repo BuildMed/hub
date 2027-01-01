@@ -13,7 +13,7 @@ The chief of staff's runbook for the first deploy, with Cloudflare access throug
 | R2 binding | `BUILDS` → bucket `buildmed-hub-builds` | The bucket exists; step 1 checks it |
 | KV binding | `TESTER_KEYS` → a new namespace titled `buildmed-hub-tester-keys` | Step 2 |
 | KV entries | `tk:<hex SHA-256 of a key>` → `active` or `revoked`, metadata `{"label", "created"[, "revoked"]}` | Step 7, from `scripts/tester-keys.py --api` |
-| JSON binding | `LICENCE_PASS_KEYS` maps key IDs to public keys. Default `{}` keeps passes disabled. | Step 4 |
+| JSON binding | `LICENCE_PASS_KEYS` maps key IDs to public keys. `download-2026a` since 2027-01-01; `{}` turns passes off. | Step 4 |
 | Secrets | None. KV holds only hashes of tester keys. | |
 | Compatibility date | `2026-12-01` (as `wrangler.toml`) | |
 | Observability | Workers Logs on, sampling 1 (as `wrangler.toml`) | |
@@ -22,10 +22,12 @@ Free-plan limits that matter: 100,000 Worker requests a day (then error 1027, ne
 
 ## Enabling licence passes at go-live
 
-1. Before enabling passes, run the updated `hub-publish upload` on each current track using the normal budget and evidence checks. This also builds membership for an already-current release. Confirm the upload succeeds. Keep write access to `membership/v1/` restricted to the trusted publisher. A missing index blocks pass downloads of descriptors and chunks.
-2. The owner creates a dedicated online Ed25519 pair at go-live. Only the issuer receives the private key. For each allowed case-sensitive ID (`[A-Za-z0-9_-]{1,32}`), set the value in `LICENCE_PASS_KEYS` to the unpadded base64url encoding of the raw 32-byte public key. Use the JSON object in step 4 or the equivalent inline table in `wrangler.toml` under `[vars]`. Preserve the map on subsequent deployments. Keep it empty until real public keys exist.
+The first key, `download-2026a`, is in `wrangler.toml` and in step 4 below; `tests/config.test.mjs` keeps the two the same. "Updating the live Worker" installs it.
+
+1. Before a track is opened to passes, run the updated `hub-publish upload` on each current track using the normal budget and evidence checks. This also builds membership for an already-current release. Confirm the upload succeeds. Keep write access to `membership/v1/` restricted to the trusted publisher. A missing index blocks pass downloads of descriptors and chunks.
+2. The owner creates a dedicated online Ed25519 pair at go-live. Only the issuer receives the private key. For each allowed case-sensitive ID (`[A-Za-z0-9_-]{1,32}`), set the value in `LICENCE_PASS_KEYS` to the unpadded base64url encoding of the raw 32-byte public key. Use the JSON object in step 4 and the same inline table in `wrangler.toml` under `[vars]`. Each deployment replaces the whole map, so send all of it every time.
 3. Install the public key before enabling the issuer. Check the exact release path, a descriptor, a ranged chunk and HEAD with a pass. Check another product and an unlisted digest return 403 and an expired pass returns 401. Keep passes out of command arguments, logs and URLs. Measure both cold and warm membership requests against the 10 ms CPU limit.
-4. For rotation add the new ID first, switch the issuer, then keep the previous ID until every old issuer has stopped and its last pass has expired (at most 300 seconds). Remove a compromised ID immediately. An empty map disables all passes while tester keys keep working.
+4. **Rotation:** add the new ID first, switch the issuer, then keep the previous ID until every old issuer has stopped and its last pass has expired (at most 300 seconds). Remove a compromised ID immediately. An empty map disables all passes while tester keys keep working.
 
 ## Steps
 
@@ -58,7 +60,7 @@ Free-plan limits that matter: 100,000 Worker requests a day (then error 1027, ne
      "bindings": [
        { "type": "r2_bucket", "name": "BUILDS", "bucket_name": "buildmed-hub-builds" },
        { "type": "kv_namespace", "name": "TESTER_KEYS", "namespace_id": "<namespace id>" },
-       { "type": "json", "name": "LICENCE_PASS_KEYS", "json": {} }
+       { "type": "json", "name": "LICENCE_PASS_KEYS", "json": { "download-2026a": "kH0tAC-k8wZyb9pMsoUHSnjxSDmwZrkJlDssnF-MtSg" } }
      ],
      "observability": { "enabled": true, "head_sampling_rate": 1 }
    }
@@ -101,7 +103,31 @@ Free-plan limits that matter: 100,000 Worker requests a day (then error 1027, ne
 
 9. **Give the address to the launcher build:** `BUILDMED_HUB_WORKER_URL=$W` when building the installer (`docs/tracer-bullet.md`).
 
+## Updating the live Worker
+
+An upload replaces the code and every binding at once, and goes live within seconds. It needs the chief of staff's word for that one deployment.
+
+1. **Note what is live:** the first entry of `GET /accounts/<account>/workers/scripts/buildmed-hub-worker/deployments` must give one version 100% of the traffic. Its `version_id` is the one to go back to. Note `…/settings` too: the bindings must be the ones in step 4, apart from what the update changes.
+2. **Check before.** With a tester key as in step 7, every one of these must give the answer named here, and carry `buildmed-hub-worker: 1`. Don't go on otherwise. Keep the SHA-256 of each downloaded body (`200` and `206`):
+   - `releases/hub-test-app/stable/windows-x86_64/release.json`, its descriptor and one chunk of at least 100 stored bytes → `200`. The descriptor's BLAKE3 is its name; a chunk's name is the BLAKE3 of its decoded bytes (ADR 0002);
+   - that chunk with `Range: bytes=0-99` → `206`, `Content-Range: bytes 0-99/<size>`, and its first 100 bytes;
+   - `release.json` without a key → `401`, with `key_missing` in the JSON's `error`. Its message may differ between versions.
+3. **Build and upload** as in steps 3 and 4, from the commit on `main` that was approved.
+4. **Check after,** once the deployments list shows the new version with 100%. Each request of step 2 must give the same answer again, and each download the same SHA-256. For the pass support:
+   - `…/settings` lists `LICENCE_PASS_KEYS`, of type `json`, with exactly the keys in `wrangler.toml`;
+   - a pass in the right form that nobody signed makes the Worker read the key, and is refused with `401 pass_invalid` (the version before passes said `key_missing`):
+
+     ```sh
+     b64() { base64 -w0 | tr '+/' '-_' | tr -d '='; }
+     H=$(printf '{"alg":"EdDSA","typ":"buildmed-licence-pass+jwt","kid":"download-2026a"}' | b64)
+     curl -sS -H "Authorization: Bearer $H.$(printf '{}' | b64).$(head -c 64 /dev/zero | b64)" "$W/roots/1.json"
+     ```
+   - after that, Workers Logs show no `Invalid LICENCE_PASS_KEYS`, which an unreadable key would leave. They replace the `Authorization` header's value with `REDACTED` ([Workers Logs, "Fetch request data"](https://developers.cloudflare.com/workers/observability/logs/workers-logs/)).
+5. **Anything else than that: roll back** to the version from step 1, repeat step 2, then look for the cause.
+
+None of this shows that the portal holds the other half of the key. Only a real pass does, so try one before anybody depends on it: "Enabling licence passes at go-live", step 3.
+
 ## Rolling back
 
-- A bad new version: `GET /accounts/<account>/workers/scripts/buildmed-hub-worker/deployments` lists them; deploy the previous version (`npx wrangler rollback` does the same).
-- Stopping all downloads at once: `POST …/workers/scripts/buildmed-hub-worker/subdomain` with `{"enabled": false}`. Deleting the script (`DELETE …/workers/scripts/buildmed-hub-worker`) also works, but the KV namespace and the bucket stay either way.
+- A bad new version: `GET /accounts/<account>/workers/scripts/buildmed-hub-worker/deployments` lists them; deploy the previous version with `POST` to the same path and `{"strategy": "percentage", "versions": [{"version_id": "<id>", "percentage": 100}]}` (`npx wrangler rollback <id>` does the same). A version keeps its own code and bindings, so going back before `LICENCE_PASS_KEYS` turns passes off and leaves tester keys working.
+- Stopping all downloads at once: find the domain's ID with `GET /accounts/<account>/workers/domains?hostname=dl.buildmed.org`, then `DELETE /accounts/<account>/workers/domains/<id>` ([custom domains](https://developers.cloudflare.com/api/resources/workers/subresources/domains/)). `workers.dev` is off already, so nothing is left that answers. Step 5 attaches it again. Deleting the script (`DELETE …/workers/scripts/buildmed-hub-worker`) also works, but the KV namespace and the bucket stay either way.

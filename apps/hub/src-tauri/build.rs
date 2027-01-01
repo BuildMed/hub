@@ -2,8 +2,8 @@ fn main() {
     // App commands are declared here (ADR 0001), so no window can reach
     // them unless a capability allows it: the tester key commands (#14,
     // `src/tester_key.rs`), the product commands (#18, `src/commands.rs`),
-    // the Settings commands (#36, the same file), sign-in (#87) and the UI's
-    // panic report (#139, `src/crash_reports.rs`).
+    // the Settings commands (#36, the same file), sign-in (#87), licences
+    // (#88, `src/licences.rs`) and the UI's panic report (#139, `src/crash_reports.rs`).
     //
     // The Windows manifest asks for `asInvoker` (ADR 0004, "The hub runs
     // unelevated"); `src/manifest.rs` tests what ends up in the exe.
@@ -15,6 +15,11 @@ fn main() {
         "sign_in",
         "sign_in_cancel",
         "sign_out",
+        "account_email",
+        "account_site_open",
+        "licences_get",
+        "licences_refresh",
+        "licence_redeem",
         "tester_key_status",
         "tester_key_set",
         "tester_key_remove",
@@ -25,6 +30,7 @@ fn main() {
         "install_cancel",
         "product_play",
         "product_play_cancel",
+        "product_auto_update",
         "product_repair",
         "product_uninstall",
         "library_folders",

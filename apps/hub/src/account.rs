@@ -864,9 +864,13 @@ pub fn AccountButton(account: Account, shell: Shell) -> impl IntoView {
     let phase = Memo::new(move |_| account.phase());
     move || {
         let title = match phase.get() {
-            Phase::SignedIn => "Your BuildMed account, in Settings",
+            Phase::SignedIn => match shell.licences.email.get() {
+                Some(email) => format!("Signed in as {email}"),
+                None => "Your BuildMed account, in Settings".to_owned(),
+            },
             Phase::NotConfigured => {
                 "Signing in isn't set up in this build. Your tester key is in Settings, Account."
+                    .to_owned()
             }
             _ => return None,
         };
@@ -898,7 +902,7 @@ pub fn AccountButton(account: Account, shell: Shell) -> impl IntoView {
 /// The account part of Settings, Account: who is signed in here and Sign
 /// out, or, in a build without accounts, a line saying so.
 #[component]
-pub fn AccountSettings(account: Account) -> impl IntoView {
+pub fn AccountSettings(account: Account, email: RwSignal<Option<String>>) -> impl IntoView {
     let phase = Memo::new(move |_| account.phase());
     // Leaving the section (Esc closes Settings) puts an armed Sign out back.
     on_cleanup(move || account.confirm_sign_out.disarm());
@@ -921,9 +925,9 @@ pub fn AccountSettings(account: Account) -> impl IntoView {
                 <div class="settings__fact">
                     <span class="settings__fact-label">"BuildMed account"</span>
                     <div class="settings__fact-value">
-                        <span>"Signed in on this PC"</span>
+                        <span>{move || email.get().unwrap_or_else(|| "Signed in on this PC".into())}</span>
                         <p class="settings__muted">
-                            "You stay signed in until you sign out, offline too. Sign out forgets this PC's sign-in; to sign out on every PC, use Sign out everywhere on the BuildMed account site."
+                            "This PC stays signed in until you sign out, offline too. Sign out forgets this PC's sign-in; to sign out on every PC, use Sign out everywhere on the BuildMed account site."
                         </p>
                         <div class="account__actions">
                             <button

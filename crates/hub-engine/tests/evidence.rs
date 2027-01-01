@@ -108,7 +108,7 @@ fn evidence_and_descriptor_come_from_a_published_folder() {
         .iter()
         .map(|k| published.objects[k].len() as u64)
         .sum();
-    assert_eq!(download_size(&descriptor), stored);
+    assert_eq!(download_size(&descriptor, None), stored);
 }
 
 #[test]

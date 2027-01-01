@@ -11,6 +11,7 @@ use crate::bridge::{
     Offer, Prefs, Status, Step, UninstallReport, Version, Versions,
 };
 use crate::install::{Action, Done};
+use crate::licences;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Data {
@@ -28,7 +29,7 @@ impl Data {
 }
 
 /// The states the switcher offers, by URL key and label.
-pub const STATES: [(&str, &str); 55] = [
+pub const STATES: [(&str, &str); 60] = [
     ("empty", "Empty library"),
     ("not-installed", "Not installed"),
     ("dialog", "Install to"),
@@ -63,8 +64,14 @@ pub const STATES: [(&str, &str); 55] = [
     ("needs-reinstall", "Needs reinstall"),
     ("uninstalling", "Uninstalling"),
     ("uninstalled", "Uninstalled"),
+    // Updates (#20).
+    ("update", "Update available"),
+    ("updating", "Updating"),
     // Versions.
     ("not-included", "Development: not in licence"),
+    ("no-licence", "No licence"),
+    ("licence-ended", "Licence ended"),
+    ("licence-unchecked", "Licence not checked"),
     ("development", "Development installed"),
     ("switch", "Switch version"),
     ("switch-paused", "Switch version: paused"),
@@ -169,15 +176,17 @@ pub fn versions(
 ) -> (Versions, Option<InstalledVersion>) {
     let medsim = product == "medsim";
     let versions = Versions {
-        release: if medsim {
-            Availability::NotYet
-        } else {
-            Availability::Available
+        release: match state {
+            _ if medsim => Availability::NotYet,
+            "no-licence" | "licence-ended" => Availability::NoLicence,
+            "licence-unchecked" => Availability::Unchecked,
+            _ => Availability::Available,
         },
-        development: if state == "not-included" {
-            Availability::NotIncluded
-        } else {
-            Availability::Available
+        development: match state {
+            "not-included" => Availability::NotIncluded,
+            "no-licence" | "licence-ended" => Availability::NoLicence,
+            "licence-unchecked" => Availability::Unchecked,
+            _ => Availability::Available,
         },
     };
     let version = if medsim || state == "development" {
@@ -200,6 +209,7 @@ pub fn versions(
                 ..
             }
     );
+    let on_disk = on_disk || state == "updating";
     let installed = on_disk.then(|| InstalledVersion {
         version,
         label: label(version, data).to_owned(),
@@ -208,8 +218,9 @@ pub fn versions(
 }
 
 /// The version a job in the demo is for, where the status says.
-pub fn target(status: &Status) -> Option<Version> {
+pub fn target(status: &Status, installed: Option<Version>) -> Option<Version> {
     match status {
+        Status::Installing { .. } => installed,
         Status::Paused { version, .. } => Some(*version),
         _ => None,
     }
@@ -303,8 +314,8 @@ pub fn status(product: &str, data: Data, state: &str) -> (Status, bool) {
         "empty" => Status::Unavailable(
             "Product downloads aren't set up in this build of BuildMed Hub yet.".into(),
         ),
-        "preparing" => Status::Preparing,
-        "downloading" => Status::Installing {
+        "preparing" => Status::Preparing { repair: false },
+        "downloading" | "updating" => Status::Installing {
             step: Step::Downloading,
             done,
             total,
@@ -437,7 +448,7 @@ pub fn status(product: &str, data: Data, state: &str) -> (Status, bool) {
             "verification",
             "A download failed its security check, so nothing was installed. Try again; if it keeps happening, tell BuildMed.",
         ),
-        "installed" | "development" | "switch" | "dialog-switch" | "sign-out-failed"
+        "installed" | "update" | "development" | "switch" | "dialog-switch" | "sign-out-failed"
         | "no-accounts" => Status::Installed {
             folder: folder(product, data),
             repaired: false,
@@ -461,6 +472,8 @@ pub struct Scene {
     pub action: Option<Action>,
     /// The version picked but not installed.
     pub picked: Option<Version>,
+    /// The version text of an update.
+    pub update: Option<String>,
 }
 
 pub fn scene(product: &str, data: Data, state: &str) -> Scene {
@@ -487,6 +500,10 @@ pub fn scene(product: &str, data: Data, state: &str) -> Scene {
         done,
         action,
         picked: (state.ends_with("switch") && product != "medsim").then_some(Version::Development),
+        update: (state == "update").then(|| match data {
+            Data::Demo => "1.0.1".to_owned(),
+            Data::Worst => "12.104.3-rc.18+build.2026.12.30-0002".to_owned(),
+        }),
     }
 }
 
@@ -593,6 +610,38 @@ pub fn account(state: &str) -> Model {
         }
         "no-accounts" => Model::new(Phase::NotConfigured),
         _ => Model::new(Phase::SignedIn),
+    }
+}
+
+// ---- Licences (#88, #128) ----
+
+pub fn email(data: Data) -> &'static str {
+    match data {
+        Data::Demo => "ana.silva@example.com",
+        Data::Worst => {
+            "bartholomew.fitzgerald-vandenberghe@northwind-industries-holdings.example.com"
+        }
+    }
+}
+
+pub fn licences(state: &str) -> licences::View {
+    use licences::State;
+    let (known, development, ends_at) = match state {
+        "no-licence" => (State::None, false, None),
+        "licence-ended" => (State::Ended, true, Some(1_798_675_200)),
+        "licence-unchecked" => (State::Unknown, false, None),
+        "not-included" => (State::Current, false, None),
+        _ => (State::Current, true, Some(1_806_364_800)),
+    };
+    licences::View {
+        checking: false,
+        error: (state == "licence-unchecked").then_some(Code::Offline),
+        products: vec![licences::ProductLicence {
+            product: "medsim".into(),
+            state: known,
+            development,
+            ends_at,
+        }],
     }
 }
 
