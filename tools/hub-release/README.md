@@ -23,7 +23,7 @@ The steps around a release that a person runs by hand. Now: publishing a Develop
    ```
 
    It says which build would replace which, from which commit, at which position, and until when it can be installed. The usage file and the credentials are [`hub-publish`'s](../hub-publish/README.md#uploading-to-r2-16).
-3. **Ask the owner.** After their yes, run the same command with `--yes <code>`, which the check printed. The code is the build ID and a digest of everything that was checked: what to do, the package or the signed record, the oldest hub that may take it, and what players have now. So it is good for that one publish only, and a package made again from the same commit needs a new yes.
+3. **Ask the owner.** After their yes, run the same command with `--yes <code>`, which the check printed. The code is the build ID and a digest of everything that was checked: what to do, the package or the signed record, the bucket, the oldest hub that may take it, and what players have now. So it is good for that one publish only, and a package made again from the same commit needs a new yes.
 
 Players' hubs find the build at their next check, within an hour, and download only what changed (#20).
 

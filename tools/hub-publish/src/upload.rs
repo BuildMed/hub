@@ -83,7 +83,9 @@ pub enum UploadError {
         local: Position,
     },
     /// Another upload or prune holds the bucket lock.
-    Locked,
+    Locked {
+        bucket: String,
+    },
 }
 
 impl fmt::Display for UploadError {
@@ -111,10 +113,10 @@ impl fmt::Display for UploadError {
                  sequence {}; positions only go up, so nothing was published",
                 remote.epoch, remote.sequence, local.epoch, local.sequence
             ),
-            Self::Locked => write!(
+            Self::Locked { bucket } => write!(
                 f,
-                "another upload or prune holds the bucket lock ({LOCK_KEY}); if none is running, \
-                 delete that object (npx wrangler r2 object delete buildmed-hub-builds/{LOCK_KEY} \
+                "another upload or prune holds the lock of the bucket {bucket} ({LOCK_KEY}); if none \
+                 is running, delete that object (npx wrangler r2 object delete {bucket}/{LOCK_KEY} \
                  --remote) and try again"
             ),
         }
@@ -641,7 +643,9 @@ impl<'a> BucketLock<'a> {
         let body = format!("{{\"held_by\":\"hub-publish {what}\",\"since\":{now}}}\n");
         match store.put(LOCK_KEY, body.as_bytes(), &Condition::Absent)? {
             Put::Written => Ok(Self { store }),
-            Put::PreconditionFailed => Err(UploadError::Locked),
+            Put::PreconditionFailed => Err(UploadError::Locked {
+                bucket: store.bucket().to_owned(),
+            }),
         }
     }
 }

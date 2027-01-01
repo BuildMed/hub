@@ -21,6 +21,9 @@ use hub_engine::trust::sig::PublicKey;
 use hub_engine::trust::{Embedded, LockedCheckpoint, Trust, TrustStore};
 use hub_keys::{Change, EMBEDDED_JSON, Extra, KEYS_DIR, KeyStore, Role, Secret, Snapshot, Why};
 use hub_publish::budget::Usage;
+use hub_publish::store::{
+    Condition, Listed as Object, ObjectInfo, ObjectStore, Put, S3Store, StoreError,
+};
 use hub_release::Error;
 use hub_release::development::{self, Outcome, Request, Services, What};
 use hub_release::package::LaunchKeys;
@@ -75,6 +78,8 @@ struct World {
     /// What happens while it is being opened, once.
     meanwhile: RefCell<Option<Meanwhile>>,
     bucket: FakeS3,
+    /// What the bucket is called.
+    bucket_name: Cell<&'static str>,
     public: RefCell<PathBuf>,
     /// The keys in the hub.
     embedded: Vec<u8>,
@@ -135,6 +140,7 @@ impl World {
             opened: Cell::new(0),
             meanwhile: RefCell::default(),
             bucket: FakeS3::start(),
+            bucket_name: Cell::new("builds"),
             embedded: fs::read(public.join(EMBEDDED_JSON)).unwrap(),
             public: RefCell::new(public),
             said: RefCell::default(),
@@ -232,7 +238,7 @@ impl World {
             kv_reads_today: 0,
         };
         let services = Services {
-            store: &self.bucket.store(),
+            store: &Named(self.bucket.store(), self.bucket_name.get()),
             usage: &usage,
             keys: &keys,
             clock,
@@ -1076,6 +1082,30 @@ fn two_folders_at_once_leave_one_that_works() {
     assert_eq!(world.hub().0, "0.3.0-ccccccc");
 }
 
+/// The fake bucket under another name.
+struct Named(S3Store, &'static str);
+
+impl ObjectStore for Named {
+    fn bucket(&self) -> &str {
+        self.1
+    }
+    fn head(&self, key: &str) -> Result<Option<ObjectInfo>, StoreError> {
+        self.0.head(key)
+    }
+    fn get(&self, key: &str, limit: u64) -> Result<Option<Vec<u8>>, StoreError> {
+        self.0.get(key, limit)
+    }
+    fn put(&self, key: &str, body: &[u8], condition: &Condition) -> Result<Put, StoreError> {
+        self.0.put(key, body, condition)
+    }
+    fn list(&self, prefix: &str) -> Result<Vec<Object>, StoreError> {
+        self.0.list(prefix)
+    }
+    fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.0.delete(key)
+    }
+}
+
 /// Everything a yes depends on is in its code.
 #[test]
 fn a_yes_is_to_one_publish() {
@@ -1111,6 +1141,10 @@ fn a_yes_is_to_one_publish() {
         },
         &yes,
     );
+    // Another bucket.
+    world.bucket_name.set("another");
+    refused(from(&first), &yes);
+    world.bucket_name.set("builds");
     world.publish(&first, "0.3.0-aaaaaaa");
 
     // To finish an upload, and then to publish the same build again.

@@ -289,7 +289,14 @@ pub fn run(
         (_, Some(old)) => sha256(&old.json),
         (None, None) => unreachable!("it is one or the other"),
     };
-    let code = approval(req, &track, &build, &source, &current);
+    let code = approval(
+        req,
+        services.store.bucket(),
+        &track,
+        &build,
+        &source,
+        &current,
+    );
     if !agreed(req, &code)? {
         return Ok(Outcome::Checked(code));
     }
@@ -368,9 +375,16 @@ pub fn run(
 
 /// What a yes to this very publish is given with: the build ID, which a person
 /// can read, and a digest of everything it depends on. That is what to do with
-/// which package or signed record (`source`), the oldest hub that may take it,
-/// and what players have now. So a yes is used up once the build is published.
-fn approval(req: &Request, track: &Track, build: &str, source: &str, current: &Current) -> String {
+/// which package or signed record (`source`), in which bucket, the oldest hub
+/// that may take it, and what players have now. So a yes is used up once the build is published.
+fn approval(
+    req: &Request,
+    bucket: &str,
+    track: &Track,
+    build: &str,
+    source: &str,
+    current: &Current,
+) -> String {
     let (what, min_hub_version) = match &req.what {
         What::Package {
             min_hub_version, ..
@@ -380,6 +394,7 @@ fn approval(req: &Request, track: &Track, build: &str, source: &str, current: &C
     };
     let all = serde_json::json!([
         what,
+        bucket,
         track_prefix(track),
         build,
         min_hub_version,
@@ -432,7 +447,14 @@ fn finish(
     })?;
     say(format!("{build} is signed but not uploaded yet."));
     let source = sha256(&last.json);
-    let code = approval(req, track, &build, &source, current);
+    let code = approval(
+        req,
+        services.store.bucket(),
+        track,
+        &build,
+        &source,
+        current,
+    );
     if !agreed(req, &code)? {
         return Ok(Outcome::Checked(code));
     }
