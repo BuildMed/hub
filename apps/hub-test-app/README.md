@@ -35,6 +35,16 @@ bash scripts/stage-test-app.sh v1 target/release/hub-test-app.exe <empty folder>
 
 The folder then holds `hub-test-app.exe`, that version's files and `THIRD-PARTY-NOTICES.txt`, ready for the publish tool (`tools/hub-publish`, #10) to chunk and sign. The app finds its files next to its own executable, so the descriptor's entry is `hub-test-app.exe` at the build root, with no arguments, and the app doesn't depend on the working directory.
 
+## Packaging it for Development
+
+`tools/hub-release` publishes only a package that lists its files and says what it is. On Windows, from a clean checkout:
+
+```sh
+python -I scripts/package_test_app.py v1 <new folder outside the repo>
+```
+
+It builds the app, stages it as above, and writes `<folder>.files.txt` and `<folder>.build.json`. The build ID is the version and the commit, such as `1.0.0-0123abc`. The **Test App package** workflow does the same on GitHub's Windows machine, started by hand on `main`, and has GitHub attest the lists. Anyone signed in to GitHub can download what it keeps, so a run needs the captain's word.
+
 ## Notices
 
 The app uses no third-party crates: only the Rust standard library and `user32.dll`. `scripts/licences.py notices` generates `THIRD-PARTY-NOTICES.txt` from its dependency graph, as it does the launcher's, because `Cargo.toml` names the product in `[package.metadata.buildmed]`. Like every notices file, it carries the Rust standard library's notices from `licenses/rust-std.txt` (`docs/dependencies.md`).

@@ -1,0 +1,80 @@
+name: Test App package
+
+# Builds the Hub Test App on Windows and packages it for tools/hub-release. Run by hand on main, after the captain's
+# word for that run: anyone signed in to GitHub can download a public repository's artifacts. It holds no secret, signs
+# nothing and publishes nothing. A pull request that changes the app or its packaging tries it and keeps nothing.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/test-app.yml
+      - apps/hub-test-app/**
+      - scripts/package_test_app.py
+      - scripts/stage-test-app.sh
+
+permissions: {}
+
+concurrency:
+  group: test-app-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  # The build runs other people's build scripts, so this job can neither sign nor write anything.
+  build:
+    name: Package
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # No cache: a cached build could come from another commit.
+      - name: Package both versions
+        run: |
+          rustc --version
+          for version in v1 v2; do
+            python -I scripts/package_test_app.py "$version" "$RUNNER_TEMP/packages/$version"
+            cat "$RUNNER_TEMP/packages/$version.files.txt" "$RUNNER_TEMP/packages/$version.build.json"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: test-app-unattested
+          path: ${{ runner.temp }}/packages/
+          if-no-files-found: error
+          retention-days: 1
+
+  attest:
+    name: Attest
+    needs: build
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: test-app-unattested
+          path: packages
+      # Each list names every file of its package by SHA-256, and hub-release checks the files against it.
+      - id: attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: packages/*.*
+          create-storage-record: false
+      - name: Put the attestation beside them
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: cp "$BUNDLE" packages/attestation.jsonl && ls -lR packages
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-app
+          path: packages/
+          if-no-files-found: error
+          retention-days: 3

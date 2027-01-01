@@ -35,6 +35,7 @@ step "land and review-record tests" bash scripts/test-land.sh
 [ -n "$py" ] || { echo "check: Python 3.11 or newer is needed (python3, python or py on PATH)" >&2; exit 2; }
 step "licence script tests" "$py" -I scripts/test_licences.py
 step "installer build check tests" "$py" -I scripts/test_build_installer.py
+step "Test App packaging tests" "$py" -I scripts/test_package_test_app.py
 if [ -f Cargo.toml ]; then
     step "Cargo.lock is committed" bash scripts/ci-rust.sh lockfile
     step "placeholder frontend" bash scripts/ci-prepare-frontend.sh

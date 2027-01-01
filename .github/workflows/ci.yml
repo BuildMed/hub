@@ -53,6 +53,8 @@ jobs:
         run: python3 -I scripts/test_licences.py
       - name: Installer build check tests
         run: python3 -I scripts/test_build_installer.py
+      - name: Test App packaging tests
+        run: python3 -I scripts/test_package_test_app.py
       - name: Tester licence copy matches docs/legal/tester-eula.md
         run: python3 -I scripts/eula.py --check
 
