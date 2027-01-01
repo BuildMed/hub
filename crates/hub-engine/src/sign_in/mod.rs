@@ -64,6 +64,10 @@ impl AccessToken {
     }
 }
 
+/// One account's time on this PC, from its sign-in to its sign-out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Session(u64);
+
 struct Cached {
     access: AccessToken,
     refresh_at: Instant,
@@ -74,9 +78,16 @@ struct Cached {
 struct State {
     pending: Option<oneshot::Sender<()>>,
     cached: Option<Cached>,
+    /// How many sessions have ended.
+    ended: u64,
 }
 
 impl State {
+    fn end_session(&mut self) {
+        self.cached = None;
+        self.ended += 1;
+    }
+
     // Removing the sender and signalling its receiver must be atomic with
     // respect to the completion check, even if a new attempt starts at once.
     fn cancel_pending(&mut self) -> bool {
@@ -220,7 +231,7 @@ impl<P: SignIn> Account<P> {
             let _writer = self.writer.acquire().await.unwrap();
             self.store.delete()?;
             let mut state = self.state.lock().unwrap();
-            state.cached = None;
+            state.end_session();
             state.cancel_pending();
         }
         (self.changed)(Status::SignedOut);
@@ -230,23 +241,32 @@ impl<P: SignIn> Account<P> {
     /// Reuse the in-memory bearer until one minute before expiry. A temporary
     /// failure leaves the last session intact for offline play and later retry.
     pub async fn access_token(&self) -> Result<AccessToken, SignInError> {
-        self.token(None).await
+        self.access_token_in(self.session(), None).await
     }
 
-    /// The same, after a service refused `refused`: never that one again. A
-    /// token another caller has fetched since is used.
-    pub async fn access_token_after(
+    /// The session to ask for with [`Self::access_token_in`].
+    pub fn session(&self) -> Session {
+        Session(self.state.lock().unwrap().ended)
+    }
+
+    /// A token for `session` only, so that work begun for one account never
+    /// goes on as the next one. `refused` is a token that a service has
+    /// refused: never that one again. One another caller has fetched since is
+    /// used.
+    pub async fn access_token_in(
         &self,
-        refused: &AccessToken,
+        session: Session,
+        refused: Option<&AccessToken>,
     ) -> Result<AccessToken, SignInError> {
-        self.token(Some(refused)).await
-    }
-
-    async fn token(&self, refused: Option<&AccessToken>) -> Result<AccessToken, SignInError> {
         let refresh = self.refresh.lock().await;
         let credential = self.store.load()?.ok_or(SignInError::SignedOut)?;
         {
+            // After the credential is read: a later one comes only after this
+            // session has ended.
             let state = self.state.lock().unwrap();
+            if state.ended != session.0 {
+                return Err(SignInError::SignedOut);
+            }
             if let Some(cached) = &state.cached
                 && cached.credential == blake3::hash(credential.as_bytes())
                 && Instant::now() < cached.refresh_at
@@ -264,7 +284,7 @@ impl<P: SignIn> Account<P> {
             Ok(tokens) => self.save(tokens),
             Err(SignInError::Rejected) => {
                 self.store.delete()?;
-                self.state.lock().unwrap().cached = None;
+                self.state.lock().unwrap().end_session();
                 drop(writer);
                 drop(refresh);
                 (self.changed)(Status::SignedOut);

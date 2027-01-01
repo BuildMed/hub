@@ -1712,6 +1712,27 @@ fn a_quota_timer_cant_resume_after_cancel_or_a_newer_run() {
     );
 }
 
+/// A pause that will never end by itself doesn't say that it will.
+#[test]
+fn a_quota_pause_that_cant_resume_waits_for_the_player() {
+    let world = World::new("quota-refused");
+    let stub = stub(&world.publish, Mode::QuotaOnChunks);
+    let world = world.with_source(SourceConfig::Worker(stub.origin.clone()));
+    let (lib, _, _) = library(&world, keyed());
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
+    rt().block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+    let resumes = || match state(&lib) {
+        ProductState::Paused { resume_at, .. } => resume_at.is_some(),
+        other => panic!("{other:?}"),
+    };
+    lib.stop_waiting(PRODUCT, run + 1);
+    assert!(resumes(), "another run's");
+    lib.stop_waiting(PRODUCT, run);
+    assert!(!resumes());
+    let waits = Library::<Recorder>::waits_for_quota(&lib.entries()[PRODUCT], run);
+    assert!(!waits, "nor is it shown so after a Play");
+}
+
 #[test]
 fn a_quota_pause_still_resumes_by_itself_after_a_play() {
     let world = World::new("quota-play").with_development("2026.12.30-dev", "2.0.0-dev");
@@ -2846,6 +2867,41 @@ fn every_refusal_is_explained_and_play_stays() {
         c.settle();
         assert_eq!(c.starts(), 2);
     }
+}
+
+/// What was said about the licences from before doesn't outlast them.
+#[test]
+fn a_refusal_goes_once_the_licences_change() {
+    let medsim = |product: &str| Licence {
+        product: product.into(),
+        development: false,
+        ends_at: None,
+        revoked: false,
+    };
+    for (refusal, kind) in [
+        (Refusal::NoLicence, ErrorKind::Licence),
+        (Refusal::SignInRequired, ErrorKind::SignIn),
+        (Refusal::Offline, ErrorKind::LicenceCheck),
+    ] {
+        let world = World::new("check-changes");
+        let c = checked(&world, &[Act::Refuses], Some(Err(refusal)));
+        c.lib.play(PRODUCT).unwrap();
+        assert_eq!(failed_kind(&c.settle()), kind);
+        // It still holds while there is no licence.
+        c.lib.set_licences(Some(vec![]));
+        let still = matches!(c.state(), ProductState::Failed { .. });
+        assert_eq!(still, kind == ErrorKind::Licence);
+        c.lib.set_licences(Some(vec![medsim(PRODUCT)]));
+        assert!(matches!(c.state(), ProductState::Installed { .. }));
+    }
+    // Any other failure stays.
+    let world = World::new("check-stays");
+    let c = checked(&world, &[Act::Refuses, Act::Refuses], Some(Ok(())));
+    c.lib.play(PRODUCT).unwrap();
+    let kind = failed_kind(&c.settle());
+    assert!(!matches!(kind, ErrorKind::Licence | ErrorKind::SignIn));
+    c.lib.set_licences(Some(vec![medsim(PRODUCT)]));
+    assert_eq!(failed_kind(&c.state()), kind);
 }
 
 #[test]

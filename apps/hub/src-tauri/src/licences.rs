@@ -35,7 +35,7 @@ pub struct ProductLicence {
     pub state: LicenceState,
     /// Whether it covers Development. Release always is.
     pub development: bool,
-    /// Unix seconds. `None` has no end.
+    /// Unix seconds. `None` has no end, or ended otherwise than by its date.
     pub ends_at: Option<i64>,
 }
 
@@ -127,7 +127,10 @@ impl Licences {
                     Some(Some(_)) => LicenceState::Ended,
                 },
                 development: licence.flatten().is_some_and(|l| l.development),
-                ends_at: licence.flatten().and_then(|l| l.ends_at),
+                ends_at: licence
+                    .flatten()
+                    .filter(|l| !l.revoked)
+                    .and_then(|l| l.ends_at),
             }
         });
         LicencesView {
@@ -142,6 +145,17 @@ impl Licences {
     }
 
     fn update_at(&self, now: i64, change: impl FnOnce(&mut Known)) {
+        self.pass_on(now, true, change);
+    }
+
+    /// Says so if a licence has ended since the last change.
+    fn pass_time(&self, now: i64) {
+        self.pass_on(now, false, |_| {});
+    }
+
+    /// Passes a change on. `said`: to the webview even if the products are
+    /// what they were.
+    fn pass_on(&self, now: i64, said: bool, change: impl FnOnce(&mut Known)) {
         let mut applied = self.applied.lock().unwrap_or_else(|e| e.into_inner());
         let list = {
             let mut known = self.known();
@@ -150,15 +164,28 @@ impl Licences {
         };
         let view = self.view_at(now);
         // The same list says something else once a licence has ended.
-        if applied.0 != list || applied.1 != view.products {
+        let changed = applied.0 != list || applied.1 != view.products;
+        if changed {
             *applied = (list.clone(), view.products.clone());
             (self.apply)(list);
         }
-        (self.emit)(&view);
+        if changed || said {
+            (self.emit)(&view);
+        }
+    }
+
+    /// Keeps the list up to date; called every now and then while the hub is
+    /// open. `session` is how asking for the account's access token went.
+    pub async fn keep(&self, session: Result<(), SignInError>) {
+        self.pass_time(unix_now() as i64);
+        // After any other failure, the check fails too and says why.
+        if session != Err(SignInError::SignedOut) && self.is_due() {
+            self.refresh().await;
+        }
     }
 
     /// Whether it's time to look again.
-    pub fn is_due(&self) -> bool {
+    fn is_due(&self) -> bool {
         let known = self.known();
         known.error.is_some() || known.checked.is_none_or(|at| at.elapsed() >= EVERY)
     }
@@ -394,6 +421,38 @@ mod tests {
         assert_eq!(applied.lock().unwrap().last(), Some(&None));
     }
 
+    /// Started without a connection: "Checking…" alone would stay for ever.
+    #[tokio::test]
+    async fn a_start_without_a_connection_says_so() {
+        let (licences, _) = kept(Fake {
+            lists: Mutex::new(vec![Err(SignInError::Offline), Ok(vec![])]),
+            ..Fake::default()
+        });
+        licences.keep(Err(SignInError::SignedOut)).await;
+        assert_eq!(licences.view().error, None, "nobody's list was asked for");
+        licences.keep(Err(SignInError::Offline)).await;
+        assert_eq!(licences.view().error, Some(SignInError::Offline));
+        // And it goes on by itself.
+        licences.keep(Ok(())).await;
+        assert_eq!(licences.view().error, None);
+        assert_eq!(state(&licences), LicenceState::None);
+    }
+
+    #[test]
+    fn a_licence_that_was_taken_back_has_no_last_day() {
+        let (licences, _) = kept(Fake::default());
+        let taken_back = Licence {
+            revoked: true,
+            ..licence(true, Some(NOW + 1000))
+        };
+        licences.update(|known| known.list = Some(vec![taken_back]));
+        let product = &licences.view_at(NOW).products[0];
+        assert_eq!(
+            (product.state, product.ends_at),
+            (LicenceState::Ended, None)
+        );
+    }
+
     /// Signed out while the list of the account is just being passed on.
     #[test]
     fn a_sign_out_is_passed_on_last() {
@@ -430,13 +489,22 @@ mod tests {
     #[test]
     fn a_licence_that_ends_while_the_hub_is_open_is_passed_on() {
         let (licences, passed) = kept(Fake::default());
+        let said = Arc::new(AtomicU64::new(0));
+        let mut licences = Arc::into_inner(licences).unwrap();
+        let count = said.clone();
+        licences.emit = Box::new(move |_| {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
         licences.update_at(NOW, |known| {
             known.list = Some(vec![licence(true, Some(NOW + 10))]);
         });
-        licences.update_at(NOW + 9, |_| {});
+        said.store(0, Ordering::SeqCst);
+        licences.pass_time(NOW + 9);
         assert_eq!(passed.lock().unwrap().len(), 1);
-        licences.update_at(NOW + 10, |_| {});
+        assert_eq!(said.load(Ordering::SeqCst), 0, "nothing new to say");
+        licences.pass_time(NOW + 10);
         assert_eq!(passed.lock().unwrap().len(), 2);
+        assert_eq!(said.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

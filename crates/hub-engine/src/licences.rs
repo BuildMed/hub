@@ -134,14 +134,16 @@ impl<P: SignIn> Portal<P> {
 
     /// Sends a request, and once more with a new access token if `ended` says
     /// the answer may mean that the session is over. A session that really is
-    /// can't be refreshed, which signs this PC out.
+    /// can't be refreshed, which signs this PC out. Both go out for the account
+    /// that is signed in now, or not at all.
     async fn ask(
         &self,
         path: &str,
         body: Option<String>,
         ended: impl Fn(StatusCode, &[u8]) -> bool,
     ) -> Result<(StatusCode, Vec<u8>), SignInError> {
-        let mut token = self.account.access_token().await?;
+        let session = self.account.session();
+        let mut token = self.account.access_token_in(session, None).await?;
         let mut renewed = false;
         loop {
             let (status, reply) = self
@@ -157,7 +159,7 @@ impl<P: SignIn> Portal<P> {
                 return Ok((status, reply));
             }
             renewed = true;
-            token = self.account.access_token_after(&token).await?;
+            token = self.account.access_token_in(session, Some(&token)).await?;
         }
     }
 

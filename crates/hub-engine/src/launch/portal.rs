@@ -76,14 +76,12 @@ impl<P: SignIn> Portal<P> {
     }
 
     async fn pass(&self, request: &PassRequest, deadline: Instant) -> Result<LaunchPass, Refusal> {
+        let session = self.account.session();
         let mut refused: Option<AccessToken> = None;
         let mut retried = false;
         loop {
-            let token = match &refused {
-                None => self.account.access_token().await,
-                Some(old) => self.account.access_token_after(old).await,
-            };
-            let attempt = match token {
+            let token = self.account.access_token_in(session, refused.as_ref());
+            let attempt = match token.await {
                 Ok(token) => match self.request(request, &token, deadline).await {
                     Ok(pass) => return Ok(pass),
                     // One new token. A second refusal means the session is over.

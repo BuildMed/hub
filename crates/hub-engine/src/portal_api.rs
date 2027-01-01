@@ -83,7 +83,8 @@ pub(crate) mod testing {
     use super::*;
     use crate::sign_in::{Account, SessionStore, SignIn, Tokens};
 
-    pub(crate) struct Memory(Mutex<Option<String>>);
+    #[derive(Clone)]
+    pub(crate) struct Memory(Arc<Mutex<Option<String>>>);
 
     impl SessionStore for Memory {
         fn load(&self) -> Result<Option<String>, SignInError> {
@@ -133,45 +134,74 @@ pub(crate) mod testing {
     }
 
     pub(crate) fn account(provider: Provider, session: Option<&str>) -> Arc<Account<Provider>> {
-        let store = Memory(Mutex::new(session.map(str::to_owned)));
-        Arc::new(Account::new("http://localhost:5173", provider, Box::new(store), |_| ()).unwrap())
+        account_in(provider, session).0
+    }
+
+    /// The same, and where its session is kept.
+    pub(crate) fn account_in(
+        provider: Provider,
+        session: Option<&str>,
+    ) -> (Arc<Account<Provider>>, Memory) {
+        let store = Memory(Arc::new(Mutex::new(session.map(str::to_owned))));
+        let kept = Box::new(store.clone());
+        let account = Account::new("http://localhost:5173", provider, kept, |_| ()).unwrap();
+        (Arc::new(account), store)
     }
 
     /// Gives `replies` (`status|body`) in turn and returns the requests.
     pub(crate) async fn serve(listener: &TcpListener, replies: &[&str]) -> Vec<String> {
         let mut seen = Vec::new();
         for reply in replies {
-            let next = tokio::time::timeout(Duration::from_secs(10), listener.accept());
-            let (mut stream, _) = next.await.expect("one more request").unwrap();
-            let mut got = Vec::new();
-            let mut buffer = [0; 4096];
-            // A body is JSON, so its last byte is the closing brace.
-            let whole = |got: &[u8]| {
-                let end: &[u8] = if got.starts_with(b"GET") {
-                    b"\r\n\r\n"
-                } else {
-                    b"}"
-                };
-                got.ends_with(end)
-            };
-            while !whole(&got) {
-                let n = stream.read(&mut buffer).await.unwrap();
-                got.extend_from_slice(&buffer[..n]);
-            }
-            seen.push(String::from_utf8(got).unwrap());
-            let (status, body) = reply.split_once('|').unwrap();
-            if status != "hang up" {
-                let head = format!(
-                    "HTTP/1.1 {status}\r\nLocation: /elsewhere\r\nConnection: close\r\n\
-                     Content-Length: {}\r\n\r\n",
-                    body.len()
-                );
-                stream.write_all((head + body).as_bytes()).await.unwrap();
-            }
+            seen.push(answer(listener, async { *reply }).await);
         }
-        // One request too many would find nobody, and be counted here.
+        none_follows(listener).await;
+        seen
+    }
+
+    /// Takes one request, gives the reply that `reply` comes to, and returns
+    /// the request.
+    pub(crate) async fn serve_after(
+        listener: &TcpListener,
+        reply: impl Future<Output = &str>,
+    ) -> String {
+        let seen = answer(listener, reply).await;
+        none_follows(listener).await;
+        seen
+    }
+
+    /// One request too many would find nobody, and be counted here.
+    async fn none_follows(listener: &TcpListener) {
         let more = tokio::time::timeout(Duration::from_millis(1500), listener.accept());
         assert!(more.await.is_err(), "another request");
-        seen
+    }
+
+    async fn answer(listener: &TcpListener, reply: impl Future<Output = &str>) -> String {
+        let next = tokio::time::timeout(Duration::from_secs(10), listener.accept());
+        let (mut stream, _) = next.await.expect("one more request").unwrap();
+        let mut got = Vec::new();
+        let mut buffer = [0; 4096];
+        // A body is JSON, so its last byte is the closing brace.
+        let whole = |got: &[u8]| {
+            let end: &[u8] = if got.starts_with(b"GET") {
+                b"\r\n\r\n"
+            } else {
+                b"}"
+            };
+            got.ends_with(end)
+        };
+        while !whole(&got) {
+            let n = stream.read(&mut buffer).await.unwrap();
+            got.extend_from_slice(&buffer[..n]);
+        }
+        let (status, body) = reply.await.split_once('|').unwrap();
+        if status != "hang up" {
+            let head = format!(
+                "HTTP/1.1 {status}\r\nLocation: /elsewhere\r\nConnection: close\r\n\
+                 Content-Length: {}\r\n\r\n",
+                body.len()
+            );
+            stream.write_all((head + body).as_bytes()).await.unwrap();
+        }
+        String::from_utf8(got).unwrap()
     }
 }

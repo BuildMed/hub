@@ -2,6 +2,7 @@ use tokio::net::TcpListener;
 
 use super::*;
 use crate::portal_api::testing::{self, Provider};
+use crate::sign_in::SessionStore;
 
 const NOW: i64 = 1_800_000_000; // 2027-01-15T08:00:00Z
 
@@ -168,4 +169,28 @@ async fn a_key_adds_its_licence_or_says_why_not() {
     let (outcome, seen) = redeem(&[refused, r#"200 OK|{"product_id":"medsim"}"#]).await;
     assert!(outcome.is_ok());
     assert!(seen[1].contains("token-2"));
+}
+
+/// The player signs out and someone else signs in while the key is on its way.
+/// Sent again, it would add the licence to the wrong account.
+#[tokio::test]
+async fn a_key_is_never_sent_again_for_another_account() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api = format!("http://{}", listener.local_addr().unwrap());
+    let (account, store) = testing::account_in(Provider::default(), Some("refresh-0"));
+    let portal = Portal::new(&api, "public-key", account.clone()).unwrap();
+    let key = key();
+    let (outcome, seen) = tokio::join!(portal.redeem(&key), async {
+        let reply = async {
+            account.sign_out().await.unwrap();
+            store.save("refresh-of-another", None).unwrap();
+            "401 Unauthorized|{}"
+        };
+        testing::serve_after(&listener, reply).await
+    });
+    assert_eq!(outcome, Err(RedeemError::SignedOut));
+    // `serve_after` also saw that nothing else was sent.
+    assert!(seen.contains("token-1"));
+    let given = *account.provider_for_test().given.lock().unwrap();
+    assert_eq!(given, 1, "no token was even asked for");
 }

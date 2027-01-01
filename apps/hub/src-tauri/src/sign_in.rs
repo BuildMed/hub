@@ -31,11 +31,9 @@ pub fn setup(app: &tauri::App, login: Login, licences: Arc<Licences>) {
         let weak = Arc::downgrade(account);
         tauri::async_runtime::spawn(async move {
             while let Some(account) = weak.upgrade() {
-                let signed_in = account.access_token().await.is_ok();
+                let session = account.access_token().await.map(drop);
                 drop(account);
-                if signed_in && licences.is_due() {
-                    licences.refresh().await;
-                }
+                licences.keep(session).await;
                 tokio::time::sleep(Duration::from_secs(30)).await;
             }
         });

@@ -169,7 +169,8 @@ async fn browser_handoff_cancel_retry_and_local_sign_out() {
     );
     // A refresh doesn't name the account, so the hub keeps what it knew.
     let old = account.access_token().await.unwrap();
-    account.access_token_after(&old).await.unwrap();
+    let session = account.session();
+    account.access_token_in(session, Some(&old)).await.unwrap();
     assert_eq!(memory.load().unwrap(), Some(pair(1).refresh_token));
     assert_eq!(account.email().unwrap().as_deref(), Some("ana@example.org"));
     account.sign_out().await.unwrap();
@@ -248,6 +249,35 @@ async fn late_refresh_cannot_restore_a_forgotten_session() {
     assert!(matches!(refresh, Err(SignInError::SignedOut)));
     assert_eq!(account.provider.refreshes.load(Ordering::SeqCst), 1);
     assert_eq!(account.status(), Ok(Status::SignedOut));
+}
+
+/// The next account's token is no answer to work begun for the last one.
+#[tokio::test]
+async fn a_session_gets_no_token_of_the_next_one() {
+    let memory = Memory::default();
+    memory.save(&pair(0).refresh_token, None).unwrap();
+    let account = Account::new(SITE, Fake::default(), Box::new(memory.clone()), |_| {}).unwrap();
+    let first = account.session();
+    let old = account.access_token_in(first, None).await.unwrap();
+    account.sign_out().await.unwrap();
+    // As a new sign-in saves it.
+    account.save(pair(1)).unwrap();
+    for refused in [None, Some(&old)] {
+        let token = account.access_token_in(first, refused).await;
+        assert!(matches!(token, Err(SignInError::SignedOut)));
+    }
+    assert_eq!(account.provider.refreshes.load(Ordering::SeqCst), 1);
+    let second = account.session();
+    let token = account.access_token_in(second, None).await.unwrap();
+    assert_eq!(token.expose(), pair(1).access_token);
+
+    // A session that the service ended is over in the same way.
+    *account.provider.failure.lock().unwrap() = Some(SignInError::Rejected);
+    let ended = account.access_token_in(second, Some(&token)).await;
+    assert!(matches!(ended, Err(SignInError::SignedOut)));
+    account.save(pair(2)).unwrap();
+    let token = account.access_token_in(second, None).await;
+    assert!(matches!(token, Err(SignInError::SignedOut)));
 }
 
 #[tokio::test]

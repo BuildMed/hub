@@ -987,10 +987,46 @@ impl<P: Spawn + 'static> Library<P> {
     /// Takes over what the account's licences are now, `None` if not known.
     pub fn set_licences(&self, licences: Option<Vec<Licence>>) {
         *self.licences.lock().unwrap_or_else(|e| e.into_inner()) = licences;
-        let entries = self.entries();
-        for product in entries.keys() {
-            self.emit(product, &entries);
+        let products: Vec<String> = self.entries().keys().cloned().collect();
+        for product in products {
+            let refused = self.check_version(&product, self.target_version(&product));
+            let mut entries = self.entries();
+            if let Some(entry) = entries.get_mut(&product) {
+                Self::forget_refusal(&product, entry, refused.err().map(|e| e.kind));
+            }
+            self.emit(&product, &entries);
         }
+    }
+
+    /// Takes back a failure that was about the licences or the sign-in from
+    /// before, unless it holds for those of now (`refused`) too.
+    fn forget_refusal(product: &str, entry: &mut Entry, refused: Option<ErrorKind>) {
+        let Some(ProductState::Failed { error, .. }) = &entry.state else {
+            return;
+        };
+        let about_licences = matches!(
+            error.kind,
+            ErrorKind::Licence | ErrorKind::LicenceCheck | ErrorKind::SignIn
+        );
+        if about_licences && refused != Some(error.kind) {
+            let state = match &entry.installed {
+                Some(library) => ProductState::Installed {
+                    folder: display(&library.join(product)),
+                    repaired: false,
+                },
+                None => ProductState::NotInstalled,
+            };
+            entry.state = Some(Self::with_stopped(entry, state));
+        }
+    }
+
+    /// The version a stopped download is for, else the one the product is on.
+    fn target_version(&self, product: &str) -> Version {
+        let stopped = self
+            .entries()
+            .get(product)
+            .and_then(|e| e.partial.as_ref().map(|p| p.version));
+        stopped.unwrap_or_else(|| self.current_version(product))
     }
 
     /// Refuses what this player or this PC can't have, whatever the webview sent.
@@ -1902,6 +1938,24 @@ impl<P: Spawn + 'static> Library<P> {
                 .is_some_and(|p| p.resume_at.is_some())
     }
 
+    /// It won't go on by itself after all, so it no longer says that it will.
+    fn stop_waiting(&self, product: &str, generation: u64) {
+        let mut entries = self.entries();
+        let Some(entry) = entries
+            .get_mut(product)
+            .filter(|e| Self::waits_for_quota(e, generation))
+        else {
+            return;
+        };
+        if let Some(partial) = &mut entry.partial {
+            partial.resume_at = None;
+        }
+        if let Some(ProductState::Paused { resume_at, .. }) = &mut entry.state {
+            *resume_at = None;
+        }
+        self.emit(product, &entries);
+    }
+
     /// Resumes a download the quota paused once `resume_at` passes, unless
     /// the player resumed, cancelled or restarted it first. It checks the
     /// wall clock every few minutes, so a PC that slept still resumes on time.
@@ -1928,10 +1982,15 @@ impl<P: Spawn + 'static> Library<P> {
                             }
                             return;
                         }
-                        Err(e) if matches!(e.kind, ErrorKind::InUse | ErrorKind::Busy) => {
+                        Err(e)
+                            if matches!(
+                                e.kind,
+                                ErrorKind::InUse | ErrorKind::Busy | ErrorKind::LicenceCheck
+                            ) =>
+                        {
                             CHECK_EVERY
                         }
-                        Err(_) => return,
+                        Err(_) => return self.stop_waiting(&product, generation),
                     }
                 };
                 tokio::time::sleep(Duration::from_secs(wait)).await;
