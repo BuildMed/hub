@@ -36,13 +36,13 @@ A developer builds one with `python -I scripts/build_installer.py`. Without `--r
 
 ## 3. Check it
 
-On any computer with `gh`:
+Always check where it comes from before anyone installs it: a fork can make a run whose artifact has the same name. On any computer with `gh`:
 
 ```sh
 gh run download <run> --repo BuildMed/hub --name installer --dir installer && cd installer
 sha256sum --check SHA256SUMS
 gh attestation verify "$(ls *-setup.exe)" --bundle attestation.jsonl --repo BuildMed/hub \
-  --signer-workflow BuildMed/hub/.github/workflows/installer.yml --source-ref refs/heads/main --source-digest <commit>
+  --signer-workflow BuildMed/hub/.github/workflows/installer.yml --source-ref refs/heads/main --source-digest <commit> --deny-self-hosted-runners
 ```
 
 Then, on a real Windows PC as an ordinary user: install it, sign in, install a product, play, and uninstall. CI can't do that.
