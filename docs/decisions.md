@@ -583,6 +583,8 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Builds | **Published automatically once a day**, skipping unchanged builds, and a bad build can be pulled back (captain). |
 | Updates | **On by default and switchable per product**, applied while the product is closed. |
 | Player files | **MedSim keeps settings and recordings outside its install folder**, in `%LOCALAPPDATA%\BuildMed\MedSim\` (captain). The hub's refusal of extra files in a build stays as strict as it is. |
+| Launch check | **MedSim starts only with a pass that the account service signs for that start.** The hub asks for it as the signed-in account, passes it on through a private pipe, and never logs or stores it. MedSim checks the signature itself. No setting turns this off: a hub build without accounts can't start MedSim. If the check fails, the hub says why and the product stays installed. Cancel stops a start that is still waiting. |
+| Hub 0.2.0 | **The first hub with the launch check.** MedSim builds ask for at least this version in their signed record. |
 | Order | **The Hub Test App proves each step before MedSim uses it** (captain). |
 | Windows certificate | **Not yet.** |
 | Reviews | **While Codex Hub is out of usage, a fresh, read-only Claude Opus 5.6 reviews each PR** (owner). This waives the different-model-family rule for that time, and Gemini isn't used instead. The effort and the merge bar don't change, and each review record says Codex was out. |

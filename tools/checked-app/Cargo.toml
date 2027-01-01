@@ -1,0 +1,20 @@
+[package]
+name = "checked-app"
+description = "A tiny program with the launch check, for testing the hub's side with a real process. It never ships."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license-file = "../../LICENSE"
+publish.workspace = true
+repository.workspace = true
+
+# Test-only. All already locked: base64 MIT OR Apache-2.0, ed25519-compact MIT, getrandom MIT OR Apache-2.0.
+[dependencies]
+base64 = "0.22.1"
+ed25519-compact = { version = "2.6.1", default-features = false, features = ["std"] }
+getrandom = "0.4.4"
+
+[dev-dependencies]
+hub-engine = { path = "../../crates/hub-engine" }
+tokio = { version = "1.54.2", features = ["rt", "time", "macros"] }

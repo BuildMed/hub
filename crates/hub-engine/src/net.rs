@@ -70,3 +70,65 @@ pub(crate) fn http_client(origin: &Url) -> Result<Client, String> {
     }
     builder.build().map_err(|e| e.to_string())
 }
+
+/// Why a request got no answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Failure {
+    Offline,
+    /// The server's certificate looks expired or not yet valid. The services
+    /// renew theirs long before that, so this PC's clock is the likely cause.
+    ClockWrong,
+}
+
+pub(crate) fn failure(error: &reqwest::Error) -> Failure {
+    if is_date_error(error) {
+        Failure::ClockWrong
+    } else {
+        Failure::Offline
+    }
+}
+
+fn is_date_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    use rustls::CertificateError as C;
+    let mut next = Some(error);
+    while let Some(error) = next {
+        if let Some(rustls::Error::InvalidCertificate(
+            C::Expired | C::ExpiredContext { .. } | C::NotValidYet | C::NotValidYetContext { .. },
+        )) = error.downcast_ref()
+        {
+            return true;
+        }
+        // An I/O error's `source` skips the error it was made from.
+        next = match error
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+        {
+            Some(inner) => Some(inner),
+            None => error.source(),
+        };
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::{CertificateError, Error};
+
+    #[test]
+    fn a_certificate_date_is_told_from_other_failures() {
+        // As the HTTP client wraps it: an I/O error inside an I/O error.
+        let wrapped = |e: Error| std::io::Error::other(std::io::Error::other(e));
+        for date in [CertificateError::Expired, CertificateError::NotValidYet] {
+            assert!(is_date_error(&wrapped(Error::InvalidCertificate(date))));
+        }
+        for other in [
+            Error::InvalidCertificate(CertificateError::UnknownIssuer),
+            Error::InvalidCertificate(CertificateError::Revoked),
+            Error::HandshakeNotComplete,
+        ] {
+            assert!(!is_date_error(&wrapped(other)));
+        }
+        assert!(!is_date_error(&std::io::Error::other("refused")));
+    }
+}

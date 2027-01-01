@@ -6,12 +6,13 @@ use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
-use super::{ExitCode, Plan, Process};
+use super::pass::Pipes;
+use super::{ExitCode, Plan, Process, Started};
 
 /// How often a finished product's process group is checked again.
 const POLL: Duration = Duration::from_millis(100);
 
-pub(super) fn spawn(plan: &Plan) -> io::Result<Box<dyn Process>> {
+pub(super) fn spawn(plan: &Plan) -> io::Result<Started> {
     let mut command = Command::new(&plan.program);
     command
         .args(&plan.arguments)
@@ -24,8 +25,20 @@ pub(super) fn spawn(plan: &Plan) -> io::Result<Box<dyn Process>> {
         Some(path) => command.env("PATH", path),
         None => command.env_remove("PATH"),
     };
+    let mut pipes = None;
+    if plan.check {
+        let (their_input, input) = io::pipe()?;
+        let (output, their_output) = io::pipe()?;
+        command.stdin(their_input).stdout(their_output);
+        pipes = Some(Pipes { output, input });
+    }
     let child = command.spawn()?;
-    Ok(Box::new(Group { child, exit: None }))
+    // `command` held the product's ends; closing them leaves it the only holder.
+    drop(command);
+    Ok(Started {
+        process: Box::new(Group { child, exit: None }),
+        pipes,
+    })
 }
 
 struct Group {
@@ -82,5 +95,17 @@ impl Process for Group {
             }
         }
         self.group_alive()
+    }
+
+    fn stop(&mut self) -> io::Result<()> {
+        let pgid = self.child.id() as libc::pid_t;
+        // SAFETY: a negative pid names the group.
+        if unsafe { libc::kill(-pgid, libc::SIGKILL) } == 0 {
+            return Ok(());
+        }
+        match io::Error::last_os_error() {
+            e if e.raw_os_error() == Some(libc::ESRCH) => Ok(()),
+            e => Err(e),
+        }
     }
 }

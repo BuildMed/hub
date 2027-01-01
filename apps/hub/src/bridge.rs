@@ -147,6 +147,10 @@ pub enum Status {
         /// A repair just finished (the hub says so; a cancelled one doesn't).
         repaired: bool,
     },
+    /// Checking the files and the licence before the product may start.
+    Starting {
+        folder: String,
+    },
     Running {
         folder: String,
     },
@@ -298,6 +302,9 @@ impl ProductView {
                 folder: text(value, "folder").unwrap_or_default(),
                 repaired: flag(value, "repaired").unwrap_or(false),
             },
+            "starting" => Status::Starting {
+                folder: text(value, "folder").unwrap_or_default(),
+            },
             "running" => Status::Running {
                 folder: text(value, "folder").unwrap_or_default(),
             },
@@ -445,6 +452,13 @@ pub async fn cancel(product: &str) -> Result<(), HubError> {
 
 pub async fn play(product: &str) -> Result<(), HubError> {
     call("product_play", &[("product", product.into())])
+        .await
+        .map(|_| ())
+}
+
+/// Stops a start that still waits for its licence check.
+pub async fn cancel_play(product: &str) -> Result<(), HubError> {
+    call("product_play_cancel", &[("product", product.into())])
         .await
         .map(|_| ())
 }

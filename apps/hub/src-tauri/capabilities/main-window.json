@@ -22,6 +22,7 @@
     "allow-install-pause",
     "allow-install-cancel",
     "allow-product-play",
+    "allow-product-play-cancel",
     "allow-product-repair",
     "allow-product-uninstall",
     "allow-library-folders",

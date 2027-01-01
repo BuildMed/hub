@@ -39,6 +39,7 @@ use crate::digest::Blake3Digest;
 use crate::install::fs::{FileMeta, Fs};
 
 use super::{LaunchError, at, io_at};
+use crate::download::Cancel;
 
 /// How much one worker reads at a time: large enough for BLAKE3's SIMD to
 /// work on many chunks at once.
@@ -74,11 +75,12 @@ pub(super) fn verify_files<F: Fs>(
     build_path: &Path,
     descriptor: &BuildDescriptor,
     skip: Option<&FileEntry>,
+    cancel: &Cancel,
 ) -> Result<Pins<F::Dir>, LaunchError> {
     let workers = std::thread::available_parallelism()
         .map_or(1, |n| n.get())
         .clamp(1, MAX_WORKERS);
-    verify_files_with(fs, build_dir, build_path, descriptor, skip, workers)
+    verify_files_with(fs, build_dir, build_path, descriptor, skip, cancel, workers)
 }
 
 /// No failure yet.
@@ -91,6 +93,7 @@ fn verify_files_with<F: Fs>(
     build_path: &Path,
     descriptor: &BuildDescriptor,
     skip: Option<&FileEntry>,
+    cancel: &Cancel,
     workers: usize,
 ) -> Result<Pins<F::Dir>, LaunchError> {
     let folders = if PINS_HOLD {
@@ -123,7 +126,7 @@ fn verify_files_with<F: Fs>(
         while let Some(&(index, entry)) = work.get(next.fetch_add(1, Ordering::Relaxed)) {
             // A file after a failure in the descriptor's order can't be the
             // one reported.
-            let wanted = || index < first_failed.load(Ordering::Relaxed);
+            let wanted = || index < first_failed.load(Ordering::Relaxed) && !cancel.is_cancelled();
             if !wanted() {
                 continue;
             }
@@ -158,6 +161,10 @@ fn verify_files_with<F: Fs>(
         worker();
     });
 
+    // Some files weren't checked, so the build can't be called good.
+    if cancel.is_cancelled() {
+        return Err(LaunchError::Cancelled);
+    }
     let errors = errors.into_inner().unwrap_or_else(|e| e.into_inner());
     if let Some((_, e)) = errors.into_iter().min_by_key(|(i, _)| *i) {
         return Err(e);
@@ -290,18 +297,8 @@ impl<F: Fs> Check<'_, '_, F> {
 }
 
 /// The file's length, mode and (unless `size-only`) BLAKE3 against `entry`.
-pub(super) fn check_file(
-    file: &File,
-    meta: &FileMeta,
-    entry: &FileEntry,
-    path: &Path,
-    buffer: &mut [u8],
-) -> Result<(), LaunchError> {
-    check_file_while(file, meta, entry, path, buffer, &|| true).map(|_| ())
-}
-
-/// [`check_file`], stopping early with `Ok(false)` once `wanted` is false.
-fn check_file_while(
+/// It stops early with `Ok(false)` once `wanted` is false.
+pub(super) fn check_file_while(
     mut file: &File,
     meta: &FileMeta,
     entry: &FileEntry,
@@ -580,7 +577,16 @@ mod tests {
                 evict(&root.join(path));
             }
             let t = Instant::now();
-            verify_files_with(&OsFs, &dir, &root, &descriptor, None, workers).unwrap();
+            verify_files_with(
+                &OsFs,
+                &dir,
+                &root,
+                &descriptor,
+                None,
+                &Cancel::default(),
+                workers,
+            )
+            .unwrap();
             let s = t.elapsed().as_secs_f64();
             eprintln!(
                 "{pass_label}, {workers} workers: {s:.2} s, {:.2} GiB/s",
@@ -614,8 +620,17 @@ mod tests {
             let t = Instant::now();
             super::super::check_tree(&OsFs, &dir, &root, &descriptor).unwrap();
             let (file, meta) = OsFs.open_pinned(&exe_parent, exe_name).unwrap();
-            check_file(&file, &meta, entry, &root, &mut vec![0; READ_BUFFER]).unwrap();
-            let pins = verify_files(&OsFs, &dir, &root, &descriptor, Some(entry)).unwrap();
+            let mut buffer = vec![0; READ_BUFFER];
+            assert!(check_file_while(&file, &meta, entry, &root, &mut buffer, &|| true).unwrap());
+            let pins = verify_files(
+                &OsFs,
+                &dir,
+                &root,
+                &descriptor,
+                Some(entry),
+                &Cancel::default(),
+            )
+            .unwrap();
             super::super::check_tree(&OsFs, &dir, &root, &descriptor).unwrap();
             let s = t.elapsed().as_secs_f64();
             drop((pins, file));

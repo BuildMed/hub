@@ -6,20 +6,25 @@
 
 mod common;
 
+use std::io::{PipeReader, PipeWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use common::publish::{Published, TestFile, file, noise, publish_entry, text};
 use common::temp::TempDir;
 use common::*;
-use hub_engine::download::{FolderSource, Options, stage};
+use hub_engine::download::{Cancel, FolderSource, Options, stage};
 use hub_engine::elevation::Elevation;
 use hub_engine::id::{BuildId, ProductId};
 use hub_engine::install::fs::{DirEntry, FileMeta, Fs, FsError, OsFs};
 use hub_engine::install::{KeptBecause, Machine};
+use hub_engine::launch::pass::{
+    Answered, LaunchPass, Limits, PassIssuer, PassRequest, Pipes, Refusal,
+};
 use hub_engine::launch::{
-    ExitCode, LaunchError, Launcher, Plan, Process, RunningBuilds, Spawn, this_platform,
+    ExitCode, LaunchError, Launcher, Plan, Process, RunningBuilds, Spawn, Started, this_platform,
 };
 use hub_engine::trust::{Embedded, Evidence, Trust, TrustError};
 use serde_json::{Value, json};
@@ -74,6 +79,19 @@ fn launch_child() {
         "quick-late" => {
             std::thread::sleep(Duration::from_millis(50));
             std::fs::write(out, b"quick").unwrap();
+        }
+        "tree" => {
+            #[allow(clippy::zombie_processes)]
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(child_args("tree-child", &out, &[]))
+                .spawn()
+                .unwrap();
+            std::thread::sleep(Duration::from_secs(60));
+        }
+        "tree-child" => {
+            std::fs::write(out.with_extension("begun"), b"").unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+            std::fs::write(out, b"still here").unwrap();
         }
         other => panic!("unknown child mode {other}"),
     }
@@ -257,6 +275,11 @@ struct Recorder {
     plans: Arc<Mutex<Vec<Plan>>>,
     /// Set to let every recorded process exit.
     done: Arc<(Mutex<bool>, Condvar)>,
+    /// The products' ends of the launch check's pipes.
+    theirs: Arc<Mutex<Vec<(PipeReader, PipeWriter)>>>,
+    stopped: Arc<AtomicBool>,
+    /// Starts everything without pipes, whatever the plan says.
+    forgets_pipes: bool,
 }
 
 impl Recorder {
@@ -270,7 +293,7 @@ impl Recorder {
     }
 }
 
-struct Recorded(Arc<(Mutex<bool>, Condvar)>);
+struct Recorded(Arc<(Mutex<bool>, Condvar)>, Arc<AtomicBool>);
 
 impl Process for Recorded {
     fn wait(&mut self) -> std::io::Result<ExitCode> {
@@ -284,12 +307,27 @@ impl Process for Recorded {
     fn is_running(&mut self) -> std::io::Result<bool> {
         Ok(!*self.0.0.lock().unwrap())
     }
+
+    fn stop(&mut self) -> std::io::Result<()> {
+        self.1.store(true, Ordering::SeqCst);
+        Ok(())
+    }
 }
 
 impl Spawn for Recorder {
-    fn spawn(&self, plan: &Plan) -> std::io::Result<Box<dyn Process>> {
+    fn spawn(&self, plan: &Plan) -> std::io::Result<Started> {
         self.plans.lock().unwrap().push(plan.clone());
-        Ok(Box::new(Recorded(self.done.clone())))
+        let mut started = Started::unchecked(Recorded(self.done.clone(), self.stopped.clone()));
+        if plan.check && !self.forgets_pipes {
+            let (their_input, input) = std::io::pipe()?;
+            let (output, their_output) = std::io::pipe()?;
+            self.theirs
+                .lock()
+                .unwrap()
+                .push((their_input, their_output));
+            started.pipes = Some(Pipes { output, input });
+        }
+        Ok(started)
     }
 }
 
@@ -385,6 +423,31 @@ async fn a_product_runs_until_every_process_it_started_has_exited() {
     // The first process exited at once; its child wrote this just before it exited.
     assert_eq!(std::fs::read(&out).unwrap(), b"done");
     assert_eq!(exited.exit.code, Some(0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_a_product_stops_what_it_started_too() {
+    let world = World::new("launch-stop-tree");
+    let out = world.out("tree.txt");
+    let arguments = child_args("tree", &out, &[]);
+    world
+        .install(&app(&arguments, None, "v1 "), "v1", None)
+        .await;
+    let launcher = Launcher::new().with_elevation(standard);
+    let mut launched = launch_with(&world, &launcher, &[]).unwrap();
+    let begun = std::time::Instant::now();
+    while !out.with_extension("begun").exists() {
+        assert!(begun.elapsed() < Duration::from_secs(30), "no child began");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    launched.stop().unwrap();
+    tokio::task::spawn_blocking(move || launched.wait())
+        .await
+        .unwrap()
+        .unwrap();
+    // The child would have written this a second after it began.
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!out.exists());
 }
 
 // ---- What is started ----
@@ -721,11 +784,13 @@ async fn a_data_file_made_executable_is_refused() {
 
 /// The real filesystem, except that opening `trigger` for the check also
 /// plants a DLL at `plant` (a file added while the build is being hashed),
-/// or, with `remove`, deletes the file at `plant` first.
+/// or, with `remove`, deletes the file at `plant` first, or, with `cancel`,
+/// only cancels that.
 struct Planting {
     trigger: &'static str,
     plant: PathBuf,
     remove: bool,
+    cancel: Option<Cancel>,
 }
 
 impl Fs for Planting {
@@ -805,7 +870,11 @@ impl Fs for Planting {
         dir: &Self::Dir,
         name: &str,
     ) -> Result<(std::fs::File, FileMeta), FsError> {
-        if name == self.trigger {
+        if name == self.trigger
+            && let Some(cancel) = &self.cancel
+        {
+            cancel.cancel();
+        } else if name == self.trigger {
             if self.remove {
                 let _ = std::fs::remove_file(&self.plant);
             } else if !self.plant.exists() {
@@ -873,6 +942,33 @@ impl Fs for Planting {
 }
 
 #[tokio::test]
+async fn a_start_cancelled_while_the_build_is_checked_starts_nothing() {
+    let world = installed("launch-cancelled").await;
+    let cancel = Cancel::default();
+    let machine = Machine::with_fs(
+        Planting {
+            trigger: "deep.txt",
+            plant: PathBuf::new(),
+            remove: false,
+            cancel: Some(cancel.clone()),
+        },
+        &world.state,
+        vec![world.library.clone()],
+    );
+    let (launcher, r) = recorder();
+    let store = MemStore::default();
+    let trust = Trust::new(embedded(&[]), &store);
+    let err = launcher
+        .launch_unless(&cancel, &machine, &trust, &world.library, &product())
+        .unwrap_err();
+    assert!(matches!(err, LaunchError::Cancelled), "{err}");
+    assert!(!err.needs_repair());
+    assert!(r.plans().is_empty());
+    assert!(!launcher.running().is_running(&product()));
+    launch_with(&world, &launcher, &[]).unwrap();
+}
+
+#[tokio::test]
 async fn a_file_planted_while_the_build_is_hashed_blocks_the_launch() {
     let world = installed("launch-planted-late").await;
     let plant = world.build_dir("v1").join("bin").join("version.dll");
@@ -881,6 +977,7 @@ async fn a_file_planted_while_the_build_is_hashed_blocks_the_launch() {
             trigger: "deep.txt",
             plant: plant.clone(),
             remove: false,
+            cancel: None,
         },
         &world.state,
         vec![world.library.clone()],
@@ -912,6 +1009,7 @@ async fn a_file_removed_while_the_build_is_checked_blocks_the_launch() {
             trigger: "deep.txt",
             plant: gone.clone(),
             remove: true,
+            cancel: None,
         },
         &world.state,
         vec![world.library.clone()],
@@ -944,6 +1042,7 @@ async fn a_file_planted_in_hub_while_hashing_blocks_the_launch() {
                 trigger: "deep.txt",
                 plant: plant.clone(),
                 remove: false,
+                cancel: None,
             },
             &world.state,
             vec![world.library.clone()],
@@ -1092,7 +1191,7 @@ async fn every_checked_file_and_folder_stays_pinned_until_the_process_has_starte
         }
     }
     impl Spawn for Probe {
-        fn spawn(&self, _plan: &Plan) -> std::io::Result<Box<dyn Process>> {
+        fn spawn(&self, _plan: &Plan) -> std::io::Result<Started> {
             let mut held = self.held.lock().unwrap();
             for f in &self.files {
                 let write = std::fs::OpenOptions::new()
@@ -1105,7 +1204,10 @@ async fn every_checked_file_and_folder_stays_pinned_until_the_process_has_starte
             for d in &self.folders {
                 held.push((d.clone(), None, try_rename(d)));
             }
-            Ok(Box::new(Recorded(self.done.clone())))
+            Ok(Started::unchecked(Recorded(
+                self.done.clone(),
+                Default::default(),
+            )))
         }
     }
     let world = World::new("launch-pins");
@@ -1250,11 +1352,109 @@ async fn a_running_build_is_kept_by_an_update_and_collected_after_exit() {
     assert!(world.build_dir("v2").exists());
 }
 
+// ---- The launch check ----
+
+/// Gives a pass and keeps what it was asked.
+#[derive(Default)]
+struct Issuer(Mutex<Vec<PassRequest>>);
+
+impl PassIssuer for Issuer {
+    fn signed_in(&self) -> bool {
+        true
+    }
+    fn issue<'a>(
+        &'a self,
+        request: &'a PassRequest,
+        _: tokio::time::Instant,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<LaunchPass, Refusal>> + Send + 'a>> {
+        self.0.lock().unwrap().push(request.clone());
+        Box::pin(async { Ok(LaunchPass::parse("aa.bb.cc".into()).unwrap()) })
+    }
+}
+
+/// What the portal is asked comes from the signed record, and the build still
+/// counts as running while it waits.
+#[tokio::test]
+async fn a_checked_product_waits_for_a_pass_for_its_signed_track() {
+    let world = World::new("launch-checked");
+    world
+        .install_with(&app(&[], None, "v1 "), "v1", None, |record| {
+            record["channel"] = json!("stable");
+        })
+        .await;
+    let (launcher, r) = recorder();
+    let launcher = launcher.with_checked(vec![product()]);
+    let mut launched = launch_with(&world, &launcher, &[]).unwrap();
+    assert!(r.plans()[0].check && launched.is_waiting());
+    assert!(launcher.running().is_running(&product()));
+
+    let (mut input, mut output) = r.theirs.lock().unwrap().pop().unwrap();
+    let nonce = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+    writeln!(output, "buildmed-launch 1 {nonce}").unwrap();
+    let issuer = Issuer::default();
+    let (cancel, limits) = (Default::default(), Limits::default());
+    let answered = launched.answer(&issuer, &cancel, &limits).await;
+    assert_eq!(answered, Some(Answered::Pass));
+    let mut heard = String::new();
+    input.read_to_string(&mut heard).unwrap();
+    assert_eq!(heard, "pass aa.bb.cc\n");
+    let asked = issuer.0.lock().unwrap().pop().unwrap();
+    assert_eq!(asked.product, product());
+    let (os, arch) = this_platform().unwrap();
+    let platform = json!([os, arch]);
+    let platform = [&platform[0], &platform[1]].map(|v| v.as_str().unwrap().to_owned());
+    assert_eq!(asked.track, format!("stable/{}", platform.join("-")));
+    assert_eq!(asked.nonce.as_str(), nonce);
+    // One start, one answer.
+    assert!(!launched.is_waiting());
+    assert_eq!(launched.answer(&issuer, &cancel, &limits).await, None);
+    r.finish();
+}
+
+#[tokio::test]
+async fn only_a_checked_product_gets_pipes() {
+    let world = installed("launch-unchecked").await;
+    let (launcher, r) = recorder();
+    let launched = launch_with(&world, &launcher, &[]).unwrap();
+    assert!(!r.plans()[0].check && !launched.is_waiting());
+    r.finish();
+}
+
+/// Dropping the launch, or a spawner that forgets the pipes, can't leave a
+/// product running that thinks it may start.
+#[tokio::test]
+async fn an_unanswered_product_is_refused() {
+    let world = installed("launch-unanswered").await;
+    let (launcher, r) = recorder();
+    let launcher = launcher.with_checked(vec![product()]);
+    let launched = launch_with(&world, &launcher, &[]).unwrap();
+    let (mut input, _output) = r.theirs.lock().unwrap().pop().unwrap();
+    drop(launched);
+    let mut heard = String::new();
+    input.read_to_string(&mut heard).unwrap();
+    assert_eq!(heard, "", "the pipe closed without an answer");
+    r.finish();
+
+    let forgets = Recorder {
+        forgets_pipes: true,
+        ..Recorder::default()
+    };
+    let launcher = Launcher::with_spawner(forgets.clone())
+        .with_elevation(standard)
+        .with_checked(vec![product()]);
+    assert!(matches!(
+        launch_with(&world, &launcher, &[]),
+        Err(LaunchError::Spawn(_))
+    ));
+    assert!(forgets.stopped.load(Ordering::SeqCst));
+    assert!(!launcher.running().is_running(&product()));
+}
+
 #[tokio::test]
 async fn a_failed_start_isnt_counted_as_running() {
     struct Fails;
     impl Spawn for Fails {
-        fn spawn(&self, _: &Plan) -> std::io::Result<Box<dyn Process>> {
+        fn spawn(&self, _: &Plan) -> std::io::Result<Started> {
             Err(std::io::Error::other("no"))
         }
     }
@@ -1422,6 +1622,9 @@ async fn a_build_stays_running_until_its_exit_is_confirmed() {
         fn is_running(&mut self) -> std::io::Result<bool> {
             Err(std::io::Error::other("the job can't be queried"))
         }
+        fn stop(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
     impl Drop for Unknown {
         fn drop(&mut self) {
@@ -1433,8 +1636,8 @@ async fn a_build_stays_running_until_its_exit_is_confirmed() {
         dropped: Mutex<Option<mpsc::Sender<()>>>,
     }
     impl Spawn for Spawns {
-        fn spawn(&self, _: &Plan) -> std::io::Result<Box<dyn Process>> {
-            Ok(Box::new(Unknown {
+        fn spawn(&self, _: &Plan) -> std::io::Result<Started> {
+            Ok(Started::unchecked(Unknown {
                 waits: Arc::clone(&self.waits),
                 dropped: self.dropped.lock().unwrap().take().unwrap(),
             }))

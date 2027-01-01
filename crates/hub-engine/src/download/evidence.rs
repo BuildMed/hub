@@ -22,7 +22,7 @@ use std::collections::BTreeSet;
 
 use crate::descriptor::BuildDescriptor;
 use crate::digest::Blake3Digest;
-use crate::record::{Arch, MAX_RECORD_LEN, Os};
+use crate::record::{Arch, MAX_RECORD_LEN, Os, ReleaseRecord};
 use crate::trust::documents::MAX_TRUST_DOC_LEN;
 use crate::trust::sig::MAX_SIGNATURE_FILE_LEN;
 use crate::trust::state::MAX_ROOTS;
@@ -33,15 +33,29 @@ use super::{DownloadError, ObjectKey, Options, Source, SourceError, backoff};
 pub use crate::trust::Track;
 
 impl Track {
-    /// The folder of object keys holding this track's record and key authorisation.
-    pub fn prefix(&self) -> String {
+    /// The track a release record is for.
+    pub fn of(record: &ReleaseRecord) -> Self {
+        Self {
+            product: record.product().clone(),
+            channel: record.channel().clone(),
+            os: record.os(),
+            arch: record.arch(),
+        }
+    }
+
+    /// The channel and platform, such as `stable/windows-x86_64`.
+    pub fn name(&self) -> String {
         format!(
-            "releases/{}/{}/{}-{}",
-            self.product,
+            "{}/{}-{}",
             self.channel,
             os_name(self.os),
             arch_name(self.arch)
         )
+    }
+
+    /// The folder of object keys holding this track's record and key authorisation.
+    pub fn prefix(&self) -> String {
+        format!("releases/{}/{}", self.product, self.name())
     }
 }
 

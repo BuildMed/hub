@@ -108,7 +108,7 @@ impl Cancel {
     }
 
     /// Completes once cancelled.
-    async fn cancelled(&self) {
+    pub(crate) async fn cancelled(&self) {
         loop {
             let mut notified = pin!(self.0.notify.notified());
             notified.as_mut().enable();
