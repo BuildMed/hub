@@ -693,7 +693,8 @@ struct Entry {
     /// Cancel is deleting a stopped download.
     discarding: bool,
     /// A check is clearing out old downloads (`updates`). Whatever needs the
-    /// product's lock waits for it with [`Library::cleared`]; Play doesn't.
+    /// product's lock waits for it: Play in [`Library::play_now`], the rest
+    /// with [`Library::cleared`].
     clearing: bool,
     /// Uninstall is removing the product.
     uninstalling: bool,
@@ -1778,9 +1779,12 @@ impl<P: Spawn + 'static> Library<P> {
                 entry.progress = None;
             }
             if let Some(library) = installed {
+                // A repair of the same build leaves its update waiting.
+                if kind == JobKind::Install || entry.installed_version != installed_version {
+                    entry.update = None;
+                }
                 entry.installed = Some(library);
                 entry.installed_version = installed_version;
-                entry.update = None;
             } else if stop == Stop::Cancel {
                 entry.cancelled(kind, version);
             }
@@ -2534,25 +2538,22 @@ impl<P: Spawn + 'static> Library<P> {
     /// be stopped, so Play is refused for that moment.
     pub async fn play_now(self: &Arc<Self>, product: &str) -> Result<(), UiError> {
         self.product(product)?;
-        let stopping = {
-            let mut entries = self.entries();
-            let entry = entries.entry(product.to_owned()).or_default();
-            let installed = entry.installed.is_some();
-            match entry.job.as_mut().filter(|j| j.kind == JobKind::Install) {
-                Some(job) if installed => {
-                    job.request_stop(Stop::Play)?;
-                    true
-                }
-                _ => false,
+        let mut stopping = false;
+        let played = loop {
+            while self.make_way(product, &mut stopping)? {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let (this, name) = (Arc::clone(self), product.to_owned());
+            let played = tokio::task::spawn_blocking(move || this.play(&name))
+                .await
+                .map_err(|e| UiError::new(ErrorKind::Other, OTHER).with(e))?;
+            // A check can start something in the moment before Play claims the
+            // product: make way again.
+            let busy = matches!(&played, Err(e) if e.kind == ErrorKind::Busy);
+            if !(busy && !self.is_closing() && self.make_way(product, &mut stopping)?) {
+                break played;
             }
         };
-        while stopping && self.entries().get(product).is_some_and(|e| e.job.is_some()) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let (this, name) = (Arc::clone(self), product.to_owned());
-        let played = tokio::task::spawn_blocking(move || this.play(&name))
-            .await
-            .map_err(|e| UiError::new(ErrorKind::Other, OTHER).with(e))?;
         // Refused at once, so there is no exit to wait for. An error that shows
         // as the product's state stays, beside Resume.
         let shown = matches!(
@@ -2563,6 +2564,30 @@ impl<P: Spawn + 'static> Library<P> {
             self.after_play(product.to_owned());
         }
         played
+    }
+
+    /// Whether something is in Play's way that ends soon: a download, which is
+    /// asked to stop and noted in `stopping`, or a check that is clearing out
+    /// old downloads and holds the product's lock.
+    fn make_way(&self, product: &str, stopping: &mut bool) -> Result<bool, UiError> {
+        let mut entries = self.entries();
+        let Some(entry) = entries.get_mut(product) else {
+            return Ok(false);
+        };
+        let installed = entry.installed.is_some();
+        match entry.job.as_mut().filter(|j| j.kind == JobKind::Install) {
+            Some(job) if installed => {
+                // One that is ending after an earlier stop ends by itself.
+                if job.stop == Stop::None {
+                    job.request_stop(Stop::Play)?;
+                } else {
+                    job.stop = job.stop.max(Stop::Play);
+                }
+                *stopping = true;
+                Ok(true)
+            }
+            _ => Ok(entry.clearing),
+        }
     }
 
     /// Launches `product`'s active build. It shows as running until it and
@@ -2596,7 +2621,7 @@ impl<P: Spawn + 'static> Library<P> {
             {
                 return Err(UiError::new(ErrorKind::Busy, BUSY));
             }
-            if self.is_closing() || entry.discarding {
+            if self.is_closing() || entry.discarding || entry.clearing {
                 return Err(UiError::new(ErrorKind::Busy, BUSY));
             }
             entry.launching = true;

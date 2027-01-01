@@ -311,7 +311,12 @@ impl<P: Spawn + 'static> Library<P> {
         {
             let mut entries = self.entries();
             let entry = entries.entry(product.to_owned()).or_default();
-            if self.is_closing() || entry.job.is_some() || entry.discarding || entry.uninstalling {
+            if self.is_closing()
+                || entry.job.is_some()
+                || entry.launching
+                || entry.discarding
+                || entry.uninstalling
+            {
                 return;
             }
             entry.clearing = true;

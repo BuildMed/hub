@@ -363,6 +363,49 @@ fn updates_need_a_licence_too() {
     }
 }
 
+/// An update check can start a download while Play waits for another.
+#[test]
+fn play_stops_a_download_that_starts_while_it_waits() {
+    let world = World::new("update-play-twice");
+    let (lib, recorder) = outdated(&world);
+    lib.set_auto_update(PRODUCT, false).unwrap();
+    let first = lib.start_install(PRODUCT, None, None, None).unwrap();
+    rt().block_on(async {
+        let play = tokio::spawn({
+            let lib = Arc::clone(&lib);
+            async move { lib.play_now(PRODUCT).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The first ends and the next begins between two looks.
+        let second = {
+            let (target, run) = first;
+            lib.clone().run_install(PRODUCT.into(), target, run).await;
+            lib.start_install(PRODUCT, None, None, None)
+        };
+        if let Ok((target, run)) = second {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            lib.clone().run_install(PRODUCT.into(), target, run).await;
+        }
+        play.await.unwrap().unwrap();
+    });
+    let program = recorder.0.lock().unwrap()[0].program.clone();
+    assert!(display(&program).contains("2026.12.19-0001"), "{program:?}");
+    wait_for_label(&lib, "1.0.1");
+}
+
+#[test]
+fn a_repair_leaves_the_update_waiting() {
+    let world = World::new("update-repair");
+    let (lib, _) = outdated(&world);
+    lib.set_auto_update(PRODUCT, false).unwrap();
+    check(&lib);
+    damage(&world);
+    let (target, run) = lib.start_repair(PRODUCT).unwrap();
+    rt().block_on(lib.clone().run_repair(PRODUCT.into(), target, run));
+    assert_eq!(label(&lib).as_deref(), Some("1.0.0"));
+    assert_eq!(view(&lib).update.as_deref(), Some("1.0.1"));
+}
+
 /// The player asked for it, so it says what became of it.
 #[test]
 fn a_switch_that_fails_after_a_play_is_still_there() {
@@ -477,24 +520,36 @@ fn staging_stays_when_the_service_is_empty() {
     assert_eq!(staged(&world), 1);
 }
 
+/// Holds the product as a check does that is clearing out old downloads, for
+/// longer than taking its lock is tried, and lets go.
+async fn clear_for_a_while(lib: &Arc<Library<Recorder>>) {
+    let setup = lib.setup().unwrap();
+    let id = ProductId::parse(PRODUCT).unwrap();
+    let lock = lib.machine(setup).lock(&id).unwrap();
+    lib.entries().get_mut(PRODUCT).unwrap().clearing = true;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    drop(lock);
+    lib.entries().get_mut(PRODUCT).unwrap().clearing = false;
+}
+
 #[test]
-fn a_check_clearing_old_downloads_doesnt_hold_up_play() {
+fn a_check_clearing_old_downloads_only_delays_play() {
     let world = World::new("update-clearing");
     let (lib, recorder) = outdated(&world);
     lib.set_auto_update(PRODUCT, false).unwrap();
-    lib.entries().get_mut(PRODUCT).unwrap().clearing = true;
-    lib.play(PRODUCT).unwrap();
+    let (played, ()) = rt().block_on(async {
+        tokio::join!(biased; async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            lib.play_now(PRODUCT).await
+        }, clear_for_a_while(&lib))
+    });
+    played.unwrap();
     wait_for(&lib, |s| matches!(s, ProductState::Installed { .. }));
     assert_eq!(recorder.0.lock().unwrap().len(), 1);
-    // An install waits for it.
+    // An install waits for it too.
     let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
-    let waiting = async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(label(&lib).as_deref(), Some("1.0.0"));
-        lib.entries().get_mut(PRODUCT).unwrap().clearing = false;
-    };
     let run = lib.clone().run_install(PRODUCT.into(), target, run);
-    rt().block_on(async { tokio::join!(run, waiting) });
+    rt().block_on(async { tokio::join!(biased; clear_for_a_while(&lib), run) });
     assert_eq!(label(&lib).as_deref(), Some("1.0.1"));
 }
 
