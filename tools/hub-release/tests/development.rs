@@ -82,6 +82,9 @@ struct World {
     floor: Floor,
 }
 
+/// What a hub gets: the build ID, its position and its files.
+type Got = (String, Position, BTreeMap<String, Vec<u8>>);
+
 /// What the hub remembers of the releases it has seen.
 #[derive(Default)]
 struct Floor(RefCell<Option<Vec<u8>>>);
@@ -295,18 +298,15 @@ impl World {
 
     /// What a hub gets when it updates now: the build ID, its position and
     /// its files.
-    fn hub(&self) -> (String, Position, BTreeMap<String, Vec<u8>>) {
+    fn hub(&self) -> Got {
         self.hub_at(NOW)
     }
 
-    fn hub_at(&self, now: u64) -> (String, Position, BTreeMap<String, Vec<u8>>) {
+    fn hub_at(&self, now: u64) -> Got {
         self.try_hub_at(now).unwrap()
     }
 
-    fn try_hub_at(
-        &self,
-        now: u64,
-    ) -> Result<(String, Position, BTreeMap<String, Vec<u8>>), String> {
+    fn try_hub_at(&self, now: u64) -> Result<Got, String> {
         let service = TempDir::new("service");
         for (key, object) in self.bucket.objects() {
             let path = service.join(&key);
