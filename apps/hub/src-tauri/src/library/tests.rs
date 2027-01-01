@@ -25,6 +25,8 @@ use hub_publish::{ContainerMode, Launch, Release, publish};
 use super::*;
 use crate::config::{Config, Setup, SourceConfig, plain};
 
+mod passes;
+
 const PRODUCT: &str = "hub-test-app";
 
 // ---- A recording spawner ----
@@ -291,6 +293,8 @@ fn wait_for(lib: &Library<Recorder>, done: impl Fn(&ProductState) -> bool) -> Pr
 enum Mode {
     /// Serve the publish folder, as the Worker serves R2.
     Serve,
+    /// The same with a download pass, which covers no part that is gone.
+    ServeMembers,
     /// Hand matching connections to the test to leave the response pending.
     Hold(&'static str, mpsc::UnboundedSender<std::net::TcpStream>),
     /// Answer every request with this Worker error.
@@ -354,6 +358,9 @@ fn stub(root: &Path, mode: Mode) -> Stub {
                         let mut body = Vec::new();
                         file.read_to_end(&mut body).unwrap();
                         (200, true, body)
+                    }
+                    Err(_) if matches!(mode, Mode::ServeMembers) && !key.starts_with("roots/") => {
+                        (403, true, br#"{"error":"pass_scope"}"#.to_vec())
                     }
                     Err(_) => (404, true, br#"{"error":"not_found"}"#.to_vec()),
                 },

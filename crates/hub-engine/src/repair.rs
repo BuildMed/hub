@@ -37,7 +37,7 @@ use tokio::sync::mpsc;
 use crate::descriptor::{BuildDescriptor, FileEntry, HUB_FOLDER};
 use crate::digest::Blake3Digest;
 use crate::download::{
-    self, DownloadError, Event, Options, Phase, Progress, Source, VerifiedDescriptor,
+    self, DownloadError, Event, Options, Phase, Progress, Source, Track, VerifiedDescriptor,
 };
 use crate::id::{BuildId, ProductId};
 use crate::install::fs::{EntryKind, Fs, FsError};
@@ -86,9 +86,15 @@ pub struct VerifiedBuild {
     descriptor: BuildDescriptor,
     descriptor_bytes: Vec<u8>,
     descriptor_digest: Blake3Digest,
+    track: Track,
 }
 
 impl VerifiedBuild {
+    /// The track its signed record names: where its files are downloaded from.
+    pub fn track(&self) -> &Track {
+        &self.track
+    }
+
     pub fn product(&self) -> &ProductId {
         &self.product
     }
@@ -240,6 +246,7 @@ pub fn verify_active_build<F: Fs, T: TrustStore>(
         descriptor: authorised.descriptor().clone(),
         descriptor_bytes,
         descriptor_digest: receipt.descriptor(),
+        track: Track::of(record),
     })
 }
 
