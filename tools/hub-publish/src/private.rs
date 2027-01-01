@@ -3,7 +3,8 @@
 //! a program built on someone's own PC can say who built it.
 //!
 //! It errs on the side of refusing. A game's own path that looks like one,
-//! such as `/home/menu/icons`, is refused too, and has to be named otherwise.
+//! such as `/home/menu/icons`, a web address with `/home/` in it or a sentence
+//! about `/home/someone` is refused too, and has to be written otherwise.
 
 /// Folder names that say nothing about anyone: GitHub's build machines, the
 /// folders every PC has, and what documentation writes.
@@ -80,13 +81,9 @@ fn ascii(c: u16) -> Option<u8> {
     u8::try_from(c).ok().filter(u8::is_ascii)
 }
 
-/// Whether a folder's name can hold `c`. Anything else ends a path: a zero, a
-/// quote, or what a placeholder such as `<name>` or `%s` starts with.
+/// Whether a folder's name can hold `c` on Windows, which is stricter.
 fn in_name(c: u16) -> bool {
-    match ascii(c) {
-        Some(c) => c.is_ascii_alphanumeric() || b"-_. ~'()&!#@+".contains(&c),
-        None => true,
-    }
+    ascii(c).is_none_or(|c| !c.is_ascii_control() && !b"<>:\"/\\|?*".contains(&c))
 }
 
 /// The bytes read as text whose characters are `width` bytes wide. A byte of a
@@ -133,36 +130,31 @@ impl Text<'_> {
     }
 
     /// Whether a path to somebody's home folder starts at the separator `at`.
+    /// What stands before it says nothing: compilers put texts next to each
+    /// other without a gap, and a path can follow `file://` or `PATH=`.
     fn names_home(&self, at: usize) -> bool {
-        let before = self.before(at);
-        let on_drive = before == Some(b':')
+        let on_drive = self.before(at) == Some(b':')
             && self
                 .before(at - self.width)
                 .is_some_and(|b| b.is_ascii_alphabetic());
-        // In the middle of a longer path or a web address otherwise.
-        let starts =
-            before.is_none_or(|b| !b.is_ascii_alphanumeric() && !b"/\\:.-_~%})]".contains(&b));
-        if !on_drive && !starts {
-            return false;
-        }
         let (folder, end) = self.name(self.skip_separators(at));
-        let homes = if on_drive {
-            folder.eq_ignore_ascii_case("users")
-        } else {
-            folder == "home" || folder == "Users"
-        };
+        let homes = folder == "home"
+            || folder == "Users"
+            || (on_drive && folder.eq_ignore_ascii_case("users"));
         if !homes || !self.at(end).is_some_and(is_separator) {
             return false;
         }
         let (name, end) = self.name(self.skip_separators(end));
-        // Without a folder after it, what follows a space may be a sentence.
-        let name = if self.at(end).is_some_and(is_separator) {
-            name.as_str()
-        } else {
-            name.split(' ').next().unwrap_or_default()
-        };
-        let name = name.trim_end_matches('.');
-        !name.trim().is_empty() && !NOBODY.contains(&name.to_lowercase().as_str())
+        let mut name = name.as_str();
+        if !self.at(end).is_some_and(is_separator) {
+            // The end of the path: a text may close around it.
+            name = name.trim_end_matches([' ', '\'', '`', ')', ']', '}', '.', ',', ';', '!']);
+        }
+        // Hidden folders aren't people's, and these begin a placeholder, such
+        // as `%USERNAME%`, `{name}` or `$USER`.
+        !name.is_empty()
+            && !name.starts_with(['.', ' ', '%', '{', '$'])
+            && !NOBODY.contains(&name.to_lowercase().as_str())
     }
 }
 
@@ -201,13 +193,22 @@ mod tests {
             "/home/łukasz/a.rs",
             r"C:\Users\Ann O'Lee (work)\a.rs",
             r"C:\Users\李\a.rs",
+            r"C:\Users\User Smith",
+            "C:/Users/[dev]/repo",
+            "file:///home/ann/src",
+            "PATH=/bin:/home/ann/bin",
+            "src/main.rs/home/ann/.cargo/src",
+            r"\\server\Users\ann\a",
+            "/usr/home/ann/",
+            "/home/menu/icons/play.png",
+            "https://example.com/home/ann/",
         ] {
             for after in ["\0more", "\" is missing", ": not found", ""] {
                 let mut bytes = b"MZ\x90\0 panicked at ".to_vec();
                 let at = bytes.len();
                 bytes.extend(path.bytes().chain(after.bytes()));
                 let found = home_folder(&bytes).expect(path);
-                assert!((at..at + 3).contains(&found), "{path}: {found}");
+                assert!((at..at + path.len()).contains(&found), "{path}: {found}");
 
                 let mut bytes = b"MZ\x90\0".to_vec();
                 bytes.extend(wide(path).into_iter().chain(wide(after)));
@@ -235,13 +236,10 @@ mod tests {
             r"C:\Users\Public\Documents\a",
             r"C:\Users\Public",
             "/home/runner/work/a.rs",
-            "such as /home/you and so on",
+            "started in '/home/runner'.",
             "/rustc/0123456789abcdef/library/core/src/a.rs",
             "home/.cargo/registry/src/a.rs",
-            "https://example.com/home/ann/",
             "https://api.example.com/users/ann/repos",
-            "https://example.com/Users/ann/",
-            "/usr/home/ann/",
             "/home/",
             "the /home/ folder",
             "/home/../etc",

@@ -364,7 +364,7 @@ impl Track {
 /// One published release from a track's history, checked: both files are
 /// regular files, the record parses, names this track and the position its
 /// file name gives, and the signature is one release signature by the key
-/// the record names. A record naming the publisher's own key is verified
+/// the record names. A record naming a key the publisher was given is verified
 /// with it; others are verified by the hub when it downloads them.
 #[derive(Debug, Clone)]
 pub struct Published {
@@ -381,13 +381,15 @@ pub struct TrackLock {
     dir: PathBuf,
     lock: PathBuf,
     track: Track,
-    key: sig::PublicKey,
+    /// The publisher's key, and those of earlier epochs that it was given.
+    keys: Vec<sig::PublicKey>,
 }
 
 impl TrackLock {
     /// Locks the track in `dir`, whose history must hold only `track`'s
-    /// records. `key` is the publisher's release key.
-    pub fn acquire(dir: &Path, track: Track, key: sig::PublicKey) -> io::Result<Self> {
+    /// records. `keys` are the publisher's release key and any of earlier
+    /// epochs that it can verify records with.
+    pub fn acquire(dir: &Path, track: Track, keys: Vec<sig::PublicKey>) -> io::Result<Self> {
         fs::create_dir_all(dir.join("history"))?;
         let lock = dir.join(".publish.lock");
         match OpenOptions::new().write(true).create_new(true).open(&lock) {
@@ -410,7 +412,7 @@ impl TrackLock {
             dir: dir.to_owned(),
             lock,
             track,
-            key,
+            keys,
         })
     }
 
@@ -424,7 +426,7 @@ impl TrackLock {
 
     /// Every published release on this track, by position; see [`read_history`].
     pub fn history(&self) -> io::Result<BTreeMap<Position, Published>> {
-        read_history(&self.dir, &self.track, &self.key)
+        read_history(&self.dir, &self.track, &self.keys)
     }
 
     /// The highest position published on this track and its record, after
@@ -455,9 +457,9 @@ impl TrackLock {
                 })?;
             let intact =
                 signature.as_ref() == Some(&newest.sig) && record.as_ref() == Some(&newest.json);
-            // Only a pair this key verified is copied into the current pair; a
+            // Only a pair one of the keys verified is copied into the current pair; a
             // structural check alone never authorises a write.
-            if !intact && newest.record.key_id() != self.key.key_id() {
+            if !intact && !knows(&self.keys, newest.record.key_id()) {
                 return Err(corrupt(
                     &self.record_path(),
                     "and its signature are half replaced, and the release to repair them from \
@@ -498,6 +500,16 @@ impl TrackLock {
     }
 }
 
+/// The position in a name such as `1-9.json`, `1-9.sig` or `1-9`.
+pub(crate) fn position_of(name: &str) -> Option<Position> {
+    let stem = name.split_once('.').map_or(name, |(stem, _)| stem);
+    let (epoch, sequence) = stem.split_once('-')?;
+    Some(Position {
+        epoch: epoch.parse().ok()?,
+        sequence: sequence.parse().ok()?,
+    })
+}
+
 /// The highest sequence of `epoch` that `history/` in the track folder `dir`
 /// holds anything of. A publish that stopped between the two files leaves a
 /// signature alone, and that position is never signed for again.
@@ -510,19 +522,15 @@ pub fn last_sequence(dir: &Path, epoch: u64) -> io::Result<Option<u64>> {
     let mut last = None;
     for entry in entries {
         let name = entry?.file_name();
-        let sequence = Path::new(&name)
-            .file_stem()
-            .and_then(|stem| stem.to_str()?.split_once('-'))
-            .filter(|(e, _)| e.parse() == Ok(epoch))
-            .and_then(|(_, sequence)| sequence.parse().ok());
-        last = last.max(sequence);
+        let at = name.to_str().and_then(position_of);
+        last = last.max(at.filter(|p| p.epoch == epoch).map(|p| p.sequence));
     }
     Ok(last)
 }
 
 /// Every published release in the track folder `dir`, by position, from
 /// `history/<epoch>-<sequence>.json` and `.sig`, each checked as
-/// [`Published`] says. `key` is the publisher's release key. Every name in
+/// [`Published`] says, with the `keys` the caller knows. Every name in
 /// `history/` must be exactly as the tool writes it (a temporary file aside),
 /// so no record can hide behind another spelling, such as `1-9.JSON`. Across
 /// the history, each epoch has one key ID and no key ID serves two epochs
@@ -531,7 +539,7 @@ pub fn last_sequence(dir: &Path, epoch: u64) -> io::Result<Option<u64>> {
 pub fn read_history(
     dir: &Path,
     track: &Track,
-    key: &sig::PublicKey,
+    keys: &[sig::PublicKey],
 ) -> io::Result<BTreeMap<Position, Published>> {
     let mut out = BTreeMap::new();
     let mut epoch_keys: BTreeMap<u64, (KeyId, PathBuf)> = BTreeMap::new();
@@ -608,7 +616,7 @@ pub fn read_history(
         if !track.names(&record) {
             return Err(corrupt(&path, "is a record for another track"));
         }
-        check_signature(key, &record, &json, &sig, &sig_path)?;
+        check_signature(keys, &record, &json, &sig, &sig_path)?;
         match epoch_keys.get(&position.epoch) {
             Some((id, other)) if *id != record.key_id() => {
                 return Err(corrupt(
@@ -644,16 +652,20 @@ pub fn read_history(
     Ok(out)
 }
 
+fn knows(keys: &[sig::PublicKey], id: KeyId) -> bool {
+    keys.iter().any(|k| k.key_id() == id)
+}
+
 /// Checks that `sig` is one release signature block by the key `record`
-/// names, and, when that is the publisher's key, that it verifies.
+/// names, and, when that is one of `keys`, that it verifies.
 fn check_signature(
-    key: &sig::PublicKey,
+    keys: &[sig::PublicKey],
     record: &ReleaseRecord,
     json: &[u8],
     sig: &[u8],
     path: &Path,
 ) -> io::Result<()> {
-    if record.key_id() == key.key_id() {
+    if let Some(key) = keys.iter().find(|k| k.key_id() == record.key_id()) {
         return sig::verify(key, Purpose::Release, json, sig).map_err(|e| {
             corrupt(
                 path,
@@ -801,11 +813,11 @@ mod tests {
     fn only_one_publisher_holds_a_track() {
         let dir = temp("lock");
         let key = public(&throwaway_key());
-        let first = TrackLock::acquire(&dir, track(), key.clone()).unwrap();
-        let err = TrackLock::acquire(&dir, track(), key.clone()).unwrap_err();
+        let first = TrackLock::acquire(&dir, track(), vec![key.clone()]).unwrap();
+        let err = TrackLock::acquire(&dir, track(), vec![key.clone()]).unwrap_err();
         assert!(err.to_string().contains(".publish.lock"), "{err}");
         drop(first);
-        TrackLock::acquire(&dir, track(), key).unwrap();
+        TrackLock::acquire(&dir, track(), vec![key]).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -817,7 +829,7 @@ mod tests {
     fn a_half_replaced_pair_is_repaired_forward_only() {
         let dir = temp("pair");
         let key = throwaway_key();
-        let lock = TrackLock::acquire(&dir, track(), public(&key)).unwrap();
+        let lock = TrackLock::acquire(&dir, track(), vec![public(&key)]).unwrap();
         let (one, three) = (signed(&key, 1), signed(&key, 3));
         lock.install(pos(1), &one.0, &one.1).unwrap();
         lock.install(pos(3), &three.0, &three.1).unwrap();

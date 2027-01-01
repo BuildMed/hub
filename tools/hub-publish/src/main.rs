@@ -12,7 +12,7 @@ use hub_publish::output::Track;
 use hub_publish::prune::{self, Plan, Policy};
 use hub_publish::store::{ObjectStore, R2Config, Retry, S3Store};
 use hub_publish::upload::{self, UploadReport, UploadRequest};
-use hub_publish::{ContainerMode, Launch, Release, publish_with_remote};
+use hub_publish::{ContainerMode, Launch, Release, With, publish_with};
 use zeroize::Zeroize;
 
 const USAGE: &str = "\
@@ -483,14 +483,16 @@ fn main() -> ExitCode {
     };
     eprintln!("hub-publish: signing with release key {}", key.key_id());
     let lookup = remote.as_ref().map(|s| s as &dyn ObjectStore);
-    match publish_with_remote(
+    match publish_with(
         &args.build,
         &args.out,
         &args.release,
         &args.launch,
         &key,
-        lookup,
-        None,
+        With {
+            remote: lookup,
+            ..With::default()
+        },
     ) {
         Ok(s) => {
             println!(
@@ -525,7 +527,13 @@ fn main() -> ExitCode {
         record: None,
         now: now(),
     };
-    match upload::upload(&store, &UsageFile(r.usage), &Budget::default(), &request) {
+    match upload::upload_at(
+        &store,
+        &UsageFile(r.usage),
+        &Budget::default(),
+        &request,
+        &now,
+    ) {
         Ok(report) => {
             report_upload(&report);
             ExitCode::SUCCESS

@@ -99,17 +99,27 @@ pub struct Package {
     pub folder: PathBuf,
     pub facts: Facts,
     pub files: Listed,
+    /// SHA-256 of the list and the facts, which name everything in it.
+    digest: String,
 }
 
 impl Package {
     /// Reads the package at `folder` and checks everything it says of itself.
     /// `launch_keys` is what a product with the launch check must hold.
     pub fn open(folder: &Path, launch_keys: Option<&LaunchKeys>) -> Result<Self, Error> {
-        let facts: Facts = read_json(&beside(folder, ".build.json")?)?;
+        let facts_path = beside(folder, ".build.json")?;
+        let text = read_text(&facts_path)?;
+        let facts: Facts = parse(&text, &facts_path)?;
         let list = read_text(&beside(folder, ".files.txt")?)?;
+        let digest = Sha256::new()
+            .chain_update(list.len().to_le_bytes())
+            .chain_update(&list)
+            .chain_update(&text)
+            .finalize();
         let package = Self {
             folder: folder.to_owned(),
             files: parse_list(&list)?,
+            digest: hex(&digest),
             facts,
         };
         package.check_facts(launch_keys)?;
@@ -120,6 +130,12 @@ impl Package {
     /// `<version>-<short commit>`: the build ID, and what players see.
     pub fn id(&self) -> String {
         format!("{}-{}", self.facts.version, &self.facts.commit[..7])
+    }
+
+    /// What tells this package from every other, one made again from the same
+    /// commit included.
+    pub fn digest(&self) -> &str {
+        &self.digest
     }
 
     pub fn size(&self) -> (usize, u64) {
@@ -164,6 +180,10 @@ impl Package {
                 return Err(refuse!(
                     "the program needs at least {FEWEST_KEYS} launch keys, all different"
                 ));
+            }
+            for key in &facts.keys {
+                hub_keys::check_public(&key.id, &key.public)
+                    .map_err(|e| refuse!("the launch key {:?} isn't one: {e}", key.id))?;
             }
             let shown = facts.refusing_runs.as_ref().is_some_and(|r| {
                 r.program_sha256 == program.sha256 && r.runs == count + 2 && r.refused == r.runs
@@ -245,7 +265,15 @@ fn read_text(path: &Path) -> Result<String, Error> {
 }
 
 pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Error> {
-    serde_json::from_str(&read_text(path)?).map_err(|e| refuse!("{}: {e}", path.display()))
+    parse(&read_text(path)?, path)
+}
+
+fn parse<T: serde::de::DeserializeOwned>(text: &str, path: &Path) -> Result<T, Error> {
+    serde_json::from_str(text).map_err(|e| refuse!("{}: {e}", path.display()))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn parse_list(text: &str) -> Result<Listed, Error> {
@@ -300,9 +328,8 @@ fn walk(root: &Path) -> Result<BTreeMap<String, PathBuf>, Error> {
 fn read(path: &Path) -> io::Result<(String, u64, Option<usize>)> {
     let mut reading = Reading::default();
     let length = io::copy(&mut File::open(path)?, &mut reading)?;
-    let digest = reading.sha256.finalize();
-    let hex = digest.iter().map(|b| format!("{b:02x}")).collect();
-    Ok((hex, length, reading.home.end()))
+    let digest = hex(&reading.sha256.finalize());
+    Ok((digest, length, reading.home.end()))
 }
 
 #[derive(Default)]

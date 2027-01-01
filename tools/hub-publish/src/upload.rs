@@ -391,7 +391,7 @@ fn content(out: &Path, record: &ReleaseRecord) -> Result<Content, UploadError> {
 }
 
 /// Checks that `out` holds all of what `record` describes, unchanged.
-pub(crate) fn check_content(out: &Path, record: &ReleaseRecord) -> Result<(), UploadError> {
+pub fn check_content(out: &Path, record: &ReleaseRecord) -> Result<(), UploadError> {
     for item in content(out, record)?.items {
         if !item.accepts(&item.bytes()?)? {
             return Err(UploadError::Invalid(format!(
@@ -632,18 +632,111 @@ impl Drop for BucketLock<'_> {
     }
 }
 
-/// Uploads the track `req` names from its output folder to `store`.
+/// Where the bucket keeps the positions that were taken on a track.
+fn positions_prefix(track: &Track) -> String {
+    track_prefix(track).replacen("releases/", "locks/positions/", 1)
+}
+
+/// The highest sequence of `epoch` that is taken on `track` in `store`: by a
+/// reservation, or by anything of a release.
+pub fn last_taken(
+    store: &dyn ObjectStore,
+    track: &Track,
+    epoch: u64,
+) -> Result<Option<u64>, UploadError> {
+    let mut last = None;
+    for folder in [
+        positions_prefix(track),
+        format!("{}/history", track_prefix(track)),
+    ] {
+        for object in store.list(&format!("{folder}/"))? {
+            let name = object.key.rsplit('/').next().unwrap_or_default();
+            let at = crate::output::position_of(name).ok_or_else(|| UploadError::Conflict {
+                key: object.key.clone(),
+                why: "isn't named as a position; check it by hand".into(),
+            })?;
+            if at.epoch == epoch {
+                last = last.max(Some(at.sequence));
+            }
+        }
+    }
+    Ok(last)
+}
+
+/// Takes `position` on `track`, before anything is signed for it. Only one
+/// publisher gets it, from whichever folder or PC, and it is never given back.
+pub fn reserve(
+    store: &dyn ObjectStore,
+    track: &Track,
+    position: Position,
+    now: u64,
+) -> Result<(), UploadError> {
+    use std::hash::{BuildHasher, RandomState};
+    let key = format!(
+        "{}/{}-{}",
+        positions_prefix(track),
+        position.epoch,
+        position.sequence
+    );
+    // Random, so an answer that was lost can be told from another publisher's.
+    let run = RandomState::new().hash_one(now);
+    let body = format!("{{\"since\":{now},\"run\":\"{run:016x}\"}}\n");
+    if store.put(&key, body.as_bytes(), &Condition::Absent)? == Put::Written
+        || store.get(&key, 1024)?.as_deref() == Some(body.as_bytes())
+    {
+        return Ok(());
+    }
+    Err(UploadError::Conflict {
+        key,
+        why: "another publish took this position. Nothing was signed; start again".into(),
+    })
+}
+
+/// Hubs refuse a release once it or its key's permission has ended.
+fn still_valid(
+    record: &ReleaseRecord,
+    auth: &KeyAuthorisation,
+    now: u64,
+) -> Result<(), UploadError> {
+    for (what, until) in [
+        ("the release", record.expires_at()),
+        ("its key's permission", auth.expires_at()),
+    ] {
+        if now >= until {
+            return Err(UploadError::Invalid(format!(
+                "{what} has expired, so no hub would accept it. The bucket's current release \
+                 stays as it was; sign the build again"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// [`upload_at`] with a clock that stands still.
 pub fn upload(
     store: &dyn ObjectStore,
     usage: &dyn UsageSource,
     budget: &Budget,
     req: &UploadRequest,
 ) -> Result<UploadReport, UploadError> {
+    upload_at(store, usage, budget, req, &|| req.now)
+}
+
+/// Uploads the track `req` names from its output folder to `store`. `clock`
+/// says whether the release is still valid, also after a long upload.
+pub fn upload_at(
+    store: &dyn ObjectStore,
+    usage: &dyn UsageSource,
+    budget: &Budget,
+    req: &UploadRequest,
+    clock: &dyn Fn() -> u64,
+) -> Result<UploadReport, UploadError> {
     let LocalTrack {
         record,
         auth,
         mut items,
     } = read_local(req)?;
+    still_valid(&record, &auth, clock())?;
     let position = record.position();
     let lock = BucketLock::acquire(store, "upload", req.now)?;
 
@@ -762,9 +855,14 @@ pub fn upload(
     }
 
     // 8. Membership first, then the key authorisation and current pair.
+    let mut checked = false;
     for (item, info) in items.iter().zip(&remote) {
         if !item.kind.replaceable() {
             continue;
+        }
+        if item.kind == Kind::Replaceable && !checked {
+            still_valid(&record, &auth, clock())?;
+            checked = true;
         }
         let body = item.bytes()?;
         let condition = match info {

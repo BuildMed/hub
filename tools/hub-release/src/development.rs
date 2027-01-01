@@ -10,12 +10,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use hub_engine::record::{Arch, Os, Position, ReleaseRecord};
+use hub_engine::trust::EpochStatus;
+use hub_engine::trust::sig::PublicKey;
 use hub_keys::{KeyStore, Role, Snapshot, utc_date};
 use hub_publish::budget::{Budget, UsageSource};
 use hub_publish::output::{Published, Track, last_sequence, read_history};
 use hub_publish::store::ObjectStore;
 use hub_publish::upload::{self, UploadReport, UploadRequest, track_prefix};
-use hub_publish::{ContainerMode, Launch, Release, make_current, publish_with_remote, republish};
+use hub_publish::{ContainerMode, Launch, Release, With, make_current, publish_with, republish};
 
 use crate::package::{LaunchKeys, Package};
 use crate::{Error, refuse};
@@ -57,8 +59,8 @@ pub struct Request {
     pub out: PathBuf,
     /// The public keys: the repo's `keys/` folder.
     pub public: PathBuf,
-    /// The build ID the owner said yes to. Without it nothing is signed or
-    /// uploaded.
+    /// What the owner said yes to, as [`Outcome::Checked`] gave it: the build
+    /// ID and a part of its digest. Without it nothing is signed or uploaded.
     pub yes: Option<String>,
 }
 
@@ -76,18 +78,29 @@ pub struct Services<'a> {
 /// What came of it.
 #[derive(Debug)]
 pub enum Outcome {
-    /// Nothing was signed or uploaded: `yes` wasn't given. The build ID to
-    /// give with it.
+    /// Nothing was signed or uploaded: `yes` wasn't given. What to give with
+    /// it.
     Checked(String),
     Published(UploadReport),
+}
+
+/// An epoch's key: one that signed on any channel until now.
+#[derive(Clone)]
+struct Epoch {
+    epoch: u64,
+    key: PublicKey,
+    leaked: bool,
 }
 
 /// Who may sign Development now, and until when.
 #[derive(Clone)]
 struct Permission {
     epoch: u64,
-    key: hub_engine::trust::sig::PublicKey,
+    key: PublicKey,
     until: u64,
+    /// Every epoch so far, this one included, to verify what was published
+    /// before.
+    epochs: Vec<Epoch>,
 }
 
 fn permission(keys: &Snapshot, product: &str, now: u64) -> Result<Permission, Error> {
@@ -128,6 +141,15 @@ fn permission(keys: &Snapshot, product: &str, now: u64) -> Result<Permission, Er
         epoch,
         key: key.clone(),
         until: auth.expires_at().min(root.expires_at()),
+        epochs: root
+            .epochs()
+            .iter()
+            .map(|e| Epoch {
+                epoch: e.epoch,
+                key: e.key.clone(),
+                leaked: e.status == EpochStatus::Revoked,
+            })
+            .collect(),
     })
 }
 
@@ -203,21 +225,17 @@ pub fn run(
     let mut old = None;
     let (build, version) = match (&req.what, &package) {
         (What::Again { build, .. }, _) => {
-            let found = current.published_as(build).ok_or_else(|| {
-                refuse!(
-                    "{build} was never published. The newest builds are:{}",
-                    current.newest()
-                )
-            })?;
-            current.vouch(found, services.store, &allowed)?;
-            old = Some(found.json.as_slice());
+            let found = current.to_repeat(build, services.store, &allowed)?;
+            upload::check_content(&req.out, &found.record)
+                .map_err(|e| refuse!("{build} isn't all in the publish folder any more: {e}"))?;
+            old = Some(found);
             (build.clone(), found.record.version().to_owned())
         }
         (_, Some(package)) => {
             let id = package.id();
-            // One that never reached the bucket can still be published.
-            let there = |p: &Published| current.remote_history.contains(&p.record.position());
-            if current.published_as(&id).is_some_and(there) {
+            // One that never wholly reached the bucket can still be published.
+            let there = |p: &Published| current.in_bucket.contains(&p.record.position());
+            if current.records_of(&id).any(there) {
                 return Err(refuse!(
                     "{id} is published already. To publish it again, use --again {id}"
                 ));
@@ -247,8 +265,13 @@ pub fn run(
         "It can be installed until {}, unless another is published first.",
         utc_date(expires(now, allowed.until))
     ));
-    if !agreed(req, &build)? {
-        return Ok(Outcome::Checked(build));
+    let code = match (&package, old) {
+        (Some(package), _) => approval(&build, package.digest()),
+        (_, Some(old)) => approval(&build, &descriptor_of(old)),
+        (None, None) => unreachable!("it is one or the other"),
+    };
+    if !agreed(req, &code)? {
+        return Ok(Outcome::Checked(code));
     }
     // Refused here rather than after signing.
     Budget::default().check(services.usage, Default::default(), now)?;
@@ -261,6 +284,14 @@ pub fn run(
     let now = (services.clock)();
     let until = permission(&public, &track.product, now)?.until;
     let expires = expires(now, until);
+    let still = Current::read(req, services.store, &track, &allowed)?;
+    if (&still.remote, still.next(allowed.epoch)?) != (&current.remote, position) {
+        return Err(refuse!(
+            "another build was published meanwhile. Nothing was signed; start again"
+        ));
+    }
+    upload::reserve(services.store, &track, position, now)?;
+    let earlier = &keys_of(&allowed)[..];
     match (&req.what, &package) {
         (
             What::Package {
@@ -268,7 +299,7 @@ pub fn run(
             },
             Some(package),
         ) => {
-            publish_with_remote(
+            publish_with(
                 &package.folder,
                 &req.out,
                 &Release {
@@ -291,13 +322,17 @@ pub fn run(
                     container_mode: ContainerMode::FullHash,
                 },
                 &key,
-                Some(services.store),
-                Some(&package.files),
+                With {
+                    remote: Some(services.store),
+                    listed: Some(&package.files),
+                    earlier,
+                },
             )?;
         }
         _ => {
             let old = old.expect("`--again` found it above");
-            republish(&req.out, &track, old, position, (now, expires), &key)?;
+            let times = (now, expires);
+            republish(&req.out, &track, &old.json, position, times, &key, earlier)?;
         }
     }
     drop(key);
@@ -307,6 +342,20 @@ pub fn run(
         .get(&position)
         .ok_or_else(|| refuse!("the build was signed, but its record is gone"))?;
     send(req, services, &track, record)
+}
+
+/// What a yes to this very build is given with. The build ID alone names only
+/// the version and the commit, and a package can be made again from both.
+fn approval(build: &str, digest: &str) -> String {
+    format!("{build}@{}", &digest[..16])
+}
+
+fn descriptor_of(published: &Published) -> String {
+    published.record.descriptor().blake3().to_string()
+}
+
+fn keys_of(allowed: &Permission) -> Vec<PublicKey> {
+    allowed.epochs.iter().map(|e| e.key.clone()).collect()
 }
 
 /// Whether the owner's yes is for this build.
@@ -342,11 +391,12 @@ fn finish(
         )
     })?;
     say(format!("{build} is signed but not uploaded yet."));
-    if !agreed(req, &build)? {
-        return Ok(Outcome::Checked(build));
+    let code = approval(&build, &descriptor_of(last));
+    if !agreed(req, &code)? {
+        return Ok(Outcome::Checked(code));
     }
     // It may have stopped before the publish folder named it as current.
-    make_current(&req.out, track, &last.json, &allowed.key)?;
+    make_current(&req.out, track, &last.json, &keys_of(allowed))?;
     send(req, services, track, last)
 }
 
@@ -365,16 +415,23 @@ fn send(
         record: Some(record.json.clone()),
         now: (services.clock)(),
     };
-    upload::upload(services.store, services.usage, &Budget::default(), &request)
-        .map(Outcome::Published)
-        .map_err(|e| {
-            refuse!(
-                "{e}\nThe build is signed, but not all of it is uploaded. Finish it soon with \
+    let budget = Budget::default();
+    upload::upload_at(
+        services.store,
+        services.usage,
+        &budget,
+        &request,
+        services.clock,
+    )
+    .map(Outcome::Published)
+    .map_err(|e| {
+        refuse!(
+            "{e}\nThe build is signed, but not all of it is uploaded. Finish it soon with \
                  --finish {} instead of --package or --again: if only the last file is missing, \
                  nobody can install or update until then (#103). Installed builds keep starting",
-                track.product
-            )
-        })
+            track.product
+        )
+    })
 }
 
 /// Every record in the track's `folder` here, by position.
@@ -386,7 +443,22 @@ fn history(
     if !folder.join("history").exists() {
         return Ok(BTreeMap::new());
     }
-    read_history(folder, track, &allowed.key).map_err(|e| refuse!("{}: {e}", folder.display()))
+    let history = read_history(folder, track, &keys_of(allowed))
+        .map_err(|e| refuse!("{}: {e}", folder.display()))?;
+    // Reading it verified every record whose key it was given.
+    for (at, published) in &history {
+        let known = |e: &Epoch| (e.epoch, e.key.key_id()) == (at.epoch, published.record.key_id());
+        if !allowed.epochs.iter().any(known) {
+            return Err(refuse!(
+                "{} holds a release at epoch {} sequence {} that none of these public keys signed. \
+                 Use the publish folder and the bucket that belong to these keys",
+                folder.display(),
+                at.epoch,
+                at.sequence
+            ));
+        }
+    }
+    Ok(history)
 }
 
 /// What was published on the track before, here and in the bucket.
@@ -394,9 +466,14 @@ struct Current {
     /// By position, lowest first.
     history: Vec<Published>,
     remote: Option<Vec<u8>>,
-    /// The positions the bucket has a record for.
-    remote_history: BTreeSet<Position>,
-    /// The track's folder here, and in the bucket.
+    /// The positions the bucket has a whole release for: the record arrives
+    /// after its signature.
+    in_bucket: BTreeSet<Position>,
+    /// The highest sequence that the bucket says is taken.
+    taken: Option<u64>,
+    /// The publish folder, the track's folder in it, and its prefix in the
+    /// bucket.
+    out: PathBuf,
     folder: PathBuf,
     prefix: String,
 }
@@ -411,7 +488,7 @@ impl Current {
         let prefix = track_prefix(track);
         let folder = req.out.join(Path::new(&prefix));
         let history = history(&folder, track, permission)?;
-        let mut remote_history = BTreeSet::new();
+        let (mut in_bucket, mut begun) = (BTreeSet::new(), BTreeSet::new());
         for object in store.list(&format!("{prefix}/history/"))? {
             let name = object.key.rsplit('/').next().unwrap_or_default();
             let (stem, _) = name.rsplit_once('.').unwrap_or((name, ""));
@@ -424,12 +501,17 @@ impl Current {
             let position = position.ok_or_else(|| {
                 refuse!("the bucket holds {:?}, which isn't a release", object.key)
             })?;
-            remote_history.insert(position);
+            begun.insert(position);
+            if name.ends_with(".json") {
+                in_bucket.insert(position);
+            }
         }
         let current = Self {
             history: history.into_values().collect(),
             remote: store.get(&format!("{prefix}/release.json"), MAX_RECORD)?,
-            remote_history,
+            in_bucket,
+            taken: upload::last_taken(store, track, permission.epoch)?,
+            out: req.out.clone(),
             folder,
             prefix,
         };
@@ -456,7 +538,7 @@ impl Current {
                 }),
             ));
         }
-        if let Some(p) = current.remote_history.difference(&known).next() {
+        if let Some(p) = begun.difference(&known).next() {
             return Err(other(format!(
                 "a release at epoch {} sequence {}",
                 p.epoch, p.sequence
@@ -479,6 +561,8 @@ impl Current {
             Err("the key that signed it was replaced".to_owned())
         } else if record.expires_at() <= now {
             Err(format!("it expired on {}", utc_date(record.expires_at())))
+        } else if let Err(e) = upload::check_content(&self.out, record) {
+            Err(format!("it isn't all in the publish folder any more: {e}"))
         } else {
             Ok(())
         };
@@ -486,43 +570,58 @@ impl Current {
     }
 
     fn next(&self, epoch: u64) -> Result<Position, Error> {
-        let last = last_sequence(&self.folder, epoch)
+        let here = last_sequence(&self.folder, epoch)
             .map_err(|e| refuse!("{}: {e}", self.folder.display()))?;
-        Ok(Position {
-            epoch,
-            sequence: last.map_or(1, |s| s + 1),
-        })
+        let sequence = here
+            .max(self.taken)
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| refuse!("epoch {epoch} has no position left"))?;
+        Ok(Position { epoch, sequence })
     }
 
-    /// The newest record of `build` here.
-    fn published_as(&self, build: &str) -> Option<&Published> {
-        let of_build = |p: &&Published| p.record.build_id().as_str() == build;
-        self.history.iter().rev().find(of_build)
+    /// The records of `build` here, newest first.
+    fn records_of(&self, build: &str) -> impl Iterator<Item = &Published> {
+        let of_build = move |p: &&Published| p.record.build_id().as_str() == build;
+        self.history.iter().rev().filter(of_build)
     }
 
-    /// Checks that `old` is what was published. Reading the history verified
-    /// the records that today's key signed. An earlier key's can't be verified
-    /// any more, so the bucket must have the same one: the upload verified it
-    /// with the key of that time.
-    fn vouch(
+    /// The newest record of `build` that proves what was published. Its
+    /// signature was verified with its own epoch's key. That says nothing once
+    /// that key has leaked, so then the bucket must have the same record too.
+    fn to_repeat(
         &self,
-        old: &Published,
+        build: &str,
         store: &dyn ObjectStore,
         allowed: &Permission,
-    ) -> Result<(), Error> {
-        if old.record.key_id() == allowed.key.key_id() {
-            return Ok(());
+    ) -> Result<&Published, Error> {
+        let mut any = false;
+        for old in self.records_of(build) {
+            any = true;
+            let at = old.record.position();
+            if !allowed
+                .epochs
+                .iter()
+                .any(|e| e.epoch == at.epoch && e.leaked)
+            {
+                return Ok(old);
+            }
+            let key = format!("{}/history/{}-{}.json", self.prefix, at.epoch, at.sequence);
+            if store.get(&key, MAX_RECORD)?.as_ref() == Some(&old.json) {
+                return Ok(old);
+            }
         }
-        let at = old.record.position();
-        let key = format!("{}/history/{}-{}.json", self.prefix, at.epoch, at.sequence);
-        if store.get(&key, MAX_RECORD)?.as_ref() == Some(&old.json) {
-            return Ok(());
-        }
-        Err(refuse!(
-            "{} was signed with an earlier key, and the bucket doesn't hold the same record. If it \
-             was never uploaded, publish its package with --package",
-            old.record.build_id()
-        ))
+        Err(if any {
+            refuse!(
+                "{build} was signed only with a key that leaked, and the bucket doesn't hold the \
+                 same record. If it was never uploaded, publish its package with --package"
+            )
+        } else {
+            refuse!(
+                "{build} was never published. The newest builds are:{}",
+                self.newest()
+            )
+        })
     }
 
     fn newest(&self) -> String {

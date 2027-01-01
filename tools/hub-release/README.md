@@ -12,7 +12,7 @@ The steps around a release that a person runs by hand. Now: publishing a Develop
    |---|---|
    | `<folder>/` | Only what a player needs |
    | `<folder>.files.txt` | A line for each file, sorted by path: SHA-256, size and path, two spaces apart |
-   | `<folder>.build.json` | `schema` (1), `product`, `track`, `keys` (the launch keys in the program, each with `id` and `public`), `version`, `commit`, `program` (`path`, `sha256`, `size`) and `toolchain`. For a product that starts only with a pass also `refusing_runs`: `program_sha256`, `runs` and `refused`, the starts without a good pass. There is one with no answer, one for each key with a pass it didn't sign, and one with a test key's pass, so `runs` is the number of keys plus two |
+   | `<folder>.build.json` | `schema` (1), `product`, `track`, `keys` (the launch keys in the program, each with `id` and `public`, the key's 32 bytes as unpadded base64url), `version`, `commit`, `program` (`path`, `sha256`, `size`) and `toolchain`. For a product that starts only with a pass also `refusing_runs`: `program_sha256`, `runs` and `refused`, the starts without a good pass. There is one with no answer, one for each key with a pass it didn't sign, and one with a test key's pass, so `runs` is the number of keys plus two |
 
 2. **Check it.** Without `--yes` nothing is signed or uploaded:
 
@@ -23,7 +23,7 @@ The steps around a release that a person runs by hand. Now: publishing a Develop
    ```
 
    It says which build would replace which, from which commit, at which position, and until when it can be installed. The usage file and the credentials are [`hub-publish`'s](../hub-publish/README.md#uploading-to-r2-16).
-3. **Ask the owner.** After their yes, run the same command with `--yes <build ID>`, which the check printed.
+3. **Ask the owner.** After their yes, run the same command with `--yes <code>`, which the check printed. The code is the build ID and the start of the package's digest, so a package made again from the same commit needs a new yes.
 
 Players' hubs find the build at their next check, within an hour, and download only what changed (#20).
 
@@ -32,14 +32,14 @@ Players' hubs find the build at their next check, within an hour, and download o
 ### Pulling back a bad build
 
 ```sh
-hub-release development --again <the build ID before it> --product <id> … --yes <the same ID>
+hub-release development --again <the build ID before it> --product <id> … [--yes <code>]
 ```
 
 Positions only go up, so the earlier build gets a new, higher one and reaches players as an update. It is taken from the publish folder, where all of it must still be; the package isn't needed. The same command signs the current build again after its key was replaced, or before its 30 days run out.
 
 ### When an upload stops
 
-The build is signed by then. Run the command with `--finish <product>` instead of `--package`. Do it soon: if only the last file is missing, nobody can install or update until then (#103). Installed builds keep starting.
+The build is signed by then. Run the command with `--finish <product>` instead of `--package`, `--launch-keys` and `--min-hub-version`, and then with the code it prints. Do it soon: if only the last file is missing, nobody can install or update until then (#103). Installed builds keep starting.
 
 It can't be finished once its key was replaced or its 30 days are over. `--finish` says so, and then `--package` or `--again` takes its place at a new position.
 
@@ -52,12 +52,15 @@ It can't be finished once its key was replaced or its 30 days are over. `--finis
 | A program that wasn't shown to refuse a start without a good pass | The packaging step tries that on the finished program, because it needs Windows |
 | A file with the path of somebody's home folder in it (`hub-publish`, for every product) | It would say who built it |
 | Anything once the Development key's 90 days are over, with a warning from 21 days before | Hubs would refuse the build ([ADR 0006](../../docs/adr/0006-key-custody.md)) |
-| Another `--out` folder than last time | Positions only go up and are never used twice, and only that folder knows them. Always use one folder: a build signed elsewhere that never began to upload can't be seen from here |
+| Another `--out` folder than the one the bucket's builds were published from | Only that folder has the records of what was published, and can pull a build back |
+| A position that was taken before | Each one is taken in the bucket (`locks/positions/…`) before anything is signed for it, and never given back. So no two records get the same position, whatever folder or PC they were signed from. A publish that stops after that leaves a gap, which does no harm |
+| A yes to another package, or to what the bucket no longer holds | What was checked is what gets published |
+| A build that expires while it is being uploaded | It never becomes the current one, so the one before stays installable |
 | A build ID that was published already | Use `--again` |
 | A new publish while one is half uploaded and can still be finished | Use `--finish` |
 | An earlier build that isn't all in the publish folder, or whose record differs from the bucket's | It would be signed and could never be uploaded, or it isn't what was published |
 
-The Development key goes from 1Password to this program through a pipe and is wiped after use as far as the libraries allow, as in [`hub-keys`](../hub-keys/README.md). It is read only after every other check has passed. No option names another key or channel.
+The Development key goes from 1Password to this program through a pipe and is wiped after use as far as the libraries allow, as in [`hub-keys`](../hub-keys/README.md). It is read only after all of these checks have passed. Those that time can change are then made again before anything is signed. No option names another key or channel.
 
 ## Cleaning up
 
@@ -65,4 +68,4 @@ The Development key goes from 1Password to this program through a pipe and is wi
 
 ## Tests
 
-`tests/development.rs` runs the whole way with throwaway keys and an in-process fake of the bucket: package, sign, upload, then what a hub accepts and downloads. It covers an update, pulling one back, a leaked key, uploads that stop at different points, and a package that changes while it is being published.
+`tests/development.rs` runs the whole way with throwaway keys and an in-process fake of the bucket: package, sign, upload, then what a hub accepts and downloads. It covers an update, pulling one back, a leaked key, an upload that stops before each object it writes, with the key replaced or the build expired since or not, and a package that changes while it is being published.

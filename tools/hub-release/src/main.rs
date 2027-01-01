@@ -17,11 +17,12 @@ Usage: hub-release development --package <folder> [--launch-keys <file>] [--min-
        hub-release development --finish <product>
      each with:
          --out <folder> --public <the repo's keys folder> --usage <file> --vault <name>
-         [--account <name>] [--credentials <file>] [--yes <build ID>]
+         [--account <name>] [--credentials <file>] [--yes <code>]
 
 Publishes one build as the Development version of its product. It runs only when someone starts
 it, after the owner has said yes to that build. Without --yes it checks everything, says what it
-would do and names the build ID to repeat with --yes. Nothing is signed or uploaded until then.
+would do and gives the code to repeat with --yes: the build ID and a part of its digest, so a
+yes is to that very build. Nothing is signed or uploaded until then.
 
 --package   A folder from the product's packaging step, with <folder>.files.txt and
             <folder>.build.json beside it. Every file is checked against them.
@@ -130,9 +131,9 @@ fn run(args: &Args) -> Result<(), String> {
     match development::run(&args.request, &services, &mut |line| println!("{line}"))
         .map_err(|e| e.to_string())?
     {
-        Outcome::Checked(build) => println!(
+        Outcome::Checked(code) => println!(
             "\nEverything checks out. Nothing was signed or uploaded. When the owner has said yes \
-             to this build, run the same command again with --yes {build}"
+             to this build, run the same command again with --yes {code}"
         ),
         Outcome::Published(report) => println!(
             "Published. {} of {} objects were new ({} bytes). Hubs find it at their next check, \

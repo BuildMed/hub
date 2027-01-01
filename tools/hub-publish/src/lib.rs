@@ -34,6 +34,6 @@ pub mod store;
 pub mod upload;
 
 pub use publish::{
-    ContainerMode, Launch, Listed, PublishError, Release, Summary, make_current, publish,
-    publish_with_remote, republish,
+    ContainerMode, Launch, Listed, PublishError, Release, Summary, With, make_current, publish,
+    publish_with, republish,
 };

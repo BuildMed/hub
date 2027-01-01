@@ -64,12 +64,12 @@ Or put the same `NAME=value` lines in a file and name it with `--credentials <fi
 ### The order (ADR 0002, "Retention")
 
 1. **Check the local track.** The current `release.json` and `.sig` must match their `history/` pair. The roots must verify (root 1 with its own key), and so must the key authorisation (with its root's key). The authorisation must name this record's key, epoch, product and channel, and the record's signature must verify with that key. The descriptor must hash to what the record names, and every chunk it lists must be in `chunks/`.
-2. **Take the bucket lock** `locks/hub-publish.lock` (created with `If-None-Match: *`). `prune --apply` takes it too. If a run was killed, delete the object by hand.
+2. **Take the bucket lock** `locks/hub-publish.lock` (created with `If-None-Match: *`). `prune --apply` takes it too. If a run was killed, delete the object by hand. `hub-release` also keeps an object under `locks/positions/` for each position it has signed for; those stay for ever.
 3. **HEAD every object.** It refuses when R2's current record is at a higher (epoch, sequence), or at the same one with other bytes, or when R2 holds a newer key authorisation.
 4. **The budget** (below). Up to here nothing but the lock has been written.
 5. **Read back every object R2 already holds.** A chunk must decode, with the descriptor's codec and encoded length, through the engine's own `decode_chunk`. Anything else must match byte for byte. A mismatch stops the upload, and nothing is ever overwritten.
 6. **Create the missing objects with `If-None-Match: *`,** and read each one back: chunks, the descriptor, `roots/<n>.json` and `.sig`, then `history/<epoch>-<sequence>.sig` and `.json`. A 412 means another writer, or our own earlier attempt whose answer was lost, got there first; the object is read and checked as in step 5.
-7. **Last, download membership, key authorisation, `release.sig`, then `release.json`.** Each is replaced only while its ETag is still the one step 3 saw (`If-Match`), and read back afterwards.
+7. **Last, download membership, key authorisation, `release.sig`, then `release.json`,** unless the release or its key's permission has expired during the upload. Each is replaced only while its ETag is still the one step 3 saw (`If-Match`), and read back afterwards.
 
 Both upload paths build the [Worker membership index](../../worker/README.md#licence-passes) from the verified record and descriptor. The plan includes shard reads, writes and storage. Each digest remains a member until the latest expiry of the releases that reference it so an update can finish across a new publish. Rewriting a shard drops expired entries. A shard over 256 KiB stops the upload before publication. Re-running `upload` also backfills a track published before the index existed.
 
