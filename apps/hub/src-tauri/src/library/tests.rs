@@ -1720,12 +1720,12 @@ fn a_quota_timer_cant_resume_after_cancel_or_a_newer_run() {
     ));
     // The timer's claim works while its quota pause stands...
     let (target, resumed) = lib
-        .claim(PRODUCT, None, None, JobKind::Install, Some(run))
+        .claim(PRODUCT, None, None, JobKind::Install, Start::Quota(run))
         .unwrap();
     rt.block_on(lib.clone().run_install(PRODUCT.into(), target, resumed));
     // ...an older timer's doesn't...
     assert_eq!(
-        lib.claim(PRODUCT, None, None, JobKind::Install, Some(run))
+        lib.claim(PRODUCT, None, None, JobKind::Install, Start::Quota(run))
             .unwrap_err()
             .kind,
         ErrorKind::Busy
@@ -1734,7 +1734,7 @@ fn a_quota_timer_cant_resume_after_cancel_or_a_newer_run() {
     rt.block_on(lib.cancel(PRODUCT)).unwrap();
     assert_eq!(state(&lib), ProductState::NotInstalled);
     assert_eq!(
-        lib.claim(PRODUCT, None, None, JobKind::Install, Some(resumed))
+        lib.claim(PRODUCT, None, None, JobKind::Install, Start::Quota(resumed))
             .unwrap_err()
             .kind,
         ErrorKind::Busy
@@ -1790,7 +1790,7 @@ fn a_quota_pause_still_resumes_by_itself_after_a_play() {
     assert!(waits(&after), "{after:?}");
     *stub.mode.lock().unwrap() = Mode::Serve;
     let (target, resumed) = lib
-        .claim(PRODUCT, None, None, JobKind::Install, Some(run))
+        .claim(PRODUCT, None, None, JobKind::Install, Start::Quota(run))
         .unwrap();
     rt().block_on(lib.clone().run_install(PRODUCT.into(), target, resumed));
     assert_eq!(
@@ -1943,7 +1943,7 @@ fn a_quota_stop_before_the_release_is_known_keeps_the_chosen_library() {
     };
     // The timer's resume claims the chosen Library.
     let (target, _) = lib
-        .claim(PRODUCT, None, None, JobKind::Install, Some(run))
+        .claim(PRODUCT, None, None, JobKind::Install, Start::Quota(run))
         .unwrap();
     assert_eq!(target, custom);
 }

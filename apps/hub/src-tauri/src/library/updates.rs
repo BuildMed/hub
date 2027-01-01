@@ -4,7 +4,7 @@
 //! install would, so an older one is refused here too. A different build is an
 //! update. It installs by itself if the player lets the product update
 //! automatically and it isn't running, also not since before this hub
-//! started; otherwise the view offers it.
+//! started, and the licence still covers it at the end; otherwise the view offers it.
 //!
 //! Such a run never shows an error: the installed build still plays, what was
 //! downloaded stays for the next check, and Update is offered, which says what
@@ -23,7 +23,8 @@ use hub_engine::launch::{Spawn, installed_record};
 use hub_engine::trust::AcceptedRelease;
 
 use super::{
-    Availability, Entry, Failure, INSTALLABLE, JobKind, Library, ProductState, UiError, Version,
+    Availability, Entry, Failure, INSTALLABLE, JobKind, Library, Place, ProductState, Start, Stop,
+    UiError, Version,
 };
 use crate::config::Setup;
 
@@ -39,8 +40,6 @@ pub(super) struct Update {
     /// Its version text, such as `1.0.1`.
     pub label: String,
     descriptor: Blake3Digest,
-    /// The player cancelled it, so it waits for them until the hub restarts.
-    skipped: bool,
 }
 
 /// The release of a version, or that it has none.
@@ -52,20 +51,18 @@ impl Entry {
         self.installed_version.as_ref().map(|i| i.version)
     }
 
-    /// Notes that the player cancelled an install of `version`: if that was an
-    /// update, it doesn't start again by itself.
-    pub(super) fn cancelled(&mut self, kind: JobKind, version: Version) {
-        if kind == JobKind::Install
-            && self.on() == Some(version)
-            && let Some(update) = &mut self.update
-        {
-            update.skipped = true;
+    /// Notes that the player cancelled an install of `version`, which left
+    /// `places`: if that was an update, it doesn't start again by itself.
+    pub(super) fn cancelled(&mut self, kind: JobKind, version: Version, places: &[Place]) {
+        if kind == JobKind::Install && self.on() == Some(version) {
+            let update = self.update.as_ref().map(|u| u.descriptor);
+            self.skipped = update.or(places.last().map(|p| p.1)).or(self.skipped);
         }
     }
 
-    /// Whether an update may start by itself now: not over a download the
-    /// player stopped.
-    fn takes_update(&self) -> bool {
+    /// Whether an update of `version` may start by itself now: not over a
+    /// download the player stopped.
+    pub(super) fn takes_update(&self, version: Option<Version>) -> bool {
         let idle = matches!(
             self.state,
             Some(
@@ -74,7 +71,10 @@ impl Entry {
                     | ProductState::Failed { .. }
             )
         );
-        idle && self.partial.is_none() && self.update.as_ref().is_some_and(|u| !u.skipped)
+        let wanted = |u: &Update| self.skipped != Some(u.descriptor);
+        idle && self.partial.is_none()
+            && self.on() == version
+            && self.update.as_ref().is_some_and(wanted)
     }
 }
 
@@ -129,7 +129,13 @@ impl<P: Spawn + 'static> Library<P> {
             partial.filter(|p| p.for_play).map(|p| p.version)
         };
         let resumed = stopped.is_some_and(|version| {
-            let claimed = self.claim(&product, Some(version), None, JobKind::Install, None);
+            let claimed = self.claim(
+                &product,
+                Some(version),
+                None,
+                JobKind::Install,
+                Start::AfterPlay,
+            );
             claimed.is_ok_and(|(library, run)| {
                 let install = Arc::clone(self).run_install(product.clone(), library, run);
                 tauri::async_runtime::spawn(install);
@@ -143,14 +149,20 @@ impl<P: Spawn + 'static> Library<P> {
     }
 
     /// Stores whether `product` updates by itself, and starts at once if so.
+    /// If not, an update that started by itself stops, unless it is already
+    /// being put in place.
     pub fn set_auto_update(self: &Arc<Self>, product: &str, on: bool) -> Result<(), UiError> {
         self.product(product)?;
         self.save_settings(|s| {
             s.auto_update.insert(product.to_owned(), on);
         });
         let mut entries = self.entries();
-        if on && let Some(update) = entries.get_mut(product).and_then(|e| e.update.as_mut()) {
-            update.skipped = false;
+        if let Some(entry) = entries.get_mut(product) {
+            if on {
+                entry.skipped = None;
+            } else if let Some(job) = entry.job.as_mut().filter(|j| j.quiet) {
+                let _ = job.request_stop(Stop::Yield);
+            }
         }
         self.emit(product, &entries);
         drop(entries);
@@ -195,53 +207,51 @@ impl<P: Spawn + 'static> Library<P> {
                 // about another build.
                 Some((version, _))
                     if entry.generation != generation || entry.on() != Some(version) => {}
-                Some((_, update)) => {
-                    let skipped = before.as_ref().filter(|u| u.skipped).map(|u| u.descriptor);
-                    entry.update = update.map(|u| Update {
-                        skipped: skipped == Some(u.descriptor),
-                        ..u
-                    });
-                }
+                Some((_, update)) => entry.update = update,
                 // Not theirs to update any more. A failed check changes nothing.
                 None if answered && entry.job.is_none() => entry.update = None,
                 None => {}
             }
             changed = entry.update != before;
         }
-        if !self.start_update(product) && changed {
+        if !self.start_update(&setup, &id).await && changed {
             self.emit(product, &self.entries());
         }
         answered
     }
 
-    /// Starts the update found for `product`, if it may start by itself.
-    fn start_update(self: &Arc<Self>, product: &str) -> bool {
-        let version = {
+    /// Starts the update found for `id`, if it may start by itself. `false` if
+    /// anything else has started, or the installed build is open, which the
+    /// update would have to wait for anyway.
+    async fn start_update(self: &Arc<Self>, setup: &Setup, id: &ProductId) -> bool {
+        let product = id.as_str();
+        let (version, library) = {
             let entries = self.entries();
-            let entry = entries.get(product).filter(|e| e.takes_update());
-            match entry.and_then(Entry::on) {
-                Some(version) if self.auto_update(product) => version,
+            let Some(entry) = entries.get(product) else {
+                return false;
+            };
+            match (entry.on(), &entry.installed) {
+                (Some(version), Some(library))
+                    if entry.takes_update(Some(version)) && self.auto_update(product) =>
+                {
+                    (version, library.clone())
+                }
                 _ => return false,
             }
         };
-        self.install_quietly(product, version)
-    }
-
-    /// Installs `version` without the player having asked just now. `false` if
-    /// anything else has started, the product included.
-    fn install_quietly(self: &Arc<Self>, product: &str, version: Version) -> bool {
-        let Ok((library, run)) = self.claim(product, Some(version), None, JobKind::Install, None)
-        else {
+        if self.in_use(setup, &library, id).await {
+            return false;
+        }
+        let claimed = self.claim(
+            product,
+            Some(version),
+            None,
+            JobKind::Install,
+            Start::Update,
+        );
+        let Ok((library, run)) = claimed else {
             return false;
         };
-        if let Some(job) = self
-            .entries()
-            .get_mut(product)
-            .and_then(|e| e.job.as_mut())
-            .filter(|j| j.generation == run)
-        {
-            job.quiet = true;
-        }
         let this = Arc::clone(self);
         tauri::async_runtime::spawn(this.run_install(product.to_owned(), library, run));
         true
@@ -258,7 +268,9 @@ impl<P: Spawn + 'static> Library<P> {
         }
     }
 
-    /// `release` as an update, if it is another build than the installed one.
+    /// `release` as an update, if it is another build than the installed one,
+    /// and a later one: this user's hub may not know of it yet that an older
+    /// release was replaced.
     fn update_in(
         &self,
         setup: &Setup,
@@ -269,16 +281,19 @@ impl<P: Spawn + 'static> Library<P> {
         let installed = installed_record(&self.machine(setup), &library, id)?;
         let newest = release?.record();
         let descriptor = newest.descriptor().blake3();
-        (installed.descriptor().blake3() != descriptor).then(|| Update {
+        let later = installed.channel() == newest.channel()
+            && installed.position() < newest.position()
+            && installed.descriptor().blake3() != descriptor;
+        later.then(|| Update {
             label: newest.version().to_owned(),
             descriptor,
-            skipped: false,
         })
     }
 
     /// Removes the downloads that nothing will use again from `id`'s staging
     /// folders. What the current release of a version left stays, so it can
-    /// go on after a restart; if one can't be asked for, everything stays.
+    /// go on after a restart. If one can't be asked for, everything stays: it
+    /// may be another Windows user's, whose licence covers more.
     /// `known` is a release already fetched.
     async fn clear_staging(&self, setup: &Setup, id: &ProductId, known: Option<(Version, Newest)>) {
         let product = id.as_str();
@@ -293,9 +308,11 @@ impl<P: Spawn + 'static> Library<P> {
         for version in [Version::Release, Version::Development] {
             match self.versions(product).get(version) {
                 Availability::Available => {}
-                Availability::Unchecked => return,
-                Availability::NotYet | Availability::NotIncluded | Availability::NoLicence => {
-                    continue;
+                // Nobody can have downloaded it.
+                Availability::NotYet => continue,
+                Availability::NotIncluded if !self.needs_licence(product) => continue,
+                Availability::NotIncluded | Availability::NoLicence | Availability::Unchecked => {
+                    return;
                 }
             }
             let newest = match known.take_if(|(of, _)| *of == version) {

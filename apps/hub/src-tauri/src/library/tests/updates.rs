@@ -240,7 +240,7 @@ fn stopped_by_play(lib: &Arc<Library<Recorder>>, version: Version, quiet: bool) 
         let mut entries = lib.entries();
         let job = entries.get_mut(PRODUCT).unwrap().job.as_mut().unwrap();
         job.quiet = quiet;
-        job.request_stop(Stop::Play).unwrap();
+        job.request_stop(Stop::Yield).unwrap();
     }
     rt().block_on(lib.clone().run_install(PRODUCT.into(), target, run));
 }
@@ -439,7 +439,7 @@ fn a_switch_that_fails_after_a_play_is_still_there() {
 /// Pause and Play in either order: the pause is what the player wants.
 #[test]
 fn a_pause_beside_a_play_stays_a_pause() {
-    for order in [[Stop::Pause, Stop::Play], [Stop::Play, Stop::Pause]] {
+    for order in [[Stop::Pause, Stop::Yield], [Stop::Yield, Stop::Pause]] {
         let world = World::new("update-pause-play");
         let (lib, _) = outdated(&world);
         let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
@@ -562,6 +562,229 @@ fn a_closing_hub_starts_nothing() {
     assert!(recorder.0.lock().unwrap().is_empty());
 }
 
+/// Claims the update as a check does that starts it by itself.
+fn start_by_itself(lib: &Library<Recorder>) -> (PathBuf, u64) {
+    let on = Some(Version::Release);
+    lib.claim(PRODUCT, on, None, JobKind::Install, Start::Update)
+        .unwrap()
+}
+
+/// What each Windows user's hub has accepted is their own; the product isn't.
+#[test]
+fn a_user_new_to_the_product_never_brings_an_older_release_back() {
+    let mut world = World::new("update-second-user");
+    let old = world.root.join("old");
+    world.copy_publish(&old);
+    let (lib, _) = outdated(&world);
+    check(&lib);
+    wait_for_label(&lib, "1.0.1");
+    drop(lib);
+
+    std::fs::remove_dir_all(&world.publish).unwrap();
+    copy(&old, &world.publish);
+    let trust = world.root.join("trust-2");
+    std::fs::create_dir_all(&trust).unwrap();
+    world.setup.trust = crate::trust_store::HubTrustStore::development(trust);
+    let (lib, _, _) = library(&world, MemoryStore::new());
+    assert!(check(&lib));
+    assert!(lib.entries()[PRODUCT].job.is_none());
+    assert_eq!(view(&lib).update, None);
+
+    // Found before the other user's hub installed the newer one.
+    install(&lib, Version::Release);
+    assert_eq!(label(&lib).as_deref(), Some("1.0.1"));
+    assert_eq!(staged(&world), 0);
+}
+
+#[test]
+fn a_licence_that_ends_during_a_download_stops_it() {
+    for quiet in [true, false] {
+        let world = World::new("update-licence-ends");
+        let (lib, _) = outdated(&world);
+        lib.set_auto_update(PRODUCT, false).unwrap();
+        check(&lib);
+        lib.save_settings(|s| s.auto_update.clear());
+        let (target, run) = if quiet {
+            start_by_itself(&lib)
+        } else {
+            lib.start_install(PRODUCT, None, None, None).unwrap()
+        };
+        // Its last day passes: from here on the product needs one, and has none.
+        let mut lib = Arc::into_inner(lib).unwrap();
+        lib.launcher = Launcher::with_spawner(Recorder::default())
+            .with_elevation(|| Ok(Elevation::Standard))
+            .with_checked(vec![ProductId::parse(PRODUCT).unwrap()]);
+        lib.set_licences(Some(Vec::new()));
+        let lib = Arc::new(lib);
+        rt().block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+        assert_eq!(label(&lib).as_deref(), Some("1.0.0"));
+        assert_eq!(staged(&world), 1, "it can go on with a licence");
+        match (quiet, state(&lib)) {
+            (true, ProductState::Installed { .. }) => {}
+            (false, ProductState::Failed { error, .. }) => {
+                assert_eq!(error.kind, ErrorKind::Licence);
+            }
+            (_, other) => panic!("{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn automatic_updates_turned_off_stop_the_one_underway() {
+    let world = World::new("update-off-underway");
+    let (lib, _) = outdated(&world);
+    lib.set_auto_update(PRODUCT, false).unwrap();
+    check(&lib);
+    lib.save_settings(|s| s.auto_update.clear());
+    let (target, run) = start_by_itself(&lib);
+    lib.set_auto_update(PRODUCT, false).unwrap();
+    rt().block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+    assert!(matches!(state(&lib), ProductState::Installed { .. }));
+    assert_eq!(label(&lib).as_deref(), Some("1.0.0"));
+    assert_eq!(view(&lib).update.as_deref(), Some("1.0.1"));
+
+    // One the player asked for isn't an automatic one.
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
+    lib.set_auto_update(PRODUCT, false).unwrap();
+    rt().block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+    assert_eq!(label(&lib).as_deref(), Some("1.0.1"));
+}
+
+/// Play looks and claims in one step, so a check can't get in between.
+#[test]
+fn nothing_gets_in_once_play_has_looked() {
+    let world = World::new("update-play-claims");
+    let (lib, recorder) = outdated(&world);
+    rt().block_on(async {
+        let mut play = std::pin::pin!(lib.play_now(PRODUCT));
+        tokio::select! {
+            biased;
+            _ = &mut play => panic!("it starts on another thread"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(lib.check_update(PRODUCT).await);
+        assert!(!lib.entries()[PRODUCT].clearing);
+        play.await.unwrap();
+    });
+    assert_eq!(recorder.0.lock().unwrap().len(), 1);
+}
+
+/// Another Windows user's licence may cover what this one's doesn't.
+#[test]
+fn staging_stays_for_a_user_without_a_licence() {
+    let world = World::new("update-staging-licence");
+    let c = checked(&world, &[], None);
+    world.publish_update(2, "1.0.1");
+    let (other, _, _) = library(&world, MemoryStore::new());
+    let started = other.start_install(PRODUCT, None, None, None).unwrap();
+    stop_after_download(&other, started, JobKind::Install);
+    assert_eq!(staged(&world), 1);
+    for development in [None, Some(false), Some(true)] {
+        let licence = development.map(|development| Licence {
+            product: PRODUCT.into(),
+            development,
+            ends_at: Some(now() as i64 - 60),
+            revoked: false,
+        });
+        c.lib.set_licences(Some(licence.into_iter().collect()));
+        rt().block_on(c.lib.check_update(PRODUCT));
+        assert_eq!(staged(&world), 1);
+    }
+}
+
+#[test]
+fn a_switch_stopped_before_it_downloaded_anything_survives_a_failure() {
+    let world = World::new("switch-play-early").with_development("2026.12.30-dev", "2.0.0-dev");
+    let server = stub(&world.publish, Mode::Serve);
+    let world = world.with_source(SourceConfig::Worker(server.origin.clone()));
+    let (lib, _, _) = library(&world, keyed());
+    install(&lib, Version::Release);
+    stopped_by_play(&lib, Version::Development, false);
+    assert_eq!(staged(&world), 0);
+    *server.mode.lock().unwrap() = Mode::Refuse(503, "unavailable");
+    lib.after_play(PRODUCT.into());
+    let after = wait_for(&lib, |s| matches!(s, ProductState::Failed { .. }));
+    let ProductState::Failed { partial, .. } = after else {
+        panic!("{after:?}");
+    };
+    assert_eq!(partial, Some(JobKind::Install));
+    assert_eq!(view(&lib).target, Some(Version::Development));
+
+    *server.mode.lock().unwrap() = Mode::Serve;
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
+    rt().block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+    assert_eq!(label(&lib).as_deref(), Some("2.0.0-dev"));
+}
+
+#[test]
+fn a_cancelled_update_stays_cancelled_over_a_sign_out() {
+    let world = World::new("update-cancelled-signed-out");
+    let c = checked(&world, &[], None);
+    let lib = &c.lib;
+    world.publish_update(2, "1.0.1");
+    let licence = || {
+        Some(vec![Licence {
+            product: PRODUCT.into(),
+            development: false,
+            ends_at: None,
+            revoked: false,
+        }])
+    };
+    lib.set_licences(licence());
+    lib.save_settings(|s| {
+        s.auto_update.insert(PRODUCT.into(), false);
+    });
+    rt().block_on(lib.check_update(PRODUCT));
+    lib.save_settings(|s| s.auto_update.clear());
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
+    rt().block_on(lib.cancel(PRODUCT)).unwrap();
+    rt().block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+
+    lib.set_licences(None);
+    rt().block_on(lib.check_update(PRODUCT));
+    assert_eq!(lib.entries()[PRODUCT].update, None);
+    lib.set_licences(licence());
+    rt().block_on(lib.check_update(PRODUCT));
+    assert!(lib.entries()[PRODUCT].job.is_none());
+    assert!(lib.entries()[PRODUCT].update.is_some(), "it is offered");
+}
+
+#[test]
+fn a_hub_that_closes_during_a_start_starts_nothing() {
+    let world = World::new("update-closing-start");
+    let (lib, recorder) = outdated(&world);
+    // The check of the build waits for this.
+    let held = lib.trust_guard();
+    std::thread::scope(|scope| {
+        let play = scope.spawn(|| lib.play(PRODUCT));
+        while !lib.entries().get(PRODUCT).is_some_and(|e| e.launching) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let close = scope.spawn(|| rt().block_on(lib.shutdown()));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!close.is_finished(), "it waits for the start");
+        drop(held);
+        play.join().unwrap().unwrap();
+        assert!(close.join().unwrap());
+    });
+    assert!(recorder.0.lock().unwrap().is_empty());
+    assert!(!lib.entries()[PRODUCT].launching);
+}
+
+/// It has no pass yet, so it is closed at once rather than given its time.
+#[test]
+fn a_hub_that_closes_ends_a_product_waiting_for_its_pass() {
+    let world = World::new("update-closing-pass");
+    let c = checked(&world, &[Act::Stays], None);
+    c.lib.play(PRODUCT).unwrap();
+    c.wait_asked(1);
+    let begun = Instant::now();
+    assert!(rt().block_on(c.lib.shutdown()));
+    assert!(begun.elapsed() < Duration::from_secs(4));
+    let id = ProductId::parse(PRODUCT).unwrap();
+    assert!(!c.lib.launcher.running().is_running(&id));
+}
+
 /// The product was started before this hub was, so only its open files tell.
 #[cfg(windows)]
 #[test]
@@ -572,7 +795,8 @@ fn an_update_waits_for_a_product_this_hub_didnt_start() {
     let build = std::fs::read_dir(builds).unwrap().next().unwrap().unwrap();
     let open = std::fs::File::open(build.path().join("data").join("greeting.txt")).unwrap();
     check(&lib);
-    wait_for(&lib, |s| matches!(s, ProductState::Installed { .. }));
+    assert!(lib.entries()[PRODUCT].job.is_none());
+    assert_eq!(staged(&world), 0, "nothing is downloaded beside it");
     assert_eq!(label(&lib).as_deref(), Some("1.0.0"));
     assert_eq!(view(&lib).update.as_deref(), Some("1.0.1"));
     drop(open);
