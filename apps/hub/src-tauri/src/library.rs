@@ -272,8 +272,12 @@ pub enum ErrorKind {
     HubTooOld,
     /// Nobody is signed in, or the session has ended.
     SignIn,
-    /// The account's licence doesn't cover this.
+    /// The account has no licence for this.
     Licence,
+    /// It has one without Development. The same as [`Self::Licence`] to the
+    /// webview.
+    #[serde(rename = "licence")]
+    NotIncluded,
     /// The licence couldn't be checked now; trying again may work.
     LicenceCheck,
     Other,
@@ -465,7 +469,7 @@ pub fn refusal_error(refusal: &Refusal) -> UiError {
             "Your account has no current licence for this product. If yours has ended, ask BuildMed for a new one.",
         ),
         Refusal::DevelopmentNotIncluded => UiError::new(
-            K::Licence,
+            K::NotIncluded,
             "You need a licence that includes Development to play this version.",
         ),
         Refusal::SignInRequired => UiError::new(
@@ -675,6 +679,8 @@ struct Job {
     kind: JobKind,
     version: Version,
     generation: u64,
+    /// [`Library::signed_out`] when it began.
+    signed_out: u64,
     cancel: Cancel,
     stop: Stop,
     /// Activation has begun: it can't be stopped halfway, so Pause and
@@ -715,6 +721,9 @@ pub struct Library<P: Spawn = OsSpawner> {
     limit: Arc<AtomicU64>,
     launcher: Launcher<P>,
     issuer: Option<Arc<dyn PassIssuer>>,
+    /// How many accounts have signed out, so that what fails for one isn't
+    /// said to the next.
+    signed_out: AtomicU64,
     /// This account's licences, once read.
     licences: Mutex<Option<Vec<Licence>>>,
     limits: Limits,
@@ -802,6 +811,7 @@ impl<P: Spawn + 'static> Library<P> {
             limit,
             launcher,
             issuer: None,
+            signed_out: AtomicU64::new(0),
             licences: Mutex::default(),
             limits: Limits::default(),
             options: Options::default(),
@@ -984,31 +994,49 @@ impl<P: Spawn + 'static> Library<P> {
             .collect()
     }
 
+    /// The account has just signed out.
+    pub fn signed_out(&self) {
+        self.signed_out.fetch_add(1, Ordering::SeqCst);
+    }
+
     /// Takes over what the account's licences are now, `None` if not known.
     pub fn set_licences(&self, licences: Option<Vec<Licence>>) {
         *self.licences.lock().unwrap_or_else(|e| e.into_inner()) = licences;
-        let products: Vec<String> = self.entries().keys().cloned().collect();
-        for product in products {
-            let refused = self.check_version(&product, self.target_version(&product));
-            let mut entries = self.entries();
-            if let Some(entry) = entries.get_mut(&product) {
-                Self::forget_refusal(&product, entry, refused.err().map(|e| e.kind));
-            }
-            self.emit(&product, &entries);
+        let mut entries = self.entries();
+        for (product, entry) in entries.iter_mut() {
+            self.forget_refusal(product, entry);
+        }
+        for product in entries.keys() {
+            self.emit(product, &entries);
         }
     }
 
-    /// Takes back a failure that was about the licences or the sign-in from
-    /// before, unless it holds for those of now (`refused`) too.
-    fn forget_refusal(product: &str, entry: &mut Entry, refused: Option<ErrorKind>) {
+    /// To be called when an operation that began after `signed_out` sign-outs
+    /// has set the state. If that was for another account, a failure stays only
+    /// if it holds for this one.
+    fn settle_failure(&self, product: &str, entry: &mut Entry, signed_out: Option<u64>) {
+        if signed_out != Some(self.signed_out.load(Ordering::SeqCst)) {
+            self.forget_refusal(product, entry);
+        }
+    }
+
+    /// Takes back a failure that is about the licences or the sign-in, unless
+    /// it holds for those of now.
+    fn forget_refusal(&self, product: &str, entry: &mut Entry) {
         let Some(ProductState::Failed { error, .. }) = &entry.state else {
             return;
         };
-        let about_licences = matches!(
-            error.kind,
-            ErrorKind::Licence | ErrorKind::LicenceCheck | ErrorKind::SignIn
-        );
-        if about_licences && refused != Some(error.kind) {
+        let holds = match error.kind {
+            ErrorKind::SignIn => !self.issuer.as_ref().is_some_and(|i| i.signed_in()),
+            ErrorKind::Licence | ErrorKind::NotIncluded | ErrorKind::LicenceCheck => {
+                let stopped = entry.partial.as_ref().map(|p| p.version);
+                let version = stopped.unwrap_or_else(|| self.version_of(product, Some(entry)));
+                let refused = self.check_version(product, version).err();
+                refused.is_some_and(|now| now.kind == error.kind)
+            }
+            _ => true,
+        };
+        if !holds {
             let state = match &entry.installed {
                 Some(library) => ProductState::Installed {
                     folder: display(&library.join(product)),
@@ -1020,15 +1048,6 @@ impl<P: Spawn + 'static> Library<P> {
         }
     }
 
-    /// The version a stopped download is for, else the one the product is on.
-    fn target_version(&self, product: &str) -> Version {
-        let stopped = self
-            .entries()
-            .get(product)
-            .and_then(|e| e.partial.as_ref().map(|p| p.version));
-        stopped.unwrap_or_else(|| self.current_version(product))
-    }
-
     /// Refuses what this player or this PC can't have, whatever the webview sent.
     fn check_version(&self, product: &str, version: Version) -> Result<(), UiError> {
         if !self.cpu_supported(product) {
@@ -1037,7 +1056,7 @@ impl<P: Spawn + 'static> Library<P> {
         match self.versions(product).get(version) {
             Availability::Available => Ok(()),
             Availability::NotYet => Err(UiError::new(ErrorKind::Unavailable, NOT_YET)),
-            Availability::NotIncluded => Err(UiError::new(ErrorKind::Licence, NOT_INCLUDED)),
+            Availability::NotIncluded => Err(UiError::new(ErrorKind::NotIncluded, NOT_INCLUDED)),
             Availability::NoLicence => Err(UiError::new(ErrorKind::Licence, NO_LICENCE)),
             Availability::Unchecked => Err(UiError::new(ErrorKind::LicenceCheck, NOT_CHECKED)),
         }
@@ -1046,11 +1065,12 @@ impl<P: Spawn + 'static> Library<P> {
     /// The version `product` is on: the installed build's, else the one last
     /// installed here, else the default.
     fn current_version(&self, product: &str) -> Version {
-        let installed = self
-            .entries()
-            .get(product)
-            .and_then(|e| e.installed_version.as_ref().map(|i| i.version));
-        installed
+        self.version_of(product, self.entries().get(product))
+    }
+
+    fn version_of(&self, product: &str, entry: Option<&Entry>) -> Version {
+        entry
+            .and_then(|e| e.installed_version.as_ref().map(|i| i.version))
             .or_else(|| self.settings().versions.get(product).copied())
             .unwrap_or_else(|| self.versions(product).default_version())
     }
@@ -1475,6 +1495,7 @@ impl<P: Spawn + 'static> Library<P> {
             kind,
             version,
             generation,
+            signed_out: self.signed_out.load(Ordering::SeqCst),
             cancel: Cancel::default(),
             stop: Stop::None,
             activating: false,
@@ -1635,7 +1656,7 @@ impl<P: Spawn + 'static> Library<P> {
             {
                 return;
             }
-            entry.job = None;
+            let signed_out = entry.job.take().map(|j| j.signed_out);
             self.job_finished.notify_one();
             entry.partial = keep;
             if entry.partial.is_none() {
@@ -1646,6 +1667,7 @@ impl<P: Spawn + 'static> Library<P> {
                 entry.installed_version = installed_version;
             }
             entry.state = Some(state);
+            self.settle_failure(&product, entry, signed_out);
             self.emit(&product, &entries);
         }
         if let Some(resume_at) = quota_at {
@@ -2403,6 +2425,7 @@ impl<P: Spawn + 'static> Library<P> {
             id,
             setup,
             cancel,
+            signed_out: self.signed_out.load(Ordering::SeqCst),
         };
         if checked {
             play.show(
@@ -2471,6 +2494,8 @@ struct Play<P: Spawn> {
     /// The product's folder, for the webview.
     folder: String,
     cancel: Cancel,
+    /// [`Library::signed_out`] when it began.
+    signed_out: u64,
 }
 
 // Derived, it would ask for `P: Clone`.
@@ -2484,6 +2509,7 @@ impl<P: Spawn> Clone for Play<P> {
             library: self.library.clone(),
             folder: self.folder.clone(),
             cancel: self.cancel.clone(),
+            signed_out: self.signed_out,
         }
     }
 }
@@ -2497,6 +2523,8 @@ impl<P: Spawn + 'static> Play<P> {
         entry.launching = launching;
         entry.start_cancel = launching.then(|| self.cancel.clone());
         entry.state = Some(state);
+        self.hub
+            .settle_failure(&self.product, entry, Some(self.signed_out));
         self.hub.emit(&self.product, &entries);
     }
 

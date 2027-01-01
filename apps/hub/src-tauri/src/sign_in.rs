@@ -5,6 +5,7 @@ use std::time::Duration;
 use hub_engine::sign_in::{Account, SignInError, Status, Supabase};
 use tauri::{Emitter, Manager, State};
 
+use crate::library::Library;
 use crate::licences::Licences;
 use crate::{config, shell};
 
@@ -16,6 +17,11 @@ pub fn login(app: &tauri::App) -> Login {
         let store = provider.os_store()?;
         Account::new(config::ACCOUNT_SITE, provider, store, move |status| {
             let _ = handle.emit("hub://sign-in", status);
+            if status == Status::SignedOut
+                && let Some(library) = handle.try_state::<Arc<Library>>()
+            {
+                library.signed_out();
+            }
             if let Some(licences) = handle.try_state::<Arc<Licences>>() {
                 licences.follow(status);
             }

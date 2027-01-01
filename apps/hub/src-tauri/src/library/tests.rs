@@ -458,6 +458,7 @@ fn a_version_the_player_cant_have_is_refused_whatever_the_webview_asks() {
     ] {
         let kind = match message {
             NOT_YET => ErrorKind::Unavailable,
+            NOT_INCLUDED => ErrorKind::NotIncluded,
             _ => ErrorKind::Licence,
         };
         let offer = rt()
@@ -530,11 +531,17 @@ fn a_licence_decides_what_can_be_installed() {
             (Version::Release, expected.0),
             (Version::Development, expected.1),
         ] {
-            if availability != A::Available {
-                assert_eq!(refused(version), Some(ErrorKind::Licence));
-            }
+            let kind = match availability {
+                A::Available => continue,
+                A::NotIncluded => ErrorKind::NotIncluded,
+                _ => ErrorKind::Licence,
+            };
+            assert_eq!(refused(version), Some(kind));
         }
     }
+    // The webview knows one kind for both.
+    let kind = serde_json::to_value(ErrorKind::NotIncluded).unwrap();
+    assert_eq!(kind, "licence");
     // A licence for MedSim doesn't make its Release exist.
     assert_eq!(versions("medsim"), (A::NotYet, A::Available));
     // Signed out: nothing is known about whoever signs in next.
@@ -2643,7 +2650,9 @@ impl Spawn for Game {
 
 /// `None` never answers.
 struct Issuer {
-    signed_in: bool,
+    signed_in: AtomicBool,
+    /// Holds the answer back until something arrives.
+    gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     answer: Option<Result<(), Refusal>>,
     /// Answers only the first request.
     once: bool,
@@ -2652,7 +2661,7 @@ struct Issuer {
 
 impl PassIssuer for Issuer {
     fn signed_in(&self) -> bool {
-        self.signed_in
+        self.signed_in.load(Ordering::SeqCst)
     }
     fn issue<'a>(
         &'a self,
@@ -2662,7 +2671,14 @@ impl PassIssuer for Issuer {
         let mut asked = self.asked.lock().unwrap();
         asked.push(request.clone());
         let silent = self.once && asked.len() > 1;
+        let gate = self.gate.lock().unwrap().take();
         Box::pin(async move {
+            while gate
+                .as_ref()
+                .is_some_and(|gate| gate.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty))
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             match self.answer.clone().filter(|_| !silent) {
                 Some(answer) => answer.map(|()| LaunchPass::parse("aa.bb.cc".into()).unwrap()),
                 None => std::future::pending().await,
@@ -2703,7 +2719,8 @@ fn checked_with(
         ..Game::default()
     };
     let issuer = Arc::new(Issuer {
-        signed_in,
+        signed_in: AtomicBool::new(signed_in),
+        gate: Mutex::default(),
         answer,
         once,
         asked: Mutex::default(),
@@ -2828,7 +2845,7 @@ fn every_refusal_is_explained_and_play_stays() {
         (Refusal::NoLicence, ErrorKind::Licence, "no current licence"),
         (
             Refusal::DevelopmentNotIncluded,
-            ErrorKind::Licence,
+            ErrorKind::NotIncluded,
             "includes Development",
         ),
         (Refusal::SignInRequired, ErrorKind::SignIn, "Sign in again"),
@@ -2869,15 +2886,18 @@ fn every_refusal_is_explained_and_play_stays() {
     }
 }
 
-/// What was said about the licences from before doesn't outlast them.
-#[test]
-fn a_refusal_goes_once_the_licences_change() {
-    let medsim = |product: &str| Licence {
-        product: product.into(),
+fn release_licence() -> Licence {
+    Licence {
+        product: PRODUCT.into(),
         development: false,
         ends_at: None,
         revoked: false,
-    };
+    }
+}
+
+/// What was said about the licences from before doesn't outlast them.
+#[test]
+fn a_refusal_goes_once_the_licences_change() {
     for (refusal, kind) in [
         (Refusal::NoLicence, ErrorKind::Licence),
         (Refusal::SignInRequired, ErrorKind::SignIn),
@@ -2891,17 +2911,64 @@ fn a_refusal_goes_once_the_licences_change() {
         c.lib.set_licences(Some(vec![]));
         let still = matches!(c.state(), ProductState::Failed { .. });
         assert_eq!(still, kind == ErrorKind::Licence);
-        c.lib.set_licences(Some(vec![medsim(PRODUCT)]));
+        c.lib.set_licences(Some(vec![release_licence()]));
         assert!(matches!(c.state(), ProductState::Installed { .. }));
     }
+    // "No licence" isn't the reason any more once there is one for Release.
+    let world = World::new("check-reason").with_development("2026.12.30-dev", "2.0.0-dev");
+    let c = checked(
+        &world,
+        &[Act::Refuses, Act::Refuses],
+        Some(Err(Refusal::NoLicence)),
+    );
+    c.lib.play(PRODUCT).unwrap();
+    assert_eq!(failed_kind(&c.settle()), ErrorKind::Licence);
+    c.lib.set_licences(Some(vec![release_licence()]));
+    assert!(matches!(c.state(), ProductState::Installed { .. }));
     // Any other failure stays.
     let world = World::new("check-stays");
     let c = checked(&world, &[Act::Refuses, Act::Refuses], Some(Ok(())));
     c.lib.play(PRODUCT).unwrap();
     let kind = failed_kind(&c.settle());
     assert!(!matches!(kind, ErrorKind::Licence | ErrorKind::SignIn));
-    c.lib.set_licences(Some(vec![medsim(PRODUCT)]));
+    c.lib.set_licences(Some(vec![release_licence()]));
     assert_eq!(failed_kind(&c.state()), kind);
+}
+
+/// The account that pressed Play signs out while the portal is being asked,
+/// and the next one's licences are there before the answer.
+#[test]
+fn a_late_refusal_isnt_said_to_the_next_account() {
+    for (refusal, next, shows) in [
+        (Refusal::NoLicence, Some(vec![release_licence()]), None),
+        (Refusal::SignInRequired, Some(vec![release_licence()]), None),
+        (Refusal::Offline, Some(vec![release_licence()]), None),
+        (Refusal::SignInRequired, Some(vec![]), None),
+        // It holds for the next one as well.
+        (Refusal::NoLicence, Some(vec![]), Some(ErrorKind::Licence)),
+        // Nobody has signed in since.
+        (Refusal::SignInRequired, None, Some(ErrorKind::SignIn)),
+    ] {
+        let world = World::new("check-late");
+        let c = checked(&world, &[Act::Refuses], Some(Err(refusal.clone())));
+        let (answer, wait) = std::sync::mpsc::channel();
+        *c.issuer.gate.lock().unwrap() = Some(wait);
+        c.lib.play(PRODUCT).unwrap();
+        c.wait_asked(1);
+        c.lib.signed_out();
+        c.lib.set_licences(None);
+        c.issuer.signed_in.store(next.is_some(), Ordering::SeqCst);
+        c.lib.set_licences(next);
+        answer.send(()).unwrap();
+        let state = c.settle();
+        match shows {
+            Some(kind) => assert_eq!(failed_kind(&state), kind, "{refusal:?}"),
+            None => assert!(
+                matches!(state, ProductState::Installed { .. }),
+                "{refusal:?}: {state:?}"
+            ),
+        }
+    }
 }
 
 #[test]
