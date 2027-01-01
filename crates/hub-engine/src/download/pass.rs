@@ -154,8 +154,8 @@ impl Passes {
             let name = format!("{}/{}", track.product, track.name());
             Arc::clone(held.entry(name).or_default())
         };
-        // Whoever comes first asks; the others wait and share the answer, be
-        // it a pass or a failure.
+        // Whoever comes first asks; the others wait and share a pass, or a
+        // failure that may pass. After a refusal the download stops anyway.
         let before = slot.answers.load(Ordering::SeqCst);
         let mut held = slot.held.lock().await;
         let shared = slot.answers.load(Ordering::SeqCst) != before;
