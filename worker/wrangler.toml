@@ -13,8 +13,9 @@ routes = [{ pattern = "dl.buildmed.org", custom_domain = true }]
 command = "worker-build --release"
 
 [vars]
-# Pinned Ed25519 public keys, indexed by kid. Empty until go-live (DEPLOY.md).
-LICENCE_PASS_KEYS = {}
+# The portal's public keys for download passes, by key ID. Only the portal has the private halves. Changing
+# them: DEPLOY.md, "Rotation".
+LICENCE_PASS_KEYS = { download-2026a = "kH0tAC-k8wZyb9pMsoUHSnjxSDmwZrkJlDssnF-MtSg" }
 
 [[r2_buckets]]
 binding = "BUILDS"

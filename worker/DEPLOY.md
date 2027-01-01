@@ -13,7 +13,7 @@ The chief of staff's runbook for the first deploy, with Cloudflare access throug
 | R2 binding | `BUILDS` → bucket `buildmed-hub-builds` | The bucket exists; step 1 checks it |
 | KV binding | `TESTER_KEYS` → a new namespace titled `buildmed-hub-tester-keys` | Step 2 |
 | KV entries | `tk:<hex SHA-256 of a key>` → `active` or `revoked`, metadata `{"label", "created"[, "revoked"]}` | Step 7, from `scripts/tester-keys.py --api` |
-| JSON binding | `LICENCE_PASS_KEYS` maps key IDs to public keys. Default `{}` keeps passes disabled. | Step 4 |
+| JSON binding | `LICENCE_PASS_KEYS` maps key IDs to public keys. `download-2026a` since 2027-01-01; `{}` turns passes off. | Step 4 |
 | Secrets | None. KV holds only hashes of tester keys. | |
 | Compatibility date | `2026-12-01` (as `wrangler.toml`) | |
 | Observability | Workers Logs on, sampling 1 (as `wrangler.toml`) | |
@@ -22,10 +22,12 @@ Free-plan limits that matter: 100,000 Worker requests a day (then error 1027, ne
 
 ## Enabling licence passes at go-live
 
-1. Before enabling passes, run the updated `hub-publish upload` on each current track using the normal budget and evidence checks. This also builds membership for an already-current release. Confirm the upload succeeds. Keep write access to `membership/v1/` restricted to the trusted publisher. A missing index blocks pass downloads of descriptors and chunks.
-2. The owner creates a dedicated online Ed25519 pair at go-live. Only the issuer receives the private key. For each allowed case-sensitive ID (`[A-Za-z0-9_-]{1,32}`), set the value in `LICENCE_PASS_KEYS` to the unpadded base64url encoding of the raw 32-byte public key. Use the JSON object in step 4 or the equivalent inline table in `wrangler.toml` under `[vars]`. Preserve the map on subsequent deployments. Keep it empty until real public keys exist.
+The first key, `download-2026a`, is in `wrangler.toml` and in step 4 below; `tests/config.test.mjs` keeps the two the same. "Updating the live Worker" installs it.
+
+1. Before a track is opened to passes, run the updated `hub-publish upload` on each current track using the normal budget and evidence checks. This also builds membership for an already-current release. Confirm the upload succeeds. Keep write access to `membership/v1/` restricted to the trusted publisher. A missing index blocks pass downloads of descriptors and chunks.
+2. The owner creates a dedicated online Ed25519 pair at go-live. Only the issuer receives the private key. For each allowed case-sensitive ID (`[A-Za-z0-9_-]{1,32}`), set the value in `LICENCE_PASS_KEYS` to the unpadded base64url encoding of the raw 32-byte public key. Use the JSON object in step 4 and the same inline table in `wrangler.toml` under `[vars]`. Each deployment replaces the whole map, so send all of it every time.
 3. Install the public key before enabling the issuer. Check the exact release path, a descriptor, a ranged chunk and HEAD with a pass. Check another product and an unlisted digest return 403 and an expired pass returns 401. Keep passes out of command arguments, logs and URLs. Measure both cold and warm membership requests against the 10 ms CPU limit.
-4. For rotation add the new ID first, switch the issuer, then keep the previous ID until every old issuer has stopped and its last pass has expired (at most 300 seconds). Remove a compromised ID immediately. An empty map disables all passes while tester keys keep working.
+4. **Rotation:** add the new ID first, switch the issuer, then keep the previous ID until every old issuer has stopped and its last pass has expired (at most 300 seconds). Remove a compromised ID immediately. An empty map disables all passes while tester keys keep working.
 
 ## Steps
 
@@ -58,7 +60,7 @@ Free-plan limits that matter: 100,000 Worker requests a day (then error 1027, ne
      "bindings": [
        { "type": "r2_bucket", "name": "BUILDS", "bucket_name": "buildmed-hub-builds" },
        { "type": "kv_namespace", "name": "TESTER_KEYS", "namespace_id": "<namespace id>" },
-       { "type": "json", "name": "LICENCE_PASS_KEYS", "json": {} }
+       { "type": "json", "name": "LICENCE_PASS_KEYS", "json": { "download-2026a": "kH0tAC-k8wZyb9pMsoUHSnjxSDmwZrkJlDssnF-MtSg" } }
      ],
      "observability": { "enabled": true, "head_sampling_rate": 1 }
    }
@@ -101,7 +103,22 @@ Free-plan limits that matter: 100,000 Worker requests a day (then error 1027, ne
 
 9. **Give the address to the launcher build:** `BUILDMED_HUB_WORKER_URL=$W` when building the installer (`docs/tracer-bullet.md`).
 
+## Updating the live Worker
+
+An upload replaces the code and every binding at once, and goes live within seconds. It needs the chief of staff's word for that one deployment.
+
+1. **Note what is live:** `GET /accounts/<account>/workers/scripts/buildmed-hub-worker/deployments` gives the version ID to go back to, and `…/settings` the bindings. They must be the ones in step 4, apart from what the update changes.
+2. **Check before.** With a tester key as in step 7, note the status, `content-length` and SHA-256 of `releases/hub-test-app/stable/windows-x86_64/release.json`, its descriptor and one chunk, plus a ranged request (`Range: bytes=0-99`) for that chunk.
+3. **Build and upload** as in steps 3 and 4, from the commit on `main` that was approved.
+4. **Check after.** The requests of step 2 give the same answers, and without a key `release.json` still gives `401 key_missing`. For the pass support:
+   - `curl -sS -H 'Authorization: Bearer a.b.c' "$W/roots/1.json"` → `401 pass_invalid` (the version before it said `key_missing`);
+   - `…/settings` lists `LICENCE_PASS_KEYS` with exactly the keys in `wrangler.toml`;
+   - Workers Logs show no `Invalid LICENCE_PASS_KEYS`. They replace the `Authorization` header's value with `REDACTED` ([Workers Logs, "Fetch request data"](https://developers.cloudflare.com/workers/observability/logs/workers-logs/)).
+5. **Anything else than that: roll back** to the version from step 1, then look for the cause.
+
+A real pass is tried afterwards, with "Enabling licence passes at go-live", step 3.
+
 ## Rolling back
 
-- A bad new version: `GET /accounts/<account>/workers/scripts/buildmed-hub-worker/deployments` lists them; deploy the previous version (`npx wrangler rollback` does the same).
+- A bad new version: `GET /accounts/<account>/workers/scripts/buildmed-hub-worker/deployments` lists them; deploy the previous version with `POST` to the same path and `{"strategy": "percentage", "versions": [{"version_id": "<id>", "percentage": 100}]}` (`npx wrangler rollback <id>` does the same). A version keeps its own code and bindings, so going back before `LICENCE_PASS_KEYS` turns passes off and leaves tester keys working.
 - Stopping all downloads at once: `POST …/workers/scripts/buildmed-hub-worker/subdomain` with `{"enabled": false}`. Deleting the script (`DELETE …/workers/scripts/buildmed-hub-worker`) also works, but the KV namespace and the bucket stay either way.
