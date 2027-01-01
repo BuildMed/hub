@@ -37,6 +37,7 @@ use hub_engine::launch::{
     LaunchError, Launched, Launcher, OsSpawner, Spawn, installed_record, this_platform,
 };
 use hub_engine::licences::Licence;
+use hub_engine::record::ReleaseRecord;
 use hub_engine::repair::{self, RepairError};
 use hub_engine::tester_key::{KeyStore, StoreError, TesterKeys};
 use hub_engine::trust::{AcceptedRelease, Signed, Trust, TrustError};
@@ -329,6 +330,7 @@ const SETUP: &str =
     "BuildMed Hub's folders are missing or damaged. Run BuildMed Hub's setup again to repair them.";
 /// The product is running, or something still holds its files open.
 const IN_USE: &str = "The product is still running, or something it started still has its files open. Close it, then try again.";
+const ONLY_OLDER: &str = "Only an older version of this product can be downloaded right now, so it wasn't repaired. Try again later; if it keeps happening, tell BuildMed.";
 const OTHER: &str = "Something went wrong. Try again; if it keeps happening, tell BuildMed.";
 
 /// Whether an I/O message is Windows' or Unix's "disk full".
@@ -690,6 +692,9 @@ struct Entry {
     launching: bool,
     /// Stops that start, until the product runs (with its pass, if it needs one).
     start_cancel: Option<Cancel>,
+    /// That start was refused, and its product is being seen out: from here on
+    /// it starts nothing.
+    ending: bool,
     /// Cancel is deleting a stopped download.
     discarding: bool,
     /// A check is clearing out old downloads (`updates`). Whatever needs the
@@ -712,6 +717,8 @@ struct Partial {
     library: PathBuf,
     version: Version,
     places: Vec<Place>,
+    /// The build it downloads, once known.
+    release: Option<Blake3Digest>,
     /// When the daily quota lets it go on by itself.
     resume_at: Option<u64>,
     /// The player started it and Play stopped it: it goes on when the product
@@ -743,6 +750,8 @@ struct Job {
     /// Cancel are refused from here on.
     activating: bool,
     places: Vec<Place>,
+    /// The build it downloads, once known.
+    release: Option<Blake3Digest>,
     /// It started by itself, so a failure isn't shown (`updates`).
     quiet: bool,
     /// It continues a stopped download, which stays if this run fails too.
@@ -815,6 +824,10 @@ pub struct Library<P: Spawn = OsSpawner> {
     trust_lock: Mutex<()>,
     /// One update check at a time.
     checking: tokio::sync::Mutex<()>,
+    /// Stands in for a product that this hub didn't start, which only Windows
+    /// can tell.
+    #[cfg(test)]
+    opened_elsewhere: AtomicBool,
     emit: Emit,
 }
 
@@ -901,6 +914,8 @@ impl<P: Spawn + 'static> Library<P> {
             job_finished: Notify::new(),
             trust_lock: Mutex::new(()),
             checking: tokio::sync::Mutex::default(),
+            #[cfg(test)]
+            opened_elsewhere: AtomicBool::default(),
             emit,
         }
     }
@@ -1347,9 +1362,11 @@ impl<P: Spawn + 'static> Library<P> {
             .get_mut(product)
             .and_then(|e| e.job.as_mut())
             .filter(|j| j.generation == generation)
-            && !job.places.contains(&place)
         {
-            job.places.push(place);
+            job.release = Some(place.1);
+            if !job.places.contains(&place) {
+                job.places.push(place);
+            }
         }
     }
 
@@ -1519,12 +1536,29 @@ impl<P: Spawn + 'static> Library<P> {
             }
         }
         // notify_one retains a permit if a job ends between the check and await.
-        while self
-            .entries()
-            .values()
-            .any(|e| e.job.is_some() || e.launching || e.discarding || e.clearing || e.uninstalling)
-        {
-            self.job_finished.notified().await;
+        loop {
+            let (working, ending) = {
+                let entries = self.entries();
+                // A start can still run its product until it has ended, however
+                // long Windows makes it wait for that.
+                let busy = |e: &Entry| {
+                    e.job.is_some()
+                        || (e.launching && !e.ending)
+                        || e.discarding
+                        || e.clearing
+                        || e.uninstalling
+                };
+                (
+                    entries.values().any(busy),
+                    entries.values().any(|e| e.ending),
+                )
+            };
+            let changed = self.job_finished.notified();
+            if working {
+                changed.await;
+            } else if !ending || tokio::time::timeout(LAST_ENDING, changed).await.is_err() {
+                break;
+            }
         }
         true
     }
@@ -1629,6 +1663,7 @@ impl<P: Spawn + 'static> Library<P> {
             activating: false,
             // What it left in another Library goes once this run is done.
             resumed: partial.is_some(),
+            release: partial.as_ref().and_then(|p| p.release),
             places: partial.map(|p| p.places).unwrap_or_default(),
             quiet: start == Start::Update,
         });
@@ -1658,7 +1693,7 @@ impl<P: Spawn + 'static> Library<P> {
         kind: JobKind,
         result: Result<String, Failure>,
     ) {
-        let (stop, version, places, quiet, resumed, previous) = {
+        let (stop, version, places, release, quiet, resumed, previous) = {
             let entries = self.entries();
             let entry = entries.get(&product);
             let job = entry
@@ -1668,6 +1703,7 @@ impl<P: Spawn + 'static> Library<P> {
                 job.map_or(Stop::None, |j| j.stop),
                 job.map(|j| j.version),
                 job.map(|j| j.places.clone()).unwrap_or_default(),
+                job.and_then(|j| j.release),
                 job.is_some_and(|j| j.quiet),
                 job.is_some_and(|j| j.resumed),
                 entry.and_then(|e| e.installed.clone()),
@@ -1684,6 +1720,7 @@ impl<P: Spawn + 'static> Library<P> {
             library: library.clone(),
             version,
             places: places.clone(),
+            release,
             resume_at: None,
             for_play: stop == Stop::Yield && !quiet,
         };
@@ -1820,7 +1857,7 @@ impl<P: Spawn + 'static> Library<P> {
                 entry.installed = Some(library);
                 entry.installed_version = installed_version;
             } else if stop == Stop::Cancel {
-                entry.cancelled(kind, version, &places);
+                entry.cancelled(kind, version, release);
             }
             entry.state = Some(state);
             self.settle_failure(&product, entry, signed_out);
@@ -1871,15 +1908,11 @@ impl<P: Spawn + 'static> Library<P> {
         let machine = self.machine(&setup);
         let lock = machine.lock(&id).map_err(|e| Failure::from(&e))?;
         // Read under the lock: another Windows user may have changed it.
-        let installed = installed_record(&machine, library, &id);
-        let same = installed
-            .as_ref()
-            .filter(|i| i.channel() == accepted.record().channel());
-        // What each user's hub has accepted is their own, so one that is new
-        // to this product may be offered an older release than is installed.
-        if same.is_some_and(|i| i.position() > accepted.record().position()) {
+        if Self::newer_installed(&machine, library, &id, &accepted).is_some() {
             return Ok(display(&library.join(product)));
         }
+        let installed = installed_record(&machine, library, &id);
+        let same = installed.filter(|i| i.channel() == accepted.record().channel());
         // An update is of the version that is installed, never a switch.
         if quiet && same.is_none() {
             return Err(DownloadError::Cancelled.into());
@@ -1887,6 +1920,12 @@ impl<P: Spawn + 'static> Library<P> {
         // Unknown counts as another version: the active build's record may be
         // the thing that is damaged.
         let replace = same.is_none();
+        // It would only have to wait for that afterwards. An update that
+        // started by itself also waits if it can't be told.
+        let open = self.in_use(&setup, library, &id).await;
+        if open.unwrap_or(quiet) {
+            return Err(UiError::new(ErrorKind::InUse, IN_USE).into());
+        }
         let staging = machine
             .prepare_staging(&lock, library)
             .map_err(|e| Failure::from(&e))?;
@@ -1906,7 +1945,8 @@ impl<P: Spawn + 'static> Library<P> {
         };
         // It holds the installed build open, which activation replaces.
         options.reuse = None;
-        if quiet && self.in_use(&setup, library, &id).await {
+        let open = self.in_use(&setup, library, &id).await;
+        if open.unwrap_or(quiet) {
             return Err(UiError::new(ErrorKind::InUse, IN_USE).into());
         }
 
@@ -1962,18 +2002,23 @@ impl<P: Spawn + 'static> Library<P> {
         }
     }
 
-    /// Whether the installed build is open somewhere, or that can't be told:
-    /// this hub may have been restarted while the product ran.
-    async fn in_use(&self, setup: &Setup, library: &Path, id: &ProductId) -> bool {
+    /// Whether the installed build is open somewhere: this hub may have been
+    /// restarted while the product ran, or another user may be in it. `None` if
+    /// that can't be told, as when the installed build is damaged.
+    async fn in_use(&self, setup: &Setup, library: &Path, id: &ProductId) -> Option<bool> {
         let machine = self.machine(setup);
         let (library, id) = (library.to_owned(), id.clone());
+        #[cfg(test)]
+        if self.opened_elsewhere.load(Ordering::Relaxed) {
+            return Some(true);
+        }
         let in_use = tokio::task::spawn_blocking(move || {
             let Some(receipt) = machine.receipt(&library, &id)? else {
                 return Ok(false);
             };
             machine.build_in_use(&library, &id, receipt.build(), &[])
         });
-        !matches!(in_use.await, Ok(Ok::<_, InstallError>(false)))
+        in_use.await.ok()?.ok()
     }
 
     /// Waits until no check is clearing out `product`'s old downloads, which
@@ -2092,7 +2137,7 @@ impl<P: Spawn + 'static> Library<P> {
             entry.progress = None;
             let partial = entry.partial.take();
             if let Some(p) = &partial {
-                entry.cancelled(p.kind, p.version, &p.places);
+                entry.cancelled(p.kind, p.version, p.release);
             }
             partial
         };
@@ -2380,6 +2425,21 @@ impl<P: Spawn + 'static> Library<P> {
         }
     }
 
+    /// The installed build's record, if it is a later release than `accepted`
+    /// of the same version. What each Windows user's hub has accepted is their
+    /// own, so one that is new to a product may be offered an older release
+    /// than is installed. Read it with the product's lock held.
+    fn newer_installed(
+        machine: &Machine,
+        library: &Path,
+        id: &ProductId,
+        accepted: &AcceptedRelease,
+    ) -> Option<ReleaseRecord> {
+        let offered = accepted.record();
+        installed_record(machine, library, id)
+            .filter(|i| i.channel() == offered.channel() && i.position() > offered.position())
+    }
+
     /// The version comes from files any local user can change, so this checks
     /// again that the player may have it and that this PC can run it.
     async fn reinstall_for_repair(
@@ -2403,6 +2463,11 @@ impl<P: Spawn + 'static> Library<P> {
         }
         let machine = self.machine(setup);
         let lock = machine.lock(id).map_err(|e| Failure::from(&e))?;
+        // As for an install. The repair needs these very files, so it can't
+        // leave it at the newer build.
+        if Self::newer_installed(&machine, library, id, &accepted).is_some() {
+            return Err(UiError::new(ErrorKind::Other, ONLY_OLDER).into());
+        }
         let staging = machine
             .prepare_staging(&lock, library)
             .map_err(|e| Failure::from(&e))?;
@@ -2686,6 +2751,7 @@ impl<P: Spawn + 'static> Library<P> {
     fn release_play(&self, product: &str) {
         if let Some(entry) = self.entries().get_mut(product) {
             entry.launching = false;
+            entry.ending = false;
             entry.start_cancel = None;
         }
         self.job_finished.notify_one();
@@ -2780,6 +2846,9 @@ impl<P: Spawn + 'static> Library<P> {
     }
 }
 
+/// How long a closing hub waits for a refused product to be gone. It has no
+/// pass, and one that is stuck in Windows mustn't keep the hub open.
+const LAST_ENDING: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// How long a refused product gets to exit by itself.
 const REFUSED_GRACE: Duration = Duration::from_secs(10);
 
@@ -2831,6 +2900,7 @@ impl<P: Spawn + 'static> Play<P> {
         }
         let entry = entries.entry(self.product.clone()).or_default();
         entry.launching = launching;
+        entry.ending = false;
         entry.start_cancel = launching.then(|| self.cancel.clone());
         entry.state = Some(state);
         self.hub
@@ -2954,6 +3024,10 @@ impl<P: Spawn + 'static> Play<P> {
     /// Sees a product without a pass out. It exits by itself; one that doesn't
     /// is stopped, at once if the hub is closing.
     fn end_refused(&self, machine: &Machine, mut launched: Launched) {
+        if let Some(entry) = self.hub.entries().get_mut(&self.product) {
+            entry.ending = true;
+        }
+        self.hub.job_finished.notify_one();
         let until = Instant::now() + REFUSED_GRACE;
         while Instant::now() < until
             && !self.hub.is_closing()
@@ -2983,8 +3057,15 @@ impl<P: Spawn + 'static> Play<P> {
             {
                 entry.state = None;
             }
+            // In one step with the state: the next start may claim the product
+            // the moment this lets go.
+            if let Some(entry) = entries.get_mut(&self.product) {
+                entry.launching = false;
+                entry.ending = false;
+                entry.start_cancel = None;
+            }
         }
-        self.hub.release_play(&self.product);
+        self.hub.job_finished.notify_one();
         self.hub.refresh(&self.product, true);
         self.hub.after_play(self.product);
     }

@@ -771,6 +771,25 @@ fn a_hub_that_closes_during_a_start_starts_nothing() {
     assert!(!lib.entries()[PRODUCT].launching);
 }
 
+/// Only a product that was refused and is stuck may be left behind: any other
+/// start could still run its product after the hub has gone.
+#[test]
+fn a_closing_hub_leaves_only_a_refused_product_behind() {
+    let world = World::new("update-closing-stuck");
+    let (lib, _) = outdated(&world);
+    lib.products();
+    lib.entries().get_mut(PRODUCT).unwrap().launching = true;
+    rt().block_on(async {
+        let mut close = std::pin::pin!(lib.shutdown());
+        let waited = tokio::time::timeout(LAST_ENDING * 2, &mut close).await;
+        assert!(waited.is_err(), "the start could still run something");
+        lib.entries().get_mut(PRODUCT).unwrap().ending = true;
+        lib.job_finished.notify_one();
+        let closed = tokio::time::timeout(LAST_ENDING * 5, close).await;
+        assert!(closed.unwrap());
+    });
+}
+
 /// It has no pass yet, so it is closed at once rather than given its time.
 #[test]
 fn a_hub_that_closes_ends_a_product_waiting_for_its_pass() {
@@ -783,6 +802,129 @@ fn a_hub_that_closes_ends_a_product_waiting_for_its_pass() {
     assert!(begun.elapsed() < Duration::from_secs(4));
     let id = ProductId::parse(PRODUCT).unwrap();
     assert!(!c.lib.launcher.running().is_running(&id));
+}
+
+/// The repair can't get this build's own parts or proof, so it would install
+/// the current release, which this user's hub thinks is an older one.
+#[test]
+fn a_repair_never_brings_an_older_release_back() {
+    for broken in ["a part", "the proof"] {
+        let mut world = World::new("update-repair-second-user");
+        let old = world.root.join("old");
+        world.copy_publish(&old);
+        let (lib, _) = outdated(&world);
+        check(&lib);
+        wait_for_label(&lib, "1.0.1");
+        drop(lib);
+
+        std::fs::remove_dir_all(&world.publish).unwrap();
+        copy(&old, &world.publish);
+        let trust = world.root.join("trust-2");
+        std::fs::create_dir_all(&trust).unwrap();
+        world.setup.trust = crate::trust_store::HubTrustStore::development(trust);
+        let builds = world.library.join(PRODUCT).join("builds");
+        let build = builds.join("build-1.0.1");
+        std::fs::remove_file(match broken {
+            "a part" => build.join("data").join("greeting.txt"),
+            _ => build.join(".hub").join("release.sig"),
+        })
+        .unwrap();
+
+        let (lib, _, _) = library(&world, MemoryStore::new());
+        lib.products();
+        let (target, run) = lib.start_repair(PRODUCT).unwrap();
+        rt().block_on(lib.clone().run_repair(PRODUCT.into(), target, run));
+        let after = state(&lib);
+        let ProductState::Failed { error, .. } = after else {
+            panic!("{broken}: {after:?}");
+        };
+        assert_eq!(error.message, ONLY_OLDER);
+        assert_eq!(label(&lib).as_deref(), Some("1.0.1"));
+        assert!(!builds.join("2026.12.19-0001").exists());
+    }
+}
+
+#[test]
+fn no_update_goes_in_while_the_product_is_open_elsewhere() {
+    let world = World::new("update-open-elsewhere");
+    let (lib, _) = outdated(&world);
+    lib.opened_elsewhere.store(true, Ordering::Relaxed);
+    check(&lib);
+    assert!(lib.entries()[PRODUCT].job.is_none());
+    assert_eq!(view(&lib).update.as_deref(), Some("1.0.1"));
+
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
+    rt().block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+    let after = state(&lib);
+    let ProductState::Failed { error, .. } = after else {
+        panic!("{after:?}");
+    };
+    assert_eq!(error.kind, ErrorKind::InUse);
+    assert_eq!(label(&lib).as_deref(), Some("1.0.0"));
+    assert_eq!(staged(&world), 0, "nothing is downloaded beside it");
+
+    lib.opened_elsewhere.store(false, Ordering::Relaxed);
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
+    rt().block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+    assert_eq!(label(&lib).as_deref(), Some("1.0.1"));
+}
+
+/// The release can change between the check and the download.
+#[test]
+fn cancelling_is_about_the_build_that_was_downloading() {
+    let world = World::new("update-cancelled-other");
+    let (lib, _) = outdated(&world);
+    lib.set_auto_update(PRODUCT, false).unwrap();
+    check(&lib);
+    lib.save_settings(|s| s.auto_update.clear());
+    world.publish_update(3, "1.0.2");
+    let started = lib.start_install(PRODUCT, None, None, None).unwrap();
+    stop_after_download(&lib, started, JobKind::Install);
+    rt().block_on(lib.cancel(PRODUCT)).unwrap();
+    check(&lib);
+    assert!(lib.entries()[PRODUCT].job.is_none());
+    assert_eq!(label(&lib).as_deref(), Some("1.0.0"));
+    assert_eq!(view(&lib).update.as_deref(), Some("1.0.2"));
+}
+
+#[test]
+fn cancelling_an_older_download_doesnt_hold_back_the_next_build() {
+    let world = World::new("update-cancelled-older");
+    let (lib, _) = outdated(&world);
+    let started = lib.start_install(PRODUCT, None, None, None).unwrap();
+    stop_after_download(&lib, started, JobKind::Install);
+    world.publish_update(3, "1.0.2");
+    check(&lib);
+    assert_eq!(view(&lib).update.as_deref(), Some("1.0.2"));
+    rt().block_on(lib.cancel(PRODUCT)).unwrap();
+    check(&lib);
+    wait_for_label(&lib, "1.0.2");
+}
+
+/// The installed build may not be the current release any more.
+#[test]
+fn another_hubs_check_leaves_a_stopped_repair() {
+    let world = World::new("update-staging-repair");
+    let (lib, _) = outdated(&world);
+    lib.products();
+    damage(&world);
+    let started = lib.start_repair(PRODUCT).unwrap();
+    stop_after_download(&lib, started, JobKind::Repair);
+    // What the repair had received when it was stopped.
+    let id = ProductId::parse(PRODUCT).unwrap();
+    let setup = lib.setup().unwrap();
+    let record = installed_record(&lib.machine(setup), &world.library, &id).unwrap();
+    let folder = world
+        .staging()
+        .join(record.descriptor().blake3().to_string());
+    std::fs::create_dir_all(&folder).unwrap();
+
+    let (other, _, _) = library(&world, MemoryStore::new());
+    other.set_auto_update(PRODUCT, false).unwrap();
+    std::fs::create_dir_all(world.staging().join("0".repeat(64))).unwrap();
+    check(&other);
+    assert!(folder.exists());
+    assert_eq!(staged(&world), 1, "what nothing will use is gone");
 }
 
 /// The product was started before this hub was, so only its open files tell.

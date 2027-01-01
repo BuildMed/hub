@@ -13,6 +13,7 @@
 //! A check also clears `staging\` of what nothing will use again, such as a
 //! stopped download of a build that has been replaced.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,7 +24,7 @@ use hub_engine::launch::{Spawn, installed_record};
 use hub_engine::trust::AcceptedRelease;
 
 use super::{
-    Availability, Entry, Failure, INSTALLABLE, JobKind, Library, Place, ProductState, Start, Stop,
+    Availability, Entry, Failure, INSTALLABLE, JobKind, Library, ProductState, Start, Stop,
     UiError, Version,
 };
 use crate::config::Setup;
@@ -51,12 +52,23 @@ impl Entry {
         self.installed_version.as_ref().map(|i| i.version)
     }
 
-    /// Notes that the player cancelled an install of `version`, which left
-    /// `places`: if that was an update, it doesn't start again by itself.
-    pub(super) fn cancelled(&mut self, kind: JobKind, version: Version, places: &[Place]) {
-        if kind == JobKind::Install && self.on() == Some(version) {
-            let update = self.update.as_ref().map(|u| u.descriptor);
-            self.skipped = update.or(places.last().map(|p| p.1)).or(self.skipped);
+    /// Notes that the player cancelled an install of `version`: if that was an
+    /// update, it doesn't start again by itself. `release` is the build it was
+    /// downloading, which may not be the one that was offered.
+    pub(super) fn cancelled(
+        &mut self,
+        kind: JobKind,
+        version: Version,
+        release: Option<Blake3Digest>,
+    ) {
+        if kind != JobKind::Install || self.on() != Some(version) {
+            return;
+        }
+        let offered = self.update.as_ref().map(|u| u.descriptor);
+        self.skipped = release.or(offered).or(self.skipped);
+        // Until the next check says which of the two is the current one.
+        if offered != self.skipped {
+            self.update = None;
         }
     }
 
@@ -239,7 +251,7 @@ impl<P: Spawn + 'static> Library<P> {
                 _ => return false,
             }
         };
-        if self.in_use(setup, &library, id).await {
+        if self.in_use(setup, &library, id).await != Some(false) {
             return false;
         }
         let claimed = self.claim(
@@ -348,6 +360,10 @@ impl<P: Spawn + 'static> Library<P> {
         // What can't be removed now is tried again at the next check.
         let _ = tokio::task::spawn_blocking(move || {
             let lock = machine.lock(&id)?;
+            // A repair of the installed build, which may be another hub's.
+            let installed = |library: &PathBuf| installed_record(&machine, library, &id);
+            let records: Vec<_> = libraries.iter().filter_map(installed).collect();
+            keep.extend(records.iter().map(|r| r.descriptor().blake3()));
             libraries
                 .iter()
                 .try_for_each(|library| machine.collect_staging(&lock, library, &keep).map(drop))
