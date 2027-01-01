@@ -112,7 +112,10 @@ async fn one_pass_serves_every_request_until_it_is_old_refused_or_forgotten() {
     let passes = Passes::new(counting.clone());
     let (stable, development) = (track("stable"), track("development"));
     let get = async |track: &Track, refused: Option<&HeaderValue>| {
-        passes.header(track, refused).await.unwrap()
+        passes
+            .header(track, passes.holder(), refused)
+            .await
+            .unwrap()
     };
     let (a, b, c) = tokio::join!(
         get(&development, None),
@@ -168,7 +171,7 @@ async fn download(error: PassError, lasts: Duration) -> (usize, usize) {
     let track = track("development");
     let job = async || {
         for wait in [1, 2, 4, 8, 16, 0] {
-            if passes.header(&track, None).await.is_ok() {
+            if passes.header(&track, passes.holder(), None).await.is_ok() {
                 return 1;
             }
             tokio::time::sleep(Duration::from_secs(wait)).await;
@@ -192,4 +195,68 @@ async fn an_outage_costs_a_few_requests_and_no_burst() {
     let (got, asked) = download(down(), Duration::from_secs(3600)).await;
     assert_eq!(got, 0);
     assert!(asked <= 5, "{asked}");
+}
+
+/// A refusal ends a download, so its parallel requests needn't each hear it
+/// from the portal. Whoever tries again later asks anew.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_answers_those_that_wait_and_nobody_later() {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let passes = Passes::new(Failing {
+        error: NoPass::NoLicence.into(),
+        until: Instant::now() + Duration::from_millis(150),
+        asked: asked.clone(),
+    });
+    let track = track("development");
+    let get = || passes.header(&track, passes.holder(), None);
+    let (a, b, c, d) = tokio::join!(get(), get(), get(), get());
+    for answer in [a, b, c, d] {
+        assert_eq!(answer, Err(NoPass::NoLicence.into()));
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    assert!(get().await.is_ok(), "the player got a licence meanwhile");
+}
+
+/// Wherever a request waits, a sign-out ends it: with the next account signed
+/// in, the source would hand out that account's pass.
+#[tokio::test(start_paused = true)]
+async fn a_sign_out_ends_every_request_that_waits() {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let failing = |lasts| Failing {
+        error: PassError::RateLimited,
+        until: Instant::now() + lasts,
+        asked: asked.clone(),
+    };
+    let track = track("development");
+    let ended = Err(NoPass::SignInRequired.into());
+
+    // One asks the portal, and one waits for its answer.
+    let passes = Passes::new(failing(Duration::ZERO));
+    let (a, b, ()) = tokio::join!(
+        passes.header(&track, passes.holder(), None),
+        passes.header(&track, passes.holder(), None),
+        async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            passes.clear();
+        }
+    );
+    assert_eq!((&a, &b), (&ended, &ended));
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+    // Nor does a download go on with the next account's passes.
+    let last = passes.holder();
+    passes.clear();
+    assert!(passes.header(&track, passes.holder(), None).await.is_ok());
+    assert_eq!(passes.header(&track, last, None).await, ended);
+
+    // One waits for the portal's rate limit to pass.
+    let passes = Passes::new(failing(Duration::from_secs(10)));
+    assert!(passes.header(&track, passes.holder(), None).await.is_err());
+    let before = asked.load(Ordering::SeqCst);
+    let (a, ()) = tokio::join!(passes.header(&track, passes.holder(), None), async {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        passes.clear();
+    });
+    assert_eq!(a, ended);
+    assert_eq!(asked.load(Ordering::SeqCst), before, "nothing was asked");
 }

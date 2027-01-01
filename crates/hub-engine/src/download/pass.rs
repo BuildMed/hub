@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use reqwest::StatusCode;
@@ -122,42 +122,69 @@ struct Slot {
 /// The passes in use, one for each product and track.
 pub struct Passes {
     source: Box<dyn PassSource>,
-    held: Mutex<HashMap<String, Arc<Slot>>>,
+    account: Mutex<OfAccount>,
 }
+
+/// What belongs to the account that is signed in now.
+#[derive(Default)]
+struct OfAccount {
+    slots: HashMap<String, Arc<Slot>>,
+    now: PassHolder,
+}
+
+/// Which account a download is for, by how many have signed out before it.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct PassHolder(u64);
 
 impl Passes {
     pub fn new(source: impl PassSource + 'static) -> Self {
         Self {
             source: Box::new(source),
-            held: Mutex::default(),
+            account: Mutex::default(),
         }
     }
 
-    /// Forgets every pass: the account has signed out. One being fetched just
-    /// now is used for the request that wanted it and then dropped.
-    pub fn clear(&self) {
-        self.held
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clear();
+    fn account(&self) -> MutexGuard<'_, OfAccount> {
+        self.account.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The header for a request for `track`. `refused` is one the Worker has
-    /// just refused, so it isn't given again.
+    /// Who is signed in now, for the requests of a download that starts.
+    pub(super) fn holder(&self) -> PassHolder {
+        self.account().now
+    }
+
+    /// Forgets every pass: the account has signed out. Its downloads get no
+    /// more, whoever signs in next.
+    pub fn clear(&self) {
+        let mut account = self.account();
+        account.slots.clear();
+        account.now.0 += 1;
+    }
+
+    fn still(&self, holder: PassHolder) -> Result<(), SourceError> {
+        if self.holder() != holder {
+            return Err(NoPass::SignInRequired.into());
+        }
+        Ok(())
+    }
+
+    /// The header for a request for `track`, for `holder` alone. `refused` is
+    /// one the Worker has just refused, so it isn't given again.
     pub(super) async fn header(
         &self,
         track: &Track,
+        holder: PassHolder,
         refused: Option<&HeaderValue>,
     ) -> Result<HeaderValue, SourceError> {
         let slot = {
-            let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut account = self.account();
             let name = format!("{}/{}", track.product, track.name());
-            Arc::clone(held.entry(name).or_default())
+            Arc::clone(account.slots.entry(name).or_default())
         };
-        // Whoever comes first asks; the others wait and share a pass, or a
-        // failure that may pass. After a refusal the download stops anyway.
+        // Whoever comes first asks; the others wait and share the answer.
         let before = slot.answers.load(Ordering::SeqCst);
         let mut held = slot.held.lock().await;
+        self.still(holder)?;
         let shared = slot.answers.load(Ordering::SeqCst) != before;
         match &*held {
             Held::Pass(header, until) if Some(header) != refused && Instant::now() < *until => {
@@ -166,6 +193,7 @@ impl Passes {
             Held::Failed(error, _) if shared => return Err(error.clone().into()),
             Held::Failed(PassError::RateLimited, until) => {
                 tokio::time::sleep_until(*until).await;
+                self.still(holder)?;
             }
             Held::Failed(error, until) if Instant::now() < *until => {
                 return Err(error.clone().into());
@@ -176,15 +204,17 @@ impl Passes {
         let asked = Instant::now();
         let answer = self.source.issue(track).await;
         slot.answers.fetch_add(1, Ordering::SeqCst);
+        self.still(holder)?;
         match answer {
             Ok(DownloadPass(header)) => {
                 *held = Held::Pass(header.clone(), asked + USED_FOR);
                 Ok(header)
             }
-            // Not kept: the player may get a licence and try again at once.
-            Err(PassError::No(why)) => Err(why.into()),
             Err(error) => {
                 let wait = match error {
+                    // For those already waiting only: the player may get a
+                    // licence and try again at once.
+                    PassError::No(_) => Duration::ZERO,
                     PassError::RateLimited => RATE_LIMITED_FOR,
                     _ => FAILED_FOR,
                 };

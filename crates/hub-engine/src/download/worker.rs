@@ -25,7 +25,7 @@ use thiserror::Error;
 
 use super::Track;
 use super::key::TesterKey;
-use super::pass::{NoPass, Passes};
+use super::pass::{NoPass, PassHolder, Passes};
 use super::source::{ObjectKey, Source, SourceError, quota_resume_at};
 
 /// The header every reply written by the Worker carries.
@@ -46,7 +46,7 @@ pub enum WorkerConfigError {
 /// What a request is allowed by.
 enum Credential {
     Key(HeaderValue),
-    Pass(Arc<Passes>, Track),
+    Pass(Arc<Passes>, PassHolder, Track),
 }
 
 /// Fetches objects from the download Worker, with a tester key or with the
@@ -77,13 +77,14 @@ impl WorkerSource {
     }
 
     /// A source for the objects of `track` alone, allowed by the signed-in
-    /// account's licence.
+    /// account's licence. Once that account signs out, it fetches no more.
     pub fn with_passes(
         origin: &str,
         passes: Arc<Passes>,
         track: Track,
     ) -> Result<Self, WorkerConfigError> {
-        Self::with(origin, Credential::Pass(passes, track))
+        let holder = passes.holder();
+        Self::with(origin, Credential::Pass(passes, holder, track))
     }
 
     fn with(origin: &str, credential: Credential) -> Result<Self, WorkerConfigError> {
@@ -102,7 +103,9 @@ impl WorkerSource {
         loop {
             let authorization = match &self.credential {
                 Credential::Key(key) => key.clone(),
-                Credential::Pass(passes, track) => passes.header(track, refused.as_ref()).await?,
+                Credential::Pass(passes, holder, track) => {
+                    passes.header(track, *holder, refused.as_ref()).await?
+                }
             };
             let mut request = self
                 .client
