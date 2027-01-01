@@ -18,6 +18,8 @@
 
 ### Where the keys live
 
+**Replaced on 2026-12-30 by [ADR 0006](0006-key-custody.md):** four keys, kept in 1Password, each with its own password.
+
 - **Storage:** each private key is password-protected and kept on removable media that the owner's signing PC uses only while signing, with the network unplugged.
 - **Backups:** the owner's password manager holds a backup of each encrypted key.
 - **Restore test:** a restore is tested before the first release.

@@ -42,8 +42,8 @@ holds are adopted with their stored encoding, every object is created with If-No
 and read back, and the release record goes last. `upload` does the same for a track already
 published locally. --usage is the account's usage from Cloudflare's analytics (a usage JSON
 file, or the README's GraphQL answer); anything that would cross the budget is refused.
---evidence is the public folder hub-keys wrote (roots/, key-auth.json and .sig); without it
-they are read from the output folder.
+--evidence is the public folder hub-keys wrote, the repo's keys/ folder; without it the roots and
+the key's authorisation are read from the output folder.
 
 R2 credentials are read from HUB_R2_ENDPOINT, HUB_R2_ACCESS_KEY_ID and
 HUB_R2_SECRET_ACCESS_KEY (and HUB_R2_BUCKET), or from a NAME=value file given by

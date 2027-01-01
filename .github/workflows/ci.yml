@@ -141,6 +141,17 @@ jobs:
       # On Linux, native Clippy and tests now use the real UI bundle when the UI crate exists.
       - name: cargo clippy (native)
         run: bash scripts/ci-rust.sh clippy-native
+      # hub-keys has the ordinary age program make the backup key; its test opens a real backup. A developer tool
+      # (BSD-3-Clause) that never ships. Without it the test is skipped, so this job says it must be there.
+      - name: age 1.4.0
+        if: runner.os == 'Linux'
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/age.tar.gz" \
+            https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-linux-amd64.tar.gz
+          echo "63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd  $RUNNER_TEMP/age.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/age.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/age" >> "$GITHUB_PATH"
+          echo "HUB_KEYS_NEEDS_AGE=1" >> "$GITHUB_ENV"
       - name: cargo test
         run: bash scripts/ci-rust.sh test
 
