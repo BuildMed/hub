@@ -10,13 +10,19 @@ use super::*;
 struct Portal {
     refuses: Arc<Mutex<Option<NoPass>>>,
     asked: Arc<Mutex<Vec<String>>>,
+    /// Holds the next answer back until it is told to give it.
+    gate: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
 }
 
 impl PassSource for Portal {
     fn issue<'a>(&'a self, track: &'a Track) -> Asked<'a, DownloadPass, PassError> {
         self.asked.lock().unwrap().push(track.name());
         let refuses = *self.refuses.lock().unwrap();
+        let gate = self.gate.lock().unwrap().take();
         Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.notified().await;
+            }
             match refuses {
                 Some(why) => Err(why.into()),
                 None => Ok(DownloadPass::parse("down.load.pass").unwrap()),
@@ -43,7 +49,8 @@ fn licensed(world: &World, keys: MemoryStore) -> (Arc<Library<Recorder>>, Portal
         .with_elevation(|| Ok(Elevation::Standard))
         .with_checked(vec![ProductId::parse(PRODUCT).unwrap()]);
     let issuer = Issuer {
-        signed_in: true,
+        signed_in: AtomicBool::new(true),
+        gate: Mutex::default(),
         answer: None,
         once: false,
         asked: Mutex::default(),
@@ -84,6 +91,31 @@ fn a_licence_is_enough_to_install() {
     assert_eq!(*portal.asked.lock().unwrap(), [platform.clone(), platform]);
 }
 
+/// It ends with the account it was for, and the next one isn't told that its
+/// sign-in has ended.
+#[test]
+fn a_download_that_ends_late_says_nothing_to_the_next_account() {
+    let (world, _server) = served("pass-late");
+    let (lib, portal) = licensed(&world, MemoryStore::new());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *portal.gate.lock().unwrap() = Some(gate.clone());
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
+    rt().block_on(async {
+        let install = lib.clone().run_install(PRODUCT.into(), target, run);
+        tokio::join!(install, async {
+            while portal.asked.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            lib.signed_out();
+            lib.set_licences(None);
+            lib.set_licences(Some(licence()));
+            gate.notify_one();
+        });
+    });
+    assert_eq!(state(&lib), ProductState::NotInstalled);
+    install(&lib, Version::Release);
+}
+
 #[test]
 fn a_saved_tester_key_still_goes_first() {
     let (world, server) = served("pass-key");
@@ -101,7 +133,7 @@ fn an_account_without_a_pass_is_told_why() {
     let (lib, portal) = licensed(&world, MemoryStore::new());
     for (why, kind) in [
         (NoPass::NoLicence, ErrorKind::Licence),
-        (NoPass::DevelopmentNotIncluded, ErrorKind::Licence),
+        (NoPass::DevelopmentNotIncluded, ErrorKind::NotIncluded),
         (NoPass::SignInRequired, ErrorKind::SignIn),
         (NoPass::ClockWrong, ErrorKind::LicenceCheck),
         (NoPass::NotAccepted, ErrorKind::LicenceCheck),

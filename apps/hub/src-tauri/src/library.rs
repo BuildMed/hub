@@ -365,7 +365,7 @@ fn no_pass(why: NoPass) -> UiError {
     use ErrorKind as K;
     match why {
         NoPass::NoLicence => UiError::new(K::Licence, NO_LICENCE),
-        NoPass::DevelopmentNotIncluded => UiError::new(K::Licence, NOT_INCLUDED),
+        NoPass::DevelopmentNotIncluded => UiError::new(K::NotIncluded, NOT_INCLUDED),
         NoPass::SignInRequired => UiError::new(
             K::SignIn,
             "Your sign-in has ended. Sign in again, then try again.",
