@@ -28,6 +28,7 @@ use hub_engine::id::ProductId;
 use hub_engine::install::fs::{Fs, FsError, OsFs};
 use hub_engine::launch::Portal;
 use hub_engine::launch::pass::PassIssuer;
+use hub_engine::licences::{self, LicenceSource};
 use hub_engine::sign_in::{SignInError, Supabase};
 use hub_engine::trust::Embedded;
 use serde::Deserialize;
@@ -64,6 +65,13 @@ pub fn pass_issuer(login: &crate::sign_in::Login) -> Option<Arc<dyn PassIssuer>>
     Some(Arc::new(portal))
 }
 
+/// Where the account's licences come from. `None` in a build without accounts.
+pub fn licence_source(login: &crate::sign_in::Login) -> Option<Arc<dyn LicenceSource>> {
+    let account = login.as_ref().ok()?;
+    let portal = licences::Portal::new(PORTAL_API, PORTAL_KEY, account.clone()).ok()?;
+    Some(Arc::new(portal))
+}
+
 /// Where products come from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceConfig {
@@ -83,8 +91,8 @@ pub struct Setup {
     pub state: PathBuf,
     pub embedded: Embedded,
     pub trust: HubTrustStore,
-    /// Products whose Development version this player may install. Only a
-    /// development config fills it, until licences do (#88).
+    /// Products whose Development version may be installed without a licence.
+    /// Only a development config fills it.
     pub development: Vec<String>,
     /// Products to give the launch check besides those that always have it.
     /// Only a development config fills it, to try the check with a small one.

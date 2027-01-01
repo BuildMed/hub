@@ -17,12 +17,13 @@ use leptos::ev;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 
-use crate::account::{Account, AccountSettings};
+use crate::account::{Account, AccountSettings, Phase};
 use crate::bridge::{self, DownloadPrefs, HubError, LibraryInfo, Prefs};
 use crate::demo::{self, Data};
 use crate::focus_by_id;
 use crate::format;
 use crate::install::Shell;
+use crate::licences::{LicenceSettings, Licences};
 use crate::products;
 use crate::tester_key::TesterKeyField;
 
@@ -60,7 +61,7 @@ pub const SECTIONS: [Section; 5] = [
     Section {
         key: "account",
         name: "Account",
-        summary: "Your BuildMed account on this PC, and tester access.",
+        summary: "Your BuildMed account, your licences and tester access.",
     },
     Section {
         key: "about",
@@ -230,7 +231,7 @@ pub fn SettingsView(
                             "launcher" => {
                                 view! { <LauncherSection shell=shell prefs=prefs /> }.into_any()
                             }
-                            "account" => view! { <AccountSection account=account /> }.into_any(),
+                            "account" => view! { <AccountSection account=account licences=shell.licences /> }.into_any(),
                             _ => view! { <AboutSection prefs=prefs /> }.into_any(),
                         };
                         view! {
@@ -880,10 +881,13 @@ fn LauncherSection(shell: Shell, prefs: RwSignal<Load<Prefs>>) -> impl IntoView 
 // ---- Account ----
 
 #[component]
-fn AccountSection(account: Account) -> impl IntoView {
+fn AccountSection(account: Account, licences: Licences) -> impl IntoView {
     view! {
         <div class="settings__group">
-            <AccountSettings account=account />
+            <AccountSettings account=account email=licences.email />
+            <Show when=move || account.phase() == Phase::SignedIn>
+                <LicenceSettings licences=licences />
+            </Show>
             <TesterKeyField />
         </div>
     }

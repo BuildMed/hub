@@ -11,6 +11,7 @@ mod confirm;
 mod demo;
 mod format;
 mod install;
+mod licences;
 mod manage;
 mod panic_place;
 mod products;
@@ -53,6 +54,21 @@ fn App() -> impl IntoView {
     // Signed out, the whole window below the title bar is the sign-in
     // screen (#120). A build without accounts keeps the tester flow.
     let account = Account::new(shell);
+    let licences = shell.licences;
+    if shell.demo.get_untracked().is_some() {
+        Effect::new(move |_| {
+            if let Some((data, state)) = shell.demo.get() {
+                licences.show_demo(data, &state);
+            }
+        });
+    } else {
+        licences.follow();
+        let phase = Memo::new(move |_| account.phase());
+        Effect::new(move |_| match phase.get() {
+            account::Phase::SignedIn => licences.read_email(),
+            _ => licences.forget_email(),
+        });
+    }
     let gate = Memo::new(move |_| match account.phase() {
         account::Phase::Checking => Gate::Checking,
         phase if phase.is_open() => Gate::Open,

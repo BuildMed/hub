@@ -446,25 +446,108 @@ fn a_version_the_player_cant_have_is_refused_whatever_the_webview_asks() {
         (view.versions.release, view.versions.development)
     };
     use Availability as A;
-    assert_eq!(versions("medsim"), (A::NotYet, A::NotIncluded));
+    // This library has no accounts, so nobody has a licence.
+    assert_eq!(versions("medsim"), (A::NotYet, A::NoLicence));
     assert_eq!(versions(PRODUCT), (A::Available, A::NotIncluded));
     for (product, version, message) in [
         ("medsim", Some(Version::Release), NOT_YET),
-        ("medsim", Some(Version::Development), NOT_INCLUDED),
+        ("medsim", Some(Version::Development), NO_LICENCE),
         // Unasked, MedSim means Development until it has a Release.
-        ("medsim", None, NOT_INCLUDED),
+        ("medsim", None, NO_LICENCE),
         (PRODUCT, Some(Version::Development), NOT_INCLUDED),
     ] {
+        let kind = match message {
+            NOT_YET => ErrorKind::Unavailable,
+            NOT_INCLUDED => ErrorKind::NotIncluded,
+            _ => ErrorKind::Licence,
+        };
         let offer = rt()
             .block_on(lib.offer(product, version, None))
             .unwrap_err();
         let start = lib.start_install(product, version, None, None).unwrap_err();
         for error in [offer, start] {
-            assert_eq!(error.kind, ErrorKind::Unavailable);
+            assert_eq!(error.kind, kind);
             assert_eq!(error.message, message);
         }
     }
     assert!(!world.library.join("medsim").exists());
+}
+
+/// What a product with the launch check offers follows the account's licences.
+#[test]
+fn a_licence_decides_what_can_be_installed() {
+    use Availability as A;
+    let world = World::new("licences");
+    let c = checked(&world, &[], None);
+    let versions = |product: &str| {
+        let views = c.lib.products();
+        let view = views.into_iter().find(|v| v.product == product).unwrap();
+        (view.versions.release, view.versions.development)
+    };
+    let refused = |version| {
+        let error = c.lib.start_install(PRODUCT, Some(version), None, None);
+        error.err().map(|e| e.kind)
+    };
+    let licence = |product: &str, development, ends_at, revoked| Licence {
+        product: product.into(),
+        development,
+        ends_at,
+        revoked,
+    };
+    let now = unix_now() as i64;
+
+    // Not read yet: nothing is promised, and trying again may help.
+    assert_eq!(versions(PRODUCT), (A::Unchecked, A::Unchecked));
+    assert_eq!(refused(Version::Release), Some(ErrorKind::LicenceCheck));
+    for (licences, expected) in [
+        (vec![], (A::NoLicence, A::NoLicence)),
+        (
+            vec![licence(PRODUCT, false, None, false)],
+            (A::Available, A::NotIncluded),
+        ),
+        (
+            vec![licence(PRODUCT, true, Some(now + 1000), false)],
+            (A::Available, A::Available),
+        ),
+        // Over, taken back, or for something else.
+        (
+            vec![licence(PRODUCT, true, Some(now), false)],
+            (A::NoLicence, A::NoLicence),
+        ),
+        (
+            vec![licence(PRODUCT, true, None, true)],
+            (A::NoLicence, A::NoLicence),
+        ),
+        (
+            vec![licence("medsim", true, None, false)],
+            (A::NoLicence, A::NoLicence),
+        ),
+    ] {
+        c.shown();
+        c.lib.set_licences(Some(licences));
+        assert!(!c.views.lock().unwrap().is_empty(), "the webview hears it");
+        assert_eq!(versions(PRODUCT), expected);
+        for (version, availability) in [
+            (Version::Release, expected.0),
+            (Version::Development, expected.1),
+        ] {
+            let kind = match availability {
+                A::Available => continue,
+                A::NotIncluded => ErrorKind::NotIncluded,
+                _ => ErrorKind::Licence,
+            };
+            assert_eq!(refused(version), Some(kind));
+        }
+    }
+    // The webview knows one kind for both.
+    let kind = serde_json::to_value(ErrorKind::NotIncluded).unwrap();
+    assert_eq!(kind, "licence");
+    // A licence for MedSim doesn't make its Release exist.
+    assert_eq!(versions("medsim"), (A::NotYet, A::Available));
+    // Signed out: nothing is known about whoever signs in next.
+    c.lib.set_licences(None);
+    assert_eq!(versions(PRODUCT), (A::Unchecked, A::Unchecked));
+    assert_eq!(c.lib.licensed_products(), ["medsim", PRODUCT]);
 }
 
 #[test]
@@ -1636,6 +1719,27 @@ fn a_quota_timer_cant_resume_after_cancel_or_a_newer_run() {
     );
 }
 
+/// A pause that will never end by itself doesn't say that it will.
+#[test]
+fn a_quota_pause_that_cant_resume_waits_for_the_player() {
+    let world = World::new("quota-refused");
+    let stub = stub(&world.publish, Mode::QuotaOnChunks);
+    let world = world.with_source(SourceConfig::Worker(stub.origin.clone()));
+    let (lib, _, _) = library(&world, keyed());
+    let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
+    rt().block_on(lib.clone().run_install(PRODUCT.into(), target, run));
+    let resumes = || match state(&lib) {
+        ProductState::Paused { resume_at, .. } => resume_at.is_some(),
+        other => panic!("{other:?}"),
+    };
+    lib.stop_waiting(PRODUCT, run + 1);
+    assert!(resumes(), "another run's");
+    lib.stop_waiting(PRODUCT, run);
+    assert!(!resumes());
+    let waits = Library::<Recorder>::waits_for_quota(&lib.entries()[PRODUCT], run);
+    assert!(!waits, "nor is it shown so after a Play");
+}
+
 #[test]
 fn a_quota_pause_still_resumes_by_itself_after_a_play() {
     let world = World::new("quota-play").with_development("2026.12.30-dev", "2.0.0-dev");
@@ -2546,7 +2650,9 @@ impl Spawn for Game {
 
 /// `None` never answers.
 struct Issuer {
-    signed_in: bool,
+    signed_in: AtomicBool,
+    /// Holds the answer back until something arrives.
+    gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     answer: Option<Result<(), Refusal>>,
     /// Answers only the first request.
     once: bool,
@@ -2555,7 +2661,7 @@ struct Issuer {
 
 impl PassIssuer for Issuer {
     fn signed_in(&self) -> bool {
-        self.signed_in
+        self.signed_in.load(Ordering::SeqCst)
     }
     fn issue<'a>(
         &'a self,
@@ -2565,7 +2671,14 @@ impl PassIssuer for Issuer {
         let mut asked = self.asked.lock().unwrap();
         asked.push(request.clone());
         let silent = self.once && asked.len() > 1;
+        let gate = self.gate.lock().unwrap().take();
         Box::pin(async move {
+            while gate
+                .as_ref()
+                .is_some_and(|gate| gate.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty))
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             match self.answer.clone().filter(|_| !silent) {
                 Some(answer) => answer.map(|()| LaunchPass::parse("aa.bb.cc".into()).unwrap()),
                 None => std::future::pending().await,
@@ -2606,7 +2719,8 @@ fn checked_with(
         ..Game::default()
     };
     let issuer = Arc::new(Issuer {
-        signed_in,
+        signed_in: AtomicBool::new(signed_in),
+        gate: Mutex::default(),
         answer,
         once,
         asked: Mutex::default(),
@@ -2731,7 +2845,7 @@ fn every_refusal_is_explained_and_play_stays() {
         (Refusal::NoLicence, ErrorKind::Licence, "no current licence"),
         (
             Refusal::DevelopmentNotIncluded,
-            ErrorKind::Licence,
+            ErrorKind::NotIncluded,
             "includes Development",
         ),
         (Refusal::SignInRequired, ErrorKind::SignIn, "Sign in again"),
@@ -2770,6 +2884,110 @@ fn every_refusal_is_explained_and_play_stays() {
         c.settle();
         assert_eq!(c.starts(), 2);
     }
+}
+
+fn release_licence() -> Licence {
+    Licence {
+        product: PRODUCT.into(),
+        development: false,
+        ends_at: None,
+        revoked: false,
+    }
+}
+
+/// What was said about the licences from before doesn't outlast them.
+#[test]
+fn a_refusal_goes_once_the_licences_change() {
+    for (refusal, kind) in [
+        (Refusal::NoLicence, ErrorKind::Licence),
+        (Refusal::SignInRequired, ErrorKind::SignIn),
+        (Refusal::Offline, ErrorKind::LicenceCheck),
+    ] {
+        let world = World::new("check-changes");
+        let c = checked(&world, &[Act::Refuses], Some(Err(refusal)));
+        c.lib.play(PRODUCT).unwrap();
+        assert_eq!(failed_kind(&c.settle()), kind);
+        // It still holds while there is no licence.
+        c.lib.set_licences(Some(vec![]));
+        let still = matches!(c.state(), ProductState::Failed { .. });
+        assert_eq!(still, kind == ErrorKind::Licence);
+        c.lib.set_licences(Some(vec![release_licence()]));
+        assert!(matches!(c.state(), ProductState::Installed { .. }));
+    }
+    // "No licence" isn't the reason any more once there is one for Release.
+    let world = World::new("check-reason").with_development("2026.12.30-dev", "2.0.0-dev");
+    let mut c = checked(&world, &[Act::Refuses], Some(Err(Refusal::NoLicence)));
+    // The test setup gives Development to everyone.
+    let setup = Arc::get_mut(&mut c.lib).unwrap().setup.as_mut().unwrap();
+    setup.development.clear();
+    c.lib.play(PRODUCT).unwrap();
+    assert_eq!(failed_kind(&c.settle()), ErrorKind::Licence);
+    c.lib.set_licences(Some(vec![release_licence()]));
+    let development = c.lib.versions(PRODUCT).development;
+    assert_eq!(development, Availability::NotIncluded);
+    assert!(matches!(c.state(), ProductState::Installed { .. }));
+    // Any other failure stays.
+    let world = World::new("check-stays");
+    let c = checked(&world, &[Act::Refuses, Act::Refuses], Some(Ok(())));
+    c.lib.play(PRODUCT).unwrap();
+    let kind = failed_kind(&c.settle());
+    assert!(!matches!(kind, ErrorKind::Licence | ErrorKind::SignIn));
+    c.lib.set_licences(Some(vec![release_licence()]));
+    assert_eq!(failed_kind(&c.state()), kind);
+}
+
+/// The account that pressed Play signs out while the portal is being asked,
+/// and the next one's licences are there before the answer.
+#[test]
+fn a_late_refusal_isnt_said_to_the_next_account() {
+    for (refusal, next, shows) in [
+        (Refusal::NoLicence, Some(vec![release_licence()]), None),
+        (Refusal::SignInRequired, Some(vec![release_licence()]), None),
+        (Refusal::Offline, Some(vec![release_licence()]), None),
+        (Refusal::SignInRequired, Some(vec![]), None),
+        // It holds for the next one as well.
+        (Refusal::NoLicence, Some(vec![]), Some(ErrorKind::Licence)),
+        // Nobody has signed in since.
+        (Refusal::SignInRequired, None, Some(ErrorKind::SignIn)),
+    ] {
+        let world = World::new("check-late");
+        let c = checked(&world, &[Act::Refuses], Some(Err(refusal.clone())));
+        let (answer, wait) = std::sync::mpsc::channel();
+        *c.issuer.gate.lock().unwrap() = Some(wait);
+        c.lib.play(PRODUCT).unwrap();
+        c.wait_asked(1);
+        c.lib.signed_out();
+        c.lib.set_licences(None);
+        c.issuer.signed_in.store(next.is_some(), Ordering::SeqCst);
+        c.lib.set_licences(next);
+        answer.send(()).unwrap();
+        let state = c.settle();
+        match shows {
+            Some(kind) => assert_eq!(failed_kind(&state), kind, "{refusal:?}"),
+            None => assert!(
+                matches!(state, ProductState::Installed { .. }),
+                "{refusal:?}: {state:?}"
+            ),
+        }
+    }
+}
+
+/// The next account signs in without a connection, so nothing is known of its
+/// licences. "Sign in again" is done all the same.
+#[test]
+fn a_sign_in_ends_what_asked_for_it() {
+    let world = World::new("check-signs-in");
+    let c = checked(&world, &[Act::Refuses], Some(Err(Refusal::SignInRequired)));
+    c.issuer.signed_in.store(true, Ordering::SeqCst);
+    c.lib.play(PRODUCT).unwrap();
+    c.wait_asked(1);
+    c.issuer.signed_in.store(false, Ordering::SeqCst);
+    c.lib.signed_out();
+    assert_eq!(failed_kind(&c.settle()), ErrorKind::SignIn);
+    c.shown();
+    c.issuer.signed_in.store(true, Ordering::SeqCst);
+    c.lib.signed_in();
+    assert_eq!(c.shown(), ["installed"]);
 }
 
 #[test]
