@@ -984,6 +984,12 @@ fn nothing_is_published_in_the_permissions_last_hour() {
             assert!(error.contains("hub-keys authorise"), "{error}");
         }
     }
+    // The root's last hour, which a new permission can't get past.
+    let public = Snapshot::read(&world.public.borrow()).unwrap();
+    let error = world.run_at(from(&first), None, public.root().expires_at() - 1800);
+    let error = error.unwrap_err().to_string();
+    assert!(error.contains("root ends within the hour"), "{error}");
+    assert!(error.contains("hub-keys renew"), "{error}");
     assert_eq!(world.opened.get(), opened);
     assert_eq!(world.bucket.objects(), objects);
 }

@@ -122,13 +122,21 @@ fn permission(keys: &Snapshot, product: &str, now: u64) -> Result<Permission, Er
         return Err(refuse!("the Development key may not sign {product}"));
     }
     let root = keys.root();
-    for (what, from, until) in [
+    // The root first: no permission outlasts it, so renewing only the
+    // permission wouldn't help then.
+    for (what, from, until, renew) in [
+        (
+            "The root",
+            root.issued_at(),
+            root.expires_at(),
+            "The owner renews it with `hub-keys renew` (docs/keys.md)",
+        ),
         (
             "The Development key's permission",
             auth.issued_at(),
             auth.expires_at(),
+            renew,
         ),
-        ("The root", root.issued_at(), root.expires_at()),
     ] {
         if now < from {
             return Err(refuse!(
