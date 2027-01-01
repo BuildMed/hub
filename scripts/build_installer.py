@@ -5,7 +5,8 @@
     python -I scripts/build_installer.py --release
 
 `--release` builds what players get: with the public addresses and IDs of `apps/hub/release-build.json`, which the hub
-can't download or sign in without, and only from a clean checkout. It fails if one of them isn't in the executable.
+can't download or sign in without, and only from a clean checkout that the build leaves as it was. It fails if one of
+them isn't in the executable.
 
 A plain `cargo tauri build` leaves absolute paths in the executables: every panic location in a dependency names
 Cargo's home folder, which is often inside the user's own. This passes rustc `--remap-path-prefix` for those folders.
@@ -55,6 +56,9 @@ RELEASE_VALUES = {
     "BUILDMED_HUB_SUPABASE_PUBLISHABLE_KEY": r"sb_publishable_[A-Za-z0-9_-]+",
     "BUILDMED_HUB_OAUTH_CLIENT_ID": r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",
 }
+
+# Variables that change what Tauri, Cargo or a build script makes.
+CHANGES_A_BUILD = ("BUILDMED_HUB_", "CARGO_PROFILE_", "CARGO_TARGET_", "TAURI_", "TRUNK_BUILD_")
 
 # The texts the search reads the bytes as, with error handlers that keep every byte countable.
 VIEWS = (
@@ -424,17 +428,23 @@ def release_values() -> dict[str, str]:
     values = json.loads((ROOT / RELEASE).read_text(encoding="utf-8"))
     wrong = {name for name, form in RELEASE_VALUES.items() if not re.fullmatch(form, str(values.get(name)))}
     wrong |= values.keys() - RELEASE_VALUES.keys()
-    if wrong:
-        raise ValueError(f"{RELEASE}: {', '.join(sorted(wrong))}")
-    return values
+    for name in sorted(wrong):
+        # Never the value: it may be a secret that was put there by mistake.
+        print(f"build_installer: {RELEASE}: {name} is missing, unknown or not of its kind", file=sys.stderr)
+    return {} if wrong else values
 
 
 def release_ready() -> bool:
-    """Whether what is built is exactly a commit, with nothing set beside it."""
-    ours = sorted(name for name in os.environ if name.upper().startswith("BUILDMED_HUB_"))
+    """Whether what is built is exactly a commit, with nothing set beside it that changes the build."""
+    ours = sorted(name for name in os.environ if name.upper().startswith(CHANGES_A_BUILD))
     if ours:
-        print(f"build_installer: unset {', '.join(ours)} first: a release takes its values from {RELEASE}", file=sys.stderr)
+        print(f"build_installer: unset {', '.join(ours)} first: a release is built from its commit alone", file=sys.stderr)
         return False
+    return unchanged()
+
+
+def unchanged() -> bool:
+    """Whether the checkout is still exactly the commit."""
     status = subprocess.run(
         ["git", "status", "--porcelain", "--untracked-files=all"], cwd=ROOT, check=True, capture_output=True, text=True
     )
@@ -467,6 +477,8 @@ def build(release: bool = False) -> int:
         if not release_ready():
             return 2
         values = release_values()
+        if not values:
+            return 2
     for files in outputs():
         for path in files:
             path.unlink()
@@ -474,7 +486,14 @@ def build(release: bool = False) -> int:
     flags = [f"--remap-path-prefix={path}={name}" for path, name in folders]
     env = os.environ | values | {"CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags), STARTED: "1"}
     # From apps/hub: at the repo root, the Tauri CLI takes worker/package.json as the frontend.
-    if subprocess.run(["cargo", "tauri", "build"], cwd=ROOT / "apps/hub", env=env).returncode != 0:
+    command = ["cargo", "tauri", "build"]
+    if release:
+        # A lock file that isn't up to date fails, in the UI's build as well, instead of being changed.
+        command += ["--", "--locked"]
+        env["TRUNK_BUILD_LOCKED"] = "true"
+    if subprocess.run(command, cwd=ROOT / "apps/hub", env=env).returncode != 0:
+        return 1
+    if release and not unchanged():
         return 1
     built = outputs()
     if not all(len(files) == 1 for files in built):

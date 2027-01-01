@@ -10,9 +10,15 @@ on:
     paths:
       - .github/workflows/installer.yml
       - apps/hub/release-build.json
+      - apps/hub/Trunk.toml
+      - apps/hub/index.html
+      - apps/hub/src-tauri/build.rs
       - apps/hub/src-tauri/tauri*.conf.json
+      - apps/hub/src-tauri/windows/**
+      - licenses/**
       - scripts/build_installer.py
       - scripts/ci-install-trunk.sh
+      - scripts/licences.py
       - scripts/trunk-versions.sh
 
 permissions: {}
@@ -42,7 +48,11 @@ jobs:
       - name: Rust toolchain
         run: |
           rustup target add wasm32-unknown-unknown
+          rustup component add rust-src rust-docs
           rustc --version
+      # With the very Rust that builds: its standard library ships too, and its notices must be the ones in the installer.
+      - name: Licences of what ships, as a release needs them
+        run: python -I scripts/licences.py check --release
       - name: Trunk and its wasm tools
         run: bash scripts/ci-install-trunk.sh
       - name: Tauri's command-line tool
@@ -51,11 +61,15 @@ jobs:
         env:
           TRUNK_OFFLINE: 'true' # Fail if Trunk needs a tool we didn't verify.
         run: python -I scripts/build_installer.py --release
+      # A release on GitHub gets no spaces in its files' names, so the installer has none from here on.
       - name: Put it together
         run: |
           mkdir out
-          cp target/release/bundle/nsis/*-setup.exe licenses/THIRD-PARTY-NOTICES.txt out/
-          cd out && sha256sum -- * | tee SHA256SUMS
+          setup=$(ls target/release/bundle/nsis/*-setup.exe)
+          name=$(basename "$setup" | tr ' ' '-')
+          cp "$setup" "out/$name"
+          cp licenses/THIRD-PARTY-NOTICES.txt out/
+          cd out && sha256sum "$name" THIRD-PARTY-NOTICES.txt > SHA256SUMS && cat SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name == 'workflow_dispatch'
         with:

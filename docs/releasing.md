@@ -15,7 +15,8 @@ Nobody builds, signs or publishes without the word of the person named. There is
 ## 1. Before a build
 
 - `keys/` on `main` holds the keys that are in use, and `plugins.updater.pubkey` in `tauri.conf.json` is the updater key among them. **A hub trusts the root it was built with for good,** so an installer built before new keys are in place has to be uninstalled and replaced ([`keys.md`](keys.md)).
-- [`apps/hub/release-build.json`](../apps/hub/release-build.json) holds the addresses and IDs that the hub needs to sign in and download. They are all public. Secrets never go there, and the build refuses one that isn't of the right form.
+- [`apps/hub/release-build.json`](../apps/hub/release-build.json) holds the addresses and IDs that the hub needs to sign in and download. They are all public. Secrets never go there, and the build refuses a value that isn't of the right form.
+- `python3 -I scripts/licences.py check --release` passes ([`dependencies.md`](dependencies.md)). The workflow runs it too, with the Rust that builds the installer, and stops if the notices are for another version.
 - The Worker and the account service answer at those addresses.
 - The version in the workspace's `Cargo.toml` is new: a published version is never built again.
 - The owner has approved the tester licence in `docs/legal/tester-eula.md` as it is.
@@ -26,7 +27,7 @@ Run the **Installer** workflow by hand on `main` (`gh workflow run installer.yml
 
 | File | What it is |
 |---|---|
-| `BuildMed Hub_<version>_x64-setup.exe` | The installer. It has no Windows certificate yet, so Windows warns about it |
+| `BuildMed-Hub_<version>_x64-setup.exe` | The installer. It has no Windows certificate yet, so Windows warns about it |
 | `THIRD-PARTY-NOTICES.txt` | The same notices as inside it |
 | `SHA256SUMS`, `attestation.jsonl` | What was built, and GitHub's signed statement of the commit it came from |
 
