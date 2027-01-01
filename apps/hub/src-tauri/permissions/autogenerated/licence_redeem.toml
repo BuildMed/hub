@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-licence-redeem"
+description = "Enables the licence_redeem command without any pre-configured scope."
+commands.allow = ["licence_redeem"]
+
+[[permission]]
+identifier = "deny-licence-redeem"
+description = "Denies the licence_redeem command without any pre-configured scope."
+commands.deny = ["licence_redeem"]

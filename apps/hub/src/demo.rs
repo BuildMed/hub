@@ -11,6 +11,7 @@ use crate::bridge::{
     Offer, Prefs, Status, Step, UninstallReport, Version, Versions,
 };
 use crate::install::{Action, Done};
+use crate::licences;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Data {
@@ -28,7 +29,7 @@ impl Data {
 }
 
 /// The states the switcher offers, by URL key and label.
-pub const STATES: [(&str, &str); 55] = [
+pub const STATES: [(&str, &str); 58] = [
     ("empty", "Empty library"),
     ("not-installed", "Not installed"),
     ("dialog", "Install to"),
@@ -65,6 +66,9 @@ pub const STATES: [(&str, &str); 55] = [
     ("uninstalled", "Uninstalled"),
     // Versions.
     ("not-included", "Development: not in licence"),
+    ("no-licence", "No licence"),
+    ("licence-ended", "Licence ended"),
+    ("licence-unchecked", "Licence not checked"),
     ("development", "Development installed"),
     ("switch", "Switch version"),
     ("switch-paused", "Switch version: paused"),
@@ -169,15 +173,17 @@ pub fn versions(
 ) -> (Versions, Option<InstalledVersion>) {
     let medsim = product == "medsim";
     let versions = Versions {
-        release: if medsim {
-            Availability::NotYet
-        } else {
-            Availability::Available
+        release: match state {
+            _ if medsim => Availability::NotYet,
+            "no-licence" | "licence-ended" => Availability::NoLicence,
+            "licence-unchecked" => Availability::Unchecked,
+            _ => Availability::Available,
         },
-        development: if state == "not-included" {
-            Availability::NotIncluded
-        } else {
-            Availability::Available
+        development: match state {
+            "not-included" => Availability::NotIncluded,
+            "no-licence" | "licence-ended" => Availability::NoLicence,
+            "licence-unchecked" => Availability::Unchecked,
+            _ => Availability::Available,
         },
     };
     let version = if medsim || state == "development" {
@@ -593,6 +599,38 @@ pub fn account(state: &str) -> Model {
         }
         "no-accounts" => Model::new(Phase::NotConfigured),
         _ => Model::new(Phase::SignedIn),
+    }
+}
+
+// ---- Licences (#88, #128) ----
+
+pub fn email(data: Data) -> &'static str {
+    match data {
+        Data::Demo => "ana.silva@example.com",
+        Data::Worst => {
+            "bartholomew.fitzgerald-vandenberghe@northwind-industries-holdings.example.com"
+        }
+    }
+}
+
+pub fn licences(state: &str) -> licences::View {
+    use licences::State;
+    let (known, development, ends_at) = match state {
+        "no-licence" => (State::None, false, None),
+        "licence-ended" => (State::Ended, true, Some(1_798_675_200)),
+        "licence-unchecked" => (State::Unknown, false, None),
+        "not-included" => (State::Current, false, None),
+        _ => (State::Current, true, Some(1_806_364_800)),
+    };
+    licences::View {
+        checking: false,
+        error: (state == "licence-unchecked").then_some(Code::Offline),
+        products: vec![licences::ProductLicence {
+            product: "medsim".into(),
+            state: known,
+            development,
+            ends_at,
+        }],
     }
 }
 

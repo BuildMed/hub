@@ -25,6 +25,7 @@ sources![
     "demo.rs",
     "format.rs",
     "install.rs",
+    "licences.rs",
     "main.rs",
     "manage.rs",
     "panic_place.rs",

@@ -599,6 +599,11 @@ h3 {
   font-size: 13px;
 }
 
+.hero__licence {
+  align-self: flex-start;
+  justify-self: start;
+}
+
 /* The big action: Install, Play, Resume, or the progress bar. */
 .action {
   position: relative;
@@ -1762,7 +1767,31 @@ p.gate__message {
   margin: 0;
 }
 
-/* The tester key field in Settings, Account (#14). */
+/* The account's licences in Settings, Account (#88). */
+.licences {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.licences + .settings__note:empty {
+  display: none;
+}
+
+.licences li {
+  display: grid;
+  gap: 2px;
+}
+
+.licences__line {
+  color: var(--text-2);
+  font-size: 13px;
+  font-weight: 400;
+}
+
+/* The tester key field in Settings, Account (#14), and the licence key's. */
 .tester-key__title {
   margin: 0 0 4px;
   font-size: 13.5px;

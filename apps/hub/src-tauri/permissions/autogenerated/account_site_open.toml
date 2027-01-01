@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-account-site-open"
+description = "Enables the account_site_open command without any pre-configured scope."
+commands.allow = ["account_site_open"]
+
+[[permission]]
+identifier = "deny-account-site-open"
+description = "Denies the account_site_open command without any pre-configured scope."
+commands.deny = ["account_site_open"]

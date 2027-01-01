@@ -22,10 +22,14 @@ pub mod known_folders;
 #[cfg(any(unix, windows))]
 pub mod launch;
 #[cfg(not(target_family = "wasm"))]
+pub mod licences;
+#[cfg(not(target_family = "wasm"))]
 mod net;
 #[cfg(not(target_family = "wasm"))]
 pub use net::{ReportClient, report_client};
 pub mod path;
+#[cfg(not(target_family = "wasm"))]
+mod portal_api;
 pub mod record;
 #[cfg(any(unix, windows))]
 pub mod repair;

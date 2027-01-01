@@ -7,6 +7,7 @@
 //! outside the build (ADR 0004), so a switch keeps it.
 
 use hub_engine::id::Channel;
+use hub_engine::licences::Licence;
 use serde::{Deserialize, Serialize};
 
 /// "Release" and "Development", as the player sees them.
@@ -41,6 +42,35 @@ pub enum Availability {
     NotYet,
     /// This player's licence doesn't include it.
     NotIncluded,
+    /// This player has no current licence for the product.
+    NoLicence,
+    /// Their licences haven't been read yet.
+    Unchecked,
+}
+
+impl Availability {
+    /// Whether `licences` covers `version` of `product` at `now`. `None` is
+    /// a list that hasn't been read.
+    pub fn licensed(
+        licences: Option<&[Licence]>,
+        product: &str,
+        version: Version,
+        now: i64,
+    ) -> Self {
+        let Some(licences) = licences else {
+            return Self::Unchecked;
+        };
+        match licences
+            .iter()
+            .find(|l| l.product == product && l.is_current(now))
+        {
+            None => Self::NoLicence,
+            Some(licence) if version == Version::Development && !licence.development => {
+                Self::NotIncluded
+            }
+            Some(_) => Self::Available,
+        }
+    }
 }
 
 /// Every version of one product, for the webview's picker.
