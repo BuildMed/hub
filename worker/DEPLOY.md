@@ -108,12 +108,12 @@ The first key, `download-2026a`, is in `wrangler.toml` and in step 4 below; `tes
 An upload replaces the code and every binding at once, and goes live within seconds. It needs the chief of staff's word for that one deployment.
 
 1. **Note what is live:** the first entry of `GET /accounts/<account>/workers/scripts/buildmed-hub-worker/deployments` must give one version 100% of the traffic. Its `version_id` is the one to go back to. Note `…/settings` too: the bindings must be the ones in step 4, apart from what the update changes.
-2. **Check before.** With a tester key as in step 7, every one of these must succeed, and carry `buildmed-hub-worker: 1`. Don't go on otherwise. Keep the SHA-256 of each body:
-   - `releases/hub-test-app/stable/windows-x86_64/release.json`, its descriptor and one chunk → `200`. The descriptor's and the chunk's contents are what their names say;
+2. **Check before.** With a tester key as in step 7, every one of these must give the answer named here, and carry `buildmed-hub-worker: 1`. Don't go on otherwise. Keep the SHA-256 of each downloaded body (`200` and `206`):
+   - `releases/hub-test-app/stable/windows-x86_64/release.json`, its descriptor and one chunk of at least 100 stored bytes → `200`. The descriptor's BLAKE3 is its name; a chunk's name is the BLAKE3 of its decoded bytes (ADR 0002);
    - that chunk with `Range: bytes=0-99` → `206`, `Content-Range: bytes 0-99/<size>`, and its first 100 bytes;
-   - `release.json` without a key → `401 key_missing`.
+   - `release.json` without a key → `401`, with `key_missing` in the JSON's `error`. Its message may differ between versions.
 3. **Build and upload** as in steps 3 and 4, from the commit on `main` that was approved.
-4. **Check after,** once the deployments list shows the new version with 100%. Each request of step 2 must succeed again in the same way, with the same bodies. For the pass support:
+4. **Check after,** once the deployments list shows the new version with 100%. Each request of step 2 must give the same answer again, and each download the same SHA-256. For the pass support:
    - `…/settings` lists `LICENCE_PASS_KEYS`, of type `json`, with exactly the keys in `wrangler.toml`;
    - a pass in the right form that nobody signed makes the Worker read the key, and is refused with `401 pass_invalid` (the version before passes said `key_missing`):
 
