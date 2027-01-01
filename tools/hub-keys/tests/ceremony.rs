@@ -1,22 +1,27 @@
-//! The key ceremony end to end, with throwaway keys and a run-time password
-//! in temporary folders. Nothing key-shaped is committed.
+//! The ceremony and everything after it, with throwaway keys. Private keys
+//! stay in memory, or in a temporary folder where a test is about that folder.
 
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ct_codecs::{Base64, Decoder, Encoder};
 use hub_engine::record::{Arch, Os};
-use hub_engine::trust::EpochStatus;
+use hub_engine::trust::sig::{PublicKey, Purpose};
 use hub_engine::trust::{
-    Embedded, Evidence, LockedCheckpoint, Signed, Track, Trust, TrustError, TrustStore,
+    Embedded, EpochStatus, Evidence, KeyAuthorisation, LockedCheckpoint, Root, Signed, Track,
+    Trust, TrustError, TrustStore,
 };
 use hub_keys::*;
 use hub_publish::key::SigningKey;
 use hub_publish::{ContainerMode, Launch, Release, publish};
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
 
 const NOW: u64 = 1_797_552_000;
+const DAY: u64 = 86_400;
 
 /// A folder under the system temp folder, removed when dropped.
 struct TempDir(PathBuf);
@@ -43,331 +48,231 @@ impl Drop for TempDir {
     }
 }
 
-/// A password made at run time, so no file holds one.
-fn password() -> String {
-    ["throwaway", "ceremony", "password"].join("-")
+fn copy_of(secret: &Secret) -> Secret {
+    Secret {
+        role: secret.role,
+        file: secret.file.clone(),
+        password: secret.password.clone(),
+    }
 }
 
-/// One ceremony shared by the read-only tests: scrypt makes each run slow.
-fn shared() -> &'static (TempDir, Generated) {
-    static ONE: OnceLock<(TempDir, Generated)> = OnceLock::new();
-    ONE.get_or_init(|| {
-        let tmp = TempDir::new("shared");
-        let out = tmp.join("BuildMed-keys");
-        let generated = generate(&out, &password(), &Options::new(NOW)).unwrap();
-        (tmp, generated)
-    })
+/// A key store in memory, which can be made to give back something else.
+#[derive(Default)]
+struct Memory {
+    keys: RefCell<BTreeMap<(Role, String), Secret>>,
+    extras: RefCell<Vec<Zeroizing<String>>>,
+    /// The role whose saved key comes back damaged.
+    damages: Option<Role>,
+    damages_extra: Option<usize>,
 }
 
-/// A copy of the shared ceremony's output, for tests that change files.
-fn copy_of(label: &str) -> (TempDir, PathBuf, PathBuf) {
-    let (_, g) = shared();
-    let tmp = TempDir::new(label);
-    let private = tmp.join(PRIVATE_DIR);
-    let public = tmp.join(PUBLIC_DIR);
-    copy_dir(&g.private_dir, &private);
-    copy_dir(&g.public_dir, &public);
-    (tmp, private, public)
+impl Memory {
+    fn key(&self, public: &Path, role: Role) -> SigningKey {
+        let id = Snapshot::read(public)
+            .unwrap()
+            .key(role)
+            .unwrap()
+            .key_id()
+            .to_string();
+        self.load(role, &id).unwrap().open().unwrap()
+    }
 }
 
-fn copy_dir(from: &Path, to: &Path) {
-    fs::create_dir_all(to).unwrap();
-    for entry in fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_dir(&entry.path(), &target);
-        } else {
-            fs::copy(entry.path(), target).unwrap();
+impl KeyStore for Memory {
+    fn save(&self, secret: &Secret, public: &PublicKey) -> Result<(), Error> {
+        let at = (secret.role, public.key_id().to_string());
+        self.keys.borrow_mut().insert(at, copy_of(secret));
+        Ok(())
+    }
+
+    fn load(&self, role: Role, key_id: &str) -> Result<Secret, Error> {
+        let keys = self.keys.borrow();
+        let mut secret = keys
+            .get(&(role, key_id.to_owned()))
+            .map(copy_of)
+            .ok_or_else(|| Error::Vault(format!("no {} key {key_id}", role.name())))?;
+        if self.damages == Some(role) {
+            secret.password.pop();
         }
+        Ok(secret)
+    }
+
+    fn has(&self, role: Role, key_id: &str) -> Result<bool, Error> {
+        Ok(self.keys.borrow().contains_key(&(role, key_id.to_owned())))
+    }
+
+    fn keep(&self, extra: &dyn Extra) -> Result<Zeroizing<String>, Error> {
+        let mut extras = self.extras.borrow_mut();
+        extras.push(Zeroizing::new(extra.file().to_owned()));
+        if self.damages_extra == Some(extras.len() - 1) {
+            return Ok(Zeroizing::new(extra.file().trim_end().to_owned()));
+        }
+        Ok(Zeroizing::new(extra.file().to_owned()))
     }
 }
 
-fn names(dir: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .collect();
-    names.sort();
-    names
-}
+/// The keys for other services: the launch key, and the backup key where age
+/// is installed.
+/// 1Password as it is once locked: it lists its items and opens none.
+struct Locked<'a>(&'a Memory);
 
-/// The minisign secret key box's KDF field: `Sc` is scrypt, so the key is encrypted.
-fn kdf(sk_box: &str) -> [u8; 2] {
-    let line = sk_box.lines().nth(1).unwrap();
-    let bytes = Base64::decode_to_vec(line, None).unwrap();
-    assert_eq!(&bytes[..2], b"Ed", "an Ed25519 key");
-    [bytes[2], bytes[3]]
-}
-
-#[test]
-fn generate_writes_encrypted_keys_and_public_files() {
-    let (_, g) = shared();
-    assert_eq!(
-        names(&g.private_dir),
-        ["READ-ME.txt", RELEASE_KEY, ROOT_KEY, TAURI_KEY]
-    );
-    assert_eq!(
-        names(&g.public_dir),
-        [
-            "READ-ME.txt",
-            EMBEDDED_JSON,
-            KEY_AUTH_JSON,
-            KEY_AUTH_SIG,
-            RELEASE_PUB,
-            ROOT_PUB,
-            "roots",
-            TAURI_PUB
-        ]
-    );
-    for name in [ROOT_KEY, RELEASE_KEY] {
-        let text = fs::read_to_string(g.private_dir.join(name)).unwrap();
-        // Assembled at run time: the pre-commit guard refuses the whole header in a file.
-        let header = ["untrusted comment:", "rsign encrypted secret key\n"].join(" ");
-        assert!(text.starts_with(&header));
-        assert_eq!(&kdf(&text), b"Sc", "{name} is encrypted");
+impl KeyStore for Locked<'_> {
+    fn save(&self, _: &Secret, _: &PublicKey) -> Result<(), Error> {
+        panic!("nothing may be saved")
     }
-    let tauri = fs::read_to_string(g.private_dir.join(TAURI_KEY)).unwrap();
-    assert!(!tauri.contains('\n'), "Tauri's form is one line of base64");
-    let tauri = String::from_utf8(Base64::decode_to_vec(&tauri, None).unwrap()).unwrap();
-    assert_eq!(&kdf(&tauri), b"Sc", "the Tauri key is encrypted");
-
-    // No private key, encrypted or not, appears in the public folder.
-    for entry in [
-        "READ-ME.txt",
-        EMBEDDED_JSON,
-        KEY_AUTH_JSON,
-        ROOT_PUB,
-        TAURI_PUB,
-    ] {
-        let text = fs::read_to_string(g.public_dir.join(entry)).unwrap();
-        assert!(!text.contains("secret key"), "{entry}");
+    fn load(&self, _: Role, _: &str) -> Result<Secret, Error> {
+        Err(Error::Vault("1Password is locked".into()))
     }
-    assert_eq!(g.expires_at, NOW + DEFAULT_VALID_DAYS * 86_400);
-    let ids = [&g.tauri.id, &g.root.id, &g.release.id];
-    assert!(ids[0] != ids[1] && ids[0] != ids[2] && ids[1] != ids[2]);
-}
-
-#[cfg(unix)]
-#[test]
-fn private_files_are_for_their_owner_only() {
-    use std::os::unix::fs::PermissionsExt;
-    let (_, g) = shared();
-    assert_eq!(g.lockdown, Lockdown::OwnerOnly);
-    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode(&g.private_dir), 0o700);
-    for name in [TAURI_KEY, ROOT_KEY, RELEASE_KEY] {
-        assert_eq!(mode(&g.private_dir.join(name)), 0o600, "{name}");
+    fn has(&self, role: Role, key_id: &str) -> Result<bool, Error> {
+        self.0.has(role, key_id)
+    }
+    fn keep(&self, _: &dyn Extra) -> Result<Zeroizing<String>, Error> {
+        panic!("nothing may be saved")
     }
 }
 
-#[test]
-fn the_restore_test_passes_on_a_copy() {
-    let (_, g) = shared();
-    let (_tmp, private, public) = copy_of("restore");
-    let restored = verify_restore(&private, &public, &password()).unwrap();
-    assert_eq!(restored.root, g.root);
-    assert_eq!(restored.release, g.release);
-    assert_eq!(restored.tauri, g.tauri);
-    assert_eq!(restored.expires_at, g.expires_at);
+fn extras() -> Vec<Box<dyn Extra>> {
+    let mut extras: Vec<Box<dyn Extra>> = vec![Box::new(LaunchKey::make("launch-test").unwrap())];
+    if has_age() {
+        extras.push(Box::new(BackupKey::make("age-keygen".into()).unwrap()));
+    }
+    extras
 }
 
-#[test]
-fn the_restore_test_refuses_the_wrong_password() {
-    let (_, g) = shared();
-    let wrong = ["not", "the", "right", "password"].join("-");
-    let err = verify_restore(&g.private_dir, &g.public_dir, &wrong).unwrap_err();
-    assert!(matches!(err, Error::Key(..)), "{err}");
+/// Whether this PC has age. CI's Linux job installs it and says so, and then
+/// a missing one is a failure, not a skipped check.
+fn has_age() -> bool {
+    let found = std::process::Command::new("age-keygen")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    assert!(found || std::env::var_os("HUB_KEYS_NEEDS_AGE").is_none());
+    if !found {
+        eprintln!("age isn't installed: the backup key isn't tested");
+    }
+    found
 }
 
-#[test]
-fn the_restore_test_refuses_keys_that_dont_match_the_public_keys() {
-    // The root and release keys swapped on the private side.
-    let (_tmp, private, public) = copy_of("swap");
-    let root = fs::read(private.join(ROOT_KEY)).unwrap();
-    let release = fs::read(private.join(RELEASE_KEY)).unwrap();
-    fs::write(private.join(ROOT_KEY), release).unwrap();
-    fs::write(private.join(RELEASE_KEY), root).unwrap();
-    let err = verify_restore(&private, &public, &password()).unwrap_err();
-    assert!(err.to_string().contains("doesn't belong to"), "{err}");
-
-    // A Tauri key from another ceremony.
-    let (_tmp2, private, public) = copy_of("tauri");
-    let pair = minisign::KeyPair::generate_encrypted_keypair(
-        minisign::KeyAlgorithm::Ed25519,
-        Some(password()),
-    )
-    .unwrap();
-    let other = Base64::encode_to_string(pair.sk.to_box(None).unwrap().to_string()).unwrap();
-    fs::write(private.join(TAURI_KEY), other).unwrap();
-    let err = verify_restore(&private, &public, &password()).unwrap_err();
-    assert!(err.to_string().contains("doesn't belong to"), "{err}");
+fn quiet() -> impl FnMut(String) {
+    |_| ()
 }
 
-#[test]
-fn the_restore_test_refuses_a_changed_root() {
-    let (_tmp, private, public) = copy_of("root");
-    let path = public.join(ROOT_JSON);
-    let changed = fs::read_to_string(&path)
-        .unwrap()
-        .replace("\"version\": 1", "\"version\": 1 ");
-    fs::write(&path, changed).unwrap();
-    let err = verify_restore(&private, &public, &password()).unwrap_err();
-    assert!(err.to_string().contains("doesn't verify"), "{err}");
+/// A ceremony's keys and its public folder.
+fn made(label: &str) -> (TempDir, Memory, PathBuf) {
+    let tmp = TempDir::new(label);
+    let keys = Memory::default();
+    ceremony(&keys, &tmp.join("out"), &[], NOW, &mut quiet()).unwrap();
+    let public = tmp.join("out").join(KEYS_DIR);
+    (tmp, keys, public)
 }
 
-#[test]
-fn generate_refuses_short_passwords_existing_folders_and_the_repo() {
-    let tmp = TempDir::new("refuse");
-    let out = tmp.join("keys");
-    let err = generate(&out, "short", &Options::new(NOW)).unwrap_err();
-    assert!(matches!(err, Error::ShortPassword));
-    assert!(!out.exists());
-
-    fs::create_dir(&out).unwrap();
-    let err = generate(&out, &password(), &Options::new(NOW)).unwrap_err();
-    assert!(matches!(err, Error::OutExists(_)));
-
-    let repo = tmp.join("clone");
-    fs::create_dir_all(repo.join(".git")).unwrap();
-    let err = generate(&repo.join("keys"), &password(), &Options::new(NOW)).unwrap_err();
-    assert!(matches!(err, Error::InRepo(_)), "{err}");
-    assert!(!repo.join("keys").exists());
-}
-
-#[test]
-fn generate_refuses_bad_ids_and_leaves_nothing_behind() {
-    let tmp = TempDir::new("ids");
-    let out = tmp.join("keys");
-    let mut options = Options::new(NOW);
-    options.products = vec!["Not An ID".into()];
-    let err = generate(&out, &password(), &options).unwrap_err();
-    assert!(matches!(err, Error::Options(_)), "{err}");
-    assert!(!out.exists(), "a failed ceremony removes its folder");
-}
-
-/// The Tauri key works the way tauri-cli 2.13 signs (`helpers/updater_signature.rs`)
-/// and tauri-plugin-updater verifies (`verify_signature`, with minisign-verify).
-#[test]
-fn the_tauri_key_signs_and_verifies_as_tauri_does() {
-    let (_, g) = shared();
-    // tauri-cli: base64-decode the private key, parse the box, decrypt.
-    let encoded = fs::read_to_string(g.private_dir.join(TAURI_KEY)).unwrap();
-    let decoded = String::from_utf8(Base64::decode_to_vec(&encoded, None).unwrap()).unwrap();
-    let sk = minisign::SecretKeyBox::from_string(&decoded)
-        .unwrap()
-        .into_secret_key(Some(password()))
-        .unwrap();
-    let artefact = b"BuildMed Hub_0.2.0_x64-setup.exe bytes";
-    let signature = minisign::sign(
-        None,
-        &sk,
-        std::io::Cursor::new(&artefact[..]),
-        Some("timestamp:1797552000\tfile:BuildMed Hub_0.2.0_x64-setup.exe\tversion:0.2.0"),
-        Some("signature from tauri secret key"),
-    )
-    .unwrap();
-    let signature = Base64::encode_to_string(signature.to_string()).unwrap();
-
-    // tauri-plugin-updater: base64-decode the configured pubkey and the signature.
-    let pubkey = fs::read_to_string(g.public_dir.join(TAURI_PUB)).unwrap();
-    assert_eq!(pubkey, g.tauri_pubkey_config);
-    let pubkey = String::from_utf8(Base64::decode_to_vec(&pubkey, None).unwrap()).unwrap();
-    let pubkey = minisign_verify::PublicKey::decode(&pubkey).unwrap();
-    let signature = String::from_utf8(Base64::decode_to_vec(&signature, None).unwrap()).unwrap();
-    let signature = minisign_verify::Signature::decode(&signature).unwrap();
-    pubkey.verify(&artefact[..], &signature, true).unwrap();
-    assert!(signature.trusted_comment().ends_with("\tversion:0.2.0"));
-    assert!(pubkey.verify(b"other bytes", &signature, true).is_err());
-}
-
-fn track() -> Track {
-    Track {
-        product: hub_engine::id::ProductId::parse("hub-test-app").unwrap(),
-        channel: hub_engine::id::Channel::parse("stable").unwrap(),
-        os: Os::Windows,
-        arch: Arch::X86_64,
+fn change(roles: &[Role], why: Why, version: Option<u64>) -> Change {
+    Change {
+        replace: roles.iter().copied().collect(),
+        why,
+        version,
+        valid_days: None,
     }
 }
 
-struct NoState(std::cell::RefCell<Option<Vec<u8>>>);
+fn apply(change: &Change, from: &Path, keys: &Memory, out: &Path) -> Result<Snapshot, Error> {
+    let next = change.apply(Snapshot::read(from)?, keys, NOW + 60, &mut quiet())?;
+    next.write(out)?;
+    Ok(next)
+}
 
-impl TrustStore for &NoState {
+// ---- A hub ----
+
+/// What a hub remembers: the machine's anchor and its own checkpoint.
+#[derive(Default)]
+struct Machine {
+    anchor: Option<Vec<u8>>,
+    checkpoint: RefCell<Option<Vec<u8>>>,
+}
+
+impl TrustStore for &Machine {
     fn read_anchor(&self) -> std::io::Result<Option<Vec<u8>>> {
-        Ok(None)
+        Ok(self.anchor.clone())
     }
     fn lock_checkpoint(&self) -> std::io::Result<Box<dyn LockedCheckpoint + '_>> {
         Ok(Box::new(*self))
     }
 }
 
-impl LockedCheckpoint for &NoState {
+impl LockedCheckpoint for &Machine {
     fn read_checkpoint(&self) -> std::io::Result<Option<Vec<u8>>> {
-        Ok(self.0.borrow().clone())
+        Ok(self.checkpoint.borrow().clone())
     }
     fn replace_checkpoint(&self, bytes: &[u8]) -> std::io::Result<()> {
-        *self.0.borrow_mut() = Some(bytes.to_vec());
+        *self.checkpoint.borrow_mut() = Some(bytes.to_vec());
         Ok(())
     }
 }
 
-/// The engine accepts a release signed with the restored release key, against
-/// the ceremony's embedded trust values and public evidence.
-#[test]
-fn the_engine_accepts_a_release_signed_with_the_new_keys() {
-    let (_, g) = shared();
-    let evidence = release_evidence(&g.public_dir, &g.private_dir, 1);
-    let store = NoState(Default::default());
-    let accepted = Trust::new(embedded(&g.public_dir), &store)
-        .accept(&track(), &evidence, NOW + 60)
-        .unwrap();
-    assert_eq!(accepted.record().position().sequence, 1);
+fn hub<'a>(public: &Path, machine: &'a Machine) -> Trust<&'a Machine> {
+    let embedded = fs::read(public.join(EMBEDDED_JSON)).unwrap();
+    Trust::new(Embedded::parse(&embedded).unwrap(), machine)
 }
 
-fn embedded(public: &Path) -> Embedded {
-    Embedded::parse(&fs::read(public.join(EMBEDDED_JSON)).unwrap()).unwrap()
+fn track(channel: &str) -> Track {
+    Track {
+        product: hub_engine::id::ProductId::parse("hub-test-app").unwrap(),
+        channel: hub_engine::id::Channel::parse(channel).unwrap(),
+        os: Os::Windows,
+        arch: Arch::X86_64,
+    }
+}
+
+fn signed(dir: &Path, name: &str) -> Signed {
+    Signed {
+        bytes: fs::read(dir.join(format!("{name}.json"))).unwrap(),
+        signature: fs::read(dir.join(format!("{name}.sig"))).unwrap(),
+    }
 }
 
 fn roots(public: &Path) -> Vec<Signed> {
-    (1..=embedded(public).root_version())
-        .map(|n| Signed {
-            bytes: fs::read(public.join(format!("roots/{n}.json"))).unwrap(),
-            signature: fs::read(public.join(format!("roots/{n}.sig"))).unwrap(),
-        })
+    let count = fs::read_dir(public.join("roots")).unwrap().count() / 2;
+    (1..=count)
+        .map(|n| signed(&public.join("roots"), &n.to_string()))
         .collect()
 }
 
-fn release_evidence(public: &Path, private: &Path, epoch: u64) -> Evidence {
-    release_evidence_at(public, private, epoch, NOW)
+/// A build signed by `key` on `channel`, with the evidence for `role` from
+/// `public`.
+fn build(public: &Path, key: &SigningKey, role: Role, channel: &str) -> Evidence {
+    build_at(public, key, role, channel, NOW).0
 }
 
-fn release_evidence_at(public: &Path, private: &Path, epoch: u64, now: u64) -> Evidence {
-    let tmp = TempDir::new("e2e");
-    let release_key = SigningKey::from_file(&private.join(RELEASE_KEY), &password()).unwrap();
-    let build = tmp.join("build");
-    fs::create_dir(&build).unwrap();
-    fs::write(build.join("hub-test-app.exe"), vec![7u8; 4096]).unwrap();
+/// The same, issued at `now`, and with the descriptor a launch checks.
+fn build_at(
+    public: &Path,
+    key: &SigningKey,
+    role: Role,
+    channel: &str,
+    now: u64,
+) -> (Evidence, Vec<u8>) {
+    let epoch = Snapshot::read(public).unwrap().live(role).unwrap().0;
+    let tmp = TempDir::new("build");
+    let files = tmp.join("build");
+    fs::create_dir(&files).unwrap();
+    fs::write(files.join("hub-test-app.exe"), vec![7u8; 4096]).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(
-            build.join("hub-test-app.exe"),
-            fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
+        let mode = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(files.join("hub-test-app.exe"), mode).unwrap();
     }
-    let out = tmp.join("out");
     let release = Release {
         product: "hub-test-app".into(),
-        channel: "stable".into(),
+        channel: channel.into(),
         os: Os::Windows,
         arch: Arch::X86_64,
-        build_id: "2026.12.19-keys".into(),
+        build_id: "2026.12.30-keys".into(),
         version: "1.0.0".into(),
         epoch,
         sequence: 1,
         issued_at: now,
-        expires_at: now + 7 * 86_400,
+        expires_at: now + 7 * DAY,
         min_hub_version: "0.1.0".into(),
     };
     let launch = Launch {
@@ -376,478 +281,1173 @@ fn release_evidence_at(public: &Path, private: &Path, epoch: u64, now: u64) -> E
         working_directory: None,
         container_mode: ContainerMode::FullHash,
     };
-    publish(&build, &out, &release, &launch, &release_key).unwrap();
-
-    let read = |p: PathBuf| fs::read(p).unwrap();
-    let track = out.join("releases/hub-test-app/stable/windows-x86_64");
-    Evidence {
-        roots: roots(public),
-        key_auth: Signed {
-            bytes: read(public.join(KEY_AUTH_JSON)),
-            signature: read(public.join(KEY_AUTH_SIG)),
-        },
-        record: Signed {
-            bytes: read(track.join("release.json")),
-            signature: read(track.join("release.sig")),
-        },
-    }
-}
-
-fn scope(epoch: u64) -> Authorisation {
-    Authorisation {
-        epoch,
-        products: vec!["medsim".into(), "hub-test-app".into(), "medsim".into()],
-        channels: vec!["stable".into(), "beta".into()],
-        valid_days: None,
-    }
-}
-
-#[test]
-fn the_engine_walks_renewal_rotation_retirement_and_revocation() {
-    let (tmp, private, public) = copy_of("walk");
-    let pw = password();
-    let store = NoState(Default::default());
-    let hub = Trust::new(embedded(&public), &store);
-    let mut original = release_evidence(&public, &private, 1);
-    let now = NOW + 60;
-    hub.accept(&track(), &original, now).unwrap();
-
-    // Keep the embedded floors even when they aren't mentioned by a root.
-    let path = public.join(EMBEDDED_JSON);
-    let mut state: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    state["positions"] = serde_json::json!([{
-        "product":"medsim","channel":"stable","os":"windows","arch":"x86_64","epoch":1,"sequence":8
-    }]);
-    state["revoked_epochs"] = serde_json::json!([9]);
-    fs::write(path, state.to_string()).unwrap();
-
-    let renewed = tmp.join("renewed");
-    let root = next_root(
-        &public,
-        &private,
-        &renewed,
-        &pw,
-        now,
-        &RootChange {
-            version: 2,
-            valid_days: Some(730),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(root.expires_at(), now + 730 * 86_400);
-    assert!(!renewed.join(KEY_AUTH_JSON).exists());
-    let fresh = tmp.join("fresh");
-    let auth = authorise(&renewed, &private, &fresh, &pw, now, &scope(1)).unwrap();
-    assert_eq!(auth.expires_at(), root.expires_at());
-    assert_eq!(auth.channels()[0].as_str(), "beta");
-    assert_eq!(auth.products().len(), 2);
-    let mut before_rotation = release_evidence(&fresh, &private, 1);
-    hub.accept(&track(), &before_rotation, now).unwrap();
-
-    let replacement = tmp.join("root");
-    let (new_root, _) = generate_key(&replacement, Kind::Root, &pw).unwrap();
-    let new_private = replacement.join(PRIVATE_DIR);
-    let rotated = tmp.join("rotated");
-    let root = next_root(
-        &fresh,
-        &private,
-        &rotated,
-        &pw,
-        now,
-        &RootChange {
-            version: 3,
-            new_root: Some(replacement),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(root.key().as_str(), new_root.public);
-    before_rotation.roots = roots(&rotated);
-    assert_eq!(
-        hub.accept(&track(), &before_rotation, now).unwrap_err(),
-        TrustError::StaleKeyAuthorisation
-    );
-    let signed_again = tmp.join("new-auth");
-    assert!(authorise(&rotated, &private, &signed_again, &pw, now, &scope(1)).is_err());
-    assert!(!signed_again.exists());
-    let auth = authorise(&rotated, &new_private, &signed_again, &pw, now, &scope(1)).unwrap();
-    assert_eq!(auth.root_version(), 3);
-    hub.accept(&track(), &release_evidence(&signed_again, &private, 1), now)
-        .unwrap();
-
-    let pair = tmp.join("release");
-    let (new_release, _) = generate_key(&pair, Kind::Release, &pw).unwrap();
-    let retired = tmp.join("retired");
-    let root = next_root(
-        &signed_again,
-        &new_private,
-        &retired,
-        &pw,
-        now,
-        &RootChange {
-            version: 4,
-            retire: Some(1),
-            new_release: Some(pair.clone()),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(root.epoch(1).unwrap().status, EpochStatus::Retired);
-    assert_eq!(root.epoch(2).unwrap().key.as_str(), new_release.public);
-    original.roots = roots(&retired);
-    assert_eq!(
-        hub.accept(&track(), &original, now).unwrap_err(),
-        TrustError::EpochRetired
-    );
-    assert!(
-        authorise(
-            &retired,
-            &new_private,
-            &tmp.join("bad"),
-            &pw,
-            now,
-            &scope(1)
-        )
-        .is_err()
-    );
-
-    let revoked = tmp.join("revoked");
-    next_root(
-        &retired,
-        &new_private,
-        &revoked,
-        &pw,
-        now,
-        &RootChange {
-            version: 5,
-            revoke: Some(1),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    original.roots = roots(&revoked);
-    assert_eq!(
-        hub.accept(&track(), &original, now).unwrap_err(),
-        TrustError::EpochRevoked
-    );
-    assert_eq!(
-        hub.authorise_launch(&original, &[]).unwrap_err(),
-        TrustError::EpochRevoked
-    );
-    let final_dir = tmp.join("final");
-    authorise(&revoked, &new_private, &final_dir, &pw, now, &scope(2)).unwrap();
-    let latest = release_evidence(&final_dir, &pair.join(PRIVATE_DIR), 2);
-    hub.accept(&track(), &latest, now).unwrap();
-    for start in [&public, &final_dir] {
-        let store = NoState(Default::default());
-        let hub = Trust::new(embedded(start), &store);
-        hub.accept(&track(), &latest, now).unwrap();
-        assert_eq!(
-            hub.accept(&track(), &original, now).unwrap_err(),
-            TrustError::EpochRevoked
-        );
-    }
-    let end: serde_json::Value =
-        serde_json::from_slice(&fs::read(final_dir.join(EMBEDDED_JSON)).unwrap()).unwrap();
-    assert_eq!(end["positions"], state["positions"]);
-    assert_eq!(end["revoked_epochs"], serde_json::json!([1, 9]));
-    assert_eq!(end["root_history"].as_array().unwrap().len(), 5);
-    fs::copy(new_private.join(ROOT_KEY), private.join(ROOT_KEY)).unwrap();
-    fs::copy(
-        pair.join(PRIVATE_DIR).join(RELEASE_KEY),
-        private.join(RELEASE_KEY),
-    )
-    .unwrap();
-    verify_restore(&private, &final_dir, &pw).unwrap();
-
-    let bad = tmp.join("bad");
-    assert!(
-        next_root(
-            &final_dir,
-            &private,
-            &bad,
-            &pw,
-            now,
-            &RootChange {
-                version: 6,
-                retire: Some(1),
-                ..Default::default()
-            }
-        )
-        .is_err()
-    );
-    // Damage a signature covered only by history hashes in the new embedded set.
-    fs::write(final_dir.join("roots/2.sig"), b"broken").unwrap();
-    assert!(authorise(&final_dir, &private, &bad, &pw, now, &scope(2)).is_err());
-    assert!(!bad.exists());
-}
-
-#[test]
-fn refuses_unsafe_changes_without_writing() {
-    let (tmp, private, public) = copy_of("unsafe");
     let out = tmp.join("out");
-    let pw = password();
-    let now = NOW + 1;
-    let change = |version| RootChange {
-        version,
-        valid_days: Some(730),
-        ..Default::default()
+    publish(&files, &out, &release, &launch, key).unwrap();
+    let descriptor = tree(&out.join("descriptors")).into_values().next().unwrap();
+    let evidence = Evidence {
+        roots: roots(public),
+        key_auth: signed(&public.join("key-auth"), role.name()),
+        record: signed(
+            &out.join(format!("releases/hub-test-app/{channel}/windows-x86_64")),
+            "release",
+        ),
     };
-    for bad in [
-        change(1),
-        change(3),
-        RootChange {
-            valid_days: Some(1),
-            ..change(2)
-        },
-        RootChange {
-            new_root: Some(tmp.0.clone()),
-            ..change(2)
-        },
-        RootChange {
-            new_release: Some(tmp.0.clone()),
-            ..change(2)
-        },
-        RootChange {
-            retire: Some(1),
-            revoke: Some(1),
-            ..change(2)
-        },
-        RootChange {
-            revoke: Some(2),
-            ..change(2)
-        },
-    ] {
-        assert!(next_root(&public, &private, &out, &pw, now, &bad).is_err());
-        assert!(!out.exists());
-    }
-    assert!(next_root(&public, &private, &out, &pw, NOW - 1, &change(2)).is_err());
-    for t in [NOW - 1, NOW + DEFAULT_VALID_DAYS * 86_400] {
-        assert!(authorise(&public, &private, &out, &pw, t, &scope(1)).is_err());
-    }
-    for bad in [
-        scope(2),
-        Authorisation {
-            valid_days: Some(731),
-            ..scope(1)
-        },
-        Authorisation {
-            products: vec!["Not valid".into()],
-            ..scope(1)
-        },
-    ] {
-        assert!(authorise(&public, &private, &out, &pw, now, &bad).is_err());
-    }
-    fs::write(public.join("roots/2.json"), b"unaccounted version").unwrap();
-    assert!(next_root(&public, &private, &out, &pw, now, &change(2)).is_err());
-    assert!(!out.exists());
+    (evidence, descriptor)
 }
 
-#[test]
-fn single_tauri_pair_is_encrypted_and_restorable() {
-    let tmp = TempDir::new("one");
-    let out = tmp.join("pair");
-    let pw = password();
-    let (info, _) = generate_key(&out, Kind::Tauri, &pw).unwrap();
-    let private = out.join(PRIVATE_DIR);
-    let public = out.join(PUBLIC_DIR);
-    assert_eq!(names(&private), [TAURI_KEY]);
-    assert_eq!(names(&public), [TAURI_PUB]);
-    let encoded = fs::read_to_string(private.join(TAURI_KEY)).unwrap();
-    let decoded = Base64::decode_to_vec(encoded, None).unwrap();
-    assert_eq!(&kdf(std::str::from_utf8(&decoded).unwrap()), b"Sc");
-    assert_eq!(
-        verify_key(&private, &public, Kind::Tauri, &pw).unwrap(),
-        info
-    );
-}
-
-#[test]
-fn every_writer_checks_the_destination_before_prompting() {
-    let tmp = TempDir::new("preflight");
-    let existing = tmp.join("exists");
-    fs::create_dir(&existing).unwrap();
-    fs::write(existing.join("keep"), b"unchanged").unwrap();
-    let clone = tmp.join("clone");
-    fs::create_dir_all(clone.join(".git")).unwrap();
-    let inside = clone.join("new");
-    for args in [
-        "generate",
-        "generate-key --kind root",
-        "next-root --public p --private k --version 2 --valid-days 730",
-        "authorise --public p --private k --epoch 1 --product medsim --channel stable",
-    ] {
-        for (path, why) in [(&existing, "already exists"), (&inside, "Git repository")] {
-            let result = std::process::Command::new(env!("CARGO_BIN_EXE_hub-keys"))
-                .args(args.split_whitespace())
-                .arg("--out")
-                .arg(path)
-                .output()
-                .unwrap();
-            assert!(!result.status.success());
-            let err = String::from_utf8_lossy(&result.stderr);
-            assert!(err.contains(why), "{err}");
-            assert!(!err.contains("Key password:"));
-            assert!(result.stdout.is_empty());
+/// Every file under `dir`, by its path from there.
+fn tree(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut found = BTreeMap::new();
+    let mut todo = vec![dir.to_owned()];
+    while let Some(next) = todo.pop() {
+        for entry in fs::read_dir(next).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                todo.push(path);
+            } else {
+                let name = path.strip_prefix(dir).unwrap().to_string_lossy();
+                found.insert(name.replace('\\', "/"), fs::read(&path).unwrap());
+            }
         }
     }
-    assert_eq!(fs::read(existing.join("keep")).unwrap(), b"unchanged");
-    assert!(!inside.exists());
+    found
 }
 
-#[test]
-fn even_a_correctly_signed_history_cannot_drop_an_epoch() {
-    use hub_engine::trust::sig::Purpose;
-    use serde_json::{Value, json};
-
-    let (tmp, private, public) = copy_of("drop");
-    let key = SigningKey::from_file(&private.join(ROOT_KEY), &password()).unwrap();
-    let mut next: Value =
-        serde_json::from_slice(&fs::read(public.join(ROOT_JSON)).unwrap()).unwrap();
-    next["version"] = json!(2);
-    next["epochs"] = json!([]);
-    let bytes = next.to_string();
-    let sig = key
-        .sign(bytes.as_bytes(), Purpose::Root.trusted_comment())
-        .repeat(2);
-    fs::write(public.join("roots/2.json"), &bytes).unwrap();
-    fs::write(public.join("roots/2.sig"), &sig).unwrap();
-    let path = public.join(EMBEDDED_JSON);
-    let mut state: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    state["root_history"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!(blake3::hash(bytes.as_bytes()).to_hex().to_string()));
-    state["root"] = json!({"json": bytes, "sig": sig});
-    fs::write(path, state.to_string()).unwrap();
-
-    let out = tmp.join("refused");
-    let err = next_root(
-        &public,
-        &private,
-        &out,
-        &password(),
-        NOW + 1,
-        &RootChange {
-            version: 3,
-            valid_days: Some(730),
-            ..Default::default()
-        },
-    )
-    .unwrap_err();
-    assert!(err.to_string().contains("drops an epoch"), "{err}");
-    assert!(!out.exists());
-}
+// ---- The ceremony ----
 
 #[test]
-fn late_renewal_requires_explicit_days_and_skips_revoked_numbers() {
-    let (tmp, private, public) = copy_of("late");
-    let pw = password();
-    let path = public.join(EMBEDDED_JSON);
-    let mut state: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    state["revoked_epochs"] = serde_json::json!([2, 3]);
-    fs::write(path, state.to_string()).unwrap();
+fn the_ceremony_makes_four_separate_keys_and_only_public_files() {
+    let tmp = TempDir::new("whole");
+    let (keys, out) = (Memory::default(), tmp.join("out"));
+    let snapshot = ceremony(&keys, &out, &extras(), NOW, &mut quiet()).unwrap();
 
-    let expired = NOW + DEFAULT_VALID_DAYS * 86_400;
-    let now = expired + 86_400;
-    let pair = tmp.join("new");
-    generate_key(&pair, Kind::Release, &pw).unwrap();
-    let mut change = RootChange {
-        version: 2,
-        new_release: Some(pair.clone()),
-        retire: Some(1),
-        ..Default::default()
-    };
-    let renewed = tmp.join("renewed");
-    let err = next_root(&public, &private, &renewed, &pw, now, &change).unwrap_err();
-    assert!(err.to_string().contains("--valid-days"), "{err}");
-    assert!(!renewed.exists());
-    assert!(scope(1).preflight(&public, &private, now).is_err());
-
-    change.valid_days = Some(730);
+    let written = tree(&out);
+    let names: Vec<&str> = written
+        .keys()
+        .map(String::as_str)
+        .filter(|name| *name != "backup-key.public.txt")
+        .collect();
+    assert_eq!(written.len() - names.len(), usize::from(has_age()));
     assert_eq!(
-        change.preflight(&public, &private, now).unwrap(),
-        Some(expired)
+        names,
+        [
+            "keys/embedded.json",
+            "keys/key-auth/development.json",
+            "keys/key-auth/development.sig",
+            "keys/key-auth/stable.json",
+            "keys/key-auth/stable.sig",
+            "keys/product-root.pub",
+            "keys/release-development.pub",
+            "keys/release-stable.pub",
+            "keys/roles.json",
+            "keys/roles.sig",
+            "keys/roots/1.json",
+            "keys/roots/1.sig",
+            "keys/tauri-updater.pub",
+            "launch-test.public.json",
+        ]
     );
-    let root = next_root(&public, &private, &renewed, &pw, now, &change).unwrap();
-    assert_eq!(root.epochs().last().unwrap().epoch, 4);
-    let final_dir = tmp.join("final");
-    authorise(&renewed, &private, &final_dir, &pw, now, &scope(4)).unwrap();
-    let evidence = release_evidence_at(&final_dir, &pair.join(PRIVATE_DIR), 4, now);
-    let store = NoState(Default::default());
-    Trust::new(embedded(&public), &store)
-        .accept(&track(), &evidence, now)
-        .unwrap();
+
+    // Four keys, each with a password that opens it and none of the others.
+    let kept = keys.keys.borrow();
+    assert_eq!(kept.len(), 4);
+    let roles: BTreeSet<Role> = kept.keys().map(|(role, _)| *role).collect();
+    assert_eq!(roles, Role::ALL.into());
+    for (at, secret) in kept.iter() {
+        assert_eq!(secret.password.len(), 43, "256 random bits");
+        for (other, theirs) in kept.iter() {
+            let mut tried = copy_of(secret);
+            tried.password = theirs.password.clone();
+            assert_eq!(tried.open().is_ok(), at == other, "{at:?} with {other:?}");
+        }
+    }
+
+    // Nothing private is in any file, in any of its forms.
+    let mut private: Vec<Vec<u8>> = Vec::new();
+    for file in keys.extras.borrow().iter() {
+        private.push(file.lines().last().unwrap().as_bytes().to_vec());
+    }
+    assert_eq!(private.len(), extras().len());
+    for secret in kept.values() {
+        private.push(secret.password.as_bytes().to_vec());
+        private.push(secret.file.as_bytes().to_vec());
+        private.push(Base64::decode_to_vec(secret.file.as_bytes(), None).unwrap());
+    }
+    for (name, bytes) in &written {
+        for secret in &private {
+            assert!(!bytes.windows(secret.len()).any(|w| w == secret), "{name}");
+        }
+    }
+
+    // Root 1 lists both release keys, above the first root's epoch 1.
+    let epochs: Vec<_> = snapshot
+        .root()
+        .epochs()
+        .iter()
+        .map(|e| (e.epoch, e.status))
+        .collect();
+    assert_eq!(
+        epochs,
+        [(2, EpochStatus::Authorised), (3, EpochStatus::Authorised)]
+    );
+    assert_eq!(snapshot.live(Role::Stable).unwrap().0, 2);
+    assert_eq!(snapshot.live(Role::Development).unwrap().0, 3);
+    for (role, days) in [(Role::Stable, 730), (Role::Development, 90)] {
+        let auth = snapshot.authorisation(role).unwrap();
+        assert_eq!(auth.expires_at(), NOW + days * DAY, "{role:?}");
+        assert_eq!(auth.channels().len(), 1);
+        assert_eq!(auth.channels()[0].as_str(), role.name());
+        assert_eq!(auth.products().len(), 2);
+    }
+    test_keys(&keys, &snapshot, &Role::ALL, &mut quiet()).unwrap();
 }
 
 #[test]
-fn signing_cli_rejects_invalid_inputs_before_any_prompt() {
-    let tmp = TempDir::new("bad-inputs");
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let g = generate(&tmp.join("initial"), &password(), &Options::new(now)).unwrap();
+fn nothing_public_is_written_unless_every_key_reads_back() {
+    let tmp = TempDir::new("damaged");
     let out = tmp.join("out");
-    let missing = tmp.join("missing");
-    for (args, public, why) in [
-        (
-            "next-root --version 2 --valid-days 730",
-            &missing,
-            EMBEDDED_JSON,
-        ),
-        (
-            "next-root --version 3 --valid-days 730",
-            &g.public_dir,
-            "must be version 2",
-        ),
-        ("next-root --version 2 --retire 9", &g.public_dir, "epoch 9"),
-        (
-            "next-root --version 2 --new-release absent",
-            &g.public_dir,
-            RELEASE_KEY,
-        ),
-        (
-            "next-root --version 2 --new-root absent",
-            &g.public_dir,
-            ROOT_KEY,
-        ),
-        (
-            "authorise --epoch 1 --product INVALID --channel stable",
-            &g.public_dir,
-            "products",
-        ),
-        (
-            "authorise --epoch 2 --product medsim --channel stable",
-            &g.public_dir,
-            "epoch 2",
-        ),
-    ] {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_hub-keys"))
-            .current_dir(&tmp.0)
-            .args(args.split_whitespace())
-            .arg("--out")
-            .arg(&out)
-            .arg("--public")
-            .arg(public)
-            .arg("--private")
-            .arg(&g.private_dir)
-            .output()
+    for role in Role::ALL {
+        let keys = Memory {
+            damages: Some(role),
+            ..Memory::default()
+        };
+        let error = ceremony(&keys, &out, &extras(), NOW, &mut quiet())
+            .err()
             .unwrap();
-        assert!(!output.status.success());
-        let err = String::from_utf8_lossy(&output.stderr);
-        assert!(err.contains(why), "{err}");
-        assert!(!err.contains("password"), "{err}");
-        assert!(output.stdout.is_empty());
+        assert!(error.to_string().contains(role.name()), "{error}");
+        assert!(!out.exists());
+    }
+    for n in 0..extras().len() {
+        let keys = Memory {
+            damages_extra: Some(n),
+            ..Memory::default()
+        };
+        assert!(ceremony(&keys, &out, &extras(), NOW, &mut quiet()).is_err());
         assert!(!out.exists());
     }
 }
 
+/// A stored key that opens but isn't the one the public folder names.
 #[test]
-fn replacement_password_must_open_the_existing_root_when_supplied() {
-    let (_, g) = shared();
-    let wrong = ["another", "ceremony", "password"].join("-");
-    assert!(check_ceremony_password(&g.private_dir, &wrong).is_err());
-    check_ceremony_password(&g.private_dir, &password()).unwrap();
+fn a_key_that_isnt_the_public_ones_other_half_is_refused() {
+    let (_tmp, keys, public) = made("other-half");
+    let snapshot = Snapshot::read(&public).unwrap();
+    for role in Role::ALL {
+        let (other, _) = Secret::make(role).unwrap();
+        keys.save(&other, snapshot.key(role).unwrap()).unwrap();
+        let error = test_keys(&keys, &snapshot, &[role], &mut quiet()).unwrap_err();
+        assert!(error.to_string().contains("check failed"), "{error}");
+    }
+}
+
+#[test]
+fn it_never_writes_over_a_folder_or_into_a_repository() {
+    let tmp = TempDir::new("places");
+    let keys = Memory::default();
+    fs::write(tmp.join("taken"), b"mine").unwrap();
+    fs::create_dir_all(tmp.join("repo/.git")).unwrap();
+    for out in ["taken", "repo/out"] {
+        assert!(ceremony(&keys, &tmp.join(out), &[], NOW, &mut quiet()).is_err());
+    }
+    assert!(
+        keys.keys.borrow().is_empty(),
+        "checked before any key is made"
+    );
+    assert_eq!(fs::read(tmp.join("taken")).unwrap(), b"mine");
+}
+
+// ---- One key per channel ----
+
+#[test]
+fn each_release_key_publishes_its_own_channel_and_no_other() {
+    let (_tmp, keys, public) = made("channels");
+    for (role, other) in [
+        (Role::Stable, Role::Development),
+        (Role::Development, Role::Stable),
+    ] {
+        let key = keys.key(&public, role);
+        let (own, theirs) = (role.channel().unwrap(), other.channel().unwrap());
+        let machine = Machine::default();
+        let hub = hub(&public, &machine);
+        hub.accept(&track(own), &build(&public, &key, role, own), NOW + 60)
+            .unwrap();
+        // With its own evidence, and with the other key's.
+        for evidence in [role, other] {
+            let build = build(&public, &key, evidence, theirs);
+            assert!(hub.accept(&track(theirs), &build, NOW + 60).is_err());
+        }
+    }
+}
+
+/// `hub-publish --key` takes an item's `key file` as `hub-keys` saved it, and
+/// the plain minisign file inside it.
+#[test]
+fn hub_publish_signs_with_a_key_as_it_is_stored() {
+    let (tmp, keys, public) = made("stored-key");
+    let id = Snapshot::read(&public).unwrap();
+    let id = id.key(Role::Development).unwrap().key_id().to_string();
+    let secret = keys.load(Role::Development, &id).unwrap();
+    let plain = Base64::decode_to_vec(secret.file.trim(), None).unwrap();
+    for (name, file) in [
+        ("stored", secret.file.as_bytes().to_vec()),
+        (
+            "with-line-break",
+            format!("{}\n", *secret.file).into_bytes(),
+        ),
+        ("plain", plain),
+    ] {
+        let path = tmp.join(name);
+        fs::write(&path, file).unwrap();
+        let key = SigningKey::from_file(&path, &secret.password).unwrap();
+        assert_eq!(key.key_id(), id);
+        let release = build(&public, &key, Role::Development, "development");
+        let machine = Machine::default();
+        hub(&public, &machine)
+            .accept(&track("development"), &release, NOW + 60)
+            .unwrap();
+        assert!(SigningKey::from_file(&path, "another").is_err());
+    }
+}
+
+#[test]
+fn development_permission_always_lapses_within_ninety_days() {
+    let (tmp, keys, public) = made("lapses");
+    let again = |role, days| {
+        let from = Snapshot::read(&public).unwrap();
+        authorise(from, &keys, role, None, days, NOW + 30 * DAY)
+    };
+    let next = again(Role::Development, None).unwrap();
+    let auth = next.authorisation(Role::Development).unwrap();
+    assert_eq!(auth.expires_at(), NOW + (30 + DEVELOPMENT_DAYS) * DAY);
+    assert_eq!(auth.products().len(), 2, "the scope carries over");
+    let error = again(Role::Development, Some(91)).err().unwrap();
+    assert!(error.to_string().contains("90"), "{error}");
+    assert!(again(Role::Development, Some(0)).is_err());
+    assert!(again(Role::Stable, Some(200)).is_ok());
+    assert!(again(Role::Stable, Some(730)).is_err(), "outlives the root");
+    for role in [Role::Root, Role::Updater] {
+        assert!(again(role, None).is_err());
+    }
+
+    // What it signs works, and Release's permission is untouched.
+    let out = tmp.join("renewed");
+    next.write(&out).unwrap();
+    let stable = |dir: &Path| signed(&dir.join("key-auth"), "stable").bytes;
+    assert_eq!(stable(&out), stable(&public));
+    let key = keys.key(&out, Role::Development);
+    let machine = Machine::default();
+    let now = NOW + 30 * DAY;
+    let (build, _) = build_at(&out, &key, Role::Development, "development", now);
+    hub(&public, &machine)
+        .accept(&track("development"), &build, now)
+        .unwrap();
+}
+
+/// Whoever can change the public folder must not be able to have the owner
+/// sign the Development key into Release.
+#[test]
+fn a_changed_public_folder_is_refused_before_any_key_is_opened() {
+    let (_tmp, keys, public) = made("changed");
+    let root = keys.key(&public, Role::Root);
+    let original = tree(&public);
+    let refused = |why: &str| {
+        let error = Snapshot::read(&public).err().expect(why).to_string();
+        for (name, bytes) in &original {
+            fs::write(public.join(name), bytes).unwrap();
+        }
+        Snapshot::read(&public).unwrap();
+        error
+    };
+    let edit = |name: &str, from: &str, to: &str| {
+        let text = fs::read_to_string(public.join(name)).unwrap();
+        assert!(text.contains(from), "{name}");
+        fs::write(public.join(name), text.replace(from, to)).unwrap();
+    };
+
+    let swapped = fs::read_to_string(public.join("roles.json"))
+        .unwrap()
+        .replace("\"stable\"", "\"x\"")
+        .replace("\"development\"", "\"stable\"")
+        .replace("\"x\"", "\"development\"");
+    fs::write(public.join("roles.json"), swapped).unwrap();
+    assert!(refused("swapped roles").contains("roles.sig"));
+
+    // Even the root key's own signature doesn't make a wider scope right.
+    let path = public.join("key-auth/development.json");
+    let mut auth: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    auth["channels"] = json!(["development", "stable"]);
+    let bytes = auth.to_string().into_bytes();
+    KeyAuthorisation::parse(&bytes).unwrap();
+    let sig = root.sign(&bytes, Purpose::KeyAuth.trusted_comment());
+    fs::write(&path, &bytes).unwrap();
+    fs::write(public.join("key-auth/development.sig"), sig).unwrap();
+    assert!(refused("a wide scope").contains("not development alone"));
+
+    edit("key-auth/stable.json", "medsim", "medsin");
+    refused("a changed authorisation");
+    edit("roots/1.json", "\"version\": 1", "\"version\": 2");
+    refused("a changed root");
+    edit("embedded.json", "\"positions\"", "\"position\"");
+    refused("changed embedded values");
+    fs::copy(
+        public.join("release-development.pub"),
+        public.join("release-stable.pub"),
+    )
+    .unwrap();
+    refused("another key's public file");
+    fs::write(public.join("tauri-updater.pub"), "AAAA").unwrap();
+    refused("a broken updater key");
+    let (_other, _, theirs) = made("changed-updater");
+    fs::copy(
+        theirs.join("tauri-updater.pub"),
+        public.join("tauri-updater.pub"),
+    )
+    .unwrap();
+    assert!(refused("another updater key").contains("tauri-updater.pub isn't"));
+
+    // Values that would only make hubs refuse more.
+    edit(
+        "embedded.json",
+        "\"revoked_epochs\": []",
+        "\"revoked_epochs\": [2]",
+    );
+    assert!(refused("a made-up revocation").contains("doesn't revoke what"));
+    let mut embedded: Value =
+        serde_json::from_slice(&fs::read(public.join("embedded.json")).unwrap()).unwrap();
+    embedded["positions"] = json!([{
+        "product": "medsim", "channel": "development", "os": "windows", "arch": "x86_64",
+        "epoch": 999, "sequence": 1,
+    }]);
+    fs::write(public.join("embedded.json"), embedded.to_string()).unwrap();
+    assert!(refused("a made-up position").contains("positions"));
+    for end in ["json", "sig"] {
+        fs::remove_file(public.join(format!("key-auth/stable.{end}"))).unwrap();
+    }
+    assert!(refused("no permission for Release").contains("is missing"));
+}
+
+/// A role list signed by the root key itself is still held to the rules.
+#[test]
+fn a_wrong_role_list_is_refused_whoever_signed_it() {
+    let (_tmp, keys, public) = made("role-list");
+    let root = keys.key(&public, Role::Root);
+    let key = keys.key(&public, Role::Development);
+    let good: Value =
+        serde_json::from_slice(&fs::read(public.join("roles.json")).unwrap()).unwrap();
+    let refused = |edit: &dyn Fn(&mut Value)| {
+        let mut list = good.clone();
+        edit(&mut list);
+        let bytes = list.to_string().into_bytes();
+        fs::write(public.join("roles.json"), &bytes).unwrap();
+        let sig = root.sign(&bytes, "buildmed-hub/key-roles/1");
+        fs::write(public.join("roles.sig"), sig).unwrap();
+        Snapshot::read(&public).err().map(|e| e.to_string())
+    };
+    assert_eq!(refused(&|_| ()), None);
+    let error = refused(&|list| list["epochs"][1]["role"] = json!("stable"));
+    assert!(error.unwrap().contains("two live stable keys"));
+    let error = refused(&|list| list["root_version"] = json!(2));
+    assert!(error.unwrap().contains("isn't the current root's"));
+    // One key for two jobs: the Development key would sign the hub's updates.
+    let text = format!(
+        "untrusted comment: minisign public key {}\n{}\n",
+        key.key_id(),
+        key.public_key()
+    );
+    let line = Base64::encode_to_string(text).unwrap();
+    fs::write(public.join("tauri-updater.pub"), line).unwrap();
+    let error = refused(&|list| list["updater"] = json!(key.public_key()));
+    assert!(error.unwrap().contains("reused"));
+}
+
+// ---- Changing keys while hubs are installed ----
+
+/// The swap before going public: root, both release keys and the updater key
+/// at once. Installed hubs follow without a reinstall.
+#[test]
+fn every_key_can_be_swapped_under_installed_hubs() {
+    let (tmp, keys, public) = made("swap");
+    let machine = Machine::default();
+    let hub = hub(&public, &machine);
+    let old = keys.key(&public, Role::Stable);
+    let (mut installed, descriptor) = build_at(&public, &old, Role::Stable, "stable", NOW);
+    hub.accept(&track("stable"), &installed, NOW + 60).unwrap();
+
+    let out = tmp.join("swapped");
+    let next = apply(
+        &change(&Role::ALL, Why::Planned, Some(2)),
+        &public,
+        &keys,
+        &out,
+    )
+    .unwrap();
+    let before = Snapshot::read(&public).unwrap();
+    for role in Role::ALL {
+        assert_ne!(next.key(role), before.key(role), "{role:?}");
+    }
+    assert_eq!(next.live(Role::Stable).unwrap().0, 4);
+    assert_eq!(next.live(Role::Development).unwrap().0, 5);
+
+    // The same hub, with nothing changed on it, takes builds from the new keys.
+    for role in Role::RELEASE {
+        let build = build(&out, &keys.key(&out, role), role, role.name());
+        hub.accept(&track(role.name()), &build, NOW + 120).unwrap();
+        // So does one installed fresh from the new values.
+        let machine = Machine::default();
+        self::hub(&out, &machine)
+            .accept(&track(role.name()), &build, NOW + 120)
+            .unwrap();
+    }
+    // The build it already had still starts; the old key signs nothing new.
+    installed.roots = roots(&out);
+    hub.authorise_launch(&installed, &descriptor).unwrap();
+    assert_eq!(
+        hub.accept(&track("stable"), &installed, NOW + 120)
+            .unwrap_err(),
+        TrustError::EpochRetired
+    );
+
+    // The old root key signs nothing any more: not a further root...
+    let old_root = keys.key(&public, Role::Root);
+    let mut forged: Value = serde_json::from_slice(&signed(&out.join("roots"), "2").bytes).unwrap();
+    forged["version"] = json!(3);
+    forged["key"] = json!(old_root.public_key());
+    let bytes = forged.to_string().into_bytes();
+    let sig = old_root.sign(&bytes, Purpose::Root.trusted_comment());
+    let mut chain = roots(&out);
+    chain.push(Signed {
+        bytes,
+        signature: sig.repeat(2).into_bytes(),
+    });
+    hub.learn_roots(&chain).unwrap_err();
+    // ...nor does the tool sign with it.
+    let mut only_old = Memory::default();
+    let id = before.key(Role::Root).unwrap().key_id().to_string();
+    let secret = keys.load(Role::Root, &id).unwrap();
+    only_old
+        .keys
+        .get_mut()
+        .insert((Role::Root, id), copy_of(&secret));
+    let from = Snapshot::read(&out).unwrap();
+    assert!(authorise(from, &only_old, Role::Stable, None, None, NOW + 120).is_err());
+}
+
+#[test]
+fn a_leaked_development_key_is_cut_off_and_release_is_untouched() {
+    let (tmp, keys, public) = made("leak");
+    let machine = Machine::default();
+    let hub = hub(&public, &machine);
+    let mut builds = BTreeMap::new();
+    for role in Role::RELEASE {
+        let key = keys.key(&public, role);
+        let build = build_at(&public, &key, role, role.name(), NOW);
+        hub.accept(&track(role.name()), &build.0, NOW + 60).unwrap();
+        hub.authorise_launch(&build.0, &build.1).unwrap();
+        builds.insert(role, build);
+    }
+    let leaked = change(&[Role::Development], Why::Leaked, Some(2));
+    let plan = leaked
+        .check(&Snapshot::read(&public).unwrap(), NOW + 60)
+        .unwrap();
+    assert!(
+        plan.iter().any(|l| l.contains("REVOKE epoch 3")),
+        "{plan:?}"
+    );
+    let out = tmp.join("after");
+    let next = apply(&leaked, &public, &keys, &out).unwrap();
+
+    // One download of any product teaches the hub.
+    let stable = build(&out, &keys.key(&out, Role::Stable), Role::Stable, "stable");
+    hub.accept(&track("stable"), &stable, NOW + 120).unwrap();
+    let (stolen, descriptor) = &builds[&Role::Development];
+    assert_eq!(
+        hub.authorise_launch(stolen, descriptor).unwrap_err(),
+        TrustError::EpochRevoked
+    );
+    let (release, descriptor) = &builds[&Role::Stable];
+    hub.authorise_launch(release, descriptor).unwrap();
+    assert_eq!(next.live(Role::Stable).unwrap().0, 2);
+    assert_eq!(next.live(Role::Development).unwrap().0, 4);
+    let key = keys.key(&out, Role::Development);
+    let fresh = build(&out, &key, Role::Development, "development");
+    hub.accept(&track("development"), &fresh, NOW + 120)
+        .unwrap();
+
+    // The values a new hub embeds can't lose the revocation, or an earlier root.
+    let path = out.join("embedded.json");
+    let good: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(good["revoked_epochs"], json!([3]));
+    for (field, value, says) in [
+        ("revoked_epochs", json!([]), "doesn't revoke what"),
+        (
+            "root_history",
+            json!(["0".repeat(64), good["root_history"][1]]),
+            "root history",
+        ),
+    ] {
+        let mut changed = good.clone();
+        changed[field] = value;
+        fs::write(&path, changed.to_string()).unwrap();
+        let error = Snapshot::read(&out).err().unwrap().to_string();
+        assert!(error.contains(says), "{field}: {error}");
+    }
+}
+
+/// A key replaced as planned and found leaked later: its old epoch goes too.
+#[test]
+fn a_leak_found_late_revokes_every_epoch_of_that_role() {
+    let (tmp, keys, public) = made("late-leak");
+    let (one, two) = (tmp.join("one"), tmp.join("two"));
+    apply(
+        &change(&[Role::Stable], Why::Planned, Some(2)),
+        &public,
+        &keys,
+        &one,
+    )
+    .unwrap();
+    let leaked = change(&[Role::Stable], Why::Leaked, Some(3));
+    // Whoever says yes sees both.
+    let plan = leaked.check(&Snapshot::read(&one).unwrap(), NOW + 60);
+    let plan = plan.unwrap().join("\n");
+    assert!(plan.contains("REVOKE epochs 2 and 4"), "{plan}");
+    let next = apply(&leaked, &one, &keys, &two).unwrap();
+    let status: Vec<_> = next
+        .root()
+        .epochs()
+        .iter()
+        .map(|e| (e.epoch, e.status))
+        .collect();
+    use EpochStatus::{Authorised, Revoked};
+    assert_eq!(
+        status,
+        [(2, Revoked), (3, Authorised), (4, Revoked), (5, Authorised)]
+    );
+}
+
+#[test]
+fn the_updater_key_crosses_over_with_a_bridge_release() {
+    let (tmp, keys, public) = made("updater");
+    let out = tmp.join("next");
+    apply(
+        &change(&[Role::Updater], Why::Planned, Some(2)),
+        &public,
+        &keys,
+        &out,
+    )
+    .unwrap();
+    assert_eq!(roots(&out).len(), 2);
+
+    // The role list that named the old key is the old root's, so the two
+    // can't be put back together.
+    let old = tmp.join("old-key-back");
+    Snapshot::read(&out).unwrap().write(&old).unwrap();
+    for name in ["roles.json", "roles.sig", "tauri-updater.pub"] {
+        fs::copy(public.join(name), old.join(name)).unwrap();
+    }
+    let error = Snapshot::read(&old).err().unwrap().to_string();
+    assert!(error.contains("isn't the current root's"), "{error}");
+
+    // As tauri-cli signs: decode the stored line, open the box, sign.
+    let sign = |dir: &Path, installer: &[u8]| {
+        let id = Snapshot::read(dir).unwrap();
+        let id = id.key(Role::Updater).unwrap().key_id().to_string();
+        let secret = keys.load(Role::Updater, &id).unwrap();
+        let text = Base64::decode_to_vec(secret.file.as_bytes(), None).unwrap();
+        let key = minisign::SecretKeyBox::from_string(std::str::from_utf8(&text).unwrap())
+            .unwrap()
+            .into_secret_key(Some(secret.password.to_string()))
+            .unwrap();
+        let sig = minisign::sign(
+            None,
+            &key,
+            std::io::Cursor::new(installer),
+            Some("timestamp:1797552000\tfile:setup.exe\tversion:0.2.0"),
+            Some("signature from tauri secret key"),
+        );
+        Base64::encode_to_string(sig.unwrap().to_string()).unwrap()
+    };
+    // As tauri-plugin-updater verifies, with the configured public key.
+    let accepts = |dir: &Path, installer: &[u8], sig: &str| {
+        let text = |s: &str| String::from_utf8(Base64::decode_to_vec(s, None).unwrap()).unwrap();
+        let config = fs::read_to_string(dir.join("tauri-updater.pub")).unwrap();
+        assert_eq!(config, Snapshot::read(dir).unwrap().updater_config());
+        let key = minisign_verify::PublicKey::decode(&text(&config)).unwrap();
+        let sig = minisign_verify::Signature::decode(&text(sig)).unwrap();
+        key.verify(installer, &sig, true).is_ok()
+    };
+    let (bridge, later) = (b"carries the new key", b"signed with the new key");
+    // An installed hub knows the old key: it takes the bridge, not the later one.
+    assert!(accepts(&public, bridge, &sign(&public, bridge)));
+    assert!(!accepts(&public, later, &sign(&out, later)));
+    // Updated to the bridge, it knows the new key alone.
+    assert!(accepts(&out, later, &sign(&out, later)));
+    assert!(!accepts(&out, later, &sign(&public, later)));
+}
+
+// ---- Numbers and dates ----
+
+#[test]
+fn a_change_starts_from_the_newest_folder_and_a_clear_request() {
+    let (tmp, keys, public) = made("numbers");
+    let count = keys.keys.borrow().len();
+    let out = tmp.join("refused");
+    for version in [None, Some(1), Some(3)] {
+        let error = apply(
+            &change(&[Role::Stable], Why::Planned, version),
+            &public,
+            &keys,
+            &out,
+        )
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("--version 2"), "{error}");
+    }
+    assert!(apply(&change(&[], Why::Planned, None), &public, &keys, &out).is_err());
+    let mut renew = change(&[], Why::Planned, Some(2));
+    renew.valid_days = Some(700);
+    assert!(
+        apply(&renew, &public, &keys, &out).is_err(),
+        "shorter than now"
+    );
+    // A root signed elsewhere and copied in without the embedded values.
+    for end in ["json", "sig"] {
+        fs::copy(
+            public.join(format!("roots/1.{end}")),
+            public.join(format!("roots/2.{end}")),
+        )
+        .unwrap();
+    }
+    assert!(Snapshot::read(&public).is_err());
+    assert!(!out.exists());
+    assert_eq!(
+        keys.keys.borrow().len(),
+        count,
+        "no key was made for nothing"
+    );
+}
+
+#[test]
+fn an_expired_root_is_renewed_only_by_asking_for_it() {
+    let (_tmp, keys, public) = made("expired");
+    let now = NOW + 800 * DAY;
+    let from = || Snapshot::read(&public).unwrap();
+    assert!(authorise(from(), &keys, Role::Stable, None, None, now).is_err());
+    let plain = change(&[Role::Stable], Why::Planned, Some(2));
+    let error = plain.apply(from(), &keys, now, &mut quiet()).err().unwrap();
+    assert!(error.to_string().contains("--valid-days"), "{error}");
+    let mut renew = change(&[], Why::Planned, Some(2));
+    renew.valid_days = Some(DEFAULT_VALID_DAYS);
+    let next = renew.apply(from(), &keys, now, &mut quiet()).unwrap();
+    assert_eq!(next.root().expires_at(), now + DEFAULT_VALID_DAYS * DAY);
+    assert_eq!(
+        next.authorisation(Role::Development).unwrap().expires_at(),
+        now + DEVELOPMENT_DAYS * DAY
+    );
+    // Before the root was issued, the clock is wrong.
+    let error = plain.check(&from(), NOW - 1).unwrap_err();
+    assert!(error.to_string().contains("clock"), "{error}");
+    assert!(authorise(from(), &keys, Role::Stable, None, None, NOW - 1).is_err());
+}
+
+/// The owner's PC has run hubs built with the first root, so it remembers
+/// positions under epoch 1, and setup left that root in the machine's anchor.
+#[test]
+fn a_pc_that_ran_the_first_root_takes_new_builds_once_reinstalled() {
+    let (_tmp, keys, public) = made("reinstall");
+    let (_old, _, first) = made("first");
+    let saved = json!({
+        "schema": 1, "root_version": 1, "roots": [], "revoked_epochs": [],
+        "positions": [{
+            "product": "hub-test-app", "channel": "stable", "os": "windows", "arch": "x86_64",
+            "epoch": 1, "sequence": 999,
+        }],
+    });
+    let machine = |anchor| Machine {
+        anchor,
+        checkpoint: RefCell::new(Some(saved.to_string().into_bytes())),
+    };
+    let build = build(
+        &public,
+        &keys.key(&public, Role::Stable),
+        Role::Stable,
+        "stable",
+    );
+
+    // Uninstalling the hub removes the anchor. The saved positions stay, and
+    // epoch 2 is above them.
+    let after = machine(None);
+    let accepted = hub(&public, &after)
+        .accept(&track("stable"), &build, NOW + 60)
+        .unwrap();
+    assert_eq!(accepted.record().position().epoch, 2);
+
+    // With the old anchor still there, the new hub refuses everything.
+    let embedded: Value =
+        serde_json::from_slice(&fs::read(first.join(EMBEDDED_JSON)).unwrap()).unwrap();
+    let anchor = json!({
+        "schema": 1, "root": embedded["root"], "revoked_epochs": [], "positions": [],
+    });
+    let before = machine(Some(anchor.to_string().into_bytes()));
+    hub(&public, &before)
+        .accept(&track("stable"), &build, NOW + 60)
+        .unwrap_err();
+}
+
+// ---- The second copy ----
+
+#[test]
+fn a_second_copy_brings_the_keys_back_into_an_empty_vault() {
+    let (tmp, keys, public) = made("copy");
+    let snapshot = Snapshot::read(&public).unwrap();
+    let passphrase = || Zeroizing::new(["five", "throwaway", "words", "in", "a", "row"].join(" "));
+    let out = tmp.join("stick");
+    let short = Zeroizing::new("too short".to_owned());
+    assert!(second_copy(&keys, &snapshot, &out, short, &mut quiet()).is_err());
+    assert!(!out.exists());
+    second_copy(&keys, &snapshot, &out, passphrase(), &mut quiet()).unwrap();
+
+    let private = out.join(COPY_DIR);
+    let names: Vec<String> = tree(&private).into_keys().collect();
+    let expected: BTreeSet<String> = COPIED
+        .iter()
+        .map(|r| format!("{}-{}.key", r.name(), snapshot.key(*r).unwrap().key_id()))
+        .collect();
+    assert_eq!(names, expected.into_iter().collect::<Vec<_>>());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&private), 0o700);
+        assert_eq!(mode(&private.join(&names[0])), 0o600);
+    }
+
+    // Everything needed is on the stick, the public folder too.
+    let snapshot = Snapshot::read(&out.join(KEYS_DIR)).unwrap();
+    let wrong = Copy::new(private.clone(), Zeroizing::new("another phrase".into()));
+    let empty = Memory::default();
+    assert!(restore(&wrong, &empty, &snapshot, &mut quiet()).is_err());
+    assert!(empty.keys.borrow().is_empty());
+    let copy = Copy::new(private, passphrase());
+    // The copy's key is encrypted anew, not with the old salt.
+    let salt = |secret: &Secret| {
+        let text = Base64::decode_to_vec(secret.file.trim(), None).unwrap();
+        let text = String::from_utf8(text).unwrap();
+        Base64::decode_to_vec(text.lines().nth(1).unwrap(), None).unwrap()[6..38].to_vec()
+    };
+    let id = snapshot.key(Role::Root).unwrap().key_id().to_string();
+    assert_ne!(
+        salt(&copy.load(Role::Root, &id).unwrap()),
+        salt(&keys.load(Role::Root, &id).unwrap())
+    );
+    restore(&copy, &empty, &snapshot, &mut quiet()).unwrap();
+    for secret in empty.keys.borrow().values() {
+        assert_ne!(*secret.password, *passphrase(), "each has its own again");
+        assert_eq!(secret.password.len(), 43);
+    }
+    // One lost key comes back, and the others stay as they are.
+    let password = |role| {
+        let id = snapshot.key(role).unwrap().key_id().to_string();
+        empty.load(role, &id).unwrap().password.clone()
+    };
+    let before = COPIED.map(password);
+    let updater = snapshot.key(Role::Updater).unwrap().key_id().to_string();
+    let at = (Role::Updater, updater);
+    empty.keys.borrow_mut().remove(&at).unwrap();
+    restore(&copy, &empty, &snapshot, &mut quiet()).unwrap();
+    let after = COPIED.map(password);
+    for (role, (before, after)) in COPIED.iter().zip(before.iter().zip(&after)) {
+        assert_eq!(before == after, *role != Role::Updater, "{role:?}");
+    }
+    // One that is there but can't be used stops it before anything is saved.
+    empty.keys.borrow_mut().remove(&at).unwrap();
+    let root = (Role::Root, id);
+    let mut good = Zeroizing::new("damaged".to_owned());
+    std::mem::swap(
+        &mut empty.keys.borrow_mut().get_mut(&root).unwrap().password,
+        &mut good,
+    );
+    let error = restore(&copy, &empty, &snapshot, &mut quiet()).unwrap_err();
+    assert!(error.to_string().contains("Archive that item"), "{error}");
+    assert!(!empty.keys.borrow().contains_key(&at));
+    empty.keys.borrow_mut().get_mut(&root).unwrap().password = good;
+    // A good key behind a locked app must not be thrown away.
+    let error = restore(&copy, &Locked(&empty), &snapshot, &mut quiet()).unwrap_err();
+    let error = error.to_string();
+    assert!(error.contains("Leave the item alone"), "{error}");
+    assert!(!error.contains("Archive"), "{error}");
+    assert!(!empty.keys.borrow().contains_key(&at));
+    restore(&copy, &empty, &snapshot, &mut quiet()).unwrap();
+
+    // The root key is back, so a lost Development key can be replaced.
+    let next = change(&[Role::Development], Why::Planned, Some(2))
+        .apply(snapshot, &empty, NOW + 60, &mut quiet())
+        .unwrap();
+    assert_eq!(Root::version(next.root()), 2);
+}
+
+// ---- The command itself ----
+
+#[cfg(unix)]
+mod command {
+    use super::*;
+    use std::io::Write;
+    use std::process::{Command, Output, Stdio};
+
+    struct Pc(TempDir);
+
+    impl Pc {
+        /// `op` on this PC is the stand-in.
+        fn new(label: &str) -> Self {
+            let tmp = TempDir::new(label);
+            fs::create_dir(tmp.join("bin")).unwrap();
+            fs::create_dir(tmp.join("1password")).unwrap();
+            let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fake-op.py");
+            std::os::unix::fs::symlink(fake, tmp.join("bin/op")).unwrap();
+            Self(tmp)
+        }
+
+        fn run(&self, args: &str, typed: &str) -> Output {
+            self.run_with(args, typed, &[])
+        }
+
+        /// `env`: how the stand-in behaves.
+        fn run_with(&self, args: &str, typed: &str, env: &[(&str, &str)]) -> Output {
+            let path = std::env::var("PATH").unwrap();
+            let bin = self.0.join("bin");
+            let mut child = Command::new(env!("CARGO_BIN_EXE_hub-keys"))
+                .args(args.split_whitespace())
+                .current_dir(&self.0.0)
+                .env("PATH", format!("{}:{path}", bin.display()))
+                .env("FAKE_OP_DIR", self.0.join("1password"))
+                .envs(env.iter().copied())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            // It may stop before reading what was typed.
+            let _ = child.stdin.take().unwrap().write_all(typed.as_bytes());
+            child.wait_with_output().unwrap()
+        }
+
+        fn ok(&self, args: &str) -> String {
+            let out = self.run(args, "yes\n");
+            let text = [&out.stdout[..], &out.stderr[..]].concat();
+            let text = String::from_utf8(text).unwrap();
+            assert!(out.status.success(), "{args}: {text}");
+            text
+        }
+
+        /// Runs a command that must fail, and returns what it said.
+        fn fails(&self, args: &str, env: &[(&str, &str)]) -> String {
+            let out = self.run_with(args, "yes\n", env);
+            assert!(!out.status.success(), "{args}, {env:?}");
+            String::from_utf8(out.stderr).unwrap()
+        }
+
+        /// Every value in the stand-in's items that is marked as concealed.
+        fn secrets(&self) -> Vec<(String, String)> {
+            let mut found = Vec::new();
+            for (name, bytes) in tree(&self.0.join("1password")) {
+                if name == "log" {
+                    continue;
+                }
+                let item: Value = serde_json::from_slice(&bytes).unwrap();
+                for field in item["fields"].as_array().unwrap() {
+                    if field["type"] == "CONCEALED" {
+                        let vault = name.split('/').next().unwrap().to_owned();
+                        found.push((vault, field["value"].as_str().unwrap().to_owned()));
+                    }
+                }
+            }
+            found
+        }
+    }
+
+    #[test]
+    fn a_whole_rehearsal_shows_and_leaves_no_secret() {
+        let pc = Pc::new("rehearsal");
+        let backup = if has_age() { "--backup-key" } else { "" };
+        let mut shown = pc.ok(&format!(
+            "ceremony --out one --development-vault Publishing --launch-key launch-test {backup}"
+        ));
+        shown += &pc.ok("test --public one/keys --development-vault Publishing");
+        shown += &pc.ok("authorise --public one/keys --out two --role development --days 60");
+        shown += &pc.ok(
+            "replace --public two --out three --role development --why leaked --version 2 \
+             --development-vault Publishing",
+        );
+        shown += &pc.ok("renew --public three --out four --version 3 --valid-days 800");
+        shown += &pc.ok(
+            "replace --public four --out five --role root --role stable --role development \
+             --role updater --why planned --version 4 --development-vault Publishing",
+        );
+        shown += &pc.ok("test --public five --development-vault Publishing");
+        assert_eq!(
+            Snapshot::read(&pc.0.join("five")).unwrap().root().version(),
+            4
+        );
+
+        let secrets = pc.secrets();
+        // 4 + 1 + 4 signing keys with a password each, and two other keys.
+        assert_eq!(secrets.len(), 9 * 2 + extras().len());
+        let job = secrets.iter().filter(|(v, _)| v == "vault-job").count();
+        assert_eq!(job, 3 * 2, "only the development keys");
+        let arguments = fs::read_to_string(pc.0.join("1password/log")).unwrap();
+        let files = tree(&pc.0.0);
+        for (_, secret) in &secrets {
+            for part in secret
+                .lines()
+                .filter(|l| !l.contains("KID=") && !l.starts_with('#'))
+            {
+                assert!(!shown.contains(part), "on the screen");
+                assert!(!arguments.contains(part), "in an argument");
+                for (name, bytes) in &files {
+                    let inside = bytes.windows(part.len()).any(|w| w == part.as_bytes());
+                    assert!(name.starts_with("1password/") || !inside, "in {name}");
+                }
+            }
+        }
+    }
+
+    /// The ordinary age program encrypts to the public line, and opens the
+    /// file with the key read back from the vault.
+    #[test]
+    fn a_backup_opens_with_the_key_from_the_vault() {
+        if !has_age() {
+            return;
+        }
+        let pc = Pc::new("backup");
+        pc.ok("ceremony --out one --development-vault Publishing --backup-key");
+        let age = |args: &[&str], input: &[u8]| {
+            let mut child = Command::new("age")
+                .args(args)
+                .current_dir(&pc.0.0)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(input).unwrap();
+            child.wait_with_output().unwrap()
+        };
+        let made = age(
+            &["-R", "one/backup-key.public.txt", "-o", "dump.age"],
+            b"a small dump",
+        );
+        assert!(made.status.success());
+        let own: Vec<String> = pc
+            .secrets()
+            .into_iter()
+            .filter(|(vault, value)| vault == "vault-own" && value.contains("# public key: age1"))
+            .map(|(_, value)| value)
+            .collect();
+        let [key] = &own[..] else {
+            panic!("one backup key, in the owner's vault")
+        };
+        let opened = age(&["-d", "-i", "-", "dump.age"], key.as_bytes());
+        assert_eq!(opened.stdout, b"a small dump");
+        let other = BackupKey::make("age-keygen".into()).unwrap();
+        let refused = age(&["-d", "-i", "-", "dump.age"], other.file().as_bytes());
+        assert!(!refused.status.success() && refused.stdout.is_empty());
+    }
+
+    #[test]
+    fn it_stops_before_making_a_key_in_the_wrong_place() {
+        let pc = Pc::new("wrong");
+        for (args, typed, says) in [
+            // The master keys never go where the job can read them.
+            (
+                "ceremony --out o --development-vault Publishing --private-vault Publishing",
+                "yes\n",
+                "isn't your own Private vault",
+            ),
+            (
+                "ceremony --out o --development-vault Private",
+                "yes\n",
+                "the publishing job can't read",
+            ),
+            ("ceremony --out o", "yes\n", "--development-vault"),
+            (
+                "ceremony --out o --development-vault Nowhere",
+                "yes\n",
+                "isn't a vault",
+            ),
+            (
+                "ceremony --out o --development-vault Publishing",
+                "no\n",
+                "stopped",
+            ),
+            (
+                "ceremony --out o --development-vault Publishing",
+                "",
+                "stopped",
+            ),
+        ] {
+            let out = pc.run(args, typed);
+            assert!(!out.status.success(), "{args}");
+            let error = String::from_utf8(out.stderr).unwrap();
+            assert!(error.contains(says), "{args}: {error}");
+        }
+        assert!(pc.secrets().is_empty());
+        assert!(!pc.0.join("o").exists());
+    }
+
+    const CEREMONY: &str = "ceremony --out o --development-vault Publishing";
+
+    /// Found with a test item, which is deleted, before any key exists.
+    #[test]
+    fn it_stops_when_a_vault_changes_what_it_keeps() {
+        let pc = Pc::new("changes");
+        for change in [
+            "key file:text",
+            "key file:end",
+            "key file:breaks",
+            "password:text",
+            "public key:text",
+        ] {
+            let error = pc.fails(CEREMONY, &[("FAKE_OP_CHANGES", change)]);
+            assert!(error.contains("1Password gave back another"), "{error}");
+            assert!(pc.secrets().is_empty(), "{change}");
+            assert!(!pc.0.join("o").exists());
+        }
+    }
+
+    /// The trial's values are no easier to keep than the real ones.
+    #[test]
+    fn the_trial_is_longer_than_every_real_value() {
+        let pc = Pc::new("trial");
+        let backup = if has_age() { "--backup-key" } else { "" };
+        pc.ok(&format!("{CEREMONY} --launch-key launch-test {backup}"));
+        let longest = pc.secrets().iter().map(|(_, v)| v.len()).max().unwrap();
+        assert!(longest < 4096, "{longest}");
+        assert!(!has_age() || longest > 2000, "{longest}");
+    }
+
+    #[test]
+    fn it_uses_one_named_account() {
+        let pc = Pc::new("accounts");
+        let two = [("FAKE_OP_ACCOUNTS", "one two")];
+        let error = pc.fails(CEREMONY, &two);
+        for says in [
+            "more than one account",
+            "--account",
+            "one@example.com at one.example.com",
+        ] {
+            assert!(error.contains(says), "{error}");
+        }
+        let error = pc.fails(&format!("{CEREMONY} --account three@example.com"), &two);
+        assert!(error.contains("no account"), "{error}");
+        let error = pc.fails(CEREMONY, &[("FAKE_OP_ACCOUNTS", "")]);
+        assert!(error.contains("knows no account"), "{error}");
+        assert!(pc.secrets().is_empty());
+
+        fs::remove_file(pc.0.join("1password/log")).unwrap();
+        let out = pc.run_with(
+            &format!("{CEREMONY} --account two@example.com"),
+            "yes\n",
+            &two,
+        );
+        assert!(out.status.success());
+        let shown = String::from_utf8(out.stdout).unwrap();
+        assert!(shown.contains("Use the 1Password account two@example.com at two.example.com"));
+        let log = fs::read_to_string(pc.0.join("1password/log")).unwrap();
+        for call in log.lines().filter(|l| !l.contains(r#"["account", "list""#)) {
+            assert!(call.contains(r#""--account", "USER-two""#), "{call}");
+        }
+        // With one account, it is shown and needs no naming.
+        let shown = pc.ok("ceremony --out p --development-vault Publishing");
+        assert!(shown.contains("one@example.com"));
+        assert!(
+            shown.contains("SEPARATE set"),
+            "the first run's keys are there"
+        );
+    }
+
+    #[test]
+    fn a_service_key_is_replaced_alone() {
+        let pc = Pc::new("service");
+        let shown = pc.ok("service-keys --out new --launch-key launch-next");
+        assert!(shown.contains("launch-next"));
+        let written: Vec<String> = tree(&pc.0.join("new")).into_keys().collect();
+        assert_eq!(written, ["launch-next.public.json"]);
+        let secrets = pc.secrets();
+        assert_eq!(secrets.len(), 1);
+        assert_eq!(secrets[0].0, "vault-own");
+        pc.fails("service-keys --out newer --launch-key launch-next", &[]);
+        pc.fails("service-keys --out newer", &[]);
+    }
+
+    /// Windows starts a program from the caller's own folder first.
+    #[test]
+    fn a_program_beside_the_tool_is_never_used() {
+        let pc = Pc::new("beside");
+        let tool = pc.0.join("tool");
+        fs::create_dir(&tool).unwrap();
+        let exe = tool.join("hub-keys");
+        // Copied by another process: a program can't start while anyone has it
+        // open for writing, and the other tests' children would inherit ours.
+        let copied = Command::new("cp")
+            .arg(env!("CARGO_BIN_EXE_hub-keys"))
+            .arg(&exe)
+            .status()
+            .unwrap();
+        assert!(copied.success());
+        fs::write(tool.join("op"), b"planted").unwrap();
+        let run = |path: String| {
+            Command::new(&exe)
+                .args(CEREMONY.split_whitespace())
+                .current_dir(&tool)
+                .env("PATH", path)
+                .env("FAKE_OP_DIR", pc.0.join("1password"))
+                .stdin(Stdio::null())
+                .output()
+                .unwrap()
+        };
+        let error = |out: Output| String::from_utf8(out.stderr).unwrap();
+        let system = std::env::var("PATH").unwrap();
+        let (own, real) = (tool.display(), pc.0.join("bin"));
+        // The real one is found behind the planted one; alone, that isn't used.
+        let out = run(format!("{own}:.:{}:{system}", real.display()));
+        assert!(error(out).contains("stopped; nothing was changed"));
+        let out = run(format!("{own}:.:/nowhere"));
+        assert!(error(out).contains("`op` isn't installed"));
+    }
+
+    #[test]
+    fn nothing_is_signed_without_a_yes() {
+        let pc = Pc::new("unasked");
+        pc.ok("ceremony --out one --development-vault Publishing");
+        for args in [
+            "authorise --public one/keys --out two --role development",
+            "renew --public one/keys --out two --version 2 --valid-days 800",
+            "second-copy --public one/keys --out two",
+        ] {
+            let out = pc.run(args, "");
+            let error = String::from_utf8(out.stderr).unwrap();
+            assert!(
+                !out.status.success() && error.contains("stopped"),
+                "{args}: {error}"
+            );
+            assert!(!pc.0.join("two").exists());
+        }
+    }
+
+    /// A stopped run's launch key would make its title name two items.
+    #[test]
+    fn it_stops_before_a_title_is_used_twice() {
+        let pc = Pc::new("leftover");
+        let args = format!("{CEREMONY} --launch-key launch-test");
+        // The key is saved, but its reference reads something else.
+        let error = pc.fails(&args, &[("FAKE_OP_READ_ADDS", "x")]);
+        assert!(error.contains("`op read` gives something else"), "{error}");
+        let left = pc.secrets().len();
+        assert!(left > 0 && !pc.0.join("o").exists());
+
+        let error = pc.fails(&args, &[]);
+        assert!(error.contains("already has an item called"), "{error}");
+        assert_eq!(pc.secrets().len(), left, "nothing was made");
+        // Under another name, or once the item is archived, it goes on.
+        pc.ok(&format!("{CEREMONY} --launch-key launch-other"));
+    }
 }

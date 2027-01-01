@@ -27,6 +27,7 @@ pub mod key;
 pub mod output;
 pub mod prune;
 pub mod publish;
+pub mod roots;
 pub mod sigv4;
 pub mod store;
 pub mod upload;

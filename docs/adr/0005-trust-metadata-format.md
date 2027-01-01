@@ -59,6 +59,13 @@
 - **Scope:** `products` and `channels` are non-empty, ascending, and parsed with the ID rules of ADR 0002. A record outside them is refused.
 - **Expiry** limits only new metadata, like a record's.
 
+### One key per channel (2026-12-30)
+
+Development builds are published unattended, so they have a release key of their own, authorised for `development` only, beside one authorised for `stable` only. This uses the format as it is: a root may list several `authorised` epochs, each authorisation carries its own scope, and positions are kept per track, so the two never meet. A leaked Development key can't sign `stable`, and revoking its epoch leaves `stable` alone. Where the keys live, and how the tool keeps each to its channel, is in ADR 0006.
+
+- **A wide authorisation is never signed.** Signing a narrower one later doesn't cancel it: hubs accept any authorisation from the current root key until it expires.
+- **What it doesn't cover:** whoever holds the Development key can sign a Development build that hubs install, until the epoch is revoked. The job's storage token is a separate risk: it can delete or replace any object it may write, though hubs refuse what the keys don't cover.
+
 ### Evidence
 
 A build's `.hub\` folder (ADR 0004), and what the hub downloads before installing, are the same set: roots **1 to at least `root_version`, contiguous, in order**, plus the key authorisation and the release record. Carrying newer roots is allowed, and the engine learns from them. Evidence holds at most 1,024 roots. Its roots are verified and saved **before** the key authorisation or the record is even parsed, so a malformed one can't stop a revocation from being learnt. If a root fails partway, the versions verified before it are still saved.

@@ -12,7 +12,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use blake2::{Blake2b512, Digest};
-use ct_codecs::{Base64, Encoder};
+use ct_codecs::{Base64, Decoder, Encoder};
 use ed25519_compact::{PublicKey, SecretKey};
 use zeroize::Zeroize;
 
@@ -89,7 +89,8 @@ pub fn in_git_tree(path: &Path) -> std::io::Result<bool> {
 
 impl SigningKey {
     /// Reads and decrypts a password-protected minisign secret key file that
-    /// lies outside any Git working tree.
+    /// lies outside any Git working tree. The whole file may be wrapped in
+    /// base64, as `hub-keys` stores it and Tauri reads it.
     pub fn from_file(path: &Path, password: &str) -> Result<Self, KeyError> {
         if password.is_empty() {
             return Err(KeyError::EmptyPassword);
@@ -101,6 +102,13 @@ impl SigningKey {
         }
         let mut text = std::fs::read(&full).map_err(KeyError::Io)?;
         let fingerprint = (text.len() as u64, blake3::hash(&text));
+        if let Some(inner) = std::str::from_utf8(&text)
+            .ok()
+            .and_then(|s| Base64::decode_to_vec(s.trim(), None).ok())
+        {
+            text.zeroize();
+            text = inner;
+        }
         let parsed = std::str::from_utf8(&text)
             .map_err(|_| KeyError::Key("not a minisign secret key file".into()))
             .and_then(|s| {

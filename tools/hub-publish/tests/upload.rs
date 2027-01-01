@@ -684,6 +684,120 @@ fn a_bad_signature_is_refused_by_the_store() {
     assert_eq!(s3.bad_auth(), 1);
 }
 
+/// A revocation reaches hubs without a new release: uploading the current one
+/// again adds the new root and leaves the release and its key's own
+/// authorisation as they were (docs/keys.md, "A leaked development key").
+#[test]
+fn uploading_the_current_release_again_delivers_a_new_root() {
+    let s3 = FakeS3::start();
+    let store = s3.store();
+    s3.set_clock(NOW);
+    let tmp = TempDir::new("new-root");
+    let (root, stable, development) = (throwaway_key(), throwaway_key(), throwaway_key());
+    let (out, evidence, build) = (tmp.join("out"), tmp.join("keys"), tmp.join("build"));
+    for dir in ["roots", "key-auth"] {
+        std::fs::create_dir_all(evidence.join(dir)).unwrap();
+    }
+    let expires_at = NOW + 365 * 86_400;
+    let stranger = throwaway_key();
+    let by = std::cell::Cell::new(&root);
+    let write = |name: &str, value: serde_json::Value, purpose: &str, signatures: usize| {
+        let bytes = serde_json::to_vec_pretty(&value).unwrap();
+        let sig = by.get().sign(&bytes, purpose).repeat(signatures);
+        std::fs::write(evidence.join(format!("{name}.json")), bytes).unwrap();
+        std::fs::write(evidence.join(format!("{name}.sig")), sig).unwrap();
+    };
+    let write_root = |version: u64, epochs: serde_json::Value| {
+        write(
+            &format!("roots/{version}"),
+            serde_json::json!({
+                "schema": 1, "version": version, "issued_at": NOW - 60, "expires_at": expires_at,
+                "key": root.public_key(), "epochs": epochs,
+            }),
+            "buildmed-hub/root/1",
+            if version == 1 { 1 } else { 2 },
+        );
+    };
+    let epochs = |status: &str| {
+        serde_json::json!([
+            {"epoch": 1, "key": stable.public_key(), "status": "authorised"},
+            {"epoch": 2, "key": development.public_key(), "status": status},
+        ])
+    };
+    write_root(1, epochs("authorised"));
+    // One folder holds both keys' authorisations; the track picks its own.
+    for (channel, epoch, key) in [("stable", 1, &stable), ("development", 2, &development)] {
+        write(
+            &format!("key-auth/{channel}"),
+            serde_json::json!({
+                "schema": 1, "root_version": 1, "epoch": epoch, "key": key.public_key(),
+                "products": ["hub-test-app"], "channels": [channel],
+                "issued_at": NOW - 60, "expires_at": expires_at,
+            }),
+            "buildmed-hub/key-auth/1",
+            1,
+        );
+    }
+    stage_test_app("v1", &build);
+    publish(&build, &out, &release("v1", 1), &launch(), &stable).unwrap();
+    let mut req = request(&out);
+    req.evidence = Some(evidence.clone());
+    let upload = || upload::upload(&store, &usage(), &Budget::default(), &req).unwrap();
+    upload();
+    let names = [
+        "release.json",
+        "release.sig",
+        "key-auth.json",
+        "key-auth.sig",
+    ];
+    let current = || names.map(|n| s3.get(&format!("{PREFIX}/{n}")).unwrap());
+    let before = current();
+    assert!(s3.get("roots/2.json").is_none());
+
+    // A root nobody could follow would stay in the bucket for good.
+    by.set(&stranger);
+    write_root(2, epochs("revoked"));
+    let error = upload::upload(&store, &usage(), &Budget::default(), &req).unwrap_err();
+    assert!(error.to_string().contains("root history"), "{error}");
+    assert!(s3.get("roots/2.json").is_none());
+    by.set(&root);
+    write_root(2, epochs("revoked"));
+    upload();
+    assert_eq!(
+        s3.get("roots/2.json").unwrap(),
+        std::fs::read(evidence.join("roots/2.json")).unwrap()
+    );
+    assert!(s3.get("roots/2.sig").is_some());
+    assert_eq!(current(), before);
+
+    // Once this channel's own key is replaced, the current release can't
+    // carry the next root: it is published again with the new key.
+    let next = throwaway_key();
+    let mut all = epochs("revoked");
+    all[0]["status"] = "retired".into();
+    let new = serde_json::json!({"epoch": 3, "key": next.public_key(), "status": "authorised"});
+    all.as_array_mut().unwrap().push(new);
+    write_root(3, all);
+    write(
+        "key-auth/stable",
+        serde_json::json!({
+            "schema": 1, "root_version": 3, "epoch": 3, "key": next.public_key(),
+            "products": ["hub-test-app"], "channels": ["stable"],
+            "issued_at": NOW - 60, "expires_at": expires_at,
+        }),
+        "buildmed-hub/key-auth/1",
+        1,
+    );
+    upload::upload(&store, &usage(), &Budget::default(), &req).unwrap_err();
+    assert!(s3.get("roots/3.json").is_none());
+    let mut again = release("v1", 1);
+    again.epoch = 3;
+    publish(&build, &out, &again, &launch(), &next).unwrap();
+    upload();
+    assert!(s3.get("roots/3.json").is_some());
+    assert_ne!(current(), before);
+}
+
 #[test]
 fn the_evidence_must_authorise_the_record() {
     let s3 = FakeS3::start();

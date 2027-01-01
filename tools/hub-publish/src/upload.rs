@@ -36,7 +36,7 @@ use hub_engine::descriptor::{BuildDescriptor, Codec};
 use hub_engine::digest::Blake3Digest;
 use hub_engine::record::{MAX_DESCRIPTOR_LEN, MAX_RECORD_LEN, Position, ReleaseRecord};
 use hub_engine::trust::sig::{self, MAX_SIGNATURE_FILE_LEN, Purpose};
-use hub_engine::trust::{KeyAuthorisation, MAX_TRUST_DOC_LEN, Root};
+use hub_engine::trust::{KeyAuthorisation, MAX_TRUST_DOC_LEN, Root, Signed};
 
 use crate::budget::{Budget, BudgetError, Planned, Usage, UsageSource};
 use crate::output::{Track, json_name, read_plain};
@@ -123,9 +123,9 @@ pub struct UploadRequest {
     /// `hub-publish`'s output folder.
     pub out: PathBuf,
     pub track: Track,
-    /// The public folder `hub-keys generate` wrote (`roots/<n>.json`/`.sig`,
-    /// `key-auth.json`/`.sig`), or `None` to read the same files from the
-    /// output folder, where the development source writes them.
+    /// The public folder `hub-keys` wrote (`roots/`, and `key-auth/` with one
+    /// authorisation per channel), or `None` to read `roots/` from the output
+    /// folder and `key-auth.json`/`.sig` from the track's.
     pub evidence: Option<PathBuf>,
     /// Unix seconds, for the budget's staleness check.
     pub now: u64,
@@ -359,10 +359,14 @@ fn read_local(req: &UploadRequest) -> Result<LocalTrack, UploadError> {
 
     // The evidence: roots 1..n with no gap, and the key authorisation.
     let evidence = req.evidence.clone().unwrap_or_else(|| req.out.clone());
-    let auth_dir = match &req.evidence {
-        Some(e) => e.clone(),
-        None => dir.clone(),
+    // hub-keys keeps one authorisation per channel. A track that was published
+    // before has its own beside it.
+    let (auth_dir, auth_name) = match &req.evidence {
+        Some(e) if e.join("key-auth").is_dir() => (e.join("key-auth"), &*req.track.channel),
+        Some(e) => (e.clone(), "key-auth"),
+        None => (dir.clone(), "key-auth"),
     };
+    let auth_file = |end: &str| auth_dir.join(format!("{auth_name}.{end}"));
     let mut roots: Vec<(Root, Vec<u8>, Vec<u8>)> = Vec::new();
     for n in 1..=MAX_ROOTS {
         let json_path = evidence.join("roots").join(format!("{n}.json"));
@@ -385,17 +389,23 @@ fn read_local(req: &UploadRequest) -> Result<LocalTrack, UploadError> {
         }
         roots.push((root, json, sig));
     }
-    let Some((first, first_json, first_sig)) = roots.first() else {
+    if roots.is_empty() {
         return Err(UploadError::Invalid(format!(
             "no roots/1.json in {}; pass --evidence with the public folder hub-keys wrote",
             evidence.display()
         )));
-    };
-    sig::verify(first.key(), Purpose::Root, first_json, first_sig).map_err(|e| {
-        UploadError::Invalid(format!("roots/1.sig doesn't verify with root 1's key: {e}"))
-    })?;
-    let auth_json = read_small(&auth_dir.join("key-auth.json"), MAX_TRUST_DOC_LEN)?;
-    let auth_sig = read_small(&auth_dir.join("key-auth.sig"), MAX_SIGNATURE_FILE_LEN)?;
+    }
+    // A root in the bucket is never replaced, so a bad one would stay.
+    let chain: Vec<Signed> = roots
+        .iter()
+        .map(|(_, bytes, signature)| Signed {
+            bytes: bytes.clone(),
+            signature: signature.clone(),
+        })
+        .collect();
+    crate::roots::verify(&chain).map_err(UploadError::Invalid)?;
+    let auth_json = read_small(&auth_file("json"), MAX_TRUST_DOC_LEN)?;
+    let auth_sig = read_small(&auth_file("sig"), MAX_SIGNATURE_FILE_LEN)?;
     let auth = KeyAuthorisation::parse(&auth_json)
         .map_err(|e| UploadError::Invalid(format!("key-auth.json: {e}")))?;
     let signer = roots
@@ -527,13 +537,13 @@ fn read_local(req: &UploadRequest) -> Result<LocalTrack, UploadError> {
     small(
         format!("{prefix}/key-auth.json"),
         Kind::Replaceable,
-        auth_dir.join("key-auth.json"),
+        auth_file("json"),
         auth_json,
     );
     small(
         format!("{prefix}/key-auth.sig"),
         Kind::Replaceable,
-        auth_dir.join("key-auth.sig"),
+        auth_file("sig"),
         auth_sig,
     );
     small(
