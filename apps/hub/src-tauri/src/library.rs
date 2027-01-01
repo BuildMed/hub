@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hub_engine::digest::Blake3Digest;
 use hub_engine::download::{
@@ -32,8 +32,9 @@ use hub_engine::download::{
 use hub_engine::id::ProductId;
 use hub_engine::install::fs::{Fs, FsError, OsFs};
 use hub_engine::install::{InstallError, Machine, SPACE_RESERVE};
+use hub_engine::launch::pass::{Answered, Limits, NoStart, PassIssuer, REFUSED_EXIT, Refusal};
 use hub_engine::launch::{
-    LaunchError, Launcher, OsSpawner, Spawn, installed_record, this_platform,
+    LaunchError, Launched, Launcher, OsSpawner, Spawn, installed_record, this_platform,
 };
 use hub_engine::repair::{self, RepairError};
 use hub_engine::tester_key::{KeyStore, StoreError, TesterKeys};
@@ -128,6 +129,11 @@ pub enum ProductState {
         folder: String,
         #[serde(skip_serializing_if = "std::ops::Not::not")]
         repaired: bool,
+    },
+    /// Checking the build, then the licence, before a product with the launch
+    /// check may start. [`Library::cancel_play`] stops it.
+    Starting {
+        folder: String,
     },
     Running {
         folder: String,
@@ -263,6 +269,12 @@ pub enum ErrorKind {
     Unavailable,
     /// The build needs a newer hub: update BuildMed Hub.
     HubTooOld,
+    /// Nobody is signed in, or the session has ended.
+    SignIn,
+    /// The account's licence doesn't cover this.
+    Licence,
+    /// The licence couldn't be checked now; trying again may work.
+    LicenceCheck,
     Other,
 }
 
@@ -440,6 +452,53 @@ pub fn launch_error(error: &LaunchError) -> UiError {
     e.with(error)
 }
 
+/// Why a product with the launch check got no pass, in the player's words. The
+/// product itself exits without saying anything.
+pub fn refusal_error(refusal: &Refusal) -> UiError {
+    use ErrorKind as K;
+    let e = match refusal {
+        Refusal::NoLicence => UiError::new(
+            K::Licence,
+            "Your account has no current licence for this product. If yours has ended, ask BuildMed for a new one.",
+        ),
+        Refusal::DevelopmentNotIncluded => UiError::new(
+            K::Licence,
+            "You need a licence that includes Development to play this version.",
+        ),
+        Refusal::SignInRequired => UiError::new(
+            K::SignIn,
+            "Your sign-in has ended. Sign in again, then press Play.",
+        ),
+        Refusal::RateLimited => UiError::new(
+            K::LicenceCheck,
+            "That was too many starts in a short time. Wait a minute, then try again.",
+        ),
+        Refusal::Offline => UiError::new(
+            K::LicenceCheck,
+            "Your licence is checked online each time this product starts, and BuildMed can't be reached. Check your internet connection, then try again.",
+        ),
+        Refusal::ClockWrong => UiError::new(
+            K::LicenceCheck,
+            "Your licence is checked online each time this product starts, and the secure connection failed. Check that this PC's date and time are right, then try again.",
+        ),
+        Refusal::UpdateHub => UiError::new(
+            K::HubTooOld,
+            "This version needs a newer BuildMed Hub. Update BuildMed Hub, then try again.",
+        ),
+        Refusal::Cancelled | Refusal::Unavailable | Refusal::Other(_) => UiError::new(
+            K::LicenceCheck,
+            "BuildMed can't check licences right now. Try again in a few minutes.",
+        ),
+    };
+    e.with(refusal)
+}
+
+const NOT_SIGNED_IN: &str = "Sign in to your BuildMed account to play this product.";
+const NO_LICENCE_CHECK: &str =
+    "This build of BuildMed Hub can't check licences, so it can't start this product.";
+const DIDNT_START: &str = "The product didn't start as it should, so BuildMed Hub closed it. Try again; if it keeps happening, repair it.";
+const PASS_NOT_TAKEN: &str = "Your licence is fine, but the product didn't accept the check. Install its newest version or update BuildMed Hub; if it keeps happening, tell BuildMed.";
+
 fn repair_error(error: &RepairError) -> Failure {
     use ErrorKind as K;
     match error {
@@ -578,6 +637,8 @@ struct Entry {
     generation: u64,
     /// Play is checking the build and starting it.
     launching: bool,
+    /// Stops a start that waits for its licence check.
+    start_cancel: Option<Cancel>,
     /// Cancel is deleting a stopped download.
     discarding: bool,
     /// Uninstall is removing the product.
@@ -650,6 +711,8 @@ pub struct Library<P: Spawn = OsSpawner> {
     /// with running downloads.
     limit: Arc<AtomicU64>,
     launcher: Launcher<P>,
+    issuer: Option<Arc<dyn PassIssuer>>,
+    limits: Limits,
     options: Options,
     now: fn() -> u64,
     /// Whether the processor has AVX2 and FMA.
@@ -706,7 +769,9 @@ impl Library<OsSpawner> {
         settings_path: Option<PathBuf>,
         emit: Emit,
     ) -> Self {
-        Self::with_launcher(config, keys, settings_path, Launcher::new(), emit)
+        let checked = config.setup.as_ref().map(|s| s.launch_check.clone());
+        let launcher = Launcher::new().with_checked(checked.unwrap_or_default());
+        Self::with_launcher(config, keys, settings_path, launcher, emit)
     }
 }
 
@@ -731,6 +796,8 @@ impl<P: Spawn + 'static> Library<P> {
             settings: Mutex::new(settings),
             limit,
             launcher,
+            issuer: None,
+            limits: Limits::default(),
             options: Options::default(),
             now: unix_now,
             avx2_fma,
@@ -740,6 +807,13 @@ impl<P: Spawn + 'static> Library<P> {
             trust_lock: Mutex::new(()),
             emit,
         }
+    }
+
+    /// Where launch passes come from. Without one, a product with the launch
+    /// check doesn't start.
+    pub fn with_issuer(mut self, issuer: Option<Arc<dyn PassIssuer>>) -> Self {
+        self.issuer = issuer;
+        self
     }
 
     #[cfg(test)]
@@ -2165,7 +2239,8 @@ impl<P: Spawn + 'static> Library<P> {
     // ---- Play ----
 
     /// Launches `product`'s active build. It shows as running until it and
-    /// everything it started exit.
+    /// everything it started exit. One with the launch check first shows as
+    /// starting, and what comes of it arrives as its state.
     pub fn play(self: &Arc<Self>, product: &str) -> Result<(), UiError> {
         let setup = self.setup()?.clone();
         let id = self.product(product)?;
@@ -2173,6 +2248,17 @@ impl<P: Spawn + 'static> Library<P> {
         if !self.cpu_supported(product) {
             return Err(UiError::new(ErrorKind::Unavailable, CPU_UNSUPPORTED));
         }
+        let checked = self.launcher.is_checked(&id);
+        if checked {
+            let issuer = self
+                .issuer
+                .as_ref()
+                .ok_or_else(|| UiError::new(ErrorKind::Unavailable, NO_LICENCE_CHECK))?;
+            if !issuer.signed_in() {
+                return Err(UiError::new(ErrorKind::SignIn, NOT_SIGNED_IN));
+            }
+        }
+        let cancel = Cancel::default();
         let known = {
             let mut entries = self.entries();
             let entry = entries.entry(product.to_owned()).or_default();
@@ -2187,83 +2273,273 @@ impl<P: Spawn + 'static> Library<P> {
                 return Err(UiError::new(ErrorKind::Busy, BUSY));
             }
             entry.launching = true;
+            entry.start_cancel = checked.then(|| cancel.clone());
             entry.installed.clone()
         };
-        // The Library it's in, once found: a refused launch keeps pointing
-        // there, so Play and the Manage menu stay.
-        let mut found = known.clone();
-        let launched = (|| {
-            let library = match known {
-                Some(library) => library,
-                None => self.find_installed(&setup, &id)?.ok_or_else(|| {
+        let library = match known.map_or_else(|| self.find_installed(&setup, &id), |l| Ok(Some(l)))
+        {
+            Ok(Some(library)) => library,
+            other => {
+                let error = other.err().unwrap_or_else(|| {
                     UiError::new(ErrorKind::Other, "This product isn't installed.")
-                })?,
-            };
-            found = Some(library.clone());
-            let machine = self.machine(&setup);
-            let launched = {
-                let _trust = self.trust_guard();
-                self.launcher
-                    .launch(&machine, &Self::trust(&setup), &library, &id)
+                });
+                let mut entries = self.entries();
+                let entry = entries.entry(product.to_owned()).or_default();
+                entry.launching = false;
+                entry.start_cancel = None;
+                return Err(error);
             }
-            .map_err(|e| launch_error(&e))?;
-            Ok::<_, UiError>((library, machine, launched))
-        })();
-        let (machine, mut launched) = {
-            let mut entries = self.entries();
-            let entry = entries.entry(product.to_owned()).or_default();
-            entry.launching = false;
-            let (library, machine, launched) = match launched {
-                Ok(launched) => launched,
-                // A refused launch of an installed product is its state
-                // until something else happens, so the webview shows the
-                // error with its next step (Repair, say) beside Play (#117).
-                Err(error) => {
-                    if let Some(library) = found {
-                        entry.state = Some(ProductState::Failed {
-                            error: error.clone(),
-                            folder: Some(display(&library.join(product))),
-                            partial: entry.partial.as_ref().map(|p| p.kind),
-                        });
-                        self.emit(product, &entries);
-                    }
-                    return Err(error);
-                }
-            };
-            entry.state = Some(ProductState::Running {
-                folder: display(&library.join(product)),
-            });
-            self.emit(product, &entries);
-            (machine, launched)
         };
-        let this = Arc::clone(self);
-        let product = product.to_owned();
+        let play = Play {
+            hub: Arc::clone(self),
+            product: product.to_owned(),
+            folder: display(&library.join(product)),
+            library,
+            id,
+            setup,
+            cancel,
+        };
+        if checked {
+            play.show(
+                true,
+                ProductState::Starting {
+                    folder: play.folder.clone(),
+                },
+            );
+        }
+        // A refused launch of an installed product is its state until
+        // something else happens, so the webview shows the error with its
+        // next step (Repair, say) beside Play (#117).
+        let (machine, launched) = match play.launch() {
+            Ok(started) => started,
+            Err(Some(error)) => {
+                play.fail(error.clone());
+                return Err(error);
+            }
+            Err(None) => {
+                play.stopped();
+                return Ok(());
+            }
+        };
+        if !launched.is_waiting() {
+            play.running();
+        }
+        let failed = play.clone();
         std::thread::Builder::new()
             .name("buildmed-product-wait".into())
-            .spawn(move || {
-                match launched.wait() {
-                    Ok(exited) => {
-                        let _ = this.launcher.collect_after_exit(&machine, &exited);
-                    }
-                    // The engine keeps counting a build whose exit it couldn't
-                    // confirm, so the product stays Running.
-                    Err(_) => return,
+            .spawn(move || play.run(machine, launched))
+            .map_err(|e| {
+                let error = UiError::new(ErrorKind::Other, OTHER).with(e);
+                if checked {
+                    failed.fail(error.clone());
                 }
-                if this.launcher.running().is_running(&id) {
-                    return;
-                }
-                {
-                    let mut entries = this.entries();
-                    if let Some(entry) = entries.get_mut(&product)
-                        && matches!(entry.state, Some(ProductState::Running { .. }))
-                    {
-                        entry.state = None;
-                    }
-                }
-                this.refresh(&product, true);
-            })
-            .map_err(|e| UiError::new(ErrorKind::Other, OTHER).with(e))?;
+                error
+            })?;
         Ok(())
+    }
+
+    /// Stops a start that hasn't got its pass yet. Once it has, the product is
+    /// running and this does nothing.
+    pub fn cancel_play(&self, product: &str) -> Result<(), UiError> {
+        self.product(product)?;
+        if let Some(cancel) = self
+            .entries()
+            .get(product)
+            .and_then(|e| e.start_cancel.as_ref())
+        {
+            cancel.cancel();
+        }
+        Ok(())
+    }
+}
+
+/// How long a refused product gets to exit by itself.
+const REFUSED_GRACE: Duration = Duration::from_secs(10);
+
+/// One press of Play, from the first check to the product's exit.
+struct Play<P: Spawn> {
+    hub: Arc<Library<P>>,
+    product: String,
+    id: ProductId,
+    setup: Setup,
+    library: PathBuf,
+    /// The product's folder, for the webview.
+    folder: String,
+    cancel: Cancel,
+}
+
+// Derived, it would ask for `P: Clone`.
+impl<P: Spawn> Clone for Play<P> {
+    fn clone(&self) -> Self {
+        Self {
+            hub: Arc::clone(&self.hub),
+            product: self.product.clone(),
+            id: self.id.clone(),
+            setup: self.setup.clone(),
+            library: self.library.clone(),
+            folder: self.folder.clone(),
+            cancel: self.cancel.clone(),
+        }
+    }
+}
+
+impl<P: Spawn + 'static> Play<P> {
+    /// Sets the product's state. `launching` keeps every other operation on
+    /// it out, and Cancel available.
+    fn show(&self, launching: bool, state: ProductState) {
+        let mut entries = self.hub.entries();
+        let entry = entries.entry(self.product.clone()).or_default();
+        entry.launching = launching;
+        entry.start_cancel = launching.then(|| self.cancel.clone());
+        entry.state = Some(state);
+        self.hub.emit(&self.product, &entries);
+    }
+
+    fn running(&self) {
+        self.show(
+            false,
+            ProductState::Running {
+                folder: self.folder.clone(),
+            },
+        );
+    }
+
+    fn fail(&self, error: UiError) {
+        let partial = {
+            let entries = self.hub.entries();
+            let entry = entries.get(&self.product);
+            entry.and_then(|e| e.partial.as_ref()).map(|p| p.kind)
+        };
+        self.show(
+            false,
+            ProductState::Failed {
+                error,
+                folder: Some(self.folder.clone()),
+                partial,
+            },
+        );
+    }
+
+    /// Checks the build and starts it. `Err` is what to tell the player, or
+    /// `None` if they cancelled it first, which starts nothing.
+    fn launch(&self) -> Result<(Machine, Launched), Option<UiError>> {
+        let machine = self.hub.machine(&self.setup);
+        let launched = {
+            let _trust = self.hub.trust_guard();
+            let trust = Library::<P>::trust(&self.setup);
+            self.hub
+                .launcher
+                .launch_unless(&self.cancel, &machine, &trust, &self.library, &self.id)
+        }
+        .map_err(|e| match e {
+            LaunchError::Cancelled => None,
+            e => Some(launch_error(&e)),
+        })?;
+        Ok((machine, launched))
+    }
+
+    /// Follows a started product to its end.
+    fn run(self, mut machine: Machine, mut launched: Launched) {
+        let mut tried_again = false;
+        loop {
+            let had_check = launched.is_waiting();
+            if had_check && let Err(ended) = self.answer(&mut launched) {
+                self.end_refused(&machine, launched);
+                return match ended {
+                    Some(error) => self.fail(error),
+                    // Cancelled: as it was before Play.
+                    None => self.stopped(),
+                };
+            }
+            let exited = match launched.wait() {
+                Ok(exited) => exited,
+                // The engine keeps counting a build whose exit it couldn't
+                // confirm, so the product stays Running.
+                Err(_) => return,
+            };
+            let _ = self.hub.launcher.collect_after_exit(&machine, &exited);
+            // It was given a pass and left all the same. Once more, from the
+            // beginning.
+            if had_check && exited.exit.code == Some(REFUSED_EXIT) {
+                if tried_again {
+                    return self.fail(UiError::new(ErrorKind::Other, PASS_NOT_TAKEN));
+                }
+                tried_again = true;
+                self.show(
+                    true,
+                    ProductState::Starting {
+                        folder: self.folder.clone(),
+                    },
+                );
+                match self.launch() {
+                    Ok(next) => (machine, launched) = next,
+                    Err(Some(error)) => return self.fail(error),
+                    Err(None) => return self.stopped(),
+                }
+                continue;
+            }
+            if !self.hub.launcher.running().is_running(&self.id) {
+                self.stopped();
+            }
+            return;
+        }
+    }
+
+    /// Answers the product's launch check. `Err` is the end of this start:
+    /// what to tell the player, or `None` if they cancelled it.
+    fn answer(&self, launched: &mut Launched) -> Result<(), Option<UiError>> {
+        let didnt_start = |why: String| Some(UiError::new(ErrorKind::Other, DIDNT_START).with(why));
+        let Some(issuer) = &self.hub.issuer else {
+            return Err(Some(UiError::new(ErrorKind::Unavailable, NO_LICENCE_CHECK)));
+        };
+        let answer = launched.answer(issuer.as_ref(), &self.cancel, &self.hub.limits);
+        match tauri::async_runtime::block_on(answer) {
+            Some(Answered::Pass) => {
+                self.running();
+                Ok(())
+            }
+            Some(Answered::Refused(Refusal::Cancelled) | Answered::Stopped(NoStart::Cancelled)) => {
+                Err(None)
+            }
+            Some(Answered::Refused(refusal)) => Err(Some(refusal_error(&refusal))),
+            Some(Answered::Stopped(why)) => Err(didnt_start(why.to_string())),
+            None => Err(didnt_start("it wasn't waiting for an answer".into())),
+        }
+    }
+
+    /// Sees a product without a pass out. It exits by itself; one that doesn't
+    /// is stopped.
+    fn end_refused(&self, machine: &Machine, mut launched: Launched) {
+        let until = Instant::now() + REFUSED_GRACE;
+        while Instant::now() < until && matches!(launched.is_running(), Ok(true)) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // One that can't be stopped has no pass and waits for nothing here:
+        // dropping it keeps its build counted as running until it exits.
+        if launched.stop().is_err() {
+            return;
+        }
+        if let Ok(exited) = launched.wait() {
+            let _ = self.hub.launcher.collect_after_exit(machine, &exited);
+        }
+    }
+
+    /// The product has exited: its state is what's on the disk again.
+    fn stopped(&self) {
+        {
+            let mut entries = self.hub.entries();
+            if let Some(entry) = entries.get_mut(&self.product)
+                && matches!(
+                    entry.state,
+                    Some(ProductState::Running { .. } | ProductState::Starting { .. })
+                )
+            {
+                entry.state = None;
+                entry.launching = false;
+                entry.start_cancel = None;
+            }
+        }
+        self.hub.refresh(&self.product, true);
     }
 }
 

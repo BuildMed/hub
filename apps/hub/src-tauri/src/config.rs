@@ -21,9 +21,13 @@
 //!   admin. Release builds ignore both.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::trust_store::HubTrustStore;
+use hub_engine::id::ProductId;
 use hub_engine::install::fs::{Fs, FsError, OsFs};
+use hub_engine::launch::Portal;
+use hub_engine::launch::pass::PassIssuer;
 use hub_engine::sign_in::{SignInError, Supabase};
 use hub_engine::trust::Embedded;
 use serde::Deserialize;
@@ -35,12 +39,29 @@ pub const ACCOUNT_SITE: &str = match option_env!("BUILDMED_HUB_ACCOUNT_URL") {
     None => "https://account.buildmed.org",
 };
 
+const PORTAL_API: &str = match option_env!("BUILDMED_HUB_SUPABASE_URL") {
+    Some(origin) => origin,
+    None => "",
+};
+const PORTAL_KEY: &str = match option_env!("BUILDMED_HUB_SUPABASE_PUBLISHABLE_KEY") {
+    Some(key) => key,
+    None => "",
+};
+
 pub fn account_provider() -> Result<Supabase, SignInError> {
     Supabase::new(
-        option_env!("BUILDMED_HUB_SUPABASE_URL").unwrap_or_default(),
-        option_env!("BUILDMED_HUB_SUPABASE_PUBLISHABLE_KEY").unwrap_or_default(),
+        PORTAL_API,
+        PORTAL_KEY,
         option_env!("BUILDMED_HUB_OAUTH_CLIENT_ID").unwrap_or_default(),
     )
+}
+
+/// Where launch passes come from, for the account that signs in. `None` in a
+/// build without accounts: a product with the launch check doesn't start there.
+pub fn pass_issuer(login: &crate::sign_in::Login) -> Option<Arc<dyn PassIssuer>> {
+    let account = login.as_ref().ok()?;
+    let portal = Portal::new(PORTAL_API, PORTAL_KEY, account.clone()).ok()?;
+    Some(Arc::new(portal))
 }
 
 /// Where products come from.
@@ -65,6 +86,9 @@ pub struct Setup {
     /// Products whose Development version this player may install. Only a
     /// development config fills it, until licences do (#88).
     pub development: Vec<String>,
+    /// Products to give the launch check besides those that always have it.
+    /// Only a development config fills it, to try the check with a small one.
+    pub launch_check: Vec<ProductId>,
 }
 
 /// The hub's configuration: a setup, or why products can't be installed.
@@ -142,6 +166,7 @@ pub fn built_in_setup(
         embedded,
         trust,
         development: Vec::new(),
+        launch_check: Vec::new(),
     })
 }
 
@@ -175,7 +200,8 @@ pub fn dev_config_path(
 ///   "trust": "E:/hub-scratch/18/trust",
 ///   "library": "E:/hub-scratch/18/Library",
 ///   "state": "E:/hub-scratch/18/state",
-///   "development": ["hub-test-app"]
+///   "development": ["hub-test-app"],
+///   "launch_check": ["hub-test-app"]
 /// }
 /// ```
 ///
@@ -184,6 +210,8 @@ pub fn dev_config_path(
 /// test `state\` folder with its `index\` and `locks\`, are created if
 /// missing; the real `state\` is setup's to make. `development` stands in for
 /// a licence: the products whose Development version can be installed.
+/// `launch_check` gives more products the launch check; it can't take it from
+/// one that has it.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DevConfig {
@@ -194,6 +222,8 @@ pub struct DevConfig {
     state: Option<PathBuf>,
     #[serde(default)]
     development: Vec<String>,
+    #[serde(default)]
+    launch_check: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -251,6 +281,11 @@ impl DevConfig {
             embedded,
             trust: HubTrustStore::development(self.trust),
             development: self.development,
+            launch_check: self
+                .launch_check
+                .iter()
+                .map(|id| ProductId::parse(id).map_err(|e| format!("launch_check: {e}")))
+                .collect::<Result<_, _>>()?,
         })
     }
 }

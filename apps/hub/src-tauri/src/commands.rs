@@ -66,6 +66,12 @@ pub fn product_play(library: State<'_, Lib>, product: String) -> Result<(), UiEr
     library.play(&product)
 }
 
+/// Stops a start that is still waiting for its licence check.
+#[tauri::command(async)]
+pub fn product_play_cancel(library: State<'_, Lib>, product: String) -> Result<(), UiError> {
+    library.cancel_play(&product)
+}
+
 /// Repairs an installed product's active build (#21). Progress and the
 /// outcome arrive as `hub://product` events, consistent with install.
 #[tauri::command(async)]

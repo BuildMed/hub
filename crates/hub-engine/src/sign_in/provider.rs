@@ -8,7 +8,7 @@ use serde::Deserialize;
 use url::form_urlencoded;
 
 use super::SignInError;
-use crate::net::http_client;
+use crate::net::{self, http_client};
 
 /// The account site handles browser authentication for every provider.
 pub trait SignIn: Send + Sync {
@@ -79,24 +79,27 @@ impl Supabase {
             .body(body)
             .send()
             .await
-            .map_err(|_| SignInError::Unavailable)?;
+            .map_err(failed)?;
         match response.status() {
             StatusCode::BAD_REQUEST => return Err(SignInError::Rejected),
             StatusCode::OK => {}
             _ => return Err(SignInError::Unavailable),
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|_| SignInError::Unavailable)?
-        {
+        while let Some(chunk) = response.chunk().await.map_err(failed)? {
             if bytes.len() + chunk.len() > 64 * 1024 {
                 return Err(SignInError::Unavailable);
             }
             bytes.extend_from_slice(&chunk);
         }
         serde_json::from_slice(&bytes).map_err(|_| SignInError::Unavailable)
+    }
+}
+
+fn failed(error: reqwest::Error) -> SignInError {
+    match net::failure(&error) {
+        net::Failure::Offline => SignInError::Offline,
+        net::Failure::ClockWrong => SignInError::ClockWrong,
     }
 }
 
@@ -235,5 +238,8 @@ mod tests {
             );
             assert_eq!(result.err(), Some(expected));
         }
+        drop(listener);
+        let result = provider.refresh(&tokens.refresh_token).await;
+        assert_eq!(result.err(), Some(SignInError::Offline));
     }
 }

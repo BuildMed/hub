@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-product-play-cancel"
+description = "Enables the product_play_cancel command without any pre-configured scope."
+commands.allow = ["product_play_cancel"]
+
+[[permission]]
+identifier = "deny-product-play-cancel"
+description = "Denies the product_play_cancel command without any pre-configured scope."
+commands.deny = ["product_play_cancel"]

@@ -9,15 +9,18 @@ use crate::{config, shell};
 
 pub type Login = Result<Arc<Account<Supabase>>, SignInError>;
 
-pub fn setup(app: &tauri::App) {
+pub fn login(app: &tauri::App) -> Login {
     let handle = app.handle().clone();
-    let login: Login = config::account_provider().and_then(|provider| {
+    config::account_provider().and_then(|provider| {
         let store = provider.os_store()?;
         Account::new(config::ACCOUNT_SITE, provider, store, move |status| {
             let _ = handle.emit("hub://sign-in", status);
         })
         .map(Arc::new)
-    });
+    })
+}
+
+pub fn setup(app: &tauri::App, login: Login) {
     if let Ok(account) = &login {
         // Restore in the background. Transient failures keep the local
         // session and retry without ever holding up startup or Play.

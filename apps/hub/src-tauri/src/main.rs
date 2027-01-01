@@ -54,6 +54,7 @@ fn main() {
             let handle = app.handle().clone();
             let keys =
                 hub_engine::tester_key::os_store().map(hub_engine::tester_key::TesterKeys::new);
+            let login = sign_in::login(app);
             let library = library::Library::new(
                 config::Config::load(),
                 keys,
@@ -61,7 +62,8 @@ fn main() {
                 Box::new(move |view| {
                     let _ = handle.emit(library::EVENT, view);
                 }),
-            );
+            )
+            .with_issuer(config::pass_issuer(&login));
             app.manage(Arc::new(library));
             // A Start with Windows value from before `--minimized` gains it.
             if let Err(e) = shell::migrate_run_value() {
@@ -74,7 +76,7 @@ fn main() {
             {
                 let _ = window.minimize();
             }
-            sign_in::setup(app);
+            sign_in::setup(app, login);
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -107,6 +109,7 @@ fn main() {
             commands::install_pause,
             commands::install_cancel,
             commands::product_play,
+            commands::product_play_cancel,
             commands::product_repair,
             commands::product_uninstall,
             commands::library_folders,

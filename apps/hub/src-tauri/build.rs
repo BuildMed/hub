@@ -24,6 +24,7 @@ fn main() {
         "install_pause",
         "install_cancel",
         "product_play",
+        "product_play_cancel",
         "product_repair",
         "product_uninstall",
         "library_folders",

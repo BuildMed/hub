@@ -414,6 +414,17 @@ impl Hub {
         spawn_local(async move { hub.report(bridge::play(hub.product.id).await) });
     }
 
+    /// Stops a start before the product has its licence check. Nothing is
+    /// lost, so it doesn't ask first.
+    fn cancel_play(&self) {
+        let hub = *self;
+        if let Some(data) = hub.demo_data() {
+            hub.set_status(demo::status(hub.product.id, data, "installed").0);
+            return;
+        }
+        spawn_local(async move { hub.report(bridge::cancel_play(hub.product.id).await) });
+    }
+
     /// Continues what was stopped.
     fn resume(&self, job: Job) {
         match job {
@@ -485,6 +496,7 @@ fn has_build(status: &Option<Status>) -> bool {
         status,
         Some(
             Status::Installed { .. }
+                | Status::Starting { .. }
                 | Status::Running { .. }
                 | Status::Paused {
                     folder: Some(_),
@@ -592,6 +604,8 @@ enum Phase {
         folder: String,
         repaired: bool,
     },
+    /// The files and the licence are being checked.
+    Starting,
     Running,
     Failed {
         error: HubError,
@@ -627,6 +641,7 @@ fn phase_of(status: Option<Status>, action: Option<Action>) -> Phase {
             installed: folder.is_some(),
         },
         Some(Status::Installed { folder, repaired }) => Phase::Installed { folder, repaired },
+        Some(Status::Starting { .. }) => Phase::Starting,
         Some(Status::Running { .. }) => Phase::Running,
         Some(Status::Failed {
             error,
@@ -667,6 +682,7 @@ fn announcement(phase: &Phase, name: &str) -> String {
         }
         Phase::Installed { repaired: true, .. } => "Repaired. Ready to play.".into(),
         Phase::Installed { .. } => "Installed. Ready to play.".into(),
+        Phase::Starting => format!("Starting {name}. Checking your licence."),
         Phase::Running => format!("{name} is running."),
         Phase::Failed { error, .. } => error.message.clone(),
     }
@@ -787,6 +803,19 @@ pub fn ActionArea(hub: Hub, name: Signal<String>) -> impl IntoView {
             >
                 <span class="action__fill" aria-hidden="true"></span>
                 <span class="action__label">"Preparing…"</span>
+            </div>
+        }
+        .into_any(),
+        Phase::Starting => view! {
+            <div
+                id=ACTION_ID
+                class="action action--progress is-indeterminate"
+                role="progressbar"
+                aria-label="Starting"
+                tabindex="-1"
+            >
+                <span class="action__fill" aria-hidden="true"></span>
+                <span class="action__label">"Starting…"</span>
             </div>
         }
         .into_any(),
@@ -1177,6 +1206,15 @@ fn StatusDetail(hub: Hub, phase: Memo<Phase>, name: Signal<String>) -> impl Into
             <p class="status__folder" title=folder.clone()>{folder.clone()}</p>
         }
         .into_any(),
+        Phase::Starting => view! {
+            <p class="status__line">"Checking the files and your licence…"</p>
+            <div class="status__controls">
+                <button class="status__button" type="button" on:click=move |_| hub.cancel_play()>
+                    "Cancel"
+                </button>
+            </div>
+        }
+        .into_any(),
         Phase::Running => {
             view! { <p class="status__line">{move || format!("{} is running.", name.get())}</p> }
                 .into_any()
@@ -1205,6 +1243,9 @@ fn error_title(kind: &str, installed: bool, action: Option<Action>) -> &'static 
         "folder" => "Can't use this folder",
         "setup" => "Setup needs repairing",
         "hub_too_old" => "Update BuildMed Hub",
+        "sign_in" => "Sign in again",
+        "licence" => "Licence needed",
+        "licence_check" => "Couldn't check your licence",
         _ => match action {
             Some(Action::Repair) => "Couldn't repair",
             Some(Action::Uninstall) => "Couldn't uninstall",
@@ -1239,7 +1280,8 @@ fn next_step(kind: &str, action: Option<Action>) -> Next {
     match (kind, action) {
         ("needs_reinstall", _) => Next::Uninstall,
         // Fixed in Settings, or by updating the hub, not by trying again.
-        ("no_key" | "key_revoked" | "hub_too_old", _) => Next::Nothing,
+        ("no_key" | "key_revoked" | "hub_too_old" | "sign_in" | "licence", _) => Next::Nothing,
+        ("licence_check", _) => Next::Retry(Action::Play),
         ("verification", Some(Action::Repair)) => Next::Retry(Action::Repair),
         ("verification", Some(Action::Play) | None) => Next::Repair,
         (_, Some(Action::Repair)) => Next::Retry(Action::Repair),
@@ -1272,7 +1314,12 @@ fn details(detail: Option<String>) -> impl IntoView {
 
 #[component]
 fn ErrorBox(hub: Hub, error: HubError, installed: bool, partial: Option<Job>) -> impl IntoView {
-    let needs_key = matches!(error.kind.as_str(), "no_key" | "key_revoked");
+    // Where the player can fix it: the key, the sign-in or the licence.
+    let settings = match error.kind.as_str() {
+        "no_key" | "key_revoked" => Some("Open Settings"),
+        "sign_in" | "licence" => Some("Open Account"),
+        _ => None,
+    };
     let action = hub.action.get_untracked();
     let next = if installed {
         next_step(&error.kind, action)
@@ -1297,6 +1344,7 @@ fn ErrorBox(hub: Hub, error: HubError, installed: bool, partial: Option<Job>) ->
                     type="button"
                     on:click=move |_| match again {
                         Action::Uninstall => hub.uninstall(),
+                        Action::Play => hub.play(),
                         _ => hub.repair(),
                     }
                 >
@@ -1324,11 +1372,11 @@ fn ErrorBox(hub: Hub, error: HubError, installed: bool, partial: Option<Job>) ->
             <p class="status__error-title">{error_title(&error.kind, installed, action)}</p>
             <p class="status__error-text">{error_text(&error)}</p>
             <div class="status__controls">
-                {needs_key
-                    .then(|| {
+                {settings
+                    .map(|label| {
                         view! {
                             <button class="status__button" type="button" on:click=move |_| hub.shell.open_account()>
-                                "Open Settings"
+                                {label}
                             </button>
                         }
                     })}
@@ -1929,6 +1977,11 @@ mod tests {
             Next::Uninstall
         );
         assert_eq!(next_step("no_key", Some(Action::Repair)), Next::Nothing);
+        assert_eq!(next_step("licence", Some(Action::Play)), Next::Nothing);
+        assert_eq!(
+            next_step("licence_check", Some(Action::Play)),
+            Next::Retry(Action::Play)
+        );
         for action in [None, Some(Action::Play), Some(Action::Repair)] {
             assert_eq!(next_step("hub_too_old", action), Next::Nothing);
         }

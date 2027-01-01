@@ -13,7 +13,10 @@ use std::time::{Duration, Instant};
 use hub_engine::download::{Options, Track};
 use hub_engine::elevation::Elevation;
 use hub_engine::id::{Channel, ProductId};
-use hub_engine::launch::{ExitCode, Launcher, Plan, Process, Spawn};
+use hub_engine::launch::pass::{
+    LaunchPass, Limits, PassIssuer, PassRequest, Pipes, REFUSED_EXIT, Refusal,
+};
+use hub_engine::launch::{ExitCode, Launcher, Plan, Process, Spawn, Started};
 use hub_engine::tester_key::{KeyStore, MemoryStore, TesterKeys};
 use hub_engine::trust::Embedded;
 use hub_publish::dev::DevKeys;
@@ -39,12 +42,15 @@ impl Process for Exits {
     fn is_running(&mut self) -> std::io::Result<bool> {
         Ok(false)
     }
+    fn stop(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 impl Spawn for Recorder {
-    fn spawn(&self, plan: &Plan) -> std::io::Result<Box<dyn Process>> {
+    fn spawn(&self, plan: &Plan) -> std::io::Result<Started> {
         self.0.lock().unwrap().push(plan.clone());
-        Ok(Box::new(Exits))
+        Ok(Started::unchecked(Exits))
     }
 }
 
@@ -159,6 +165,7 @@ impl World {
             embedded: Embedded::parse(&embedded).unwrap(),
             trust: crate::trust_store::HubTrustStore::development(trust),
             development: Vec::new(),
+            launch_check: Vec::new(),
         };
         Self {
             root,
@@ -2317,10 +2324,13 @@ fn repair_and_uninstall_refuse_while_product_is_running() {
         fn is_running(&mut self) -> std::io::Result<bool> {
             Ok(true)
         }
+        fn stop(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
     impl Spawn for Held {
-        fn spawn(&self, _: &Plan) -> std::io::Result<Box<dyn Process>> {
-            Ok(Box::new(HeldProc(self.0.clone())))
+        fn spawn(&self, _: &Plan) -> std::io::Result<Started> {
+            Ok(Started::unchecked(HeldProc(self.0.clone())))
         }
     }
 
@@ -2440,4 +2450,468 @@ fn headless_remove_products_obeys_elevation_table_and_clears_state() {
             .count(),
         0
     );
+}
+
+// ---- The launch check ----
+
+/// A product with the check, played by a thread: it asks, and exits with 77
+/// unless it likes the answer. Each start plays the next act.
+#[derive(Clone, Default)]
+struct Game {
+    acts: Arc<Mutex<Vec<Act>>>,
+    starts: Arc<AtomicUsize>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Act {
+    /// Starts with a pass and exits when told to close.
+    Plays,
+    /// Never accepts a pass.
+    Refuses,
+    /// Ignores a refusal and stays.
+    Stays,
+    /// The same, and can't be stopped.
+    Clings,
+    /// Says something else first.
+    Banner,
+}
+
+struct GameProcess {
+    code: Arc<Mutex<Option<i32>>>,
+    playing: Arc<AtomicBool>,
+    clings: bool,
+}
+
+impl Process for GameProcess {
+    fn wait(&mut self) -> std::io::Result<ExitCode> {
+        loop {
+            if let Some(code) = *self.code.lock().unwrap() {
+                return Ok(ExitCode { code: Some(code) });
+            }
+            // The test closes a game that is playing by looking at it twice.
+            if self.playing.swap(false, Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(300));
+                *self.code.lock().unwrap() = Some(0);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    fn is_running(&mut self) -> std::io::Result<bool> {
+        Ok(self.code.lock().unwrap().is_none())
+    }
+    fn stop(&mut self) -> std::io::Result<()> {
+        if self.clings {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        self.code.lock().unwrap().get_or_insert(1);
+        Ok(())
+    }
+}
+
+impl Spawn for Game {
+    fn spawn(&self, plan: &Plan) -> std::io::Result<Started> {
+        assert!(plan.check);
+        let act = self.acts.lock().unwrap().remove(0);
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        let (their_input, input) = std::io::pipe()?;
+        let (output, mut their_output) = std::io::pipe()?;
+        let process = GameProcess {
+            code: Arc::default(),
+            playing: Arc::default(),
+            clings: act == Act::Clings,
+        };
+        let (code, playing) = (process.code.clone(), process.playing.clone());
+        std::thread::spawn(move || {
+            if act == Act::Banner {
+                let _ = writeln!(their_output, "loading");
+            }
+            let nonce = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+            let _ = writeln!(their_output, "buildmed-launch 1 {nonce}");
+            let mut line = String::new();
+            let _ = BufReader::new(their_input).read_line(&mut line);
+            match act {
+                Act::Plays if line == "pass aa.bb.cc\n" => playing.store(true, Ordering::SeqCst),
+                Act::Stays | Act::Clings => {}
+                _ => {
+                    code.lock().unwrap().get_or_insert(REFUSED_EXIT);
+                }
+            }
+        });
+        Ok(Started {
+            process: Box::new(process),
+            pipes: Some(Pipes { output, input }),
+        })
+    }
+}
+
+/// `None` never answers.
+struct Issuer {
+    signed_in: bool,
+    answer: Option<Result<(), Refusal>>,
+    /// Answers only the first request.
+    once: bool,
+    asked: Mutex<Vec<PassRequest>>,
+}
+
+impl PassIssuer for Issuer {
+    fn signed_in(&self) -> bool {
+        self.signed_in
+    }
+    fn issue<'a>(
+        &'a self,
+        request: &'a PassRequest,
+        _: tokio::time::Instant,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<LaunchPass, Refusal>> + Send + 'a>> {
+        let mut asked = self.asked.lock().unwrap();
+        asked.push(request.clone());
+        let silent = self.once && asked.len() > 1;
+        Box::pin(async move {
+            match self.answer.clone().filter(|_| !silent) {
+                Some(answer) => answer.map(|()| LaunchPass::parse("aa.bb.cc".into()).unwrap()),
+                None => std::future::pending().await,
+            }
+        })
+    }
+}
+
+struct Checked {
+    lib: Arc<Library<Game>>,
+    views: Views,
+    game: Game,
+    issuer: Arc<Issuer>,
+}
+
+/// The test app installed, with the launch check on.
+fn checked(world: &World, acts: &[Act], answer: Option<Result<(), Refusal>>) -> Checked {
+    checked_with(world, acts, answer, true, false)
+}
+
+fn checked_with(
+    world: &World,
+    acts: &[Act],
+    answer: Option<Result<(), Refusal>>,
+    signed_in: bool,
+    once: bool,
+) -> Checked {
+    let (plain, _, _) = library(world, MemoryStore::new());
+    if world.setup.development.is_empty() {
+        install(&plain, Version::Release);
+    } else {
+        install(&plain, Version::Development);
+    }
+    let views: Views = Arc::default();
+    let seen = views.clone();
+    let game = Game {
+        acts: Arc::new(Mutex::new(acts.to_vec())),
+        ..Game::default()
+    };
+    let issuer = Arc::new(Issuer {
+        signed_in,
+        answer,
+        once,
+        asked: Mutex::default(),
+    });
+    let launcher = Launcher::with_spawner(game.clone())
+        .with_elevation(|| Ok(Elevation::Standard))
+        .with_checked(vec![ProductId::parse(PRODUCT).unwrap()]);
+    let store: Box<dyn KeyStore> = Box::new(MemoryStore::new());
+    let mut lib = Library::with_launcher(
+        Config {
+            setup: Ok(world.setup.clone()),
+        },
+        Ok(TesterKeys::new(store)),
+        Some(world.root.join("settings.json")),
+        launcher,
+        Box::new(move |view| seen.lock().unwrap().push(view.clone())),
+    )
+    .with_issuer(Some(issuer.clone()));
+    lib.limits = Limits {
+        challenge: Duration::from_secs(5),
+        answer: Duration::from_secs(5),
+    };
+    let lib = Arc::new(lib);
+    lib.products();
+    Checked {
+        lib,
+        views,
+        game,
+        issuer,
+    }
+}
+
+impl Checked {
+    fn state(&self) -> ProductState {
+        let views = self.lib.products();
+        views
+            .into_iter()
+            .find(|v| v.product == PRODUCT)
+            .unwrap()
+            .state
+    }
+
+    /// Waits until nothing is starting or running any more.
+    fn settle(&self) -> ProductState {
+        let until = Instant::now() + Duration::from_secs(20);
+        loop {
+            let state = self.state();
+            if !matches!(
+                state,
+                ProductState::Starting { .. } | ProductState::Running { .. }
+            ) {
+                return state;
+            }
+            assert!(Instant::now() < until, "still {state:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The states shown since the last call, by name, repeats left out.
+    fn shown(&self) -> Vec<&'static str> {
+        let mut names: Vec<_> = std::mem::take(&mut *self.views.lock().unwrap())
+            .iter()
+            .filter(|v| v.product == PRODUCT)
+            .map(|v| match v.state {
+                ProductState::Starting { .. } => "starting",
+                ProductState::Running { .. } => "running",
+                ProductState::Installed { .. } => "installed",
+                ProductState::Failed { .. } => "failed",
+                _ => "other",
+            })
+            .collect();
+        names.dedup();
+        names
+    }
+
+    /// Waits until a pass has been asked for `times` times.
+    fn wait_asked(&self, times: usize) {
+        let until = Instant::now() + Duration::from_secs(10);
+        while self.issuer.asked.lock().unwrap().len() < times {
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn starts(&self) -> usize {
+        self.game.starts.load(Ordering::SeqCst)
+    }
+}
+
+fn failed_kind(state: &ProductState) -> ErrorKind {
+    match state {
+        ProductState::Failed {
+            error,
+            folder: Some(_),
+            ..
+        } => error.kind,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_checked_product_plays_with_a_pass_for_what_is_installed() {
+    let world = World::new("check-plays").with_development("2026.12.30-dev", "2.0.0-dev");
+    let c = checked(&world, &[Act::Plays], Some(Ok(())));
+    c.shown();
+    c.lib.play(PRODUCT).unwrap();
+    assert!(matches!(c.settle(), ProductState::Installed { .. }));
+    assert_eq!(c.shown(), ["starting", "running", "installed"]);
+    let asked = c.issuer.asked.lock().unwrap();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].product.as_str(), PRODUCT);
+    assert!(
+        asked[0].track.starts_with("development/"),
+        "{}",
+        asked[0].track
+    );
+}
+
+#[test]
+fn every_refusal_is_explained_and_play_stays() {
+    for (refusal, kind, says) in [
+        (Refusal::NoLicence, ErrorKind::Licence, "no current licence"),
+        (
+            Refusal::DevelopmentNotIncluded,
+            ErrorKind::Licence,
+            "includes Development",
+        ),
+        (Refusal::SignInRequired, ErrorKind::SignIn, "Sign in again"),
+        (
+            Refusal::Offline,
+            ErrorKind::LicenceCheck,
+            "internet connection",
+        ),
+        (
+            Refusal::ClockWrong,
+            ErrorKind::LicenceCheck,
+            "date and time",
+        ),
+        (
+            Refusal::RateLimited,
+            ErrorKind::LicenceCheck,
+            "Wait a minute",
+        ),
+        (Refusal::Unavailable, ErrorKind::LicenceCheck, "right now"),
+    ] {
+        let world = World::new("check-refused");
+        let c = checked(&world, &[Act::Refuses], Some(Err(refusal.clone())));
+        c.lib.play(PRODUCT).unwrap();
+        let state = c.settle();
+        assert_eq!(failed_kind(&state), kind, "{refusal:?}");
+        let ProductState::Failed { error, .. } = state else {
+            unreachable!()
+        };
+        assert!(error.message.contains(says), "{}", error.message);
+        // Refused is refused: it isn't started again by itself.
+        assert_eq!(c.starts(), 1);
+        assert!(!c.shown().contains(&"running"));
+        // The player can try again.
+        c.game.acts.lock().unwrap().push(Act::Refuses);
+        c.lib.play(PRODUCT).unwrap();
+        c.settle();
+        assert_eq!(c.starts(), 2);
+    }
+}
+
+#[test]
+fn a_pass_that_isnt_taken_is_tried_once_more() {
+    let world = World::new("check-again");
+    let c = checked(&world, &[Act::Refuses, Act::Plays], Some(Ok(())));
+    c.lib.play(PRODUCT).unwrap();
+    assert!(matches!(c.settle(), ProductState::Installed { .. }));
+    assert_eq!((c.starts(), c.issuer.asked.lock().unwrap().len()), (2, 2));
+
+    let world = World::new("check-twice");
+    let c = checked(&world, &[Act::Refuses, Act::Refuses], Some(Ok(())));
+    c.lib.play(PRODUCT).unwrap();
+    let state = c.settle();
+    assert_eq!(failed_kind(&state), ErrorKind::Other);
+    assert!(format!("{state:?}").contains("didn't accept"));
+    assert_eq!(c.starts(), 2);
+}
+
+#[test]
+fn a_program_that_asks_wrongly_is_closed_and_said_so() {
+    let world = World::new("check-banner");
+    let c = checked(&world, &[Act::Banner], Some(Ok(())));
+    c.lib.play(PRODUCT).unwrap();
+    let state = c.settle();
+    assert_eq!(failed_kind(&state), ErrorKind::Other);
+    assert!(format!("{state:?}").contains("didn't start as it should"));
+    assert!(c.issuer.asked.lock().unwrap().is_empty());
+    assert_eq!(c.starts(), 1);
+}
+
+#[test]
+fn cancel_ends_a_start_and_leaves_the_product_as_it_was() {
+    let world = World::new("check-cancel");
+    let c = checked(&world, &[Act::Refuses, Act::Plays], None);
+    // Nothing to cancel yet.
+    c.lib.cancel_play(PRODUCT).unwrap();
+    c.lib.play(PRODUCT).unwrap();
+    c.wait_asked(1);
+    assert!(matches!(c.state(), ProductState::Starting { .. }));
+    // While it starts, nothing else touches the product.
+    assert_eq!(c.lib.play(PRODUCT).unwrap_err().kind, ErrorKind::Busy);
+    assert_eq!(
+        c.lib.start_repair(PRODUCT).unwrap_err().kind,
+        ErrorKind::Busy
+    );
+    let install = c.lib.start_install(PRODUCT, None, None, None);
+    assert_eq!(install.unwrap_err().kind, ErrorKind::Busy);
+    let uninstall = rt().block_on(c.lib.uninstall(PRODUCT));
+    assert_eq!(uninstall.unwrap_err().kind, ErrorKind::Busy);
+    let begun = Instant::now();
+    c.lib.cancel_play(PRODUCT).unwrap();
+    assert!(matches!(c.settle(), ProductState::Installed { .. }));
+    assert!(
+        begun.elapsed() < Duration::from_secs(4),
+        "not the time limit"
+    );
+    assert!(!c.shown().contains(&"failed"));
+}
+
+#[test]
+fn a_start_cancelled_before_the_product_runs_starts_nothing() {
+    let world = World::new("check-cancel-early");
+    let c = checked(&world, &[], None);
+    // The check of the build waits for this.
+    let held = c.lib.trust_guard();
+    std::thread::scope(|scope| {
+        let play = scope.spawn(|| c.lib.play(PRODUCT));
+        while !matches!(c.state(), ProductState::Starting { .. }) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        c.lib.cancel_play(PRODUCT).unwrap();
+        drop(held);
+        play.join().unwrap().unwrap();
+    });
+    assert!(matches!(c.state(), ProductState::Installed { .. }));
+    assert_eq!(c.starts(), 0);
+    assert!(!c.shown().contains(&"failed"));
+}
+
+#[test]
+fn the_second_try_can_be_cancelled_too() {
+    let world = World::new("check-cancel-again");
+    let acts = [Act::Refuses, Act::Refuses];
+    let c = checked_with(&world, &acts, Some(Ok(())), true, true);
+    c.lib.play(PRODUCT).unwrap();
+    c.wait_asked(2);
+    assert!(matches!(c.state(), ProductState::Starting { .. }));
+    let begun = Instant::now();
+    c.lib.cancel_play(PRODUCT).unwrap();
+    assert!(matches!(c.settle(), ProductState::Installed { .. }));
+    assert!(
+        begun.elapsed() < Duration::from_secs(4),
+        "not the time limit"
+    );
+}
+
+/// A refused product that doesn't exit is closed, so it can't keep the build
+/// in use.
+#[test]
+fn a_refused_product_that_stays_is_closed() {
+    let world = World::new("check-stays");
+    let c = checked(&world, &[Act::Stays], Some(Err(Refusal::NoLicence)));
+    c.lib.play(PRODUCT).unwrap();
+    assert_eq!(failed_kind(&c.settle()), ErrorKind::Licence);
+    let id = ProductId::parse(PRODUCT).unwrap();
+    assert!(!c.lib.launcher.running().is_running(&id));
+}
+
+/// It has no pass, so it can't be used, but its files still are.
+#[test]
+fn a_refused_product_that_cant_be_stopped_is_reported_and_still_counted() {
+    let world = World::new("check-clings");
+    let c = checked(&world, &[Act::Clings], Some(Err(Refusal::NoLicence)));
+    c.lib.play(PRODUCT).unwrap();
+    assert_eq!(failed_kind(&c.settle()), ErrorKind::Licence);
+    let id = ProductId::parse(PRODUCT).unwrap();
+    assert!(c.lib.launcher.running().is_running(&id));
+}
+
+#[test]
+fn nothing_starts_without_an_account_to_check() {
+    let world = World::new("check-signed-out");
+    let c = checked_with(&world, &[], None, false, false);
+    let error = c.lib.play(PRODUCT).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::SignIn);
+    assert!(matches!(c.state(), ProductState::Installed { .. }));
+    // A build without accounts, the product's folder untouched.
+    let mut lib = Arc::into_inner(c.lib).unwrap();
+    lib.issuer = None;
+    let error = Arc::new(lib).play(PRODUCT).unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unavailable);
+    assert_eq!(c.game.starts.load(Ordering::SeqCst), 0);
+}
+
+/// MedSim has the check whatever the configuration says.
+#[test]
+fn medsim_doesnt_start_without_the_check() {
+    let mut world = World::new("check-medsim");
+    world.setup.development = vec!["medsim".into()];
+    let (lib, _, recorder) = library(&world, MemoryStore::new());
+    let error = lib.play("medsim").unwrap_err();
+    assert_eq!(error.message, NO_LICENCE_CHECK);
+    assert!(recorder.0.lock().unwrap().is_empty());
 }

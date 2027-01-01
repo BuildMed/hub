@@ -6,13 +6,14 @@ members = [
     "apps/hub/src-tauri",
     "apps/hub-anchor",
     "apps/hub-test-app",
+    "tools/checked-app",
     "tools/hub-keys",
     "tools/hub-publish",
     "tools/hub-release",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.92"
 authors = ["BuildMed"]

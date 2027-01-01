@@ -48,6 +48,9 @@ mod imp {
 
     fn execute(verb: &str, path: &[u16]) -> std::io::Result<()> {
         let verb = wide(verb);
+        // Returns once the process has started: SEE_MASK_ASYNCOK isn't set.
+        // https://learn.microsoft.com/windows/win32/api/shellapi/ns-shellapi-shellexecuteinfow
+        let _starting = hub_engine::launch::starting_a_process();
         // SAFETY: every string is NUL-terminated and outlives the call; no
         // window owns the request.
         let result = unsafe {

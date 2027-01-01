@@ -16,7 +16,7 @@ pub use store::SessionStore;
 
 /// Require a bare origin for both halves of the flow. Only the local
 /// development stack may use cleartext HTTP.
-fn origin(raw: &str) -> Result<Url, SignInError> {
+pub(crate) fn origin(raw: &str) -> Result<Url, SignInError> {
     let url = Url::parse(raw).map_err(|_| SignInError::NotConfigured)?;
     let safe = url.scheme() == "https" || (url.scheme() == "http" && crate::net::is_loopback(&url));
     if !safe || url.origin().ascii_serialization() != raw.strip_suffix('/').unwrap_or(raw) {
@@ -44,6 +44,11 @@ pub enum SignInError {
     Cancelled,
     Busy,
     Rejected,
+    /// The account service can't be reached.
+    Offline,
+    /// It can, but its certificate's dates don't fit this PC's clock.
+    ClockWrong,
+    /// It gave no usable answer.
     Unavailable,
     Store,
     SignedOut,
@@ -114,6 +119,11 @@ impl<P: SignIn> Account<P> {
             writer: Semaphore::new(1),
             refresh: tokio::sync::Mutex::default(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn provider_for_test(&self) -> &P {
+        &self.provider
     }
 
     pub fn status(&self) -> Result<Status, SignInError> {
@@ -214,6 +224,19 @@ impl<P: SignIn> Account<P> {
     /// Reuse the in-memory bearer until one minute before expiry. A temporary
     /// failure leaves the last session intact for offline play and later retry.
     pub async fn access_token(&self) -> Result<AccessToken, SignInError> {
+        self.token(None).await
+    }
+
+    /// The same, after a service refused `refused`: never that one again. A
+    /// token another caller has fetched since is used.
+    pub async fn access_token_after(
+        &self,
+        refused: &AccessToken,
+    ) -> Result<AccessToken, SignInError> {
+        self.token(Some(refused)).await
+    }
+
+    async fn token(&self, refused: Option<&AccessToken>) -> Result<AccessToken, SignInError> {
         let refresh = self.refresh.lock().await;
         let credential = self.store.load()?.ok_or(SignInError::SignedOut)?;
         {
@@ -221,6 +244,7 @@ impl<P: SignIn> Account<P> {
             if let Some(cached) = &state.cached
                 && cached.credential == blake3::hash(credential.as_bytes())
                 && Instant::now() < cached.refresh_at
+                && refused.is_none_or(|r| r.0 != cached.access.0)
             {
                 return Ok(cached.access.clone());
             }
