@@ -589,6 +589,7 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Repair of an older build | **If the installed build's parts are no longer offered, Repair installs the current release.** The download service offers only the current release and those just before it. |
 | Account email | **The hub shows who is signed in.** It takes the address from the sign-in's ID token and keeps it beside the session in Windows Credential Manager. It is for display and decides nothing. |
 | Hub 0.2.0 | **The first hub with the launch check.** MedSim builds ask for at least this version in their signed record. |
+| Download pass key | **The portal's first public key for download passes, `download-2026a`, is pinned in the Worker's configuration** (captain, 2027-01-01), before the portal hands out passes to anyone. Tester keys work as before. The Worker that was live until then predates passes, so the same deployment also brings the code that checks them. Going back to the version before turns passes off again. |
 | Order | **The Hub Test App proves each step before MedSim uses it** (captain). |
 | Windows certificate | **Not yet.** |
 | Reviews | **While Codex Hub is out of usage, a fresh, read-only Claude Opus 5.6 reviews each PR** (owner). This waives the different-model-family rule for that time, and Gemini isn't used instead. The effort and the merge bar don't change, and each review record says Codex was out. |
