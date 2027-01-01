@@ -31,6 +31,7 @@ mod evidence;
 mod key;
 #[cfg(not(target_family = "wasm"))]
 mod pass;
+mod reuse;
 mod source;
 mod staging;
 #[cfg(not(target_family = "wasm"))]
@@ -60,6 +61,7 @@ pub use evidence::{EvidenceError, Track, download_size, fetch_descriptor, fetch_
 pub use key::{InvalidTesterKey, TesterKey};
 #[cfg(not(target_family = "wasm"))]
 pub use pass::{DownloadPass, NoPass, PassError, PassSource, Passes};
+pub use reuse::Reuse;
 pub use source::{
     FolderSource, InvalidObjectKey, MAX_OBJECT_KEY_LEN, ObjectKey, Source, SourceError,
     quota_resume_at,
@@ -83,6 +85,8 @@ pub struct Options {
     pub progress_interval: Duration,
     /// Stops the download cleanly when cancelled.
     pub cancel: Cancel,
+    /// An installed build whose matching chunks are copied, not fetched.
+    pub reuse: Option<Reuse>,
 }
 
 /// A handle that stops a download. Clones share one state.
@@ -133,6 +137,7 @@ impl Default for Options {
             max_backoff: Duration::from_secs(60),
             progress_interval: Duration::from_millis(250),
             cancel: Cancel::default(),
+            reuse: None,
         }
     }
 }
@@ -455,8 +460,17 @@ async fn run_job<S: Source>(
 ) -> Result<JobDone, DownloadError> {
     let key = ObjectKey::chunk(job.chunk.blake3());
     let expect = Expect::Chunk(job.chunk.clone());
-    let (decoded, fetched) =
-        fetch_checked(&*source, &staging, &key, expect, &options, &stop).await?;
+    let reused = match options.reuse.clone() {
+        Some(reuse) => {
+            let chunk = job.chunk.clone();
+            blocking(move || Ok(reuse.chunk(&chunk))).await?
+        }
+        None => None,
+    };
+    let (decoded, fetched) = match reused {
+        Some(bytes) => (bytes, 0),
+        None => fetch_checked(&*source, &staging, &key, expect, &options, &stop).await?,
+    };
     let placed = job.chunk.length() * job.targets.len() as u64;
     blocking(move || staging.write_chunk(&job.targets, &decoded)).await?;
     Ok(JobDone { placed, fetched })

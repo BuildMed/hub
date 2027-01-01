@@ -28,7 +28,7 @@ use crate::trust::sig::MAX_SIGNATURE_FILE_LEN;
 use crate::trust::state::MAX_ROOTS;
 use crate::trust::{AcceptedRelease, Evidence, Signed};
 
-use super::{DownloadError, ObjectKey, Options, Source, SourceError, backoff};
+use super::{DownloadError, ObjectKey, Options, Reuse, Source, SourceError, backoff};
 
 pub use crate::trust::Track;
 
@@ -163,14 +163,15 @@ pub async fn fetch_descriptor<S: Source>(
     Ok((descriptor, bytes))
 }
 
-/// What a fresh install downloads: each distinct chunk once, as stored.
-pub fn download_size(descriptor: &BuildDescriptor) -> u64 {
+/// What an install downloads: each distinct chunk once, as stored, apart from
+/// those `reuse` has.
+pub fn download_size(descriptor: &BuildDescriptor, reuse: Option<&Reuse>) -> u64 {
     let mut seen = BTreeSet::new();
     descriptor
         .files()
         .iter()
         .flat_map(|f| f.chunks())
-        .filter(|c| seen.insert(c.blake3()))
+        .filter(|c| seen.insert(c.blake3()) && !reuse.is_some_and(|r| r.has(c)))
         .map(|c| c.encoded_length())
         .sum()
 }

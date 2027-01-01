@@ -26,6 +26,7 @@ use super::*;
 use crate::config::{Config, Setup, SourceConfig, plain};
 
 mod passes;
+mod updates;
 
 const PRODUCT: &str = "hub-test-app";
 
@@ -310,6 +311,8 @@ struct Stub {
     origin: String,
     mode: Arc<Mutex<Mode>>,
     keys_seen: Arc<Mutex<Vec<String>>>,
+    /// The objects asked for.
+    paths: Arc<Mutex<Vec<String>>>,
 }
 
 fn stub(root: &Path, mode: Mode) -> Stub {
@@ -317,7 +320,13 @@ fn stub(root: &Path, mode: Mode) -> Stub {
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let mode = Arc::new(Mutex::new(mode));
     let keys_seen = Arc::new(Mutex::new(Vec::new()));
-    let (root, m, seen) = (root.to_owned(), mode.clone(), keys_seen.clone());
+    let paths = Arc::new(Mutex::new(Vec::new()));
+    let (root, m, seen, asked) = (
+        root.to_owned(),
+        mode.clone(),
+        keys_seen.clone(),
+        paths.clone(),
+    );
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
@@ -339,6 +348,7 @@ fn stub(root: &Path, mode: Mode) -> Stub {
             }
             let mode = m.lock().unwrap().clone();
             let key = path.trim_start_matches('/');
+            asked.lock().unwrap().push(key.to_owned());
             let (status, marked, body): (u16, bool, Vec<u8>) = match mode {
                 Mode::Hold(prefix, pending) if key.starts_with(prefix) => {
                     let _ = pending.send(stream);
@@ -381,6 +391,7 @@ fn stub(root: &Path, mode: Mode) -> Stub {
         origin,
         mode,
         keys_seen,
+        paths,
     }
 }
 
@@ -1108,7 +1119,10 @@ fn install_to_then_play() {
         }
     );
     let seen = views.lock().unwrap().clone();
-    assert!(seen.iter().any(|v| v.state == ProductState::Preparing));
+    assert!(
+        seen.iter()
+            .any(|v| matches!(v.state, ProductState::Preparing { repair: false }))
+    );
     assert!(seen.iter().any(|v| matches!(
         v.state,
         ProductState::Installing {
@@ -1597,6 +1611,7 @@ fn errors_map_to_the_kinds_the_ui_shows() {
             repair: false,
         },
         auto_update: true,
+        update: Some("1.0.1".into()),
         versions: Versions {
             release: Availability::NotYet,
             development: Availability::NotIncluded,
@@ -1612,7 +1627,7 @@ fn errors_map_to_the_kinds_the_ui_shows() {
         serde_json::to_value(&view).unwrap(),
         serde_json::json!({
             "product": PRODUCT, "state": "paused", "version": "release", "folder": null, "done_bytes": 1, "total_bytes": 2,
-            "resume_at": 3, "repair": false, "auto_update": true,
+            "resume_at": 3, "repair": false, "auto_update": true, "update": "1.0.1",
             "versions": { "release": "not_yet", "development": "not_included" },
             "target": "release",
             "installed": { "version": "development", "label": "1.0.0" },
@@ -1667,7 +1682,7 @@ fn activation_cant_be_paused_or_cancelled() {
         rt().block_on(lib.cancel(PRODUCT)).unwrap_err().kind,
         ErrorKind::Busy
     );
-    assert_eq!(state(&lib), ProductState::Preparing);
+    assert!(matches!(state(&lib), ProductState::Preparing { .. }));
 }
 
 #[test]
@@ -1684,7 +1699,7 @@ fn a_superseded_run_publishes_nothing() {
         .unwrap()
         .generation = run + 1;
     rt().block_on(lib.clone().run_install(PRODUCT.into(), target, run));
-    assert_eq!(state(&lib), ProductState::Preparing);
+    assert!(matches!(state(&lib), ProductState::Preparing { .. }));
 }
 
 #[test]
@@ -1705,12 +1720,12 @@ fn a_quota_timer_cant_resume_after_cancel_or_a_newer_run() {
     ));
     // The timer's claim works while its quota pause stands...
     let (target, resumed) = lib
-        .claim(PRODUCT, None, None, JobKind::Install, Some(run))
+        .claim(PRODUCT, None, None, JobKind::Install, Start::Quota(run))
         .unwrap();
     rt.block_on(lib.clone().run_install(PRODUCT.into(), target, resumed));
     // ...an older timer's doesn't...
     assert_eq!(
-        lib.claim(PRODUCT, None, None, JobKind::Install, Some(run))
+        lib.claim(PRODUCT, None, None, JobKind::Install, Start::Quota(run))
             .unwrap_err()
             .kind,
         ErrorKind::Busy
@@ -1719,7 +1734,7 @@ fn a_quota_timer_cant_resume_after_cancel_or_a_newer_run() {
     rt.block_on(lib.cancel(PRODUCT)).unwrap();
     assert_eq!(state(&lib), ProductState::NotInstalled);
     assert_eq!(
-        lib.claim(PRODUCT, None, None, JobKind::Install, Some(resumed))
+        lib.claim(PRODUCT, None, None, JobKind::Install, Start::Quota(resumed))
             .unwrap_err()
             .kind,
         ErrorKind::Busy
@@ -1775,7 +1790,7 @@ fn a_quota_pause_still_resumes_by_itself_after_a_play() {
     assert!(waits(&after), "{after:?}");
     *stub.mode.lock().unwrap() = Mode::Serve;
     let (target, resumed) = lib
-        .claim(PRODUCT, None, None, JobKind::Install, Some(run))
+        .claim(PRODUCT, None, None, JobKind::Install, Start::Quota(run))
         .unwrap();
     rt().block_on(lib.clone().run_install(PRODUCT.into(), target, resumed));
     assert_eq!(
@@ -1928,7 +1943,7 @@ fn a_quota_stop_before_the_release_is_known_keeps_the_chosen_library() {
     };
     // The timer's resume claims the chosen Library.
     let (target, _) = lib
-        .claim(PRODUCT, None, None, JobKind::Install, Some(run))
+        .claim(PRODUCT, None, None, JobKind::Install, Start::Quota(run))
         .unwrap();
     assert_eq!(target, custom);
 }
@@ -2221,7 +2236,11 @@ fn repair_restores_corrupted_file_emits_progress_and_launches() {
         .iter()
         .map(|v| v.state.clone())
         .collect();
-    assert!(emitted.iter().any(|s| matches!(s, ProductState::Preparing)));
+    assert!(
+        emitted
+            .iter()
+            .any(|s| matches!(s, ProductState::Preparing { repair: true }))
+    );
     assert!(
         emitted
             .iter()
