@@ -171,6 +171,8 @@ fn what_waited_for_over_30_days_is_too_old() {
             world.write(name, "{}");
             world.age(name, days);
         }
+        // It may become too old between the two.
+        assert_eq!(world.outbox.read(&id(A)).unwrap().is_some(), stays);
         assert_eq!(world.outbox.waiting().unwrap().len(), usize::from(stays));
         for name in [&report, &part] {
             assert_eq!(world.folder.join(name).exists(), stays, "{name}: {days}");

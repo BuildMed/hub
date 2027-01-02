@@ -13,6 +13,13 @@ use windows_sys::Win32::Security::Credentials::{
     CredWriteW,
 };
 
+/// What is saved under one target.
+pub(crate) struct Saved {
+    pub(crate) text: String,
+    pub(crate) user: String,
+    pub(crate) comment: String,
+}
+
 pub(crate) enum CredentialError {
     Os(u32),
     Corrupt,
@@ -36,6 +43,19 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 
+/// # Safety
+/// `text` is null or NUL-terminated.
+unsafe fn from_wide(text: *const u16) -> String {
+    if text.is_null() {
+        return String::new();
+    }
+    // SAFETY: every unit up to the NUL may be read.
+    unsafe {
+        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+        String::from_utf16_lossy(std::slice::from_raw_parts(text, len))
+    }
+}
+
 fn last_error() -> CredentialError {
     // SAFETY: reads the calling thread's last-error value; no preconditions.
     let code = unsafe { GetLastError() };
@@ -44,15 +64,10 @@ fn last_error() -> CredentialError {
 
 impl CredentialManager {
     pub(crate) fn read_text(&self) -> Result<Option<String>, CredentialError> {
-        Ok(self.read()?.map(|(text, _)| text))
+        Ok(self.read()?.map(|saved| saved.text))
     }
 
-    /// The user name saved beside the text.
-    pub(crate) fn read_user(&self) -> Result<Option<String>, CredentialError> {
-        Ok(self.read()?.map(|(_, user)| user))
-    }
-
-    fn read(&self) -> Result<Option<(String, String)>, CredentialError> {
+    pub(crate) fn read(&self) -> Result<Option<Saved>, CredentialError> {
         let mut credential: *mut CREDENTIALW = ptr::null_mut();
         // SAFETY: `target` is NUL-terminated UTF-16 and outlives the call;
         // `credential` receives a buffer we free with `CredFree` below.
@@ -66,17 +81,12 @@ impl CredentialManager {
         }
         // SAFETY: on success `credential` points to a valid CREDENTIALW whose
         // blob is `CredentialBlobSize` bytes (or null when the size is 0)
-        // and whose `UserName` is null or NUL-terminated UTF-16.
+        // and whose `UserName` and `Comment` are null or NUL-terminated UTF-16.
         // The buffer is the system's own writable allocation. The bytes are
         // copied, then wiped, before the buffer is freed, exactly once.
-        let (bytes, user) = unsafe {
+        let (bytes, user, comment) = unsafe {
             let c = &*credential;
-            let user = if c.UserName.is_null() {
-                String::new()
-            } else {
-                let len = (0..).take_while(|&i| *c.UserName.add(i) != 0).count();
-                String::from_utf16_lossy(std::slice::from_raw_parts(c.UserName, len))
-            };
+            let (user, comment) = (from_wide(c.UserName), from_wide(c.Comment));
             let bytes = if c.CredentialBlob.is_null() || c.CredentialBlobSize == 0 {
                 Vec::new()
             } else {
@@ -90,10 +100,16 @@ impl CredentialManager {
                 blob
             };
             CredFree(credential.cast());
-            (bytes, user)
+            (bytes, user, comment)
         };
         String::from_utf8(bytes)
-            .map(|text| Some((text, user)))
+            .map(|text| {
+                Some(Saved {
+                    text,
+                    user,
+                    comment,
+                })
+            })
             .map_err(|_| CredentialError::Corrupt)
     }
 

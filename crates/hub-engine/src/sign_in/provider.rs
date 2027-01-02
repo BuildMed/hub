@@ -9,7 +9,7 @@ use reqwest::{
 use serde::Deserialize;
 use url::form_urlencoded;
 
-use super::SignInError;
+use super::{AccountId, SignInError};
 use crate::net::{self, http_client};
 
 /// The account site handles browser authentication for every provider.
@@ -35,6 +35,8 @@ pub struct Tokens {
     pub token_type: String,
     /// The account's address, if this answer named it. For display only.
     pub email: Option<String>,
+    /// Which account it is, if this answer said so.
+    pub account: Option<AccountId>,
 }
 
 #[derive(Deserialize)]
@@ -46,10 +48,15 @@ struct Reply {
     id_token: Option<String>,
 }
 
-/// The email in an ID token that came straight from the token endpoint, whose
-/// TLS certificate stands in for the token's signature (OpenID Connect Core
-/// 1.0, 3.1.3.7, rule 6). It is shown to the player and decides nothing.
-fn email(id_token: &str, issuer: &str, client_id: &str) -> Option<String> {
+/// The email and the account in an ID token that came straight from the token
+/// endpoint, whose TLS certificate stands in for the token's signature (OpenID
+/// Connect Core 1.0, 3.1.3.7, rule 6). The email is shown to the player and
+/// decides nothing. The account only tells this PC's accounts apart.
+fn named(
+    id_token: &str,
+    issuer: &str,
+    client_id: &str,
+) -> Option<(Option<String>, Option<AccountId>)> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Audience {
@@ -59,6 +66,7 @@ fn email(id_token: &str, issuer: &str, client_id: &str) -> Option<String> {
     #[derive(Deserialize)]
     struct Claims {
         iss: String,
+        sub: Option<String>,
         aud: Audience,
         email: Option<String>,
     }
@@ -68,13 +76,16 @@ fn email(id_token: &str, issuer: &str, client_id: &str) -> Option<String> {
         Audience::One(aud) => aud == client_id,
         Audience::Many(aud) => aud == [client_id],
     };
-    claims.email.filter(|email| {
-        for_us
-            && claims.iss == issuer
-            && (3..=254).contains(&email.len())
+    if !for_us || claims.iss != issuer {
+        return None;
+    }
+    let email = claims.email.filter(|email| {
+        (3..=254).contains(&email.len())
             && email.contains('@')
             && !email.chars().any(char::is_control)
-    })
+    });
+    let account = claims.sub.filter(|sub| !sub.is_empty());
+    Some((email, account.map(|sub| AccountId::new(issuer, &sub))))
 }
 
 pub struct Supabase {
@@ -137,10 +148,13 @@ impl Supabase {
         }
         let reply: Reply = serde_json::from_slice(&bytes).map_err(|_| SignInError::Unavailable)?;
         let issuer = format!("{}/auth/v1", self.endpoint.origin().ascii_serialization());
+        let named = reply
+            .id_token
+            .and_then(|token| named(&token, &issuer, &self.client_id));
+        let (email, account) = named.unwrap_or_default();
         Ok(Tokens {
-            email: reply
-                .id_token
-                .and_then(|token| email(&token, &issuer, &self.client_id)),
+            email,
+            account,
             access_token: reply.access_token,
             refresh_token: reply.refresh_token,
             expires_in: reply.expires_in,
@@ -256,24 +270,50 @@ mod tests {
 
     #[test]
     fn only_an_id_token_for_this_hub_names_the_account() {
-        let read = |claims| email(&id_token(claims), "https://api.example/auth/v1", "hub");
+        const ISSUER: &str = "https://api.example/auth/v1";
+        let read = |claims| named(&id_token(claims), ISSUER, "hub");
         let good = serde_json::json!({
-            "iss": "https://api.example/auth/v1", "aud": "hub", "email": "ana@example.org",
+            "iss": ISSUER, "aud": "hub", "sub": "ana-1", "email": "ana@example.org",
         });
-        assert_eq!(read(good.clone()).as_deref(), Some("ana@example.org"));
+        let with = |claim: &str, value| {
+            let mut claims = good.clone();
+            claims[claim] = value;
+            claims
+        };
+        let email = Some("ana@example.org".to_owned());
+        let id = AccountId::new(ISSUER, "ana-1");
+        let ana = Some(id.clone());
+        assert_eq!(read(good.clone()), Some((email.clone(), ana.clone())));
         for (claim, value) in [
             ("iss", serde_json::json!("https://other.example/auth/v1")),
             ("aud", serde_json::json!("other")),
             ("aud", serde_json::json!(["hub", "other"])),
-            ("email", serde_json::json!(null)),
-            ("email", serde_json::json!("not an address")),
-            ("email", serde_json::json!("ana@example.org\nx")),
         ] {
-            let mut claims = good.clone();
-            claims[claim] = value;
+            let claims = with(claim, value);
             assert_eq!(read(claims.clone()), None, "{claims}");
         }
-        assert_eq!(email("nonsense", "", "hub"), None);
+        for bad in [
+            serde_json::json!(null),
+            serde_json::json!("not an address"),
+            serde_json::json!("ana@example.org\nx"),
+        ] {
+            let claims = with("email", bad);
+            assert_eq!(read(claims.clone()), Some((None, ana.clone())), "{claims}");
+        }
+        for bad in [serde_json::json!(null), serde_json::json!("")] {
+            let claims = with("sub", bad);
+            assert_eq!(
+                read(claims.clone()),
+                Some((email.clone(), None)),
+                "{claims}"
+            );
+        }
+        assert_eq!(named("nonsense", "", "hub"), None);
+
+        // The same number at another service is another account.
+        assert_ne!(ana, Some(AccountId::new("https://other.example", "ana-1")));
+        let kept = format!("{id:?}");
+        assert!(!kept.contains("ana-1"), "only a hash is kept: {kept}");
     }
 
     #[tokio::test]
@@ -292,7 +332,7 @@ mod tests {
             "token_type": "bearer",
             "id_token": id_token(serde_json::json!({
                 "iss": format!("http://{}/auth/v1", listener.local_addr().unwrap()),
-                "aud": ["hub"], "email": "ana@example.org",
+                "aud": ["hub"], "sub": "ana-1", "email": "ana@example.org",
             })),
         })
         .to_string();
@@ -306,6 +346,7 @@ mod tests {
         );
         let tokens = tokens.unwrap();
         assert_eq!(tokens.email.as_deref(), Some("ana@example.org"));
+        assert!(tokens.account.is_some());
         for (status, expected) in [
             ("400 Bad Request", SignInError::Rejected),
             ("503 Unavailable", SignInError::Unavailable),

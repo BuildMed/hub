@@ -30,6 +30,7 @@ use hub_engine::install::fs::{Fs, FsError, OsFs};
 use hub_engine::launch::Portal;
 use hub_engine::launch::pass::PassIssuer;
 use hub_engine::licences::{self, LicenceSource};
+use hub_engine::reports::{Reports, Sender};
 use hub_engine::sign_in::{SignInError, Supabase};
 use hub_engine::trust::Embedded;
 use serde::Deserialize;
@@ -79,6 +80,17 @@ pub fn download_passes(login: &crate::sign_in::Login) -> Option<Arc<Passes>> {
     let account = login.as_ref().ok()?;
     let portal = licences::Portal::new(PORTAL_API, PORTAL_KEY, account.clone()).ok()?;
     Some(Arc::new(Passes::new(portal)))
+}
+
+/// Sends development reports as the account that signs in. `None` in a build
+/// without accounts.
+pub fn report_sender(
+    login: &crate::sign_in::Login,
+    reports: Arc<Reports>,
+) -> Option<crate::reports::ReportSender> {
+    let account = login.as_ref().ok()?;
+    let sender = Sender::new(PORTAL_API, PORTAL_KEY, account.clone(), reports).ok()?;
+    Some(Arc::new(sender))
 }
 
 /// Where products come from.

@@ -8,20 +8,30 @@
 //! - On a yes the hub makes a **ticket**, a random ID, and puts it in the
 //!   folder. MedSim reads it once at its start and copies it into all it
 //!   writes. Without one it writes no reports.
-//! - Only a report with the ticket of now is sent. A no, a sign-out or another
-//!   account ends the ticket, so what was written before never goes out under a
-//!   later yes or as somebody else's. No clock is involved.
+//! - Only a report with the ticket of now is sent, and only as the account that
+//!   the ticket was given to. A no, a sign-out or another account ends it, so
+//!   what was written before never goes out under a later yes or as somebody
+//!   else's. No clock is involved.
 
+mod answer;
 mod outbox;
 mod report;
+mod sender;
+// The trust store's tests on Windows have it too.
+#[cfg(test)]
+#[allow(clippy::duplicate_mod)]
+#[path = "../../tests/common/temp.rs"]
+pub(crate) mod temp;
 
 use std::fmt;
 
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
+pub use answer::{Reports, WORDING};
 pub use outbox::{MAX_REPORT, Outbox};
 pub use report::{Report, Verdict, judge};
+pub use sender::Sender;
 
 /// A random ID in its usual form: 32 lowercase hex digits in five groups.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

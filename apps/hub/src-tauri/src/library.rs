@@ -829,6 +829,8 @@ pub struct Library<P: Spawn = OsSpawner> {
     #[cfg(test)]
     opened_elsewhere: AtomicBool,
     emit: Emit,
+    /// Called after a product that Play started is gone.
+    exited: Box<dyn Fn() + Send + Sync>,
 }
 
 pub fn unix_now() -> u64 {
@@ -917,6 +919,7 @@ impl<P: Spawn + 'static> Library<P> {
             #[cfg(test)]
             opened_elsewhere: AtomicBool::default(),
             emit,
+            exited: Box::new(|| {}),
         }
     }
 
@@ -931,6 +934,12 @@ impl<P: Spawn + 'static> Library<P> {
     /// everything needs a tester key.
     pub fn with_passes(mut self, passes: Option<Arc<Passes>>) -> Self {
         self.passes = passes;
+        self
+    }
+
+    /// Calls `exited` each time a product has closed.
+    pub fn with_exited(mut self, exited: Box<dyn Fn() + Send + Sync>) -> Self {
+        self.exited = exited;
         self
     }
 
@@ -3066,6 +3075,7 @@ impl<P: Spawn + 'static> Play<P> {
             }
         }
         self.hub.job_finished.notify_one();
+        (self.hub.exited)();
         self.hub.refresh(&self.product, true);
         self.hub.after_play(self.product);
     }
