@@ -32,6 +32,8 @@ use sentry::protocol::{
 use sentry::types::{Dsn, Scheme};
 use sentry::{Envelope, Transport};
 
+use hub_engine::reports::Uuid;
+
 use crate::panic_place;
 
 /// The project's client key, set when the installer is built. It isn't a
@@ -72,9 +74,6 @@ const MAX_FRAMES: usize = 256;
 const MAX_UI_PANICS: usize = 5;
 
 static REPORTER: OnceLock<&'static Reporter> = OnceLock::new();
-/// Counts the changes between no and yes, from no: a yes is odd. So what was
-/// noted under one yes is never sent under another.
-static CONSENT: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
     /// Set on helper threads: a panic there isn't reported.
@@ -95,7 +94,7 @@ impl Drop for Guard {
 /// connection), before Tauri starts.
 pub fn init() -> Guard {
     if let Some(transport) = transport_for(DSN) {
-        let reporter = Reporter::leak(transport, &CONSENT);
+        let reporter = Reporter::leak(transport);
         let _ = REPORTER.set(reporter);
         if log::set_logger(reporter).is_ok() {
             log::set_max_level(log::LevelFilter::Info);
@@ -105,20 +104,11 @@ pub fn init() -> Guard {
     Guard(())
 }
 
-/// Whether reports may be made and sent from now on: only after the player's
-/// yes, and only while it holds.
-pub fn allow(yes: bool) {
-    match REPORTER.get() {
-        Some(reporter) => reporter.allow(yes),
-        None => change(&CONSENT, yes),
-    }
-}
-
-fn change(consent: &AtomicU64, yes: bool) {
-    let now = consent.load(Ordering::SeqCst);
-    if is_yes(now) != yes {
-        // Somebody else's change in between is as new as this one.
-        let _ = consent.compare_exchange(now, now + 1, Ordering::SeqCst, Ordering::SeqCst);
+/// The ticket of the player's yes, which each yes has its own of. Reports are
+/// made and sent from now on only while there is one.
+pub fn allow(ticket: Option<Uuid>) {
+    if let Some(reporter) = REPORTER.get() {
+        reporter.allow(ticket);
     }
 }
 
@@ -178,12 +168,16 @@ fn transport(dsn: &str) -> Result<Arc<dyn Transport>, String> {
 
 struct Reporter {
     transport: Arc<dyn Transport>,
-    consent: &'static AtomicU64,
+    /// Counts the answers, and a yes is odd. So what was noted under one yes is
+    /// never sent under another. It starts with a no.
+    consent: AtomicU64,
     /// Digits and dots only.
     os_version: Option<String>,
     /// Links this run's reports to each other; random, never stored.
     trace: TraceId,
     breadcrumbs: Mutex<VecDeque<Breadcrumb>>,
+    /// The yes of now. Locked for the whole of a change.
+    ticket: Mutex<Option<Uuid>>,
     /// The places of the UI panics reported so far.
     ui_panics: Mutex<Vec<String>>,
 }
@@ -218,17 +212,18 @@ impl PanicFacts {
 impl Reporter {
     /// Leaked on purpose: the hook and the logger live as long as the
     /// process, and dropping the SDK's transport can block.
-    fn leak(transport: Arc<dyn Transport>, consent: &'static AtomicU64) -> &'static Self {
+    fn leak(transport: Arc<dyn Transport>) -> &'static Self {
         let os_version = match contexts::utils::os_context() {
             Some(Context::Os(os)) => os.version.as_deref().and_then(numeric_version),
             _ => None,
         };
         Box::leak(Box::new(Self {
             transport,
-            consent,
+            consent: AtomicU64::new(0),
             os_version,
             trace: TraceId::default(),
             breadcrumbs: Mutex::default(),
+            ticket: Mutex::default(),
             ui_panics: Mutex::default(),
         }))
     }
@@ -265,12 +260,18 @@ impl Reporter {
 
     /// What was noted for the next report goes with the answer it was noted
     /// under.
-    fn allow(&self, yes: bool) {
-        let mut breadcrumbs = self.breadcrumbs.lock().unwrap_or_else(|e| e.into_inner());
-        if is_yes(self.consent.load(Ordering::SeqCst)) != yes {
-            change(self.consent, yes);
-            breadcrumbs.clear();
+    fn allow(&self, ticket: Option<Uuid>) {
+        let mut now = self.ticket.lock().unwrap_or_else(|e| e.into_inner());
+        if *now == ticket {
+            return;
         }
+        let mut breadcrumbs = self.breadcrumbs.lock().unwrap_or_else(|e| e.into_inner());
+        // The next even number, for a no, or the odd one after it.
+        let next = (self.consent.load(Ordering::SeqCst) | 1) + 1;
+        let next = next + u64::from(ticket.is_some());
+        self.consent.store(next, Ordering::SeqCst);
+        breadcrumbs.clear();
+        *now = ticket;
     }
 
     fn flush(&'static self, deadline: Duration) -> bool {
@@ -739,8 +740,11 @@ mod tests {
         log::set_max_level(log::LevelFilter::Info);
         let wire = Arc::new(wire);
         // Most tests are about what a report holds, so the player said yes.
-        let yes = Box::leak(Box::new(AtomicU64::new(1)));
-        (Reporter::leak(wire.clone(), yes), wire)
+        let reporter = Reporter::leak(wire.clone());
+        // Nobody has in a hub that has just started.
+        assert_eq!(reporter.consent(), None);
+        reporter.allow(Uuid::random());
+        (reporter, wire)
     }
 
     #[track_caller]
@@ -816,27 +820,32 @@ mod tests {
             note(reporter, log::Level::Error, error);
             reporter.ui_panicked(None);
         };
-        reporter.allow(false);
+        reporter.allow(None);
         fail(format_args!("before info"), format_args!("before error"));
         assert!(wire.sent.lock().unwrap().is_empty());
 
         // A note of before isn't in it, and the UI's panic counts as new.
-        reporter.allow(true);
+        reporter.allow(Uuid::random());
         fail(format_args!("after info"), format_args!("after error"));
         let sent = wire.sent.lock().unwrap().join("\n");
         assert!(sent.contains("after info") && sent.contains("after error"));
         assert!(sent.contains("UI panic") && !sent.contains("before"));
 
         // Neither is one from under an earlier yes.
-        reporter.allow(false);
-        reporter.allow(true);
+        reporter.allow(None);
+        reporter.allow(Uuid::random());
         wire.sent.lock().unwrap().clear();
         note(reporter, log::Level::Error, format_args!("later"));
         let sent = wire.sent.lock().unwrap().join("\n");
         assert!(sent.contains("later") && !sent.contains("after"));
 
-        // And nobody has said yes in a hub that has just started.
-        assert!(!is_yes(CONSENT.load(Ordering::SeqCst)));
+        // Also if the no between two was never seen: each yes has a ticket.
+        note(reporter, log::Level::Info, format_args!("later info"));
+        reporter.allow(Uuid::random());
+        wire.sent.lock().unwrap().clear();
+        note(reporter, log::Level::Error, format_args!("last"));
+        let sent = wire.sent.lock().unwrap().join("\n");
+        assert!(sent.contains("last") && !sent.contains("later"));
     }
 
     /// Looking up names takes a while, and the answer can change meanwhile.
@@ -844,15 +853,17 @@ mod tests {
     fn a_report_goes_out_under_its_own_yes_only() {
         let (reporter, wire) = reporter(Wire::default());
         let send = |consent| reporter.send(consent, reporter.event().into());
+        let ticket = Uuid::random();
+        reporter.allow(ticket.clone());
         let first = reporter.consent().unwrap();
-        // Saying the same again is no change.
-        reporter.allow(true);
+        // The same again is no change.
+        reporter.allow(ticket);
         send(first);
         assert_eq!(wire.sent.lock().unwrap().len(), 1);
-        reporter.allow(false);
+        reporter.allow(None);
         assert_eq!(reporter.consent(), None);
         send(first);
-        reporter.allow(true);
+        reporter.allow(Uuid::random());
         send(first);
         assert_eq!(wire.sent.lock().unwrap().len(), 1);
         send(reporter.consent().unwrap());

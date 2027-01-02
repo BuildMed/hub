@@ -177,7 +177,7 @@ async fn a_key_adds_its_licence_or_says_why_not() {
 async fn a_key_is_never_sent_again_for_another_account() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api = format!("http://{}", listener.local_addr().unwrap());
-    let (account, store) = testing::account_in(Provider::default(), Some("refresh-0"));
+    let (account, store) = testing::account_in(Provider::default(), Some("refresh-0"), None);
     let portal = Portal::new(&api, "public-key", account.clone()).unwrap();
     let key = key();
     let (outcome, seen) = tokio::join!(portal.redeem(&key), async {

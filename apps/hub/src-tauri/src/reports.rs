@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use hub_engine::reports::{Outbox, Reports, Sender};
-use hub_engine::sign_in::{Account, Handover, SignInError, Supabase};
+use hub_engine::sign_in::{Account, Handover, Held, SignInError, Supabase};
 use tauri::Manager;
 
 use crate::crash_reports;
@@ -22,18 +22,27 @@ pub fn reports(app: &tauri::App) -> OfThisUser {
 
 /// The hub's own crash reports go by the same answer, and like MedSim's only
 /// while the one who gave it is signed in. It may have been given in another
-/// open hub, so this is asked now and then.
+/// open hub, so this is asked now and then. Never on an async thread: it reads
+/// files and can wait for another hub.
 pub fn follow(reports: &OfThisUser, account: &Account<Supabase>) {
-    let yes = || {
+    // Until it is done, no handover makes what was read here untrue.
+    let _held = account.hold();
+    let ticket = || {
         let who = account.who().ok()??;
         reports.as_ref()?.ticket(&who).ok()?
     };
-    crash_reports::allow(yes().is_some());
+    crash_reports::allow(ticket());
 }
 
 /// The answer belongs to the account, so it ends with it.
-pub fn hand_over(reports: &Reports, to: Handover<'_>) -> Result<(), SignInError> {
+pub fn hand_over(reports: &OfThisUser, held: &Held, to: Handover<'_>) -> Result<(), SignInError> {
     // Until it is known who comes.
-    crash_reports::allow(false);
-    reports.hand_over(to).map_err(|_| SignInError::Store)
+    crash_reports::allow(None);
+    match reports {
+        Some(reports) => reports.hand_over(held, to).map_err(|_| SignInError::Store),
+        // Windows couldn't say where the folder is. An answer of before may
+        // still be in it, and would outlast this.
+        None if cfg!(windows) => Err(SignInError::Store),
+        None => Ok(()),
+    }
 }

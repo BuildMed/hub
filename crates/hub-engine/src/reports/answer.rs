@@ -6,18 +6,23 @@
 //! lasts, also for a second open hub and after a restart: nothing ever puts a
 //! ticket back. At worst the player is asked again.
 //!
-//! Both are read anew each time, as two hubs may be open at once.
+//! Both are read anew each time, as two hubs may be open at once. Every change
+//! needs the hold that also keeps the session as it is ([`Account::hold`]), so
+//! that an answer never outlives, or meets, another account's sign-in.
+//!
+//! [`Account::hold`]: crate::sign_in::Account::hold
 
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
 use super::{Outbox, Uuid};
 use crate::install::fs::FsError;
-use crate::sign_in::{AccountId, Handover};
+use crate::sign_in::{AccountId, Handover, Held};
 use crate::strict;
 
 const SCHEMA: u32 = 1;
@@ -36,13 +41,21 @@ struct Kept {
     ticket: Option<Uuid>,
 }
 
+/// A yes that the player ended while nothing could be changed on the disk. It
+/// stays ended for as long as the hub is open. A later yes, also one given in
+/// another hub, has another ticket.
+#[derive(Debug, PartialEq, Eq)]
+enum Ended {
+    Ticket(Uuid),
+    /// Nor could the ticket be read, so it may be any.
+    Every,
+}
+
 /// This user's reports: the folder, and whether they may be sent.
 pub struct Reports {
     outbox: Outbox,
     file: PathBuf,
-    /// The player said no and nothing could be changed on the disk. It holds
-    /// for as long as the hub is open.
-    stopped: AtomicBool,
+    ended: Mutex<Option<Ended>>,
 }
 
 impl Reports {
@@ -51,7 +64,7 @@ impl Reports {
         Self {
             outbox,
             file,
-            stopped: AtomicBool::new(false),
+            ended: Mutex::default(),
         }
     }
 
@@ -59,64 +72,67 @@ impl Reports {
         &self.outbox
     }
 
-    /// Waits until no other change is under way, in this hub or another. It
-    /// ends when the file is closed, so also with the hub.
-    fn change(&self) -> io::Result<fs::File> {
-        if let Some(folder) = self.file.parent() {
-            fs::create_dir_all(folder)?;
-        }
-        let file = fs::File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.file.with_extension("lock"))?;
-        file.lock()?;
-        Ok(file)
-    }
-
     /// This account's answer, or `None` if it wasn't asked yet, or not in
     /// these words.
     pub fn answer(&self, who: &AccountId) -> io::Result<Option<bool>> {
-        match self.kept(who)? {
-            Some(kept) if kept.ticket.is_none() || self.is_stopped() => Ok(Some(false)),
-            _ => Ok(self.ticket(who)?.map(|_| true)),
+        match self.kept(who)?.map(|kept| kept.ticket) {
+            None => Ok(None),
+            Some(Some(ticket)) if !self.has_ended(&ticket) => Ok(self.ticket(who)?.map(|_| true)),
+            Some(_) => Ok(Some(false)),
         }
     }
 
     /// The ticket of now, after this account's yes.
     pub fn ticket(&self, who: &AccountId) -> io::Result<Option<Uuid>> {
-        if self.is_stopped() {
-            return Ok(None);
-        }
-        let Some(ticket) = self.kept(who)?.and_then(|kept| kept.ticket) else {
+        let ticket = self.kept(who)?.and_then(|kept| kept.ticket);
+        let Some(ticket) = ticket.filter(|ticket| !self.has_ended(ticket)) else {
             return Ok(None);
         };
         let given = self.outbox.ticket().map_err(io::Error::other)?;
         Ok(Some(ticket).filter(|ticket| given.as_ref() == Some(ticket)))
     }
 
-    fn is_stopped(&self) -> bool {
-        self.stopped.load(Ordering::SeqCst)
+    fn has_ended(&self, ticket: &Uuid) -> bool {
+        match &*self.ended.lock().unwrap_or_else(|e| e.into_inner()) {
+            None => false,
+            Some(Ended::Ticket(ended)) => ended == ticket,
+            Some(Ended::Every) => true,
+        }
     }
 
-    /// The same, and empties the folder if there is none. What can't be read
-    /// now may be either, so then nothing changes. What can't be deleted now is
-    /// tried again the next time.
-    pub fn tidy(&self, who: &AccountId) -> io::Result<Option<Uuid>> {
-        let _change = self.change()?;
-        let ticket = self.ticket(who)?;
-        if ticket.is_none() {
+    fn set_ended(&self, ended: Option<Ended>) {
+        *self.ended.lock().unwrap_or_else(|e| e.into_inner()) = ended;
+    }
+
+    /// The same, and empties the folder if there is none. `who` is signed in
+    /// now, as read under this hold. If nobody is, a yes without a sign-out
+    /// waits for its account, whose session ended by itself.
+    ///
+    /// What can't be read now may be either, so then nothing changes. What
+    /// can't be deleted now is tried again the next time.
+    pub fn tidy(&self, held: &Held, who: Option<&AccountId>) -> io::Result<Option<Uuid>> {
+        let waits_for = match who {
+            Some(who) => Some(who.clone()),
+            None => self.read()?.map(|kept| kept.account),
+        };
+        let ticket = match &waits_for {
+            Some(account) => self.ticket(account)?,
+            None => None,
+        };
+        // Another hub's new ticket isn't this one's to delete.
+        if ticket.is_none() && held.is_alone() {
             let _ = self.outbox.clear();
         }
         Ok(ticket)
     }
 
-    /// Keeps the player's answer. A yes lets MedSim write reports from its
-    /// next start on, with a new ticket, unless it was yes already. A no
-    /// deletes what waits. It holds even if this returns an error, but then the
-    /// player may be asked again.
-    pub fn say(&self, who: &AccountId, yes: bool) -> io::Result<()> {
-        let change = self.change();
+    /// Keeps the player's answer. `who` is signed in now, as read under this
+    /// hold.
+    ///
+    /// A yes lets MedSim write reports from its next start on, with a new
+    /// ticket, unless it was yes already. A no deletes what waits. It holds even
+    /// if this returns an error, but then the player may be asked again.
+    pub fn say(&self, held: &Held, who: &AccountId, yes: bool) -> io::Result<()> {
         let keep = |ticket: Option<&Uuid>| {
             self.keep(&Kept {
                 schema: SCHEMA,
@@ -126,7 +142,9 @@ impl Reports {
             })
         };
         if yes {
-            let _change = change?;
+            if !held.is_alone() {
+                return Err(io::Error::other("another hub may be changing it"));
+            }
             if self.ticket(who)?.is_some() {
                 return Ok(());
             }
@@ -135,14 +153,21 @@ impl Reports {
             let _ = self.outbox.clear();
             keep(Some(&ticket))?;
             self.outbox.give(&ticket).map_err(io::Error::other)?;
-            self.stopped.store(false, Ordering::SeqCst);
+            self.set_ended(None);
             return Ok(());
         }
+        let given = self.outbox.ticket();
         // Any one of these ends a yes for good.
         let revoked = self.outbox.revoke().is_ok();
         let outcome = keep(None);
-        let ended = revoked || outcome.is_ok() || self.forget().is_ok();
-        self.stopped.store(!ended, Ordering::SeqCst);
+        if revoked || outcome.is_ok() || self.forget().is_ok() {
+            self.set_ended(None);
+        } else {
+            self.set_ended(Some(match given {
+                Ok(Some(ticket)) => Ended::Ticket(ticket),
+                _ => Ended::Every,
+            }));
+        }
         let _ = self.outbox.clear();
         outcome
     }
@@ -150,15 +175,17 @@ impl Reports {
     /// Ends the answer with a sign-out, or when another account signs in. Only
     /// the account that gave it finds it again, after a session that ended by
     /// itself. Fails only if MedSim could still find the ticket.
-    pub fn hand_over(&self, to: Handover<'_>) -> Result<(), FsError> {
-        let _change = self.change();
+    ///
+    /// It goes on even if the hold keeps nobody out: a sign-out that fails is
+    /// worse than being asked again.
+    pub fn hand_over(&self, _held: &Held, to: Handover<'_>) -> Result<(), FsError> {
         if let Handover::Arrives(Some(account)) = to
             && matches!(self.read(), Ok(Some(kept)) if kept.account == *account)
         {
             return Ok(());
         }
         self.outbox.revoke()?;
-        self.stopped.store(false, Ordering::SeqCst);
+        self.set_ended(None);
         // Without its ticket an answer is at most a no, of the account before.
         let _ = self.forget();
         let _ = self.outbox.clear();
@@ -192,6 +219,9 @@ impl Reports {
     /// Writes the file whole or not at all.
     fn keep(&self, kept: &Kept) -> io::Result<()> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
+        if let Some(folder) = self.file.parent() {
+            fs::create_dir_all(folder)?;
+        }
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let temp = self
             .file

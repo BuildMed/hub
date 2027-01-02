@@ -3,6 +3,7 @@ use std::path::Path;
 use super::super::temp::TempDir;
 use super::*;
 use crate::portal_api::testing::who;
+use crate::sign_in::UserLock;
 
 const REPORT: &str = "0f8fad5b-d9cb-469f-a165-70867728950e.json";
 
@@ -21,6 +22,10 @@ fn world() -> World {
 fn open(root: &Path) -> Reports {
     let root = fs::canonicalize(root).unwrap();
     Reports::new(Outbox::new(&root), root.join("hub").join("reports.json"))
+}
+
+fn alone() -> Held {
+    Held::without_others()
 }
 
 fn ana() -> AccountId {
@@ -55,7 +60,7 @@ impl World {
     fn arrives(&self, name: &str) {
         let to = who(name);
         self.reports
-            .hand_over(Handover::Arrives(Some(&to)))
+            .hand_over(&alone(), Handover::Arrives(Some(&to)))
             .unwrap();
     }
 
@@ -67,23 +72,7 @@ impl World {
 
     /// Nothing can remove the ticket until this is dropped.
     fn pin_ticket(&self) -> Pin {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let folder = self.folder();
-            fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
-            Pin(folder)
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            // Others may read it and nothing else.
-            let ticket = self.folder().join("ticket.json");
-            let share_read = 1;
-            let mut options = fs::File::options();
-            let file = options.read(true).share_mode(share_read).open(ticket);
-            Pin(file.unwrap())
-        }
+        Pin::new(&self.folder().join("ticket.json"))
     }
 }
 
@@ -91,6 +80,28 @@ impl World {
 struct Pin(PathBuf);
 #[cfg(windows)]
 struct Pin(#[allow(dead_code)] fs::File);
+
+impl Pin {
+    /// Nothing can write or remove this file until this is dropped.
+    fn new(file: &Path) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let folder = file.parent().unwrap().to_owned();
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+            Pin(folder)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Others may read it and nothing else.
+            let share_read = 1;
+            let mut options = fs::File::options();
+            let file = options.read(true).share_mode(share_read).open(file);
+            Pin(file.unwrap())
+        }
+    }
+}
 
 #[cfg(unix)]
 impl Drop for Pin {
@@ -104,7 +115,7 @@ impl Drop for Pin {
 fn nothing_is_made_or_allowed_before_the_answer() {
     let world = world();
     assert_eq!(world.reports.answer(&ana()).unwrap(), None);
-    assert_eq!(world.reports.tidy(&ana()).unwrap(), None);
+    assert_eq!(world.reports.tidy(&alone(), Some(&ana())).unwrap(), None);
     world.arrives("ana");
     assert_eq!(world.reports.answer(&ana()).unwrap(), None);
     assert!(!world.folder().exists());
@@ -113,21 +124,24 @@ fn nothing_is_made_or_allowed_before_the_answer() {
 #[test]
 fn a_yes_gives_a_ticket_and_a_no_takes_it_back() {
     let world = world();
-    world.reports.say(&ana(), true).unwrap();
+    world.reports.say(&alone(), &ana(), true).unwrap();
     let first = world.given().unwrap();
     assert_eq!(world.reports.answer(&ana()).unwrap(), Some(true));
     assert_eq!(world.reports.ticket(&ana()).unwrap(), Some(first.clone()));
 
     // Saying yes again changes nothing, and neither does a restart.
     world.write_report();
-    world.reports.say(&ana(), true).unwrap();
+    world.reports.say(&alone(), &ana(), true).unwrap();
     let again = open(world.temp.path());
-    assert_eq!(again.tidy(&ana()).unwrap(), Some(first.clone()));
+    assert_eq!(
+        again.tidy(&alone(), Some(&ana())).unwrap(),
+        Some(first.clone())
+    );
     assert_eq!(world.given(), Some(first.clone()));
     assert!(world.has_report());
 
     // Here in one of two open hubs, and it holds for the other.
-    again.say(&ana(), false).unwrap();
+    again.say(&alone(), &ana(), false).unwrap();
     assert_eq!(world.reports.answer(&ana()).unwrap(), Some(false));
     assert_eq!(world.reports.ticket(&ana()).unwrap(), None);
     assert_eq!(world.given(), None);
@@ -135,7 +149,7 @@ fn a_yes_gives_a_ticket_and_a_no_takes_it_back() {
 
     // A game that still ran writes one more. A later yes doesn't send it.
     world.write_report();
-    world.reports.say(&ana(), true).unwrap();
+    world.reports.say(&alone(), &ana(), true).unwrap();
     assert!(!world.has_report());
     assert_ne!(world.given().unwrap(), first);
 }
@@ -143,10 +157,10 @@ fn a_yes_gives_a_ticket_and_a_no_takes_it_back() {
 #[test]
 fn without_a_yes_the_folder_is_emptied() {
     let world = world();
-    world.reports.say(&ana(), true).unwrap();
-    world.reports.say(&ana(), false).unwrap();
+    world.reports.say(&alone(), &ana(), true).unwrap();
+    world.reports.say(&alone(), &ana(), false).unwrap();
     world.write_report();
-    assert_eq!(world.reports.tidy(&ana()).unwrap(), None);
+    assert_eq!(world.reports.tidy(&alone(), Some(&ana())).unwrap(), None);
     assert!(!world.has_report());
 }
 
@@ -155,7 +169,7 @@ fn without_a_yes_the_folder_is_emptied() {
 fn a_ticket_that_is_gone_or_another_is_never_put_back() {
     for other in [None, Some("{}"), Some("same and more")] {
         let world = world();
-        world.reports.say(&ana(), true).unwrap();
+        world.reports.say(&alone(), &ana(), true).unwrap();
         let ticket = world.folder().join("ticket.json");
         let same = fs::read_to_string(&ticket).unwrap();
         fs::remove_file(&ticket).unwrap();
@@ -166,7 +180,7 @@ fn a_ticket_that_is_gone_or_another_is_never_put_back() {
         }
         world.write_report();
         assert_eq!(world.reports.answer(&ana()).unwrap(), None);
-        assert_eq!(world.reports.tidy(&ana()).unwrap(), None);
+        assert_eq!(world.reports.tidy(&alone(), Some(&ana())).unwrap(), None);
         assert!(!ticket.exists() && !world.has_report());
     }
 }
@@ -175,7 +189,7 @@ fn a_ticket_that_is_gone_or_another_is_never_put_back() {
 fn only_the_same_account_finds_its_answer_again() {
     let world = world();
     world.arrives("ana");
-    world.reports.say(&ana(), true).unwrap();
+    world.reports.say(&alone(), &ana(), true).unwrap();
     let ticket = world.given();
     world.write_report();
     // Ana's session ended by itself: that isn't a handover.
@@ -191,8 +205,11 @@ fn only_the_same_account_finds_its_answer_again() {
     assert!(!world.has_report());
 
     // And one that the service doesn't name is another one.
-    world.reports.say(&who("ben"), true).unwrap();
-    world.reports.hand_over(Handover::Arrives(None)).unwrap();
+    world.reports.say(&alone(), &who("ben"), true).unwrap();
+    world
+        .reports
+        .hand_over(&alone(), Handover::Arrives(None))
+        .unwrap();
     assert_eq!(world.reports.answer(&who("ben")).unwrap(), None);
     assert_eq!(world.given(), None);
 }
@@ -202,7 +219,7 @@ fn only_the_same_account_finds_its_answer_again() {
 fn an_answer_counts_for_its_own_account_only() {
     for answer in [true, false] {
         let world = world();
-        world.reports.say(&ana(), answer).unwrap();
+        world.reports.say(&alone(), &ana(), answer).unwrap();
         assert_eq!(world.reports.answer(&who("ben")).unwrap(), None);
         assert_eq!(world.reports.ticket(&who("ben")).unwrap(), None);
         assert_eq!(world.reports.answer(&ana()).unwrap(), Some(answer));
@@ -214,8 +231,8 @@ fn a_sign_out_forgets_the_answer_whichever_it_was() {
     for answer in [true, false] {
         let world = world();
         world.arrives("ana");
-        world.reports.say(&ana(), answer).unwrap();
-        world.reports.hand_over(Handover::Leaves).unwrap();
+        world.reports.say(&alone(), &ana(), answer).unwrap();
+        world.reports.hand_over(&alone(), Handover::Leaves).unwrap();
         world.arrives("ana");
         assert_eq!(world.reports.answer(&ana()).unwrap(), None);
         assert_eq!(world.given(), None);
@@ -232,14 +249,14 @@ fn an_answer_to_other_words_or_in_a_strange_file_is_none() {
         |_: &str| String::new(),
     ] {
         let world = world();
-        world.reports.say(&ana(), true).unwrap();
+        world.reports.say(&alone(), &ana(), true).unwrap();
         let kept = fs::read_to_string(world.file()).unwrap();
         let strange = strange(&kept);
         assert_ne!(strange, kept);
         fs::write(world.file(), &strange).unwrap();
         world.write_report();
         assert_eq!(world.reports.answer(&ana()).unwrap(), None, "{strange}");
-        assert_eq!(world.reports.tidy(&ana()).unwrap(), None);
+        assert_eq!(world.reports.tidy(&alone(), Some(&ana())).unwrap(), None);
         assert!(!world.has_report());
         assert_eq!(world.given(), None);
     }
@@ -248,11 +265,11 @@ fn an_answer_to_other_words_or_in_a_strange_file_is_none() {
 #[test]
 fn an_answer_that_cant_be_read_changes_nothing() {
     let world = world();
-    world.reports.say(&ana(), true).unwrap();
+    world.reports.say(&alone(), &ana(), true).unwrap();
     world.write_report();
     let ticket = world.given();
     world.block_answer();
-    assert!(world.reports.tidy(&ana()).is_err());
+    assert!(world.reports.tidy(&alone(), Some(&ana())).is_err());
     assert_eq!(world.given(), ticket);
     assert!(world.has_report());
 }
@@ -263,48 +280,48 @@ fn an_answer_that_cant_be_read_changes_nothing() {
 fn a_no_lasts_if_either_half_goes() {
     // The answer can't be written, and the yes of before comes back.
     let world = world();
-    world.reports.say(&ana(), true).unwrap();
+    world.reports.say(&alone(), &ana(), true).unwrap();
     let yes = fs::read(world.file()).unwrap();
     world.write_report();
     world.block_answer();
-    assert!(world.reports.say(&ana(), false).is_err());
+    assert!(world.reports.say(&alone(), &ana(), false).is_err());
     assert!(!world.has_report());
     fs::remove_dir_all(world.file()).unwrap();
     fs::write(world.file(), yes).unwrap();
     for hub in [&world.reports, &open(world.temp.path())] {
-        assert_eq!(hub.tidy(&ana()).unwrap(), None);
+        assert_eq!(hub.tidy(&alone(), Some(&ana())).unwrap(), None);
         assert_eq!(hub.answer(&ana()).unwrap(), None);
     }
     assert_eq!(world.given(), None);
 
     // The ticket can't be removed.
-    world.reports.say(&ana(), true).unwrap();
+    world.reports.say(&alone(), &ana(), true).unwrap();
     let pin = world.pin_ticket();
-    world.reports.say(&ana(), false).unwrap();
+    world.reports.say(&alone(), &ana(), false).unwrap();
     assert!(world.given().is_some());
     for hub in [&world.reports, &open(world.temp.path())] {
-        assert_eq!(hub.tidy(&ana()).unwrap(), None);
+        assert_eq!(hub.tidy(&alone(), Some(&ana())).unwrap(), None);
         assert_eq!(hub.answer(&ana()).unwrap(), Some(false));
     }
     drop(pin);
-    world.reports.tidy(&ana()).unwrap();
+    world.reports.tidy(&alone(), Some(&ana())).unwrap();
     assert_eq!(world.given(), None);
 }
 
 #[test]
 fn a_no_that_changes_nothing_holds_while_the_hub_is_open() {
     let world = world();
-    world.reports.say(&ana(), true).unwrap();
+    world.reports.say(&alone(), &ana(), true).unwrap();
     let yes = fs::read(world.file()).unwrap();
     let pin = world.pin_ticket();
     world.block_answer();
-    assert!(world.reports.say(&ana(), false).is_err());
+    assert!(world.reports.say(&alone(), &ana(), false).is_err());
     drop(pin);
     fs::remove_dir_all(world.file()).unwrap();
     fs::write(world.file(), yes).unwrap();
     assert_eq!(world.reports.ticket(&ana()).unwrap(), None);
     assert_eq!(world.reports.answer(&ana()).unwrap(), Some(false));
-    world.reports.say(&ana(), true).unwrap();
+    world.reports.say(&alone(), &ana(), true).unwrap();
     assert_eq!(world.reports.answer(&ana()).unwrap(), Some(true));
 }
 
@@ -312,13 +329,13 @@ fn a_no_that_changes_nothing_holds_while_the_hub_is_open() {
 fn a_yes_that_cant_be_kept_isnt_one() {
     let world = world();
     world.block_answer();
-    assert!(world.reports.say(&ana(), true).is_err());
+    assert!(world.reports.say(&alone(), &ana(), true).is_err());
     assert_eq!(world.given(), None);
 
     // Or can't be given to MedSim.
     fs::remove_dir_all(world.file()).unwrap();
     fs::write(world.temp.path().join("BuildMed"), "").unwrap();
-    assert!(world.reports.say(&ana(), true).is_err());
+    assert!(world.reports.say(&alone(), &ana(), true).is_err());
     assert_eq!(world.reports.answer(&ana()).unwrap(), None);
 }
 
@@ -326,12 +343,16 @@ fn a_yes_that_cant_be_kept_isnt_one() {
 #[test]
 fn nobody_takes_over_while_the_ticket_stays() {
     let world = world();
-    world.reports.say(&ana(), true).unwrap();
+    world.reports.say(&alone(), &ana(), true).unwrap();
     let pin = world.pin_ticket();
     let ben = who("ben");
-    let arrives = || world.reports.hand_over(Handover::Arrives(Some(&ben)));
+    let arrives = || {
+        world
+            .reports
+            .hand_over(&alone(), Handover::Arrives(Some(&ben)))
+    };
     assert!(arrives().is_err());
-    assert!(world.reports.hand_over(Handover::Leaves).is_err());
+    assert!(world.reports.hand_over(&alone(), Handover::Leaves).is_err());
     drop(pin);
     // The answer's file alone holds nobody up.
     world.block_answer();
@@ -343,30 +364,76 @@ fn nobody_takes_over_while_the_ticket_stays() {
 #[test]
 fn an_unfinished_ticket_keeps_no_finished_one() {
     let world = world();
-    world.reports.say(&ana(), true).unwrap();
+    world.reports.say(&alone(), &ana(), true).unwrap();
     fs::create_dir_all(world.folder().join("ticket.part/x")).unwrap();
-    world.reports.hand_over(Handover::Leaves).unwrap();
+    world.reports.hand_over(&alone(), Handover::Leaves).unwrap();
     assert_eq!(world.given(), None);
 }
 
-/// Otherwise one could put back, or empty, what the other has just changed.
+/// What was ended is that yes, and no later one of another hub's.
 #[test]
-fn changes_wait_for_each_other_also_between_two_hubs() {
+fn a_no_that_changed_nothing_ends_no_later_yes() {
     let world = world();
-    world.reports.say(&ana(), true).unwrap();
+    world.reports.say(&alone(), &ana(), true).unwrap();
+    let pins = [world.pin_ticket(), Pin::new(&world.file())];
+    assert!(world.reports.say(&alone(), &ana(), false).is_err());
+    drop(pins);
+    assert_eq!(world.reports.answer(&ana()).unwrap(), Some(false));
     let other = open(world.temp.path());
-    let change = world.reports.change().unwrap();
-    let (done, wait) = std::sync::mpsc::channel();
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            other.say(&ana(), false).unwrap();
-            done.send(()).unwrap();
-        });
-        let moment = std::time::Duration::from_millis(200);
-        assert!(wait.recv_timeout(moment).is_err());
-        assert!(world.given().is_some());
-        drop(change);
-        wait.recv().unwrap();
-    });
+    other.say(&alone(), &ana(), false).unwrap();
+    other.say(&alone(), &ana(), true).unwrap();
+    assert_eq!(world.reports.ticket(&ana()).unwrap(), world.given());
+    assert!(world.given().is_some());
+}
+
+/// MedSim finds no ticket there either.
+#[test]
+fn a_folder_in_the_tickets_place_holds_nobody_up() {
+    let world = world();
+    world.reports.say(&alone(), &ana(), true).unwrap();
+    let ticket = world.folder().join("ticket.json");
+    fs::remove_file(&ticket).unwrap();
+    fs::create_dir_all(ticket.join("x")).unwrap();
+    world.reports.hand_over(&alone(), Handover::Leaves).unwrap();
+    assert_eq!(world.reports.answer(&ana()).unwrap(), None);
+}
+
+/// A session that ended by itself leaves its yes, and a sign-out doesn't.
+#[test]
+fn while_nobody_is_signed_in_only_a_yes_keeps_what_waits() {
+    let world = world();
+    world.reports.say(&alone(), &ana(), true).unwrap();
+    world.write_report();
+    let ticket = world.given();
+    assert_eq!(world.reports.tidy(&alone(), None).unwrap(), ticket);
+    assert!(world.has_report() && ticket.is_some());
+
+    world.reports.hand_over(&alone(), Handover::Leaves).unwrap();
+    // A game that was still open.
+    world.write_report();
+    assert_eq!(world.reports.tidy(&alone(), None).unwrap(), None);
+    assert!(!world.has_report());
+}
+
+/// Without the lock, another hub may be changing the same.
+#[test]
+fn without_the_lock_an_answer_only_ends() {
+    let world = world();
+    fs::write(world.temp.path().join("file"), "").unwrap();
+    let held = UserLock::new(world.temp.path().join("file").join("lock")).hold();
+    assert!(!held.is_alone());
+    assert!(world.reports.say(&held, &ana(), true).is_err());
+    assert_eq!(world.given(), None);
+
+    world.reports.say(&alone(), &ana(), true).unwrap();
+    world.write_report();
+    assert_eq!(world.reports.tidy(&held, Some(&who("ben"))).unwrap(), None);
+    assert!(world.has_report() && world.given().is_some());
+    world.reports.say(&held, &ana(), false).unwrap();
+    assert!(!world.has_report());
+    assert_eq!(world.given(), None);
+
+    world.reports.say(&alone(), &ana(), true).unwrap();
+    world.reports.hand_over(&held, Handover::Leaves).unwrap();
     assert_eq!(world.given(), None);
 }

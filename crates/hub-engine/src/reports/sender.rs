@@ -82,9 +82,9 @@ struct Pace {
     not_before: Option<Instant>,
     /// How long the last failure made it wait.
     wait: Duration,
-    /// Until when the portal asked this account to wait. Nothing but the time
+    /// Until when the portal asked each account to wait. Nothing but the time
     /// ends it.
-    asked: Option<(AccountId, Instant)>,
+    asked: HashMap<AccountId, Instant>,
     /// How often each report failed.
     failed: HashMap<Uuid, u32>,
     aside: HashSet<Uuid>,
@@ -93,11 +93,15 @@ struct Pace {
 impl Pace {
     fn back_off(&mut self, asked: Option<(AccountId, Duration)>) {
         let now = Instant::now();
-        self.wait = (self.wait * 2).clamp(FIRST_WAIT, LONGEST_WAIT);
-        self.not_before = Some(now + self.wait);
-        if let Some((who, time)) = asked {
-            self.asked = Some((who, now + time.min(LONGEST_ASKED)));
-        }
+        let Some((who, time)) = asked else {
+            self.wait = (self.wait * 2).clamp(FIRST_WAIT, LONGEST_WAIT);
+            self.not_before = Some(now + self.wait);
+            return;
+        };
+        // The portal says itself how long, so the hub's own waits don't grow.
+        self.not_before = Some(now + FIRST_WAIT);
+        self.asked.retain(|_, until| *until > now);
+        self.asked.insert(who, now + time.min(LONGEST_ASKED));
     }
 
     fn go_on(&mut self) {
@@ -107,20 +111,18 @@ impl Pace {
 
     fn may_send(&self, who: &AccountId) -> bool {
         let now = Instant::now();
-        let asked = self.asked.as_ref().filter(|(account, _)| account == who);
-        self.not_before.is_none_or(|at| at <= now) && asked.is_none_or(|(_, at)| *at <= now)
+        let waits = [self.not_before.as_ref(), self.asked.get(who)];
+        waits.into_iter().flatten().all(|until| *until <= now)
     }
 
     /// How long until the next look. What is over already doesn't count: it
     /// stays here until something is sent, which may be never.
     fn next(&self) -> Duration {
         let now = Instant::now();
-        let asked = self.asked.as_ref().map(|(_, at)| *at);
-        [self.not_before, asked]
-            .into_iter()
-            .flatten()
-            .filter(|at| *at > now)
-            .map(|at| at - now)
+        let waits = self.not_before.iter().chain(self.asked.values());
+        waits
+            .filter(|until| **until > now)
+            .map(|until| *until - now)
             .fold(EVERY, Duration::min)
     }
 }
@@ -212,13 +214,17 @@ impl<P: SignIn + 'static> Sender<P> {
             pace.failed.retain(|id, _| waiting.contains(id));
             pace.aside.retain(|id| waiting.contains(id));
         }
-        // While nobody is signed in, everything waits for the same account.
-        let Ok(Some(who)) = self.account.who() else {
-            return Vec::new();
+        let who = {
+            // Nobody signs in or out, or answers, until it is tidy.
+            let held = self.account.hold();
+            let Ok(who) = self.account.who() else {
+                return Vec::new();
+            };
+            match (self.reports.tidy(&held, who.as_ref()), who) {
+                (Ok(Some(_)), Some(who)) => who,
+                _ => return Vec::new(),
+            }
         };
-        if !matches!(self.reports.tidy(&who), Ok(Some(_))) {
-            return Vec::new();
-        }
         let mut found = Vec::new();
         for id in waiting {
             match self.check(&id, &who) {
@@ -262,7 +268,7 @@ impl<P: SignIn + 'static> Sender<P> {
         Ok(None)
     }
 
-    async fn send(&self, id: &Uuid) -> Result<(), Stop> {
+    async fn send(self: &Arc<Self>, id: &Uuid) -> Result<(), Stop> {
         let session = self.account.session();
         let mut refused: Option<AccessToken> = None;
         loop {
@@ -278,7 +284,9 @@ impl<P: SignIn + 'static> Sender<P> {
             let Some(who) = token.account() else {
                 return Err(Stop::Quiet);
             };
-            let Some(report) = self.check(id, who)? else {
+            let (this, file, of) = (Arc::clone(self), id.clone(), who.clone());
+            let checked = tokio::task::spawn_blocking(move || this.check(&file, &of));
+            let Some(report) = checked.await.unwrap_or(Err(Stop::Quiet))? else {
                 return Ok(());
             };
             #[derive(Serialize)]
@@ -298,7 +306,10 @@ impl<P: SignIn + 'static> Sender<P> {
                 .map_err(|_| Stop::BackOff(None))?;
             return match fate(&reply, id) {
                 Fate::Delete => {
-                    let _ = self.reports.outbox().delete(id);
+                    let (reports, file) = (Arc::clone(&self.reports), id.clone());
+                    let deleted =
+                        tokio::task::spawn_blocking(move || reports.outbox().delete(&file));
+                    let _ = deleted.await;
                     self.pace().go_on();
                     Ok(())
                 }

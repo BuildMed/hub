@@ -1,6 +1,7 @@
 //! Browser sign-in and the per-player session (#87). Product launch never
 //! waits for a refresh. Only online requests need an access token.
 mod browser;
+mod lock;
 mod provider;
 mod store;
 
@@ -11,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, oneshot};
 use url::Url;
 
+pub use lock::{Held, UserLock};
 pub use provider::{SignIn, Supabase, Tokens};
 pub use store::{Saved, SessionStore};
 
@@ -74,7 +76,7 @@ impl AccessToken {
 
 /// Tells this PC's accounts apart, and says nothing else about them: a hash of
 /// the account's ID.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AccountId(String);
 
 impl AccountId {
@@ -106,7 +108,7 @@ pub enum Handover<'a> {
     Leaves,
 }
 
-type OnHandover = Box<dyn Fn(Handover<'_>) -> Result<(), SignInError> + Send + Sync>;
+type OnHandover = Box<dyn Fn(Handover<'_>, &Held) -> Result<(), SignInError> + Send + Sync>;
 
 /// One account's time on this PC, from its sign-in to its sign-out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +151,8 @@ pub struct Account<P> {
     store: Box<dyn SessionStore>,
     changed: Box<dyn Fn(Status) + Send + Sync>,
     handover: OnHandover,
+    /// `None` if no other hub shares the store.
+    lock: Option<UserLock>,
     // Never call the vault or the event sink while holding this mutex.
     state: Mutex<State>,
     // One writer may commit a session change at a time. Status reads
@@ -171,7 +175,8 @@ impl<P: SignIn> Account<P> {
             provider,
             store,
             changed: Box::new(changed),
-            handover: Box::new(|_| Ok(())),
+            handover: Box::new(|_, _| Ok(())),
+            lock: None,
             state: Mutex::default(),
             writer: Semaphore::new(1),
             refresh: tokio::sync::Mutex::default(),
@@ -181,14 +186,37 @@ impl<P: SignIn> Account<P> {
     /// `act` runs before a sign-in is kept and before a sign-out takes effect,
     /// and both fail if it does. So what belongs to the account before is gone
     /// by the time anything can be done as the next one, even if the hub is
-    /// ended in between. A session that ends by itself isn't a handover: the
-    /// same player may sign in again.
+    /// ended in between. No other hub changes the session or the answer
+    /// meanwhile. A session that ends by itself isn't a handover: the same
+    /// player may sign in again.
     pub fn with_handover(
         mut self,
-        act: impl Fn(Handover<'_>) -> Result<(), SignInError> + Send + Sync + 'static,
+        act: impl Fn(Handover<'_>, &Held) -> Result<(), SignInError> + Send + Sync + 'static,
     ) -> Self {
         self.handover = Box::new(act);
         self
+    }
+
+    /// Every hub that shares this account's store must have the same lock.
+    pub fn with_lock(mut self, lock: UserLock) -> Self {
+        self.lock = Some(lock);
+        self
+    }
+
+    /// Keeps the session as it is until the hold ends. This can wait for
+    /// another hub, so not on an async thread.
+    pub fn hold(&self) -> Held {
+        match &self.lock {
+            Some(lock) => lock.hold(),
+            None => Held::without_others(),
+        }
+    }
+
+    async fn hold_async(&self) -> Held {
+        match &self.lock {
+            Some(lock) => lock.hold_async().await,
+            None => Held::without_others(),
+        }
     }
 
     #[cfg(test)]
@@ -250,6 +278,7 @@ impl<P: SignIn> Account<P> {
         };
         let outcome = if let Some(result) = result {
             let writer = self.writer.acquire().await.unwrap();
+            let held = self.hold_async().await;
             // Claim only this attempt. A cancellation or sign-out during
             // the exchange may have already made room for a newer one.
             let cancelled = {
@@ -265,9 +294,10 @@ impl<P: SignIn> Account<P> {
                 Err(SignInError::Cancelled)
             } else {
                 let saved = result.and_then(|tokens| {
-                    (self.handover)(Handover::Arrives(tokens.account.as_ref()))?;
+                    (self.handover)(Handover::Arrives(tokens.account.as_ref()), &held)?;
                     self.save(tokens, None).map(drop)
                 });
+                drop(held);
                 drop(writer);
                 (self.changed)(if saved.is_ok() {
                     Status::SignedIn
@@ -296,7 +326,8 @@ impl<P: SignIn> Account<P> {
     pub async fn sign_out(&self) -> Result<(), SignInError> {
         {
             let _writer = self.writer.acquire().await.unwrap();
-            (self.handover)(Handover::Leaves)?;
+            let held = self.hold_async().await;
+            (self.handover)(Handover::Leaves, &held)?;
             self.store.delete()?;
             let mut state = self.state.lock().unwrap();
             state.end_session();
@@ -338,6 +369,8 @@ impl<P: SignIn> Account<P> {
         }
         let result = self.provider.refresh(&before.refresh).await;
         let writer = self.writer.acquire().await.unwrap();
+        // Another hub may have signed out, or somebody else in, meanwhile.
+        let held = self.hold_async().await;
         if self
             .store
             .load()?
@@ -350,6 +383,7 @@ impl<P: SignIn> Account<P> {
             Err(SignInError::Rejected) => {
                 self.store.delete()?;
                 self.state.lock().unwrap().end_session();
+                drop(held);
                 drop(writer);
                 drop(refresh);
                 (self.changed)(Status::SignedOut);

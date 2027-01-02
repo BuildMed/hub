@@ -8,7 +8,7 @@ use super::super::Outbox;
 use super::super::temp::TempDir;
 use super::*;
 use crate::portal_api::testing::{self, Memory, Provider, saved, who};
-use crate::sign_in::{Handover, Saved, SessionStore};
+use crate::sign_in::{Handover, Held, Saved, SessionStore, UserLock};
 
 const A: &str = "aaaaaaaa-d9cb-469f-a165-70867728950e";
 const B: &str = "bbbbbbbb-d9cb-469f-a165-70867728950e";
@@ -23,6 +23,12 @@ struct World {
     /// Where its session is kept: any hub of this user's can change it.
     vault: Memory,
     sender: Arc<Sender<Provider>>,
+    /// As another hub of this user's has it.
+    lock: UserLock,
+}
+
+fn alone() -> Held {
+    Held::without_others()
 }
 
 /// Signed in, and said yes.
@@ -36,8 +42,9 @@ async fn world_for(session: Option<&str>) -> World {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let api = format!("http://{}", listener.local_addr().unwrap());
     let reports = Arc::new(Reports::new(Outbox::new(&root), root.join("reports.json")));
-    reports.say(&who("ana"), true).unwrap();
-    let (account, vault) = testing::account_in(Provider::default(), session);
+    reports.say(&alone(), &who("ana"), true).unwrap();
+    let lock = UserLock::new(root.join("account.lock"));
+    let (account, vault) = testing::account_in(Provider::default(), session, Some(lock.clone()));
     let sender = Sender::new(&api, "public-key", account.clone(), reports.clone()).unwrap();
     World {
         _temp: temp,
@@ -47,6 +54,7 @@ async fn world_for(session: Option<&str>) -> World {
         account,
         vault,
         reports,
+        lock,
     }
 }
 
@@ -336,13 +344,33 @@ async fn what_the_portal_asks_for_binds_that_account_until_then() {
     assert!(world.sender.pace().may_send(&ana));
 }
 
+/// Two testers who take turns on one PC don't end each other's.
+#[tokio::test(start_paused = true)]
+async fn each_account_has_its_own_wait_from_the_portal() {
+    let (ana, ben) = (who("ana"), who("ben"));
+    let mut pace = Pace::default();
+    for (account, hours) in [(&ana, 3), (&ben, 1), (&ana, 2)] {
+        let time = Duration::from_secs(hours * 60 * 60);
+        pace.back_off(Some((account.clone(), time)));
+    }
+    // None of these was a failure without a word about how long.
+    assert_eq!(pace.wait, Duration::ZERO);
+    pace.go_on();
+    assert!(!pace.may_send(&ana) && !pace.may_send(&ben));
+    tokio::time::advance(pace.next()).await;
+    assert!(!pace.may_send(&ana) && !pace.may_send(&ben));
+    tokio::time::advance(Duration::from_secs(60 * 60)).await;
+    assert!(!pace.may_send(&ana) && pace.may_send(&ben));
+    tokio::time::advance(Duration::from_secs(60 * 60)).await;
+    assert!(pace.may_send(&ana));
+}
+
 #[tokio::test]
 async fn a_wait_that_the_portal_asks_for_is_read() {
     let world = world().await;
     world.write(A, "crash");
     world.round(&["429 Slow\r\nRetry-After: 600|{}"]).await;
-    let (account, until) = world.sender.pace().asked.clone().unwrap();
-    assert_eq!(account, who("ana"));
+    let until = world.sender.pace().asked[&who("ana")];
     let left = until - Instant::now();
     assert!(left > Duration::from_secs(590) && left <= Duration::from_secs(600));
     world.sender.signed_in();
@@ -397,13 +425,13 @@ async fn without_a_yes_nothing_is_sent_and_nothing_is_kept() {
     let world = world().await;
     world.write(A, "crash");
     let text = world.text(A);
-    world.reports.say(&who("ana"), false).unwrap();
+    world.reports.say(&alone(), &who("ana"), false).unwrap();
     // A game that was still open.
     world.write_raw(A, &text);
     assert!(world.round(&[]).await.is_empty());
     assert!(!world.has(A));
     // Nor under a later yes.
-    world.reports.say(&who("ana"), true).unwrap();
+    world.reports.say(&alone(), &who("ana"), true).unwrap();
     world.write_raw(A, &text);
     assert!(world.round(&[]).await.is_empty());
     assert!(!world.has(A));
@@ -438,7 +466,7 @@ async fn a_no_while_a_request_is_under_way_is_the_last_word() {
         world.write(B, "crash");
         let texts = [A, B].map(|id| (id, world.text(id)));
         let answer = async {
-            world.reports.say(&who("ana"), false).unwrap();
+            world.reports.say(&alone(), &who("ana"), false).unwrap();
             // A game that still runs, or a hub that couldn't delete them.
             for (id, text) in &texts {
                 world.write_raw(id, text);
@@ -497,7 +525,7 @@ async fn nobodys_report_goes_out_as_somebody_elses() {
     let world = world().await;
     world.write(A, "crash");
     world.vault.save(&ben()).unwrap();
-    world.reports.say(&who("ben"), true).unwrap();
+    world.reports.say(&alone(), &who("ben"), true).unwrap();
     assert!(!world.has(A));
     world.write_as("ben", B, "crash");
     let seen = world.round(&[&stored(B)]).await;
@@ -512,16 +540,58 @@ async fn a_handover_ends_what_waited() {
     let text = world.text(A);
     let ben = who("ben");
     let to = Handover::Arrives(Some(&ben));
-    world.reports.hand_over(to).unwrap();
+    world.reports.hand_over(&alone(), to).unwrap();
     assert!(!world.has(A));
     world.write_raw(A, &text);
-    world.reports.say(&ben, true).unwrap();
+    world.reports.say(&alone(), &ben, true).unwrap();
     world.write_raw(A, &text);
     let session = Saved {
         account: Some(ben),
         ..saved("refresh-of-ben")
     };
     world.vault.save(&session).unwrap();
+    assert!(world.round(&[]).await.is_empty());
+    assert!(!world.has(A));
+}
+
+/// Another hub changes who is signed in just as this one clears up.
+#[tokio::test]
+async fn it_clears_up_for_whoever_is_signed_in_then() {
+    let world = world().await;
+    world.write(A, "crash");
+    let (ben, moment) = (who("ben"), Duration::from_millis(200));
+    let other = async {
+        let held = world.lock.hold();
+        // Ana's round has begun, and waits.
+        tokio::time::sleep(moment).await;
+        assert!(world.has(A));
+        let to = Handover::Arrives(Some(&ben));
+        world.reports.hand_over(&held, to).unwrap();
+        let session = Saved {
+            account: Some(ben.clone()),
+            ..saved("refresh-of-ben")
+        };
+        world.vault.save(&session).unwrap();
+        world.reports.say(&held, &ben, true).unwrap();
+        world.write_as("ben", B, "crash");
+        drop(held);
+    };
+    tokio::join!(biased; other, world.sender.round());
+    assert!(world.has(B) && !world.has(A));
+    assert!(world.reports.ticket(&ben).unwrap().is_some());
+    let seen = world.round(&[&stored(B)]).await;
+    assert_eq!(sent_id(&seen[0]), B);
+}
+
+/// A game that is still open writes one more.
+#[tokio::test]
+async fn what_comes_after_a_sign_out_is_deleted() {
+    let world = world().await;
+    world.write(A, "crash");
+    let text = world.text(A);
+    world.reports.hand_over(&alone(), Handover::Leaves).unwrap();
+    world.vault.delete().unwrap();
+    world.write_raw(A, &text);
     assert!(world.round(&[]).await.is_empty());
     assert!(!world.has(A));
 }

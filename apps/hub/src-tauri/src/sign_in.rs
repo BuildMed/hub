@@ -2,7 +2,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use hub_engine::sign_in::{Account, SignInError, Status, Supabase};
+use hub_engine::sign_in::{Account, SignInError, Status, Supabase, UserLock};
 use tauri::{Emitter, Manager, State};
 
 use crate::library::Library;
@@ -14,6 +14,8 @@ pub type Login = Result<Arc<Account<Supabase>>, SignInError>;
 
 pub fn login(app: &tauri::App, reports: OfThisUser) -> Login {
     let handle = app.handle().clone();
+    let folder = app.path().app_local_data_dir();
+    let folder = folder.map_err(|_| SignInError::Store)?;
     config::account_provider().and_then(|provider| {
         let store = provider.os_store()?;
         Account::new(config::ACCOUNT_SITE, provider, store, move |status| {
@@ -32,7 +34,8 @@ pub fn login(app: &tauri::App, reports: OfThisUser) -> Login {
                 && let Some(login) = handle.try_state::<Login>()
                 && let Ok(account) = login.inner()
             {
-                reports::follow(&reports, account);
+                let (reports, account) = (reports.inner().clone(), account.clone());
+                tauri::async_runtime::spawn_blocking(move || reports::follow(&reports, &account));
             }
             if status == Status::SignedIn
                 && let Some(sender) = handle.try_state::<ReportSender>()
@@ -40,9 +43,9 @@ pub fn login(app: &tauri::App, reports: OfThisUser) -> Login {
                 sender.signed_in();
             }
         })
-        .map(|account| match reports {
-            Some(reports) => account.with_handover(move |to| reports::hand_over(&reports, to)),
-            None => account,
+        .map(|account| {
+            let account = account.with_lock(UserLock::new(folder.join("account.lock")));
+            account.with_handover(move |to, held| reports::hand_over(&reports, held, to))
         })
         .map(Arc::new)
     })
@@ -57,7 +60,9 @@ pub fn setup(app: &tauri::App, login: Login, licences: Arc<Licences>, reports: O
         tauri::async_runtime::spawn(async move {
             while let Some(account) = weak.upgrade() {
                 // First: the rest may take long.
-                reports::follow(&reports, &account);
+                let (answers, of) = (reports.clone(), account.clone());
+                let followed = move || reports::follow(&answers, &of);
+                let _ = tauri::async_runtime::spawn_blocking(followed).await;
                 let session = account.access_token().await.map(drop);
                 drop(account);
                 licences.keep(session).await;

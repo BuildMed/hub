@@ -129,7 +129,12 @@ impl Outbox {
         };
         // Nobody reads this one, so it holds nothing up.
         let _ = OsFs.remove_leaf(&dir, TICKET_PART);
-        gone(OsFs.remove_leaf(&dir, TICKET))
+        let removed = gone(OsFs.remove_leaf(&dir, TICKET));
+        // A folder of that name, for one, can't be removed like a file.
+        if removed.is_err() && matches!(self.ticket(), Ok(None)) {
+            return Ok(());
+        }
+        removed
     }
 
     /// Takes the ticket back and deletes everything that waits. The checkpoint

@@ -21,7 +21,7 @@ mod sender;
 #[cfg(test)]
 #[allow(clippy::duplicate_mod)]
 #[path = "../../tests/common/temp.rs"]
-mod temp;
+pub(crate) mod temp;
 
 use std::fmt;
 

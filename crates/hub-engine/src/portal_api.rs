@@ -111,7 +111,7 @@ pub(crate) mod testing {
     use tokio::net::TcpListener;
 
     use super::*;
-    use crate::sign_in::{Account, AccountId, Saved, SessionStore, SignIn, Tokens};
+    use crate::sign_in::{Account, AccountId, Saved, SessionStore, SignIn, Tokens, UserLock};
 
     #[derive(Clone)]
     pub(crate) struct Memory(Arc<Mutex<Option<Saved>>>);
@@ -175,17 +175,22 @@ pub(crate) mod testing {
     }
 
     pub(crate) fn account(provider: Provider, session: Option<&str>) -> Arc<Account<Provider>> {
-        account_in(provider, session).0
+        account_in(provider, session, None).0
     }
 
     /// The same, and where its session is kept.
     pub(crate) fn account_in(
         provider: Provider,
         session: Option<&str>,
+        lock: Option<UserLock>,
     ) -> (Arc<Account<Provider>>, Memory) {
         let store = Memory(Arc::new(Mutex::new(session.map(saved))));
         let kept = Box::new(store.clone());
         let account = Account::new("http://localhost:5173", provider, kept, |_| ()).unwrap();
+        let account = match lock {
+            Some(lock) => account.with_lock(lock),
+            None => account,
+        };
         (Arc::new(account), store)
     }
 

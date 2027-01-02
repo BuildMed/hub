@@ -1,0 +1,76 @@
+//! One change at a time, also between two hubs that this user has open.
+
+use std::fs::File;
+use std::io;
+use std::path::PathBuf;
+
+/// For who is signed in and what hangs on it: the stored session, and the
+/// answer about development reports. Whoever changes one of them holds this
+/// from the last look at it until the change is made.
+///
+/// Hold it for work on this PC only, never while waiting for the network.
+#[derive(Clone, Debug)]
+pub struct UserLock(PathBuf);
+
+/// Ends the hold when dropped. It also ends with the hub.
+pub struct Held {
+    _file: Option<File>,
+    alone: bool,
+}
+
+impl UserLock {
+    /// `file` is for this alone. It holds nothing.
+    pub fn new(file: PathBuf) -> Self {
+        Self(file)
+    }
+
+    /// Waits until nobody else holds it. If the file can't be locked, it goes
+    /// on without: see [`Held::is_alone`].
+    pub fn hold(&self) -> Held {
+        let file = self.lock().ok();
+        Held {
+            alone: file.is_some(),
+            _file: file,
+        }
+    }
+
+    /// The same where waiting would hold others up.
+    pub(super) async fn hold_async(&self) -> Held {
+        let lock = self.clone();
+        let held = tokio::task::spawn_blocking(move || lock.hold()).await;
+        // Only while the hub closes.
+        held.unwrap_or(Held {
+            _file: None,
+            alone: false,
+        })
+    }
+
+    fn lock(&self) -> io::Result<File> {
+        if let Some(folder) = self.0.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        let file = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&self.0)?;
+        file.lock()?;
+        Ok(file)
+    }
+}
+
+impl Held {
+    /// For an account that no other hub knows of.
+    pub(crate) fn without_others() -> Self {
+        Self {
+            _file: None,
+            alone: true,
+        }
+    }
+
+    /// Whether another hub is surely kept out. A sign-out and a no go ahead
+    /// even if not, and what can wait doesn't.
+    pub fn is_alone(&self) -> bool {
+        self.alone
+    }
+}

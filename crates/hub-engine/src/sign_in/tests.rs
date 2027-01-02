@@ -7,6 +7,7 @@ use tokio::net::TcpStream;
 use url::Url;
 
 use super::*;
+use crate::reports::temp::TempDir;
 
 const SITE: &str = "http://localhost:5173";
 
@@ -119,7 +120,7 @@ async fn browser_handoff_cancel_retry_and_local_sign_out() {
             record.lock().unwrap().push(s)
         })
         .unwrap()
-        .with_handover(move |to| {
+        .with_handover(move |to, _| {
             let who = match to {
                 Handover::Arrives(account) => Some(account.cloned()),
                 Handover::Leaves => None,
@@ -274,7 +275,7 @@ async fn a_sign_out_waits_for_the_handover() {
     memory.save(&saved(0, None)).unwrap();
     let account = Account::new(SITE, Fake::default(), Box::new(memory.clone()), |_| {})
         .unwrap()
-        .with_handover(|_| Err(SignInError::Store));
+        .with_handover(|_, _| Err(SignInError::Store));
     assert_eq!(account.sign_out().await, Err(SignInError::Store));
     assert_eq!(account.status(), Ok(Status::SignedIn));
     // A session that the service ends is no handover, so nothing stops it.
@@ -432,4 +433,71 @@ async fn a_good_token_is_had_while_another_caller_renews() {
     account.provider.1.add_permits(1);
     let renewed = renewing.await.unwrap().unwrap();
     assert_ne!(renewed.expose(), first.expose());
+}
+
+/// Another hub signs out, or Ben in, while this one's renewal comes back.
+/// Neither is undone, whatever the service said.
+#[tokio::test]
+async fn a_renewal_waits_for_another_hubs_change_and_yields_to_it() {
+    let bens = || Saved {
+        refresh: "refresh-of-ben".into(),
+        email: None,
+        account: Some(AccountId::new(SITE, "ben")),
+    };
+    for failure in [None, Some(SignInError::Rejected)] {
+        for after in [None, Some(bens())] {
+            let temp = TempDir::new("renewal");
+            let lock = UserLock::new(temp.path().join("new").join("account.lock"));
+            let memory = Memory::default();
+            memory.save(&saved(0, None)).unwrap();
+            let account = Account::new(SITE, Fake::default(), Box::new(memory.clone()), |_| {})
+                .unwrap()
+                .with_lock(lock.clone());
+            *account.provider.failure.lock().unwrap() = failure;
+            let other = async {
+                let held = lock.hold();
+                assert!(held.is_alone());
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                // The renewal is back by now, and has changed nothing.
+                assert_eq!(memory.refresh(), Some(pair(0).refresh_token));
+                match &after {
+                    Some(session) => memory.save(session).unwrap(),
+                    None => memory.delete().unwrap(),
+                }
+                drop(held);
+            };
+            let ((), renewed) = tokio::join!(biased; other, account.access_token());
+            assert!(matches!(renewed, Err(SignInError::SignedOut)));
+            assert!(memory.load().unwrap() == after);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_sign_out_waits_for_another_hubs_change() {
+    let temp = TempDir::new("sign-out");
+    let lock = UserLock::new(temp.path().join("account.lock"));
+    let memory = Memory::default();
+    memory.save(&saved(0, None)).unwrap();
+    let handed = Arc::new(AtomicUsize::new(0));
+    let count = handed.clone();
+    let account = Account::new(SITE, Fake::default(), Box::new(memory.clone()), |_| {})
+        .unwrap()
+        .with_lock(lock.clone())
+        .with_handover(move |_, held| {
+            assert!(held.is_alone());
+            count.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+    let other = async {
+        let held = lock.hold();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(handed.load(Ordering::SeqCst), 0);
+        assert!(memory.load().unwrap().is_some());
+        drop(held);
+    };
+    let ((), out) = tokio::join!(biased; other, account.sign_out());
+    out.unwrap();
+    assert_eq!(handed.load(Ordering::SeqCst), 1);
+    assert!(memory.load().unwrap().is_none());
 }
