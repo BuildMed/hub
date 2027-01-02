@@ -13,6 +13,7 @@
 //!   later yes or as somebody else's. No clock is involved.
 
 mod outbox;
+mod report;
 
 use std::fmt;
 
@@ -20,6 +21,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
 pub use outbox::{Contents, MAX_REPORT, Outbox};
+pub use report::{Report, Verdict, judge};
 
 /// A random ID in its usual form: 32 lowercase hex digits in five groups.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
