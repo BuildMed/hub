@@ -11,7 +11,7 @@ This is the owner's procedure for BuildMed Hub's signing keys. The reasons, the 
 | **root** | Which release keys hubs accept | Your own Private vault |
 | **stable** | Release builds | Your own Private vault |
 | **updater** | The hub's own updates | Your own Private vault |
-| **development** | Development builds, published by a daily job | The job's vault |
+| **development** | Development builds, in the Development publish step, run after the owner's yes | A vault of its own |
 
 Each is an item called `BuildMed Hub <role> key <key ID>`. Keep the titles as they are: the tool finds a key by its title. The same sitting also makes two keys for other services, `BuildMed launch pass key <name>` and `BuildMed backup key`.
 
@@ -72,7 +72,7 @@ Then one of these. Each checks the public folder's signatures, says what it will
 | **Make another backup key** | `.\hub-keys.exe service-keys --backup-key --out new-service-key` |
 
 - **Never sign two different roots with the same version.** Both would be valid, and hubs that saw one refuse the other. Start from the newest folder, and use an earlier command's result if there is one.
-- **If Development's permission lapses,** hubs take no new Development builds, and installed ones keep starting. Renew it and upload the current build again. `hub-keys test` shows the date. The daily job will warn from 21 days before; until it runs, the captain keeps the date.
+- **If Development's permission lapses,** hubs take no new Development builds, and installed ones keep starting. Renew it, then sign and upload the current build again with `hub-release development --again`: its record has usually expired by then too. `hub-keys test` shows the date. The Development publish step warns from 21 days before, and refuses once it has lapsed.
 - **If the root expires,** nothing new can be published, and installed builds keep starting. `renew` still works then.
 - **The second copy** holds the root, stable and updater keys under a passphrase you choose. Keep the passphrase apart from both the copy and 1Password. `restore` saves only the keys that 1Password no longer has.
 - **Before making another backup key,** rename the old item in 1Password, such as `BuildMed backup key until 2027-03-01`. It still opens the older backups.
@@ -84,9 +84,9 @@ The commands below start from the same folder and check as above. `<next>` is th
 ### After any change to the keys
 
 1. **Captain:** open the pull request that replaces `keys/`, and the updater line in `tauri.conf.json` if that key changed.
-2. **For each release key that was replaced,** sign the channel's current build again with the new key: `hub-publish` with the same build, `--epoch <new epoch> --sequence 1`, then upload it with `--evidence keys`. The old release can't be uploaded with the new folder, because its key may not sign any more. After a leak, do the leaked key's channel first.
+2. **For each release key that was replaced,** sign the channel's current build again with the new key, and upload it. For Development: `hub-release development --again <current build ID> --product <id>` with `--public keys` ([its README](../tools/hub-release/README.md)). The old release can't be uploaded with the new folder, because its key may not sign any more. After a leak, do the leaked key's channel first.
 
-   Whatever publishes that channel does this, because it is what may read the key: the daily job for Development, and the signing step on the owner's PC for Release. **Neither exists yet.** Until one does, nothing published is signed with these keys, so there is nothing to sign again.
+   Whatever publishes that channel does this, because it is what may read the key: the Development publish step, run after the owner's yes, for Development, and the signing step on the owner's PC for Release. **The Release one doesn't exist yet.** Until it does, no Release is signed with these keys, so there is none to sign again.
 3. **For each release key that stayed,** upload the channel's current release again with `--evidence keys`. Nothing is signed.
 4. **If the root, stable or updater key was replaced,** make a new second copy at once, test it with `.\hub-keys.exe test --public keys --copy <folder>\private-keys`, and destroy the old one. The old copy can't bring back a key it never had.
 5. **Archive the replaced keys' items** in 1Password. Leave the updater's until its bridge release is out.
@@ -97,9 +97,9 @@ An upload is what brings installed hubs the new root, the next time they check t
 
 Release stays as it is throughout.
 
-1. **Stop the daily job.**
-2. **Replace the job's storage token** in Cloudflare and delete the old one. Whoever had the key may have it too, and it can replace or delete files.
-3. **Look at what is in the bucket:** compare `roots/` with `keys/roots/`, and each Development record with the job's log. Hubs refuse a root the root key didn't sign, but a wrong file there blocks downloads.
+1. **Publish nothing** until step 5.
+2. **Replace the publish step's storage token** in Cloudflare and delete the old one. Whoever had the key may have it too, and it can replace or delete files.
+3. **Look at what is in the bucket:** compare `roots/` with `keys/roots/`, and each Development record with `history/` in the publish step's output folder. Hubs refuse a root the root key didn't sign, but a wrong file there blocks downloads.
 4. **Owner:** revoke the key and make a new one:
 
    ```powershell
@@ -108,7 +108,7 @@ Release stays as it is throughout.
    ```
 
 5. Follow [After any change to the keys](#after-any-change-to-the-keys). Hubs that check now learn the revocation, and **Development builds signed by the old key stop starting**. The new Development build is there for them at the same moment.
-6. Start the job again, and tell the testers what happened and what to do with a build installed that day.
+6. Tell the testers what happened and what to do with a build installed that day.
 
 ### A leaked stable key
 
@@ -159,6 +159,6 @@ Then [After any change to the keys](#after-any-change-to-the-keys) and the bridg
 
 ## Using the keys
 
-- **Development builds:** the daily job reads its key from its own vault.
-- **Release builds:** a separate step on the owner's PC signs a prepared release. It is being built. Until then nothing is signed as Release, so only a Development build can bring hubs a new root, and the daily job that signs those is being built too.
+- **Development builds:** the Development publish step, `hub-release development`, run after the owner's yes to that build. It reads its key from its own vault into memory.
+- **Release builds:** a separate step on the owner's PC signs a prepared release. It is being built. Until then nothing is signed as Release, so only a Development build can bring hubs a new root.
 - **Hub updates:** Tauri's signer takes the item's `key file` and `password` as they are, and signs with `--app-version` so `requireSignedVersion` can check it (#25).

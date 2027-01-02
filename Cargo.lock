@@ -1865,6 +1865,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "hub-release"
+version = "0.2.0"
+dependencies = [
+ "blake3",
+ "hmac",
+ "hub-engine",
+ "hub-keys",
+ "hub-publish",
+ "minisign",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tokio",
+ "url",
+ "zeroize",
+]
+
+[[package]]
 name = "hub-test-app"
 version = "0.2.0"
 dependencies = [

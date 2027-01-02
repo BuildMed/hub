@@ -61,6 +61,14 @@ pub enum UploadError {
     },
     /// The local track or its evidence is incomplete or doesn't check out.
     Invalid(String),
+    /// What hubs would refuse by now, or within [`TO_SPARE`].
+    Expired {
+        what: &'static str,
+    },
+    /// The bucket holds a release that the output folder doesn't.
+    OtherFolder {
+        at: Position,
+    },
     Store(StoreError),
     Budget(BudgetError),
     /// R2 already holds something else under a key that is never overwritten,
@@ -83,6 +91,17 @@ impl fmt::Display for UploadError {
         match self {
             Self::Local { path, error } => write!(f, "{}: {error}", path.display()),
             Self::Invalid(why) => f.write_str(why),
+            Self::Expired { what } => write!(
+                f,
+                "{what} has expired or is about to, so hubs would refuse the build. It wasn't \
+                 made the current one; sign it again"
+            ),
+            Self::OtherFolder { at } => write!(
+                f,
+                "the bucket holds a release at epoch {} sequence {} that was published from \
+                 another folder. Nothing was uploaded; use that folder",
+                at.epoch, at.sequence
+            ),
             Self::Store(e) => write!(f, "{e}"),
             Self::Budget(e) => write!(f, "{e}"),
             Self::Conflict { key, why } => write!(f, "{key}: {why}"),
@@ -127,6 +146,9 @@ pub struct UploadRequest {
     /// authorisation per channel), or `None` to read `roots/` from the output
     /// folder and `key-auth.json`/`.sig` from the track's.
     pub evidence: Option<PathBuf>,
+    /// The record that must be the track's current one, or `None` to upload
+    /// whichever is.
+    pub record: Option<Vec<u8>>,
     /// Unix seconds, for the budget's staleness check.
     pub now: u64,
 }
@@ -321,6 +343,85 @@ fn membership(
     Ok(result)
 }
 
+/// What a record describes, as the output folder holds it.
+struct Content {
+    descriptor_hex: String,
+    descriptor_path: PathBuf,
+    descriptor_bytes: Vec<u8>,
+    /// The chunks, each once.
+    items: Vec<Item>,
+}
+
+/// Reads and checks the descriptor `record` names. The chunks are only listed.
+fn content(out: &Path, record: &ReleaseRecord) -> Result<Content, UploadError> {
+    let reference = record.descriptor();
+    let descriptor_hex = reference.blake3().to_string();
+    let descriptor_path = out.join("descriptors").join(&descriptor_hex);
+    let descriptor_bytes = read_small(&descriptor_path, MAX_DESCRIPTOR_LEN)?;
+    if descriptor_bytes.len() as u64 != reference.size()
+        || blake3::hash(&descriptor_bytes).as_bytes() != reference.blake3().as_bytes()
+    {
+        return Err(UploadError::Invalid(format!(
+            "{} isn't the descriptor the record names",
+            descriptor_path.display()
+        )));
+    }
+    let descriptor = BuildDescriptor::parse(&descriptor_bytes)
+        .map_err(|e| UploadError::Invalid(format!("{}: {e}", descriptor_path.display())))?;
+    let mut chunks: BTreeMap<String, Kind> = BTreeMap::new();
+    for file in descriptor.files() {
+        for c in file.chunks() {
+            let kind = Kind::Chunk {
+                digest: c.blake3(),
+                length: c.length(),
+                codec: c.codec(),
+                encoded_length: c.encoded_length(),
+            };
+            if let Some(seen) = chunks.insert(c.blake3().to_string(), kind)
+                && seen != kind
+            {
+                return Err(UploadError::Invalid(format!(
+                    "the descriptor names chunk {} with two encodings",
+                    c.blake3()
+                )));
+            }
+        }
+    }
+
+    let mut items = Vec::new();
+    for (hex, kind) in chunks {
+        let Kind::Chunk { encoded_length, .. } = kind else {
+            unreachable!()
+        };
+        items.push(Item {
+            key: format!("chunks/{hex}"),
+            kind,
+            path: out.join("chunks").join(&hex),
+            bytes: None,
+            size: encoded_length,
+        });
+    }
+    Ok(Content {
+        descriptor_hex,
+        descriptor_path,
+        descriptor_bytes,
+        items,
+    })
+}
+
+/// Checks that `out` holds all of what `record` describes, unchanged.
+pub fn check_content(out: &Path, record: &ReleaseRecord) -> Result<(), UploadError> {
+    for item in content(out, record)?.items {
+        if !item.accepts(&item.bytes()?)? {
+            return Err(UploadError::Invalid(format!(
+                "{} isn't the chunk it is named for",
+                item.path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn read_local(req: &UploadRequest) -> Result<LocalTrack, UploadError> {
     let prefix = track_prefix(&req.track);
     let mut dir = req.out.clone();
@@ -335,6 +436,12 @@ fn read_local(req: &UploadRequest) -> Result<LocalTrack, UploadError> {
                 req.out.display()
             ))
         })?;
+    if req.record.as_ref().is_some_and(|r| *r != record_bytes) {
+        return Err(UploadError::Invalid(format!(
+            "{} isn't the release that was to be uploaded",
+            record_path.display()
+        )));
+    }
     let sig_bytes = read_small(&sig_path, MAX_SIGNATURE_FILE_LEN)?;
     let record = ReleaseRecord::parse(&record_bytes)
         .map_err(|e| UploadError::Invalid(format!("{}: {e}", record_path.display())))?;
@@ -443,54 +550,12 @@ fn read_local(req: &UploadRequest) -> Result<LocalTrack, UploadError> {
         ))
     })?;
 
-    // The descriptor and its chunks.
-    let reference = record.descriptor();
-    let descriptor_hex = reference.blake3().to_string();
-    let descriptor_path = req.out.join("descriptors").join(&descriptor_hex);
-    let descriptor_bytes = read_small(&descriptor_path, MAX_DESCRIPTOR_LEN)?;
-    if descriptor_bytes.len() as u64 != reference.size()
-        || blake3::hash(&descriptor_bytes).as_bytes() != reference.blake3().as_bytes()
-    {
-        return Err(UploadError::Invalid(format!(
-            "{} isn't the descriptor the record names",
-            descriptor_path.display()
-        )));
-    }
-    let descriptor = BuildDescriptor::parse(&descriptor_bytes)
-        .map_err(|e| UploadError::Invalid(format!("{}: {e}", descriptor_path.display())))?;
-    let mut chunks: BTreeMap<String, Kind> = BTreeMap::new();
-    for file in descriptor.files() {
-        for c in file.chunks() {
-            let kind = Kind::Chunk {
-                digest: c.blake3(),
-                length: c.length(),
-                codec: c.codec(),
-                encoded_length: c.encoded_length(),
-            };
-            if let Some(seen) = chunks.insert(c.blake3().to_string(), kind)
-                && seen != kind
-            {
-                return Err(UploadError::Invalid(format!(
-                    "the descriptor names chunk {} with two encodings",
-                    c.blake3()
-                )));
-            }
-        }
-    }
-
-    let mut items = Vec::new();
-    for (hex, kind) in chunks {
-        let Kind::Chunk { encoded_length, .. } = kind else {
-            unreachable!()
-        };
-        items.push(Item {
-            key: format!("chunks/{hex}"),
-            kind,
-            path: req.out.join("chunks").join(&hex),
-            bytes: None,
-            size: encoded_length,
-        });
-    }
+    let Content {
+        descriptor_hex,
+        descriptor_path,
+        descriptor_bytes,
+        mut items,
+    } = content(&req.out, &record)?;
     let mut small = |key: String, kind: Kind, path: PathBuf, bytes: Vec<u8>| {
         items.push(Item {
             key,
@@ -509,17 +574,18 @@ fn read_local(req: &UploadRequest) -> Result<LocalTrack, UploadError> {
     for (root, json, sig) in roots {
         let n = root.version();
         let folder = evidence.join("roots");
-        small(
-            format!("roots/{n}.json"),
-            Kind::Immutable,
-            folder.join(format!("{n}.json")),
-            json,
-        );
+        // Hubs look for the JSON, and then need the signature.
         small(
             format!("roots/{n}.sig"),
             Kind::Immutable,
             folder.join(format!("{n}.sig")),
             sig,
+        );
+        small(
+            format!("roots/{n}.json"),
+            Kind::Immutable,
+            folder.join(format!("{n}.json")),
+            json,
         );
     }
     small(
@@ -586,18 +652,134 @@ impl Drop for BucketLock<'_> {
     }
 }
 
-/// Uploads the track `req` names from its output folder to `store`.
+/// Where the bucket keeps the positions that were taken on a track.
+fn positions_prefix(track: &Track) -> String {
+    track_prefix(track).replacen("releases/", "locks/positions/", 1)
+}
+
+/// The highest sequence of `epoch` that is taken on `track` in `store`: by a
+/// reservation, or by anything of a release.
+pub fn last_taken(
+    store: &dyn ObjectStore,
+    track: &Track,
+    epoch: u64,
+) -> Result<Option<u64>, UploadError> {
+    let mut last = None;
+    for folder in [
+        positions_prefix(track),
+        format!("{}/history", track_prefix(track)),
+    ] {
+        for object in store.list(&format!("{folder}/"))? {
+            let name = object.key.rsplit('/').next().unwrap_or_default();
+            let at = crate::output::position_of(name).ok_or_else(|| UploadError::Conflict {
+                key: object.key.clone(),
+                why: "isn't named as a position; check it by hand".into(),
+            })?;
+            if at.epoch == epoch {
+                last = last.max(Some(at.sequence));
+            }
+        }
+    }
+    Ok(last)
+}
+
+/// Takes `position` on `track`, before anything is signed for it. Only one
+/// publisher gets it, from whichever folder or PC, and it is never given back.
+pub fn reserve(
+    store: &dyn ObjectStore,
+    track: &Track,
+    position: Position,
+    now: u64,
+) -> Result<(), UploadError> {
+    use std::hash::{BuildHasher, RandomState};
+    let key = format!(
+        "{}/{}-{}",
+        positions_prefix(track),
+        position.epoch,
+        position.sequence
+    );
+    // Random, so an answer that was lost can be told from another publisher's.
+    let run = RandomState::new().hash_one(now);
+    let body = format!("{{\"since\":{now},\"run\":\"{run:016x}\"}}\n");
+    if store.put(&key, body.as_bytes(), &Condition::Absent)? == Put::Written
+        || store.get(&key, 1024)?.as_deref() == Some(body.as_bytes())
+    {
+        return Ok(());
+    }
+    Err(UploadError::Conflict {
+        key,
+        why: "another publish took this position. Nothing was signed; start again".into(),
+    })
+}
+
+/// How long a release must still be valid when its current pair is replaced.
+/// Far longer than both writes take, so that it can't expire between them.
+pub const TO_SPARE: u64 = 3600;
+
+/// Hubs refuse a release once it or its key's permission has ended.
+fn valid_at(record: &ReleaseRecord, auth: &KeyAuthorisation, at: u64) -> Result<(), UploadError> {
+    for (what, until) in [
+        ("the release", record.expires_at()),
+        ("its key's permission", auth.expires_at()),
+    ] {
+        if at >= until {
+            return Err(UploadError::Expired { what });
+        }
+    }
+    Ok(())
+}
+
+/// Refuses an upload after which the bucket would hold releases from two
+/// folders, and neither folder could go on. Called with the bucket lock held.
+fn one_folder(
+    store: &dyn ObjectStore,
+    req: &UploadRequest,
+    ours: Position,
+) -> Result<(), UploadError> {
+    let prefix = track_prefix(&req.track);
+    let history = req.out.join(Path::new(&prefix)).join("history");
+    for object in store.list(&format!("{prefix}/history/"))? {
+        let name = object.key.rsplit('/').next().unwrap_or_default();
+        let Some(at) = crate::output::position_of(name) else {
+            continue;
+        };
+        let known = || {
+            history
+                .join(format!("{}-{}.json", at.epoch, at.sequence))
+                .is_file()
+        };
+        if at > ours || (req.record.is_some() && !known()) {
+            return Err(UploadError::OtherFolder { at });
+        }
+    }
+    Ok(())
+}
+
+/// [`upload_at`] with a clock that stands still.
 pub fn upload(
     store: &dyn ObjectStore,
     usage: &dyn UsageSource,
     budget: &Budget,
     req: &UploadRequest,
 ) -> Result<UploadReport, UploadError> {
+    upload_at(store, usage, budget, req, &|| req.now)
+}
+
+/// Uploads the track `req` names from its output folder to `store`. `clock`
+/// says whether the release is still valid, also after a long upload.
+pub fn upload_at(
+    store: &dyn ObjectStore,
+    usage: &dyn UsageSource,
+    budget: &Budget,
+    req: &UploadRequest,
+    clock: &dyn Fn() -> u64,
+) -> Result<UploadReport, UploadError> {
     let LocalTrack {
         record,
         auth,
         mut items,
     } = read_local(req)?;
+    valid_at(&record, &auth, clock().saturating_add(TO_SPARE))?;
     let position = record.position();
     let lock = BucketLock::acquire(store, "upload", req.now)?;
 
@@ -654,6 +836,7 @@ pub fn upload(
             already_current = true;
         }
     }
+    one_folder(store, req, position)?;
     let auth_key = format!("{prefix}/key-auth.json");
     if let Some(bytes) = store.get(&auth_key, MAX_TRUST_DOC_LEN as u64)?
         && let Ok(theirs) = KeyAuthorisation::parse(&bytes)
@@ -681,8 +864,9 @@ pub fn upload(
             Some(_) => {}
         }
     }
-    // Each write may be retried once, and the lock is one more PUT.
-    planned.class_a = 2 * writes + 1;
+    // Each write may be retried once, and the lock is one more PUT. The rest is
+    // for listing what was published and for hub-release's reservation.
+    planned.class_a = 2 * writes + 1 + 16;
     // A read-back for every object, and slack for retries.
     // Also read each old shard to merge it, and compare before replacing it.
     planned.class_b = 2 * items.len() as u64 + 2 * shard_count + 16;
@@ -716,9 +900,16 @@ pub fn upload(
     }
 
     // 8. Membership first, then the key authorisation and current pair.
+    let mut spare = TO_SPARE;
     for (item, info) in items.iter().zip(&remote) {
         if !item.kind.replaceable() {
             continue;
+        }
+        // With time to spare before the first of them, and not expired before
+        // each of the others.
+        if item.kind == Kind::Replaceable {
+            valid_at(&record, &auth, clock().saturating_add(spare))?;
+            spare = 0;
         }
         let body = item.bytes()?;
         let condition = match info {

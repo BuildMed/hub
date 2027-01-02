@@ -12,7 +12,7 @@ use hub_publish::output::Track;
 use hub_publish::prune::{self, Plan, Policy};
 use hub_publish::store::{ObjectStore, R2Config, Retry, S3Store};
 use hub_publish::upload::{self, UploadReport, UploadRequest};
-use hub_publish::{ContainerMode, Launch, Release, publish_with_remote};
+use hub_publish::{ContainerMode, Launch, Release, With, publish_with};
 use zeroize::Zeroize;
 
 const USAGE: &str = "\
@@ -281,6 +281,7 @@ fn parse_command(name: &str, raw: impl Iterator<Item = String>) -> Result<Comman
                     arch: named("arch", f.required("arch")?)?,
                 },
                 evidence: f.take("evidence").map(PathBuf::from),
+                record: None,
                 now: now(),
             },
             usage: f.required("usage")?.into(),
@@ -355,7 +356,8 @@ fn run_command(command: Command) -> Result<(), String> {
             credentials,
         } => {
             let store = store(credentials.as_deref())?;
-            let r = upload::upload(&store, &UsageFile(usage), &Budget::default(), &request)
+            let usage = UsageFile(usage);
+            let r = upload::upload_at(&store, &usage, &Budget::default(), &request, &now)
                 .map_err(|e| e.to_string())?;
             report_upload(&r);
         }
@@ -482,13 +484,16 @@ fn main() -> ExitCode {
     };
     eprintln!("hub-publish: signing with release key {}", key.key_id());
     let lookup = remote.as_ref().map(|s| s as &dyn ObjectStore);
-    match publish_with_remote(
+    match publish_with(
         &args.build,
         &args.out,
         &args.release,
         &args.launch,
         &key,
-        lookup,
+        With {
+            remote: lookup,
+            ..With::default()
+        },
     ) {
         Ok(s) => {
             println!(
@@ -520,9 +525,16 @@ fn main() -> ExitCode {
             arch: args.release.arch,
         },
         evidence: r.evidence,
+        record: None,
         now: now(),
     };
-    match upload::upload(&store, &UsageFile(r.usage), &Budget::default(), &request) {
+    match upload::upload_at(
+        &store,
+        &UsageFile(r.usage),
+        &Budget::default(),
+        &request,
+        &now,
+    ) {
         Ok(report) => {
             report_upload(&report);
             ExitCode::SUCCESS

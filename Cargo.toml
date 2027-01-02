@@ -9,6 +9,7 @@ members = [
     "tools/checked-app",
     "tools/hub-keys",
     "tools/hub-publish",
+    "tools/hub-release",
 ]
 
 [workspace.package]

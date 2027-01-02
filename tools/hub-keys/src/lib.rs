@@ -32,7 +32,7 @@ use std::path::PathBuf;
 
 pub use backup::BackupKey;
 pub use files::{Lockdown, check_out};
-pub use launch::LaunchKey;
+pub use launch::{LaunchKey, check_public};
 pub use ops::{
     COPIED, Change, Why, authorise, ceremony, check_passphrase, restore, second_copy, service_keys,
     test_keys,

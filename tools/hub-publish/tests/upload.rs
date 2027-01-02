@@ -17,7 +17,7 @@ use hub_publish::output::Track;
 use hub_publish::prune::{self, Policy};
 use hub_publish::store::{ObjectStore, Retry, S3Store};
 use hub_publish::upload::{self, LOCK_KEY, UploadError, UploadRequest};
-use hub_publish::{PublishError, publish, publish_with_remote};
+use hub_publish::{PublishError, With, publish, publish_with};
 
 const PREFIX: &str = "releases/hub-test-app/stable/windows-x86_64";
 
@@ -45,6 +45,7 @@ fn request(out: &Path) -> UploadRequest {
         out: out.to_owned(),
         track: track(),
         evidence: None,
+        record: None,
         now: NOW,
     }
 }
@@ -52,6 +53,8 @@ fn request(out: &Path) -> UploadRequest {
 /// An output folder with the development trust evidence for the track.
 struct Source {
     dir: TempDir,
+    /// When what it publishes expires.
+    expires_at: std::cell::Cell<u64>,
     keys: std::rc::Rc<DevKeys>,
 }
 
@@ -74,6 +77,7 @@ impl Source {
         .unwrap();
         Self {
             dir,
+            expires_at: std::cell::Cell::new(NOW + 7 * 86_400),
             keys: std::rc::Rc::new(keys),
         }
     }
@@ -106,14 +110,18 @@ impl Source {
             std::fs::write(build.join("extra.bin"), extra).unwrap();
         }
         let mut r = release(base, sequence);
+        r.expires_at = self.expires_at.get();
         r.build_id = format!("2026.12.19-{version}-{sequence}");
-        publish_with_remote(
+        publish_with(
             &build,
             &self.out(),
             &r,
             &launch(),
             self.keys.release(),
-            remote,
+            With {
+                remote,
+                ..With::default()
+            },
         )
         .map(|_| ())
     }
@@ -382,6 +390,7 @@ fn publishing_with_r2_adopts_its_stored_encoding() {
     // A fresh output folder with the same trust: the descriptor names R2's raw copy.
     let second = Source {
         dir: TempDir::new("adopt-second"),
+        expires_at: first.expires_at.clone(),
         keys: first.keys.clone(),
     };
     copy_dir(&first.out().join("roots"), &second.out().join("roots"));
@@ -567,6 +576,7 @@ fn a_lower_position_is_refused_and_a_held_lock_stops_a_second_writer() {
     upload::upload(&store, &usage(), &Budget::default(), &request(&a.out())).unwrap();
     let b = Source {
         dir: TempDir::new("rollback-b"),
+        expires_at: a.expires_at.clone(),
         keys: a.keys.clone(),
     };
     copy_dir(&a.out().join("roots"), &b.out().join("roots"));
@@ -864,6 +874,7 @@ fn prune_keeps_what_releases_need_and_deletes_only_after_planning_again() {
     assert!(plan.under_target);
 
     // A release published after the plan needs some of its objects again.
+    src.expires_at.set(later + 7 * 86_400);
     src.publish("v1", 4);
     s3.set_clock(later);
     upload::upload(

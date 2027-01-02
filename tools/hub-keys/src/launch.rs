@@ -43,6 +43,17 @@ pub fn check_kid(kid: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// Checks that `kid` and `public` can name a launch key: its name, and the 32
+/// bytes of an Ed25519 public key in base64url, as the ceremony prints them.
+pub fn check_public(kid: &str, public: &str) -> Result<(), Error> {
+    check_kid(kid)?;
+    let bytes = Base64UrlSafeNoPadding::decode_to_vec(public, None).map_err(bad)?;
+    // Only its length is checked by `from_slice`.
+    PublicKey::from_slice(&bytes)
+        .and_then(|key| key.validate())
+        .map_err(|e| bad(format_args!("the public key: {e}")))
+}
+
 impl LaunchKey {
     pub fn make(kid: &str) -> Result<Self, Error> {
         check_kid(kid)?;
@@ -162,6 +173,19 @@ mod tests {
     #[test]
     fn it_refuses_another_key_or_another_form() {
         let key = LaunchKey::make("launch-test").unwrap();
+        check_public(&key.kid, &key.public).unwrap();
+        for (kid, public) in [
+            ("", key.public.as_str()),
+            ("Launch", key.public.as_str()),
+            ("launch-a", ""),
+            ("launch-a", "AAAA"),
+            // Of small order, and no point on the curve at all.
+            ("launch-a", &"A".repeat(43)),
+            ("launch-a", "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"),
+            ("launch-a", &format!("{}=", key.public)),
+        ] {
+            assert!(check_public(kid, public).is_err(), "{kid} {public}");
+        }
         let other = LaunchKey::make("launch-test").unwrap();
         assert!(key.prove(&other.file).is_err());
         for changed in [

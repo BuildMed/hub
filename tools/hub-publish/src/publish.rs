@@ -6,7 +6,7 @@
 //! publisher can't write something the hub would refuse. Paths are checked
 //! before any chunk is stored.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, BufReader};
@@ -18,10 +18,12 @@ use hub_engine::error::DocumentError;
 use hub_engine::record::{Arch, KeyId, Os, Position, ReleaseRecord};
 use hub_engine::trust::sig::{self, Purpose};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 use crate::chunking;
 use crate::key::SigningKey;
 use crate::output::{Output, Published, Track, TrackLock, read_history};
+use crate::private::HomeFolder;
 
 /// The descriptor and record schema versions this publisher writes.
 const SCHEMA: u64 = 1;
@@ -120,6 +122,19 @@ pub enum PublishError {
         channel: String,
         stored: Position,
     },
+    /// A build file names somebody's home folder, as a compiler leaves it in
+    /// a program. Where it is, and not whose: this may be shown in public.
+    HomeFolder {
+        file: String,
+        at: usize,
+    },
+    /// A file isn't what the build's list says, or isn't on it.
+    NotAsListed(String),
+    /// The track's history has no such record.
+    UnknownRecord,
+    /// What the record to publish again describes isn't all in the output
+    /// folder, unchanged.
+    Content(String),
     /// R2 couldn't be read, or holds a chunk the publisher can't adopt (#16).
     Remote(String),
 }
@@ -156,6 +171,24 @@ impl fmt::Display for PublishError {
                  build a new one",
                 stored.epoch, stored.sequence
             ),
+            Self::HomeFolder { file, at } => write!(
+                f,
+                "{file} holds the path of somebody's home folder, at byte {at:#x}. Build it again \
+                 with rustc's --remap-path-prefix for the home folder, Cargo's folder and the \
+                 checkout, as scripts/build_installer.py does"
+            ),
+            Self::NotAsListed(file) => write!(
+                f,
+                "{file} isn't the file that was packaged: the build changed while it was being \
+                 published. Nothing was signed"
+            ),
+            Self::UnknownRecord => {
+                f.write_str("the track's history has no such record that can be verified")
+            }
+            Self::Content(why) => write!(
+                f,
+                "the build can't be published again from this folder: {why}. Nothing was signed"
+            ),
             Self::Remote(why) => f.write_str(why),
         }
     }
@@ -178,24 +211,53 @@ pub fn publish(
     launch: &Launch,
     key: &SigningKey,
 ) -> Result<Summary, PublishError> {
-    publish_with_remote(build, out, release, launch, key, None)
+    publish_with(build, out, release, launch, key, With::default())
 }
 
-/// [`publish`], first looking up each chunk the output folder doesn't hold
-/// in `remote` (R2, for `--upload`). A chunk R2 already holds is adopted with
-/// its stored encoding, so the descriptor names R2's codec and encoded
-/// length (ADR 0002, #16). Only reads R2; [`crate::upload`] writes.
-pub fn publish_with_remote(
+/// The files a build must consist of, by path: the SHA-256 in lowercase hex,
+/// and the size.
+pub type Listed = BTreeMap<String, (String, u64)>;
+
+/// What [`publish_with`] can use besides the build.
+#[derive(Clone, Copy, Default)]
+pub struct With<'a> {
+    /// R2, for `--upload`: each chunk the output folder doesn't hold is first
+    /// looked up there. One R2 already holds is adopted with its stored
+    /// encoding, so the descriptor names R2's codec and encoded length (ADR
+    /// 0002, #16). Only read; [`crate::upload`] writes.
+    pub remote: Option<&'a dyn crate::store::ObjectStore>,
+    /// The very bytes that are stored must be these files, all of them and no
+    /// others. Checking the folder before can't promise that: it may change in
+    /// between.
+    pub listed: Option<&'a Listed>,
+    /// The keys of earlier epochs, to verify their records.
+    pub earlier: &'a [sig::PublicKey],
+}
+
+/// [`publish`], with what it can use besides.
+pub fn publish_with(
     build: &Path,
     out: &Path,
     release: &Release,
     launch: &Launch,
     key: &SigningKey,
-    remote: Option<&dyn crate::store::ObjectStore>,
+    with: With<'_>,
 ) -> Result<Summary, PublishError> {
+    let With {
+        remote,
+        listed,
+        earlier,
+    } = with;
     check_locations(build, out, key)?;
     let files = list_files(build)?;
     refuse_key_copies(&files, key)?;
+    if let Some(listed) = listed {
+        let found: BTreeSet<&String> = files.iter().map(|f| &f.name).collect();
+        let wanted: BTreeSet<&String> = listed.keys().collect();
+        if let Some(file) = found.symmetric_difference(&wanted).next() {
+            return Err(PublishError::NotAsListed((*file).clone()));
+        }
+    }
     // Check every path, the launch entry and the record's fields before
     // storing anything, using placeholders: every file empty, with the digest
     // of no bytes, except the launch file, which gets one byte in one chunk,
@@ -245,18 +307,14 @@ pub fn publish_with_remote(
         os: release.os,
         arch: release.arch,
     };
-    let track = TrackLock::acquire(&dir, this_track, public.clone()).map_err(io_at(&dir))?;
+    let keys = [std::slice::from_ref(&public), earlier].concat();
+    let track = TrackLock::acquire(&dir, this_track, keys.clone()).map_err(io_at(&dir))?;
 
     // Every track's history, checked, before anything is repaired or stored:
     // epochs and their keys are shared by every track (ADR 0005), and a build
     // ID names one build on every channel of its product and platform, since
     // the hub keeps one active build per product (ADR 0002).
-    let releases = output.root().join("releases");
-    let mut all = Vec::new();
-    for (track_dir, t) in output.tracks().map_err(io_at(&releases))? {
-        let history = read_history(&track_dir, &t, &public).map_err(io_at(&track_dir))?;
-        all.push((t, history));
-    }
+    let all = histories(&output, &keys)?;
     check_keys(&all, new, public.key_id())?;
 
     // The highest position in the track's history; the same position again
@@ -284,11 +342,15 @@ pub fn publish_with_remote(
     for file in &files {
         let source = File::open(&file.path).map_err(io_at(&file.path))?;
         let mut whole = blake3::Hasher::new();
+        let mut sha256 = Sha256::new();
+        let mut home = HomeFolder::default();
         let mut length = 0u64;
         let mut chunks = Vec::new();
         for chunk in chunking::chunks(BufReader::new(source)) {
             let chunk = chunk.map_err(io_at(&file.path))?;
             whole.update(&chunk);
+            sha256.update(&chunk);
+            home.read(&chunk);
             length += chunk.len() as u64;
             let digest = blake3::hash(&chunk);
             if let Some(store) = remote {
@@ -314,6 +376,20 @@ pub fn publish_with_remote(
                 encoded_length: stored.encoded_length,
             });
         }
+        // What was read is what is published, so this is where it is checked.
+        if let Some(at) = home.end() {
+            return Err(PublishError::HomeFolder {
+                file: file.name.clone(),
+                at,
+            });
+        }
+        if let Some((wanted, size)) = listed.and_then(|l| l.get(&file.name)) {
+            let digest = sha256.finalize();
+            let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+            if (&hex, &length) != (wanted, size) {
+                return Err(PublishError::NotAsListed(file.name.clone()));
+            }
+        }
         summary.total_bytes += length;
         summary.chunks += chunks.len();
         entries.push(FileJson {
@@ -333,19 +409,140 @@ pub fn publish_with_remote(
     summary.descriptor = digest;
     summary.descriptor_len = descriptor.len();
 
-    let record = record_json(release, key, &digest, descriptor.len() as u64);
-    check_record(&record)?;
+    let (all, history) = (&all, &history);
+    sign_and_install(
+        release,
+        key,
+        &digest,
+        descriptor.len() as u64,
+        all,
+        history,
+        &track,
+    )?;
+    Ok(summary)
+}
+
+/// Publishes what `record` describes again, at a higher position: to put an
+/// earlier build back, or to sign one with another key. `record` is one of the
+/// track's own, byte for byte. If neither `key` nor one of the `earlier` ones
+/// signed it, it can't be verified, and it isn't published. Its version and the hub it
+/// needs stay as they were; `times` are when the new record is issued and when
+/// it expires. Everything it describes must still be in `out`.
+pub fn republish(
+    out: &Path,
+    this: &Track,
+    record: &[u8],
+    position: Position,
+    times: (u64, u64),
+    key: &SigningKey,
+    earlier: &[sig::PublicKey],
+) -> Result<ReleaseRecord, PublishError> {
+    let public = sig::PublicKey::parse(&key.public_key()).map_err(PublishError::Signature)?;
+    let output = Output::create(out).map_err(io_at(out))?;
+    let dir = output
+        .track_dir(&this.product, &this.channel, this.os, this.arch)
+        .map_err(io_at(out))?;
+    let keys = [std::slice::from_ref(&public), earlier].concat();
+    let track = TrackLock::acquire(&dir, this.clone(), keys.clone()).map_err(io_at(&dir))?;
+    let all = histories(&output, &keys)?;
+    check_keys(&all, position, public.key_id())?;
+    let stored = track.published().map_err(io_at(&dir))?.map(|(p, _)| p);
+    if let Some(stored) = stored
+        && position <= stored
+    {
+        return Err(PublishError::Position {
+            stored,
+            new: position,
+        });
+    }
+    let history = track.history().map_err(io_at(&dir))?;
+    let old = history
+        .values()
+        .find(|p| p.json == record && keys.iter().any(|k| k.key_id() == p.record.key_id()))
+        .ok_or(PublishError::UnknownRecord)?;
+    crate::upload::check_content(out, &old.record)
+        .map_err(|e| PublishError::Content(e.to_string()))?;
+    let release = Release {
+        product: this.product.clone(),
+        channel: this.channel.clone(),
+        os: this.os,
+        arch: this.arch,
+        build_id: old.record.build_id().as_str().to_owned(),
+        version: old.record.version().to_owned(),
+        epoch: position.epoch,
+        sequence: position.sequence,
+        issued_at: times.0,
+        expires_at: times.1,
+        min_hub_version: old.record.min_hub_version().to_string(),
+    };
+    let named = old.record.descriptor();
+    let digest = blake3::Hash::from_bytes(*named.blake3().as_bytes());
+    sign_and_install(&release, key, &digest, named.size(), &all, &history, &track)
+}
+
+/// Makes `record`, the newest in the track's history, its current one. A
+/// publish that stopped after writing the history leaves the one before in its
+/// place.
+pub fn make_current(
+    out: &Path,
+    this: &Track,
+    record: &[u8],
+    keys: &[sig::PublicKey],
+) -> Result<(), PublishError> {
+    let output = Output::create(out).map_err(io_at(out))?;
+    let dir = output
+        .track_dir(&this.product, &this.channel, this.os, this.arch)
+        .map_err(io_at(out))?;
+    let track = TrackLock::acquire(&dir, this.clone(), keys.to_vec()).map_err(io_at(&dir))?;
+    let history = track.history().map_err(io_at(&dir))?;
+    // Reading the history verified the ones these keys signed.
+    let (at, found) = history
+        .iter()
+        .next_back()
+        .filter(|(_, p)| p.json == record)
+        .filter(|(_, p)| keys.iter().any(|k| k.key_id() == p.record.key_id()))
+        .ok_or(PublishError::UnknownRecord)?;
+    track
+        .install(*at, &found.json, &found.sig)
+        .map_err(io_at(&dir))
+}
+
+/// Every track's history in `output`, checked.
+fn histories(output: &Output, keys: &[sig::PublicKey]) -> Result<Vec<TrackHistory>, PublishError> {
+    let releases = output.root().join("releases");
+    let mut all = Vec::new();
+    for (dir, track) in output.tracks().map_err(io_at(&releases))? {
+        let history = read_history(&dir, &track, keys).map_err(io_at(&dir))?;
+        all.push((track, history));
+    }
+    Ok(all)
+}
+
+type TrackHistory = (Track, BTreeMap<Position, Published>);
+
+/// Signs `release`'s record of the descriptor, and makes it the track's
+/// current one. `history` is the track's own; `all` holds every track's.
+fn sign_and_install(
+    release: &Release,
+    key: &SigningKey,
+    digest: &blake3::Hash,
+    descriptor_len: u64,
+    all: &[TrackHistory],
+    history: &BTreeMap<Position, Published>,
+    track: &TrackLock,
+) -> Result<ReleaseRecord, PublishError> {
+    let public = sig::PublicKey::parse(&key.public_key()).map_err(PublishError::Signature)?;
+    let record = record_json(release, key, digest, descriptor_len);
+    let checked = check_record(&record)?;
+    let new = checked.position();
     let signature = key.sign(&record, Purpose::Release.trusted_comment());
     sig::verify(&public, Purpose::Release, &record, signature.as_bytes())
         .map_err(PublishError::Signature)?;
 
     // A build ID names one descriptor for good, and a position already
     // published takes only the same record again.
-    let named = (
-        Blake3Digest::from(*digest.as_bytes()),
-        descriptor.len() as u64,
-    );
-    for (t, history) in &all {
+    let named = (Blake3Digest::from(*digest.as_bytes()), descriptor_len);
+    for (t, history) in all {
         if t.product != release.product || t.os != release.os || t.arch != release.arch {
             continue;
         }
@@ -365,25 +562,20 @@ pub fn publish_with_remote(
     if let Some(existing) = history.get(&new)
         && existing.json != record
     {
-        return Err(PublishError::Position {
-            stored: stored.unwrap_or(new),
-            new,
-        });
+        let stored = history.keys().next_back().copied().unwrap_or(new);
+        return Err(PublishError::Position { stored, new });
     }
+    let path = track.record_path();
     track
         .install(new, &record, signature.as_bytes())
-        .map_err(io_at(&dir))?;
-    Ok(summary)
+        .map_err(io_at(path.parent().unwrap_or(&path)))?;
+    Ok(checked)
 }
 
 /// Checks that each epoch has one key ID across every track's history, that
 /// no key ID serves two epochs, and that `key` fits: it is the key of epoch
 /// `new.epoch` if that has one, and no other epoch's (ADR 0005).
-fn check_keys(
-    all: &[(Track, BTreeMap<Position, Published>)],
-    new: Position,
-    key: KeyId,
-) -> Result<(), PublishError> {
+fn check_keys(all: &[TrackHistory], new: Position, key: KeyId) -> Result<(), PublishError> {
     let mut epochs: BTreeMap<u64, (KeyId, Position)> = BTreeMap::new();
     for (&at, published) in all.iter().flat_map(|(_, history)| history) {
         let id = published.record.key_id();
