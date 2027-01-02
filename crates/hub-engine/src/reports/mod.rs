@@ -20,7 +20,7 @@ use std::fmt;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
-pub use outbox::{Contents, MAX_REPORT, Outbox};
+pub use outbox::{MAX_REPORT, Outbox};
 pub use report::{Report, Verdict, judge};
 
 /// A random ID in its usual form: 32 lowercase hex digits in five groups.

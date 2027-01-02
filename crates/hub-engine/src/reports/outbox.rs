@@ -13,7 +13,8 @@
 //! Every other name is left alone. Any program of this user's can write here,
 //! so files are opened by handle and links are refused, as in the Library.
 
-use std::io::{Read, Write};
+use std::fs::File;
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
@@ -35,16 +36,6 @@ const TICKET: &str = "ticket.json";
 const TICKET_PART: &str = "ticket.part";
 
 type Dir = <OsFs as Fs>::Dir;
-
-/// What a report's file holds.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Contents {
-    Bytes(Vec<u8>),
-    /// More than [`MAX_REPORT`].
-    TooLong,
-    /// Waited for too long.
-    TooOld,
-}
 
 /// This user's reports folder.
 #[derive(Debug, Clone)]
@@ -100,7 +91,7 @@ impl Outbox {
     pub fn give(&self, ticket: &Uuid) -> Result<(), FsError> {
         let dir = self.open_or_make()?;
         let text = format!("{{\"schema\": 1, \"ticket\": \"{ticket}\"}}");
-        if let Ok((file, _)) = OsFs.open_read(&dir, TICKET) {
+        if let Ok(file) = open_plain(&dir, TICKET) {
             let mut held = Vec::new();
             let limit = text.len() as u64 + 1;
             if file.take(limit).read_to_end(&mut held).is_ok() && held == text.as_bytes() {
@@ -128,53 +119,56 @@ impl Outbox {
         // One file that can't be deleted keeps none of the others.
         let mut outcome = ticket.and(part);
         for (name, _) in ours(&dir)? {
-            if name.ends_with(".checkpoint") && is_locked(&dir, &name) {
-                continue;
-            }
+            // Held until it is deleted, so no run takes it up in between.
+            let held = match name.ends_with(".checkpoint") {
+                true => match lock(&dir, &name) {
+                    Some(file) => Some(file),
+                    None => continue,
+                },
+                false => None,
+            };
             outcome = outcome.and(gone(OsFs.remove_file(&dir, &name)));
+            drop(held);
         }
         outcome
     }
 
-    /// The finished reports. Also deletes what was never finished and is too
-    /// old to be still written.
+    /// The finished reports. Also deletes what has waited, or wasn't finished,
+    /// for over 30 days.
     pub fn waiting(&self) -> Result<Vec<Uuid>, FsError> {
         let Some(dir) = self.open()? else {
             return Ok(Vec::new());
         };
         let mut finished = Vec::new();
         for (name, id) in ours(&dir)? {
-            if name.ends_with(".json") {
-                finished.push(id);
-            } else if name.ends_with(".part")
-                && OsFs.open_read(&dir, &name).is_ok_and(|(f, _)| is_old(&f))
-            {
-                let _ = OsFs.remove_file(&dir, &name);
+            if name.ends_with(".checkpoint") {
+                continue;
+            }
+            // One that can't be opened now is looked at again next time.
+            match open_plain(&dir, &name).and_then(|file| Ok(is_old(&file)?)) {
+                // No other file ever gets this name: each has a new random ID.
+                Ok(true) => drop(OsFs.remove_file(&dir, &name)),
+                Ok(false) if name.ends_with(".json") => finished.push(id),
+                _ => {}
             }
         }
         Ok(finished)
     }
 
-    /// `None` if the report is gone: MedSim deletes some too.
-    pub fn read(&self, id: &Uuid) -> Result<Option<Contents>, FsError> {
+    /// What a report's file holds, but of one over [`MAX_REPORT`] only enough
+    /// to show that. `None` if it is gone: MedSim deletes some too.
+    pub fn read(&self, id: &Uuid) -> Result<Option<Vec<u8>>, FsError> {
         let Some(dir) = self.open()? else {
             return Ok(None);
         };
-        let file = match OsFs.open_read(&dir, &file_name(id)) {
-            Ok((file, _)) => file,
+        let file = match open_plain(&dir, &file_name(id)) {
+            Ok(file) => file,
             Err(FsError::NotFound) => return Ok(None),
             Err(e) => return Err(e),
         };
-        if is_old(&file) {
-            return Ok(Some(Contents::TooOld));
-        }
         let mut bytes = Vec::new();
         file.take(MAX_REPORT as u64 + 1).read_to_end(&mut bytes)?;
-        Ok(Some(if bytes.len() > MAX_REPORT {
-            Contents::TooLong
-        } else {
-            Contents::Bytes(bytes)
-        }))
+        Ok(Some(bytes))
     }
 
     pub fn delete(&self, id: &Uuid) -> Result<(), FsError> {
@@ -210,19 +204,26 @@ fn ours(dir: &Dir) -> Result<Vec<(String, Uuid)>, FsError> {
         .collect())
 }
 
-/// Whether the run that wrote this checkpoint still holds it.
-fn is_locked(dir: &Dir, name: &str) -> bool {
-    match OsFs.open_read(dir, name) {
-        // Closing the file lets go of the lock.
-        Ok((file, _)) => file.try_lock_shared().is_err(),
-        Err(e) => !matches!(e, FsError::NotFound),
+/// Opens a file that is in this folder only. One with a second name elsewhere
+/// isn't MedSim's.
+fn open_plain(dir: &Dir, name: &str) -> Result<File, FsError> {
+    match OsFs.open_read(dir, name)? {
+        (file, meta) if meta.links == 1 => Ok(file),
+        _ => Err(FsError::Unsafe),
     }
 }
 
+/// Takes a checkpoint, unless it is gone or the run that wrote it still holds
+/// it. Closing the file lets go of it.
+fn lock(dir: &Dir, name: &str) -> Option<File> {
+    let (file, _) = OsFs.open_read(dir, name).ok()?;
+    file.try_lock_shared().is_ok().then_some(file)
+}
+
 /// By the time it was last written.
-fn is_old(file: &std::fs::File) -> bool {
-    let written = file.metadata().and_then(|m| m.modified());
-    written.is_ok_and(|at| match SystemTime::now().duration_since(at) {
+fn is_old(file: &File) -> io::Result<bool> {
+    let written = file.metadata()?.modified()?;
+    Ok(match SystemTime::now().duration_since(written) {
         Ok(age) => age > KEEP,
         Err(ahead) => ahead.duration() > AHEAD,
     })

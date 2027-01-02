@@ -178,11 +178,18 @@ fn only_the_ticket_of_now_counts_whatever_else_the_file_holds() {
 fn a_newer_form_waits_for_a_newer_hub() {
     for report in [
         with(speed(), "/schema", json!(2)),
-        json!({ "schema": 900, "ticket": TICKET, "anything": [null, 1.5] }),
+        json!({ "schema": MAX_NUMBER, "ticket": TICKET, "anything": [null, 1.5] }),
     ] {
         assert_eq!(look_at(&report), Verdict::Keep);
     }
-    for schema in [json!(0), json!("1"), json!(1.0), json!(-1), json!(null)] {
+    for schema in [
+        json!(0),
+        json!("1"),
+        json!(1.0),
+        json!(-1),
+        json!(null),
+        json!(MAX_NUMBER + 1),
+    ] {
         refused(&with(speed(), "/schema", schema));
     }
 }
@@ -490,7 +497,9 @@ fn the_shared_examples_come_out_as_agreed() {
         judge(bytes, &named, &id(TICKET))
     };
     let (good, malformed) = (examples("good"), examples("malformed"));
-    assert!(good.len() >= 19 && malformed.len() >= 48);
+    let (newer, too_large) = (examples("unknown-schema"), examples("too-large"));
+    let count = [&good, &malformed, &newer, &too_large].map(Vec::len);
+    assert_eq!(count, [20, 50, 2, 1]);
     for (name, bytes) in good {
         assert!(bytes.len() <= MAX_REPORT, "{name}");
         let Verdict::Send(report) = look(&bytes) else {
@@ -503,10 +512,16 @@ fn the_shared_examples_come_out_as_agreed() {
     for (name, bytes) in malformed {
         assert_eq!(look(&bytes), Verdict::Delete, "{name}");
     }
-    for (name, bytes) in examples("unknown-schema") {
+    for (name, bytes) in newer {
         assert_eq!(look(&bytes), Verdict::Keep, "{name}");
     }
-    for (name, bytes) in examples("too-large") {
+    for (name, bytes) in too_large {
         assert!(bytes.len() > MAX_REPORT, "{name}");
+        assert_eq!(look(&bytes), Verdict::Delete, "{name}");
+        // Nothing else is wrong with it.
+        let text = String::from_utf8(bytes).unwrap();
+        let short = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let short = look(short.as_bytes());
+        assert!(matches!(short, Verdict::Send(_)), "{name}: {short:?}");
     }
 }

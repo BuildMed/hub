@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
 use common::temp::TempDir;
-use hub_engine::reports::{Contents, MAX_REPORT, Outbox, Uuid};
+use hub_engine::reports::{MAX_REPORT, Outbox, Uuid};
 
 const A: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
 const B: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
@@ -141,10 +141,11 @@ fn a_report_is_read_up_to_its_limit_and_then_deleted() {
     world.write(&format!("{A}.json"), &full);
     assert_eq!(
         world.outbox.read(&id(A)).unwrap(),
-        Some(Contents::Bytes(full.clone().into_bytes()))
+        Some(full.clone().into_bytes())
     );
     world.write(&format!("{A}.json"), &(full + "x"));
-    assert_eq!(world.outbox.read(&id(A)).unwrap(), Some(Contents::TooLong));
+    let read = world.outbox.read(&id(A)).unwrap().unwrap();
+    assert_eq!(read.len(), MAX_REPORT + 1);
     world.outbox.delete(&id(A)).unwrap();
     // MedSim may have been first.
     world.outbox.delete(&id(A)).unwrap();
@@ -162,21 +163,19 @@ fn what_waited_for_over_30_days_is_too_old() {
         world.age(name, 29);
     }
     assert_eq!(world.outbox.waiting().unwrap(), [id(A)]);
-    let fresh = Some(Contents::Bytes(b"{}".to_vec()));
-    assert_eq!(world.outbox.read(&id(A)).unwrap(), fresh);
     assert!(world.folder.join(&part).exists());
 
-    world.age(&report, 31);
-    world.age(&part, 31);
-    assert_eq!(world.outbox.waiting().unwrap(), [id(A)]);
-    assert_eq!(world.outbox.read(&id(A)).unwrap(), Some(Contents::TooOld));
-    assert!(!world.folder.join(&part).exists());
-
-    // The clock was set back since: a little is normal.
-    world.age(&report, -2);
-    assert_eq!(world.outbox.read(&id(A)).unwrap(), Some(Contents::TooOld));
-    world.age(&report, 0);
-    assert_ne!(world.outbox.read(&id(A)).unwrap(), Some(Contents::TooOld));
+    // The clock may be set back a little. Far ahead, a file would stay for ever.
+    for (days, stays) in [(0, true), (-2, false), (31, false)] {
+        for name in [&report, &part] {
+            world.write(name, "{}");
+            world.age(name, days);
+        }
+        assert_eq!(world.outbox.waiting().unwrap().len(), usize::from(stays));
+        for name in [&report, &part] {
+            assert_eq!(world.folder.join(name).exists(), stays, "{name}: {days}");
+        }
+    }
 }
 
 #[test]
@@ -195,21 +194,49 @@ fn clearing_takes_the_ticket_and_all_that_waits_but_no_strange_file() {
     }
     // B's run still goes on.
     let running = world.folder.join(format!("{B}.checkpoint"));
-    let held = fs::File::options()
-        .read(true)
-        .write(true)
-        .open(&running)
-        .unwrap();
-    held.try_lock().unwrap();
-    world.outbox.clear().unwrap();
-    assert_eq!(
-        world.names(),
-        [format!("{B}.checkpoint"), "notes.txt".into()]
-    );
+    // Opened for reading alone, only the lock tells.
+    for write in [true, false] {
+        let held = fs::File::options()
+            .read(true)
+            .write(write)
+            .open(&running)
+            .unwrap();
+        held.try_lock().unwrap();
+        world.outbox.clear().unwrap();
+        assert_eq!(
+            world.names(),
+            [format!("{B}.checkpoint"), "notes.txt".into()]
+        );
+    }
 
-    drop(held);
     world.outbox.clear().unwrap();
     assert_eq!(world.names(), ["notes.txt"]);
+}
+
+/// A file that has another name elsewhere isn't read, and losing the name here
+/// leaves it there.
+#[test]
+fn a_file_with_a_second_name_is_refused() {
+    let world = world();
+    world.outbox.give(&id(A)).unwrap();
+    let outside = world.folder.join("../secret.json");
+    fs::write(&outside, "{}").unwrap();
+    fs::hard_link(&outside, world.folder.join(format!("{A}.json"))).unwrap();
+    assert!(world.outbox.read(&id(A)).is_err());
+    assert!(world.outbox.waiting().unwrap().is_empty());
+
+    // The ticket itself: replaced, even if it says the same.
+    let ticket = world.folder.join("ticket.json");
+    let same = world.folder.join("../ticket.json");
+    fs::rename(&ticket, &same).unwrap();
+    fs::hard_link(&same, &ticket).unwrap();
+    world.outbox.give(&id(A)).unwrap();
+    fs::write(&same, "other").unwrap();
+    assert!(fs::read_to_string(&ticket).unwrap().contains(A));
+
+    world.outbox.clear().unwrap();
+    assert!(world.names().is_empty());
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "{}");
 }
 
 /// A link could have the hub read or delete something else.

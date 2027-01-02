@@ -9,7 +9,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use time::{Date, Month};
 
-use super::Uuid;
+use super::{MAX_REPORT, Uuid};
 use crate::strict;
 
 /// The form this hub knows. A change of any kind gets the next number.
@@ -23,7 +23,7 @@ pub enum Verdict {
     Send(Box<Report>),
     /// In a newer form, which a later hub may know.
     Keep,
-    /// Written under another ticket, or malformed.
+    /// Written under another ticket, malformed or too long.
     Delete,
 }
 
@@ -32,8 +32,11 @@ pub fn judge(bytes: &[u8], id: &Uuid, ticket: &Uuid) -> Verdict {
     // Any form has these two, in this place.
     #[derive(Deserialize)]
     struct Any {
-        schema: u64,
+        schema: Number,
         ticket: Uuid,
+    }
+    if bytes.len() > MAX_REPORT {
+        return Verdict::Delete;
     }
     // The fields that `Any` skips aren't looked at, so first all of it.
     let any = std::str::from_utf8(bytes)
@@ -41,8 +44,8 @@ pub fn judge(bytes: &[u8], id: &Uuid, ticket: &Uuid) -> Verdict {
         .and_then(|_| strict::from_slice::<Any>(bytes).ok());
     match any {
         Some(any) if any.ticket != *ticket => Verdict::Delete,
-        Some(any) if any.schema > SCHEMA => Verdict::Keep,
-        Some(any) if any.schema == SCHEMA => match Report::read(bytes) {
+        Some(any) if any.schema.0 > SCHEMA => Verdict::Keep,
+        Some(any) if any.schema.0 == SCHEMA => match Report::read(bytes) {
             Some(report) if report.id() == id => Verdict::Send(Box::new(report)),
             _ => Verdict::Delete,
         },
