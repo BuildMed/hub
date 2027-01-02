@@ -1,0 +1,44 @@
+# Temporary, on its branch only (#172): does the update test also fail without #171?
+name: Repeat the app's tests (172)
+on:
+  push:
+    branches: [ci/172-repeat]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: 0
+jobs:
+  repeat:
+    name: ${{ matrix.ref.name }} ${{ matrix.part }}
+    strategy:
+      fail-fast: false
+      matrix:
+        ref:
+          - { name: main, sha: 5a6ac273d90ada311545cfa08f3d48eca1a18808 }
+          - { name: reports, sha: 8ec210d745e82c24168943e25111dd3e2cb4efaf }
+        part: [1, 2, 3, 4]
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.ref.sha }}
+          persist-credentials: false
+      - name: Build
+        run: |
+          rustup toolchain install
+          rustup target add wasm32-unknown-unknown
+          bash scripts/ci-prepare-frontend.sh
+          cargo test -p buildmed-hub --bin buildmed-hub --locked --no-run
+      - name: Run 20 times
+        run: |
+          failed=0
+          for n in $(seq 20); do
+            if ! cargo test -p buildmed-hub --bin buildmed-hub --locked > out.txt 2>&1; then
+              failed=$((failed + 1)); echo "== run $n failed"; sed -n '/^failures:/,$p' out.txt
+            fi
+          done
+          echo "RESULT ${{ matrix.ref.name }} part ${{ matrix.part }}: $failed of 20 runs failed"
