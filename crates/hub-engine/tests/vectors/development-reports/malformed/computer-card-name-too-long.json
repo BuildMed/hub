@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "ticket": "11111111-1111-4111-8111-111111111111",
+  "id": "00000000-0000-4000-8000-000000000051",
+  "kind": "computer",
+  "product": "medsim",
+  "version": "0.1.0",
+  "commit": "0123456789abcdef0123456789abcdef01234567",
+  "run": "22222222-2222-4222-8222-222222222222",
+  "started_at": "2027-01-02T18:30:05Z",
+  "made_at": "2027-01-02T18:30:09Z",
+  "os": "windows",
+  "arch": "x86_64",
+  "card": {"name":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx","vendor":4318,"device":10336,"type":"discrete","interface":"vulkan","driver":"576.52","memory_mib":8188},
+  "processor": {"name":"12th Gen Intel(R) Core(TM) i7-12700H","cores":14},
+  "memory_mib": 32480,
+  "system_version": "10.0.26100",
+  "screen": {"width":2560,"height":1440,"scale_percent":125,"refresh_millihertz":164958}
+}

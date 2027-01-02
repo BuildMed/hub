@@ -1,5 +1,6 @@
 use serde_json::{Value as Json, json};
 
+use super::super::MAX_REPORT;
 use super::*;
 
 const TICKET: &str = "11111111-1111-4111-8111-111111111111";
@@ -321,7 +322,12 @@ fn texts_fit_their_pattern() {
         (
             computer(),
             "/card/name",
-            vec!["other", "A(R) B-1, C_2+ 3.0", "A @ 1GHz", "@ A"],
+            vec![
+                "other",
+                "A(R) B-1, C_2+ 3.0",
+                "A 5 @ 3.5GHz",
+                "A @ 12.34GHz",
+            ],
             vec![
                 "",
                 " A",
@@ -333,6 +339,15 @@ fn texts_fit_their_pattern() {
                 "a@example.org",
                 "A @",
                 "@",
+                "@ A",
+                "1234 (5)",
+                "1 @ 3.50GHz",
+                "A @ 3GHz",
+                "A @ 3.50 GHz",
+                "A @ 3.500GHz",
+                "A @ 3.50GHz B",
+                "A @ 3.50GHz @ 3.50GHz",
+                "A @ home",
                 "\"A\"",
                 "A\tB",
                 "Ä",
@@ -449,4 +464,49 @@ fn a_file_is_named_after_its_report() {
         judge(bytes.as_bytes(), &other, &id(TICKET)),
         Verdict::Delete
     );
+}
+
+/// The examples that MedSim and the account service are tested with too. What
+/// each malformed one breaks is in its name.
+#[test]
+fn the_shared_examples_come_out_as_agreed() {
+    let root = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/vectors/development-reports"
+    );
+    let examples = |folder: &str| -> Vec<_> {
+        let entries = std::fs::read_dir(format!("{root}/{folder}")).unwrap();
+        let read = |entry: std::io::Result<std::fs::DirEntry>| {
+            let path = entry.unwrap().path();
+            (path.display().to_string(), std::fs::read(&path).unwrap())
+        };
+        entries.map(read).collect()
+    };
+    // A real file is named after the ID in it.
+    let look = |bytes: &[u8]| {
+        let text = String::from_utf8_lossy(bytes);
+        let named = text.split("\"id\": \"").nth(1).and_then(|t| t.get(..36));
+        let named = named.and_then(Uuid::parse).unwrap_or(id(ID));
+        judge(bytes, &named, &id(TICKET))
+    };
+    let (good, malformed) = (examples("good"), examples("malformed"));
+    assert!(good.len() >= 19 && malformed.len() >= 48);
+    for (name, bytes) in good {
+        assert!(bytes.len() <= MAX_REPORT, "{name}");
+        let Verdict::Send(report) = look(&bytes) else {
+            panic!("{name}")
+        };
+        let whole: Json = serde_json::from_slice(&bytes).unwrap();
+        let sent = serde_json::to_value(report).unwrap();
+        assert_eq!(sent, without(whole, "ticket"), "{name}");
+    }
+    for (name, bytes) in malformed {
+        assert_eq!(look(&bytes), Verdict::Delete, "{name}");
+    }
+    for (name, bytes) in examples("unknown-schema") {
+        assert_eq!(look(&bytes), Verdict::Keep, "{name}");
+    }
+    for (name, bytes) in examples("too-large") {
+        assert!(bytes.len() > MAX_REPORT, "{name}");
+    }
 }

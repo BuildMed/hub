@@ -417,8 +417,8 @@ text!(
     |text| text.len() <= 32 && text.split('.').count() <= 5 && text.split('.').all(|n| digits(n, 10))
 );
 text!(
-    /// The name that a graphics card or a processor gives itself. Without
-    /// slashes, colons and quotes no path or web address fits.
+    /// The name that a graphics card or a processor gives itself. No path, web
+    /// or email address fits.
     Device,
     is_device
 );
@@ -467,15 +467,24 @@ fn is_time(text: &str) -> bool {
 }
 
 fn is_device(text: &str) -> bool {
-    let plain = |group: &str| {
-        all(group, 80, |b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'(' | b')' | b'+' | b'.' | b',' | b'_' | b'-')
-        })
+    let fine = |b: u8| {
+        b.is_ascii_alphanumeric() || matches!(b, b'(' | b')' | b'+' | b'.' | b',' | b'_' | b'-')
     };
     // "… @ 3.50GHz" is how some processors give their speed.
+    let (name, speed) = match text.split_once(" @ ") {
+        Some((name, speed)) => (name, Some(speed)),
+        None => (text, None),
+    };
+    let is_speed = |speed: &str| {
+        speed
+            .strip_suffix("GHz")
+            .and_then(|speed| speed.split_once('.'))
+            .is_some_and(|(whole, part)| digits(whole, 2) && digits(part, 2))
+    };
     text.len() <= 80
-        && !text.ends_with('@')
-        && text.split(' ').all(|group| group == "@" || plain(group))
+        && name.split(' ').all(|group| all(group, 80, fine))
+        && name.bytes().any(|b| b.is_ascii_alphabetic())
+        && speed.is_none_or(is_speed)
 }
 
 fn is_place(text: &str) -> bool {

@@ -47,8 +47,13 @@ impl World {
         names
     }
 
-    fn age(&self, name: &str, days: u64) {
-        let at = SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60);
+    /// Less than nothing is in the future.
+    fn age(&self, name: &str, days: i64) {
+        let span = Duration::from_secs(days.unsigned_abs() * 24 * 60 * 60);
+        let at = match days {
+            0.. => SystemTime::now() - span,
+            _ => SystemTime::now() + span,
+        };
         let file = fs::File::options()
             .write(true)
             .open(self.folder.join(name))
@@ -166,6 +171,12 @@ fn what_waited_for_over_30_days_is_too_old() {
     assert_eq!(world.outbox.waiting().unwrap(), [id(A)]);
     assert_eq!(world.outbox.read(&id(A)).unwrap(), Some(Contents::TooOld));
     assert!(!world.folder.join(&part).exists());
+
+    // The clock was set back since: a little is normal.
+    world.age(&report, -2);
+    assert_eq!(world.outbox.read(&id(A)).unwrap(), Some(Contents::TooOld));
+    world.age(&report, 0);
+    assert_ne!(world.outbox.read(&id(A)).unwrap(), Some(Contents::TooOld));
 }
 
 #[test]

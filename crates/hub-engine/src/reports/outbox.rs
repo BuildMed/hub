@@ -25,6 +25,9 @@ use super::Uuid;
 pub const MAX_REPORT: usize = 32 * 1024;
 /// Older files are deleted, sent or not.
 const KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// How far ahead of the clock a file may be. After a clock was set back, one
+/// from further ahead would stay for ever.
+const AHEAD: Duration = Duration::from_secs(24 * 60 * 60);
 
 const FOLDERS: [&str; 4] = ["BuildMed", "MedSim", "development", "reports"];
 const TICKET: &str = "ticket.json";
@@ -216,11 +219,11 @@ fn is_locked(dir: &Dir, name: &str) -> bool {
     }
 }
 
-/// By the time it was last written. One from the future isn't old.
+/// By the time it was last written.
 fn is_old(file: &std::fs::File) -> bool {
-    file.metadata().and_then(|m| m.modified()).is_ok_and(|at| {
-        SystemTime::now()
-            .duration_since(at)
-            .is_ok_and(|age| age > KEEP)
+    let written = file.metadata().and_then(|m| m.modified());
+    written.is_ok_and(|at| match SystemTime::now().duration_since(at) {
+        Ok(age) => age > KEEP,
+        Err(ahead) => ahead.duration() > AHEAD,
     })
 }
