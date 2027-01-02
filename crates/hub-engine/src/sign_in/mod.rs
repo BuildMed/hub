@@ -7,12 +7,12 @@ mod store;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, oneshot};
 use url::Url;
 
 pub use provider::{SignIn, Supabase, Tokens};
-pub use store::SessionStore;
+pub use store::{Saved, SessionStore};
 
 /// Require a bare origin for both halves of the flow. Only the local
 /// development stack may use cleartext HTTP.
@@ -56,13 +56,57 @@ pub enum SignInError {
 
 /// For the account API only. Never pass this to the webview or the download Worker.
 #[derive(Clone)]
-pub struct AccessToken(String);
+pub struct AccessToken {
+    token: String,
+    account: Option<AccountId>,
+}
 
 impl AccessToken {
     pub fn expose(&self) -> &str {
+        &self.token
+    }
+
+    /// Whose it is, if the service ever said.
+    pub fn account(&self) -> Option<&AccountId> {
+        self.account.as_ref()
+    }
+}
+
+/// Tells this PC's accounts apart, and says nothing else about them: a hash of
+/// the account's ID.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountId(String);
+
+impl AccountId {
+    pub fn new(issuer: &str, subject: &str) -> Self {
+        let id = blake3::hash(format!("{issuer}\0{subject}").as_bytes());
+        Self(id.to_hex().to_string())
+    }
+
+    /// As [`AccountId::as_str`] gives it.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn parse(text: &str) -> Option<Self> {
+        let is_hash = text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit());
+        is_hash.then(|| Self(text.to_owned()))
+    }
+
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn as_str(&self) -> &str {
         &self.0
     }
 }
+
+/// A change of who is signed in on this PC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handover<'a> {
+    /// This account signs in, if the service said which one it is. It may be
+    /// the one whose session ended last.
+    Arrives(Option<&'a AccountId>),
+    /// The player signs out.
+    Leaves,
+}
+
+type OnHandover = Box<dyn Fn(Handover<'_>) -> Result<(), SignInError> + Send + Sync>;
 
 /// One account's time on this PC, from its sign-in to its sign-out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,6 +148,7 @@ pub struct Account<P> {
     provider: P,
     store: Box<dyn SessionStore>,
     changed: Box<dyn Fn(Status) + Send + Sync>,
+    handover: OnHandover,
     // Never call the vault or the event sink while holding this mutex.
     state: Mutex<State>,
     // One writer may commit a session change at a time. Status reads
@@ -126,10 +171,24 @@ impl<P: SignIn> Account<P> {
             provider,
             store,
             changed: Box::new(changed),
+            handover: Box::new(|_| Ok(())),
             state: Mutex::default(),
             writer: Semaphore::new(1),
             refresh: tokio::sync::Mutex::default(),
         })
+    }
+
+    /// `act` runs before a sign-in is kept and before a sign-out takes effect,
+    /// and both fail if it does. So what belongs to the account before is gone
+    /// by the time anything can be done as the next one, even if the hub is
+    /// ended in between. A session that ends by itself isn't a handover: the
+    /// same player may sign in again.
+    pub fn with_handover(
+        mut self,
+        act: impl Fn(Handover<'_>) -> Result<(), SignInError> + Send + Sync + 'static,
+    ) -> Self {
+        self.handover = Box::new(act);
+        self
     }
 
     #[cfg(test)]
@@ -157,7 +216,12 @@ impl<P: SignIn> Account<P> {
     /// The signed-in account's address, for display. `None` if this PC's
     /// session is older than the hub's keeping of it.
     pub fn email(&self) -> Result<Option<String>, SignInError> {
-        self.store.email()
+        Ok(self.store.load()?.and_then(|session| session.email))
+    }
+
+    /// Who is signed in, if the service said so at the sign-in.
+    pub fn who(&self) -> Result<Option<AccountId>, SignInError> {
+        Ok(self.store.load()?.and_then(|session| session.account))
     }
 
     pub async fn sign_in(
@@ -200,7 +264,10 @@ impl<P: SignIn> Account<P> {
             if cancelled {
                 Err(SignInError::Cancelled)
             } else {
-                let saved = result.and_then(|tokens| self.save(tokens).map(drop));
+                let saved = result.and_then(|tokens| {
+                    (self.handover)(Handover::Arrives(tokens.account.as_ref()))?;
+                    self.save(tokens, None).map(drop)
+                });
                 drop(writer);
                 (self.changed)(if saved.is_ok() {
                     Status::SignedIn
@@ -229,6 +296,7 @@ impl<P: SignIn> Account<P> {
     pub async fn sign_out(&self) -> Result<(), SignInError> {
         {
             let _writer = self.writer.acquire().await.unwrap();
+            (self.handover)(Handover::Leaves)?;
             self.store.delete()?;
             let mut state = self.state.lock().unwrap();
             state.end_session();
@@ -258,30 +326,27 @@ impl<P: SignIn> Account<P> {
         session: Session,
         refused: Option<&AccessToken>,
     ) -> Result<AccessToken, SignInError> {
-        let refresh = self.refresh.lock().await;
-        let credential = self.store.load()?.ok_or(SignInError::SignedOut)?;
-        {
-            // After the credential is read: a later one comes only after this
-            // session has ended.
-            let state = self.state.lock().unwrap();
-            if state.ended != session.0 {
-                return Err(SignInError::SignedOut);
-            }
-            if let Some(cached) = &state.cached
-                && cached.credential == blake3::hash(credential.as_bytes())
-                && Instant::now() < cached.refresh_at
-                && refused.is_none_or(|r| r.0 != cached.access.0)
-            {
-                return Ok(cached.access.clone());
-            }
+        // Without the lock first: nobody waits behind a renewal that somebody
+        // else needs while this token is good.
+        if let (_, Some(token)) = self.cached(session, refused)? {
+            return Ok(token);
         }
-        let result = self.provider.refresh(&credential).await;
+        let refresh = self.refresh.lock().await;
+        let (before, token) = self.cached(session, refused)?;
+        if let Some(token) = token {
+            return Ok(token);
+        }
+        let result = self.provider.refresh(&before.refresh).await;
         let writer = self.writer.acquire().await.unwrap();
-        if self.store.load()?.as_ref() != Some(&credential) {
+        if self
+            .store
+            .load()?
+            .is_none_or(|now| now.refresh != before.refresh)
+        {
             return Err(SignInError::SignedOut);
         }
         match result {
-            Ok(tokens) => self.save(tokens),
+            Ok(tokens) => self.save(tokens, Some(before)),
             Err(SignInError::Rejected) => {
                 self.store.delete()?;
                 self.state.lock().unwrap().end_session();
@@ -294,7 +359,30 @@ impl<P: SignIn> Account<P> {
         }
     }
 
-    fn save(&self, tokens: Tokens) -> Result<AccessToken, SignInError> {
+    /// The stored session, and its token if that is still good for `session`.
+    fn cached(
+        &self,
+        session: Session,
+        refused: Option<&AccessToken>,
+    ) -> Result<(Saved, Option<AccessToken>), SignInError> {
+        let saved = self.store.load()?.ok_or(SignInError::SignedOut)?;
+        // After the credential is read: a later one comes only after this
+        // session has ended.
+        let state = self.state.lock().unwrap();
+        if state.ended != session.0 {
+            return Err(SignInError::SignedOut);
+        }
+        let good = state.cached.as_ref().filter(|cached| {
+            cached.credential == blake3::hash(saved.refresh.as_bytes())
+                && Instant::now() < cached.refresh_at
+                && refused.is_none_or(|r| r.token != cached.access.token)
+        });
+        let token = good.map(|cached| cached.access.clone());
+        Ok((saved, token))
+    }
+
+    /// `before` is the session that these tokens renew. `None` is a new one.
+    fn save(&self, tokens: Tokens, before: Option<Saved>) -> Result<AccessToken, SignInError> {
         if tokens.access_token.trim().is_empty()
             || tokens.refresh_token.trim().is_empty()
             || !tokens.token_type.eq_ignore_ascii_case("bearer")
@@ -305,17 +393,21 @@ impl<P: SignIn> Account<P> {
         let refresh_at = Instant::now()
             .checked_add(Duration::from_secs(tokens.expires_in.saturating_sub(60)))
             .ok_or(SignInError::Unavailable)?;
-        // A refresh usually doesn't name the account again. A new sign-in
-        // starts from an empty store, so this never keeps someone else's.
-        let email = match tokens.email {
-            Some(email) => Some(email),
-            None => self.store.email()?,
+        // A renewal usually doesn't name the account again.
+        let (email, account) = before.map_or((None, None), |b| (b.email, b.account));
+        let session = Saved {
+            refresh: tokens.refresh_token,
+            email: tokens.email.or(email),
+            account: tokens.account.or(account),
         };
-        self.store.save(&tokens.refresh_token, email.as_deref())?;
-        let access = AccessToken(tokens.access_token);
+        self.store.save(&session)?;
+        let access = AccessToken {
+            token: tokens.access_token,
+            account: session.account,
+        };
         self.state.lock().unwrap().cached = Some(Cached {
             access: access.clone(),
-            credential: blake3::hash(tokens.refresh_token.as_bytes()),
+            credential: blake3::hash(session.refresh.as_bytes()),
             refresh_at,
         });
         Ok(access)

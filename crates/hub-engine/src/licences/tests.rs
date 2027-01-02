@@ -183,7 +183,7 @@ async fn a_key_is_never_sent_again_for_another_account() {
     let (outcome, seen) = tokio::join!(portal.redeem(&key), async {
         let reply = async {
             account.sign_out().await.unwrap();
-            store.save("refresh-of-another", None).unwrap();
+            store.save(&testing::saved("refresh-of-another")).unwrap();
             "401 Unauthorized|{}"
         };
         testing::serve_after(&listener, reply).await

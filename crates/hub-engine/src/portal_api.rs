@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use reqwest::header::{CONTENT_TYPE, HeaderValue};
+use reqwest::header::{CONTENT_TYPE, HeaderValue, RETRY_AFTER};
 use reqwest::{Client, StatusCode, Url};
 
 use crate::net::{self, http_client};
@@ -18,6 +18,16 @@ pub(crate) struct Api {
 
 /// The body is `None` if it was longer than the caller allows.
 pub(crate) type Answer = (StatusCode, Option<Vec<u8>>);
+
+/// What came back, with how long the portal asks to be left alone.
+pub(crate) struct Reply {
+    pub(crate) status: StatusCode,
+    /// `None` if it was longer than the caller allows.
+    pub(crate) body: Option<Vec<u8>>,
+    /// Only the form in seconds (RFC 9110, section 10.2.3). A date would need
+    /// this PC's clock to be right.
+    pub(crate) retry_after: Option<Duration>,
+}
 
 impl Api {
     pub(crate) fn new(api: &str, key: &str) -> Result<Self, SignInError> {
@@ -43,6 +53,18 @@ impl Api {
         timeout: Duration,
         max_reply: usize,
     ) -> Result<Answer, net::Failure> {
+        let reply = self.request(path, body, token, timeout, max_reply).await?;
+        Ok((reply.status, reply.body))
+    }
+
+    pub(crate) async fn request(
+        &self,
+        path: &str,
+        body: Option<String>,
+        token: &AccessToken,
+        timeout: Duration,
+        max_reply: usize,
+    ) -> Result<Reply, net::Failure> {
         let url = self.origin.join(path).expect("a constant path");
         let request = match body {
             None => self.client.get(url),
@@ -60,15 +82,23 @@ impl Api {
             .send()
             .await
             .map_err(|e| net::failure(&e))?;
-        let status = response.status();
+        let retry_after = response.headers().get(RETRY_AFTER);
+        let mut reply = Reply {
+            status: response.status(),
+            body: None,
+            retry_after: retry_after
+                .and_then(|value| value.to_str().ok()?.parse().ok())
+                .map(Duration::from_secs),
+        };
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(|e| net::failure(&e))? {
             if bytes.len() + chunk.len() > max_reply {
-                return Ok((status, None));
+                return Ok(reply);
             }
             bytes.extend_from_slice(&chunk);
         }
-        Ok((status, Some(bytes)))
+        reply.body = Some(bytes);
+        Ok(reply)
     }
 }
 
@@ -81,25 +111,35 @@ pub(crate) mod testing {
     use tokio::net::TcpListener;
 
     use super::*;
-    use crate::sign_in::{Account, SessionStore, SignIn, Tokens};
+    use crate::sign_in::{Account, AccountId, Saved, SessionStore, SignIn, Tokens};
 
     #[derive(Clone)]
-    pub(crate) struct Memory(Arc<Mutex<Option<String>>>);
+    pub(crate) struct Memory(Arc<Mutex<Option<Saved>>>);
 
     impl SessionStore for Memory {
-        fn load(&self) -> Result<Option<String>, SignInError> {
+        fn load(&self) -> Result<Option<Saved>, SignInError> {
             Ok(self.0.lock().unwrap().clone())
         }
-        fn save(&self, refresh: &str, _: Option<&str>) -> Result<(), SignInError> {
-            *self.0.lock().unwrap() = Some(refresh.into());
+        fn save(&self, session: &Saved) -> Result<(), SignInError> {
+            *self.0.lock().unwrap() = Some(session.clone());
             Ok(())
         }
         fn delete(&self) -> Result<(), SignInError> {
             *self.0.lock().unwrap() = None;
             Ok(())
         }
-        fn email(&self) -> Result<Option<String>, SignInError> {
-            Ok(None)
+    }
+
+    pub(crate) fn who(name: &str) -> AccountId {
+        AccountId::new("https://accounts.example", name)
+    }
+
+    /// Ana's, unless a test says otherwise.
+    pub(crate) fn saved(refresh: &str) -> Saved {
+        Saved {
+            refresh: refresh.into(),
+            email: None,
+            account: Some(who("ana")),
         }
     }
 
@@ -128,6 +168,7 @@ pub(crate) mod testing {
                     expires_in: 3600,
                     token_type: "bearer".into(),
                     email: None,
+                    account: None,
                 }),
             }
         }
@@ -142,7 +183,7 @@ pub(crate) mod testing {
         provider: Provider,
         session: Option<&str>,
     ) -> (Arc<Account<Provider>>, Memory) {
-        let store = Memory(Arc::new(Mutex::new(session.map(str::to_owned))));
+        let store = Memory(Arc::new(Mutex::new(session.map(saved))));
         let kept = Box::new(store.clone());
         let account = Account::new("http://localhost:5173", provider, kept, |_| ()).unwrap();
         (Arc::new(account), store)

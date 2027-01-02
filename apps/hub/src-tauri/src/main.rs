@@ -13,6 +13,7 @@ mod licences;
 mod manifest;
 #[path = "../../src/panic_place.rs"]
 mod panic_place;
+mod reports;
 mod shell;
 mod sign_in;
 mod tester_key;
@@ -55,7 +56,11 @@ fn main() {
             let handle = app.handle().clone();
             let keys =
                 hub_engine::tester_key::os_store().map(hub_engine::tester_key::TesterKeys::new);
-            let login = sign_in::login(app);
+            let reports = reports::reports(app);
+            let login = sign_in::login(app, reports.clone());
+            let sender = reports
+                .clone()
+                .and_then(|reports| config::report_sender(&login, reports));
             let library = library::Library::new(
                 config::Config::load(),
                 keys,
@@ -65,7 +70,15 @@ fn main() {
                 }),
             )
             .with_issuer(config::pass_issuer(&login))
-            .with_passes(config::download_passes(&login));
+            .with_passes(config::download_passes(&login))
+            .with_exited({
+                let sender = sender.clone();
+                Box::new(move || {
+                    if let Some(sender) = &sender {
+                        sender.look();
+                    }
+                })
+            });
             let library = Arc::new(library);
             let handle = app.handle().clone();
             let licences = Arc::new(licences::Licences::new(
@@ -97,7 +110,11 @@ fn main() {
             {
                 let _ = window.minimize();
             }
-            sign_in::setup(app, login, licences);
+            if let Some(sender) = sender {
+                tauri::async_runtime::spawn(Arc::clone(&sender).run());
+                app.manage(sender);
+            }
+            sign_in::setup(app, login, licences, reports);
             Ok(())
         })
         .on_window_event(|window, event| {

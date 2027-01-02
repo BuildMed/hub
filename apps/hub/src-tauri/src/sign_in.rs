@@ -7,11 +7,12 @@ use tauri::{Emitter, Manager, State};
 
 use crate::library::Library;
 use crate::licences::Licences;
+use crate::reports::{self, OfThisUser, ReportSender};
 use crate::{config, shell};
 
 pub type Login = Result<Arc<Account<Supabase>>, SignInError>;
 
-pub fn login(app: &tauri::App) -> Login {
+pub fn login(app: &tauri::App, reports: OfThisUser) -> Login {
     let handle = app.handle().clone();
     config::account_provider().and_then(|provider| {
         let store = provider.os_store()?;
@@ -27,18 +28,36 @@ pub fn login(app: &tauri::App) -> Login {
             if let Some(licences) = handle.try_state::<Arc<Licences>>() {
                 licences.follow(status);
             }
+            if let Some(reports) = handle.try_state::<OfThisUser>()
+                && let Some(login) = handle.try_state::<Login>()
+                && let Ok(account) = login.inner()
+            {
+                reports::follow(&reports, account);
+            }
+            if status == Status::SignedIn
+                && let Some(sender) = handle.try_state::<ReportSender>()
+            {
+                sender.signed_in();
+            }
+        })
+        .map(|account| match reports {
+            Some(reports) => account.with_handover(move |to| reports::hand_over(&reports, to)),
+            None => account,
         })
         .map(Arc::new)
     })
 }
 
-pub fn setup(app: &tauri::App, login: Login, licences: Arc<Licences>) {
+pub fn setup(app: &tauri::App, login: Login, licences: Arc<Licences>, reports: OfThisUser) {
     if let Ok(account) = &login {
         // Restore in the background. Transient failures keep the local
         // session and retry without ever holding up startup or Play.
         let weak = Arc::downgrade(account);
+        let reports = reports.clone();
         tauri::async_runtime::spawn(async move {
             while let Some(account) = weak.upgrade() {
+                // First: the rest may take long.
+                reports::follow(&reports, &account);
                 let session = account.access_token().await.map(drop);
                 drop(account);
                 licences.keep(session).await;
@@ -46,6 +65,7 @@ pub fn setup(app: &tauri::App, login: Login, licences: Arc<Licences>) {
             }
         });
     }
+    app.manage(reports);
     app.manage(login);
 }
 

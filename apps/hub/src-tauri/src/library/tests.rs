@@ -1826,14 +1826,21 @@ fn a_failed_resume_keeps_the_partial_download_for_cancel() {
 #[test]
 fn play_twice_starts_one_instance() {
     let world = World::new("play-twice");
-    let (lib, _, recorder) = library(&world, MemoryStore::new());
+    let (mut lib, _, recorder) = library(&world, MemoryStore::new());
+    let exits = Arc::new(AtomicU64::new(0));
+    let count = exits.clone();
+    Arc::get_mut(&mut lib).unwrap().exited = Box::new(move || {
+        count.fetch_add(1, Ordering::SeqCst);
+    });
     let rt = rt();
     let (target, run) = lib.start_install(PRODUCT, None, None, None).unwrap();
     rt.block_on(lib.clone().run_install(PRODUCT.into(), target, run));
     lib.play(PRODUCT).unwrap();
     assert_eq!(lib.play(PRODUCT).unwrap_err().kind, ErrorKind::Busy);
+    assert_eq!(exits.load(Ordering::SeqCst), 0);
     wait_for(&lib, |s| matches!(s, ProductState::Installed { .. }));
     assert_eq!(recorder.0.lock().unwrap().len(), 1);
+    assert_eq!(exits.load(Ordering::SeqCst), 1);
 }
 
 #[test]
