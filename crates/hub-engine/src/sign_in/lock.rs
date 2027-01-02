@@ -3,6 +3,11 @@
 use std::fs::File;
 use std::io;
 use std::path::PathBuf;
+use std::time::Duration;
+
+/// How often to try the file before going on without it, and how far apart.
+const TRIES: u32 = 6;
+const BETWEEN: Duration = Duration::from_millis(100);
 
 /// For who is signed in and what hangs on it: the stored session, and the
 /// answer about development reports. Whoever changes one of them holds this
@@ -27,7 +32,7 @@ impl UserLock {
     /// Waits until nobody else holds it. If the file can't be locked, it goes
     /// on without: see [`Held::is_alone`].
     pub fn hold(&self) -> Held {
-        let file = self.lock().ok();
+        let file = try_again(|| self.lock());
         Held {
             alone: file.is_some(),
             _file: file,
@@ -73,5 +78,33 @@ impl Held {
     /// don't.
     pub fn is_alone(&self) -> bool {
         self.alone
+    }
+}
+
+/// A virus scanner, for one, can have the file to itself for a moment.
+fn try_again<T>(mut attempt: impl FnMut() -> io::Result<T>) -> Option<T> {
+    for _ in 1..TRIES {
+        match attempt() {
+            Ok(done) => return Some(done),
+            Err(_) => std::thread::sleep(BETWEEN),
+        }
+    }
+    attempt().ok()
+}
+
+#[cfg(test)]
+#[test]
+fn a_file_that_is_taken_for_a_moment_is_tried_again() {
+    for free_after in [0, 2, TRIES - 1, TRIES] {
+        let mut tried = 0;
+        let held = try_again(|| {
+            tried += 1;
+            match tried > free_after {
+                true => Ok(()),
+                false => Err(io::Error::other("taken")),
+            }
+        });
+        assert_eq!(held.is_some(), free_after < TRIES);
+        assert_eq!(tried, TRIES.min(free_after + 1));
     }
 }

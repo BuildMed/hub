@@ -661,7 +661,8 @@ async fn the_last_look_is_taken_in_the_hold() {
     let api = format!("http://{}", world.listener.local_addr().unwrap());
     let sender = Sender::new(&api, "public-key", account, world.reports.clone());
     let (sender, id) = (Arc::new(sender.unwrap()), Uuid::parse(A).unwrap());
-    let begun = tokio::task::spawn_blocking(move || sender.begin(&id, &token));
+    let begun =
+        tokio::task::spawn_blocking(move || sender.begin(&sender.account.hold(), &id, &token));
     assert!(matches!(begun.await.unwrap(), Ok(Some(_))));
     assert_eq!(*held.lock().unwrap(), [true]);
 }
@@ -673,7 +674,8 @@ async fn a_request_has_begun_when_the_hold_ends() {
     world.write(A, "crash");
     let token = world.account.access_token().await.unwrap();
     let (sender, id) = (world.sender.clone(), Uuid::parse(A).unwrap());
-    let begun = tokio::task::spawn_blocking(move || sender.begin(&id, &token));
+    let begun =
+        tokio::task::spawn_blocking(move || sender.begin(&sender.account.hold(), &id, &token));
     let begun = begun.await.unwrap();
     assert!(matches!(begun, Ok(Some(_))));
     // Nobody waits for the request yet, and it is at the portal's door.
@@ -690,11 +692,14 @@ async fn without_the_lock_nothing_is_sent_or_cleared_up() {
     let file = world._temp.path().join("account.lock");
     fs::remove_file(&file).unwrap();
     fs::create_dir(&file).unwrap();
+    // Not even one that can never be sent.
+    world.write_raw(B, "{}");
     assert!(world.round(&[]).await.is_empty());
-    assert!(world.has(A));
+    assert!(world.has(A) && world.has(B));
     fs::remove_dir(&file).unwrap();
     let seen = world.round(&[&stored(A)]).await;
     assert_eq!(sent_id(&seen[0]), A);
+    assert!(!world.has(B));
 }
 
 /// A game that is still open writes one more.

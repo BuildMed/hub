@@ -6,7 +6,7 @@ The launcher's Tauri process reports panics and errors, its own and the UI's pan
 
 Reports are **off unless the build sets `BUILDMED_HUB_SENTRY_DSN`** (read with `option_env!`, like `BUILDMED_HUB_WORKER_URL`). A build without it starts no Sentry client and opens no connection for reports. So development builds, CI and forks send nothing unless someone sets the variable.
 
-**A build that sets it still sends nothing until the player says yes to development reports** (`docs/decisions.md`, 2027-01-02). The same answer covers MedSim's reports and the hub's own. It counts from the moment it is given, and only while the one who gave it is signed in: a crash before it, or before the hub has read it at start, isn't even noted. Each report is made under one exact yes and goes out only while that one holds (`Reporter::send` in `crash_reports.rs`, the one way out). A no given in another open hub reaches this one within about half a minute.
+**A build that sets it still sends nothing until the player says yes to development reports** (`docs/decisions.md`, 2027-01-02). The same answer covers MedSim's reports and the hub's own. It counts from the moment it is given, and only while the one who gave it is signed in: a crash before it, or before the hub has read it at start, isn't even noted. Each report is made under one exact yes and goes out only while that one holds (`Reporter::send` in `crash_reports.rs`, the one way out). A no given in another open hub reaches this one within about half a minute, or a little over a minute on a slow connection.
 
 | Build-time variable | Meaning |
 |---|---|

@@ -473,3 +473,22 @@ fn without_the_lock_an_answer_only_ends() {
     world.reports.hand_over(&held, Handover::Leaves).unwrap();
     assert_eq!(world.given(), None);
 }
+
+/// It holds the account and the ticket.
+#[test]
+fn an_answer_left_half_written_goes_with_the_next_change() {
+    for signs_out in [true, false] {
+        let world = world();
+        world.reports.say(&alone(), &ana(), true).unwrap();
+        let left = world.file().with_extension("json.new");
+        fs::write(&left, "{").unwrap();
+        if signs_out {
+            world.reports.hand_over(&alone(), Handover::Leaves).unwrap();
+        } else {
+            world.reports.say(&alone(), &ana(), false).unwrap();
+        }
+        let answer = world.reports.answer(&ana()).unwrap();
+        assert_eq!(answer, (!signs_out).then_some(false));
+        assert!(!left.exists());
+    }
+}

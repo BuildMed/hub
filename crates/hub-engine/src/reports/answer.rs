@@ -16,7 +16,6 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
@@ -42,8 +41,9 @@ struct Kept {
 }
 
 /// A yes that the player ended while nothing could be changed on the disk. It
-/// stays ended for as long as the hub is open. A later yes, also one given in
-/// another hub, has another ticket.
+/// stays ended for as long as the hub is open, and the next look takes its
+/// ticket away if that works by then. A later yes has another ticket, unless
+/// it is given in another hub while that one still finds this yes.
 #[derive(Debug, PartialEq, Eq)]
 enum Ended {
     Ticket(Uuid),
@@ -215,7 +215,13 @@ impl Reports {
         }
     }
 
+    /// The answer before its rename.
+    fn unfinished(&self) -> PathBuf {
+        self.file.with_extension("json.new")
+    }
+
     fn forget(&self) -> io::Result<()> {
+        let _ = fs::remove_file(self.unfinished());
         match fs::remove_file(&self.file) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             removed => removed,
@@ -224,14 +230,12 @@ impl Reports {
 
     /// Writes the file whole or not at all.
     fn keep(&self, kept: &Kept) -> io::Result<()> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
         if let Some(folder) = self.file.parent() {
             fs::create_dir_all(folder)?;
         }
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let temp = self
-            .file
-            .with_extension(format!("json.{}-{n}.new", std::process::id()));
+        // Left by a hub that was ended while it wrote.
+        let temp = self.unfinished();
+        let _ = fs::remove_file(&temp);
         let written = fs::File::options()
             .write(true)
             .create_new(true)

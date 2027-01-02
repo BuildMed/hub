@@ -14,7 +14,7 @@ use tokio::time::Instant;
 use super::{Report, Reports, Uuid, Verdict, WORDING, judge};
 use crate::net;
 use crate::portal_api::{Api, Reply};
-use crate::sign_in::{AccessToken, Account, AccountId, SignIn, SignInError};
+use crate::sign_in::{AccessToken, Account, AccountId, Held, SignIn, SignInError};
 use crate::strict;
 
 const PATH: &str = "/functions/v1/development-report";
@@ -224,6 +224,9 @@ impl<P: SignIn + 'static> Sender<P> {
             let Ok(who) = self.account.who() else {
                 return Vec::new();
             };
+            if !held.is_alone() {
+                return Vec::new();
+            }
             match (self.reports.tidy(&held, who.as_ref()), who) {
                 (Ok(Some(_)), Some(who)) => who,
                 _ => return Vec::new(),
@@ -273,11 +276,15 @@ impl<P: SignIn + 'static> Sender<P> {
     }
 
     /// Takes the last look at everything that a report needs, and begins its
-    /// request, all in one hold. So a no or a sign-out, in any hub, is either
+    /// request, all in the one hold that the caller passes. So a no or a sign-out, in any hub, is either
     /// over before the look, and nothing is sent, or comes after the request
     /// has begun. `None` if this file can't be sent.
-    fn begin(self: &Arc<Self>, id: &Uuid, token: &AccessToken) -> Result<Option<Begun>, Stop> {
-        let held = self.account.hold();
+    fn begin(
+        self: &Arc<Self>,
+        held: &Held,
+        id: &Uuid,
+        token: &AccessToken,
+    ) -> Result<Option<Begun>, Stop> {
         // Whoever this token is for must be signed in still, and be the one who
         // said yes, and the ticket in the file the one that came with it. An
         // account that isn't known is nobody's yes.
@@ -325,7 +332,10 @@ impl<P: SignIn + 'static> Sender<P> {
                 Err(_) => return Err(Stop::BackOff(None)),
             };
             let (this, file, with) = (Arc::clone(self), id.clone(), token.clone());
-            let begun = tokio::task::spawn_blocking(move || this.begin(&file, &with));
+            let begun = tokio::task::spawn_blocking(move || {
+                let held = this.account.hold();
+                this.begin(&held, &file, &with)
+            });
             let Some(request) = begun.await.unwrap_or(Err(Stop::Quiet))? else {
                 return Ok(());
             };
