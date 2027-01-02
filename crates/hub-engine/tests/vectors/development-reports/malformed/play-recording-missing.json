@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "ticket": "11111111-1111-4111-8111-111111111111",
+  "id": "00000000-0000-4000-8000-000000000069",
+  "kind": "play",
+  "product": "medsim",
+  "version": "0.1.0",
+  "commit": "0123456789abcdef0123456789abcdef01234567",
+  "run": "22222222-2222-4222-8222-222222222222",
+  "started_at": "2027-01-02T18:30:05Z",
+  "made_at": "2027-01-02T18:52:41Z",
+  "os": "windows",
+  "arch": "x86_64",
+  "operation": "operation_one",
+  "length_ms": 1180400,
+  "ended": "end_a",
+  "milestones": [
+    {"ms":14200,"name":"first_thing"},
+    {"ms":96110,"name":"second_thing"},
+    {"ms":402750,"name":"third_thing.part_a"},
+    {"ms":655020,"name":"third_thing.part_b"}
+  ],
+  "end": [
+    {"name":"value_a","n":5},
+    {"name":"value_b","n":38},
+    {"name":"value_c","n":0}
+  ],
+  "settings": [
+    {"name":"setting_a","value":"choice_a"},
+    {"name":"setting_b","value":1}
+  ]
+}
