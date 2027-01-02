@@ -48,6 +48,8 @@ struct Fake {
     expected: Mutex<Option<(String, String)>>,
     refreshes: AtomicUsize,
     failure: Mutex<Option<SignInError>>,
+    /// Happens while the service answers.
+    meanwhile: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 fn pair(n: usize) -> Tokens {
@@ -82,6 +84,9 @@ impl SignIn for Fake {
     }
     async fn refresh(&self, token: &str) -> Result<Tokens, SignInError> {
         tokio::task::yield_now().await;
+        if let Some(act) = self.meanwhile.lock().unwrap().take() {
+            act();
+        }
         if let Some(err) = *self.failure.lock().unwrap() {
             return Err(err);
         }
@@ -499,5 +504,40 @@ async fn a_sign_out_waits_for_another_hubs_change() {
     let ((), out) = tokio::join!(biased; other, account.sign_out());
     out.unwrap();
     assert_eq!(handed.load(Ordering::SeqCst), 1);
+    assert!(memory.load().unwrap().is_none());
+}
+
+/// It could undo another hub's sign-out, and nobody would know.
+#[tokio::test]
+async fn without_the_lock_a_renewal_changes_nothing() {
+    let temp = TempDir::new("no-lock");
+    let file = temp.path().join("account.lock");
+    let memory = Memory::default();
+    memory.save(&saved(0, None)).unwrap();
+    let account = Account::new(SITE, Fake::default(), Box::new(memory.clone()), |_| {})
+        .unwrap()
+        .with_lock(UserLock::new(file.clone()));
+    // Lost while the service answers, whatever the answer.
+    for failure in [None, Some(SignInError::Rejected)] {
+        *account.provider.failure.lock().unwrap() = failure;
+        let file = file.clone();
+        *account.provider.meanwhile.lock().unwrap() = Some(Box::new(move || {
+            let _ = std::fs::remove_file(&file);
+            std::fs::create_dir(&file).unwrap();
+        }));
+        let renewed = account.access_token().await;
+        assert!(matches!(renewed, Err(SignInError::Store)));
+        assert!(memory.load().unwrap() == Some(saved(0, None)));
+        std::fs::remove_dir(temp.path().join("account.lock")).unwrap();
+    }
+    // Lost before: the stored token isn't even used.
+    std::fs::create_dir(&file).unwrap();
+    let asked = account.provider.refreshes.load(Ordering::SeqCst);
+    *account.provider.failure.lock().unwrap() = None;
+    let renewed = account.access_token().await;
+    assert!(matches!(renewed, Err(SignInError::Store)));
+    assert_eq!(account.provider.refreshes.load(Ordering::SeqCst), asked);
+    // A sign-out goes ahead all the same.
+    account.sign_out().await.unwrap();
     assert!(memory.load().unwrap().is_none());
 }

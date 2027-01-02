@@ -100,6 +100,11 @@ impl Reports {
         }
     }
 
+    fn has_ended_every(&self) -> bool {
+        let ended = self.ended.lock().unwrap_or_else(|e| e.into_inner());
+        *ended == Some(Ended::Every)
+    }
+
     fn set_ended(&self, ended: Option<Ended>) {
         *self.ended.lock().unwrap_or_else(|e| e.into_inner()) = ended;
     }
@@ -119,8 +124,10 @@ impl Reports {
             Some(account) => self.ticket(account)?,
             None => None,
         };
-        // Another hub's new ticket isn't this one's to delete.
-        if ticket.is_none() && held.is_alone() {
+        // Another hub's new ticket isn't this one's to delete. Nor can it be
+        // told from the old one after a no that couldn't read that.
+        let may_be_new = !held.is_alone() || self.has_ended_every();
+        if ticket.is_none() && !may_be_new {
             let _ = self.outbox.clear();
         }
         Ok(ticket)
@@ -156,17 +163,16 @@ impl Reports {
             self.set_ended(None);
             return Ok(());
         }
-        let given = self.outbox.ticket();
+        // A yes has it in both places, so either will do.
+        let given = self.outbox.ticket().ok().flatten();
+        let given = given.or_else(|| self.read().ok()??.ticket);
         // Any one of these ends a yes for good.
         let revoked = self.outbox.revoke().is_ok();
         let outcome = keep(None);
         if revoked || outcome.is_ok() || self.forget().is_ok() {
             self.set_ended(None);
         } else {
-            self.set_ended(Some(match given {
-                Ok(Some(ticket)) => Ended::Ticket(ticket),
-                _ => Ended::Every,
-            }));
+            self.set_ended(Some(given.map_or(Ended::Every, Ended::Ticket)));
         }
         let _ = self.outbox.clear();
         outcome

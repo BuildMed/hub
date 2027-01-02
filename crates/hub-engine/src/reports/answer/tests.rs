@@ -386,6 +386,42 @@ fn a_no_that_changed_nothing_ends_no_later_yes() {
     assert!(world.given().is_some());
 }
 
+/// Not even the old ticket could be read. So what is there later may be a new
+/// yes, and this hub neither goes by it nor deletes it.
+#[cfg(unix)]
+#[test]
+fn a_no_that_read_nothing_deletes_no_later_yes() {
+    use std::os::unix::fs::PermissionsExt;
+    for answer_is_readable in [true, false] {
+        let world = world();
+        world.reports.say(&alone(), &ana(), true).unwrap();
+        let ticket = world.folder().join("ticket.json");
+        let pins = [world.pin_ticket(), Pin::new(&world.file())];
+        let lock_away = |file: &Path, mode| {
+            fs::set_permissions(file, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        lock_away(&ticket, 0o000);
+        if !answer_is_readable {
+            lock_away(&world.file(), 0o000);
+        }
+        assert!(world.reports.say(&alone(), &ana(), false).is_err());
+        lock_away(&ticket, 0o600);
+        lock_away(&world.file(), 0o600);
+        drop(pins);
+        assert_eq!(world.reports.answer(&ana()).unwrap(), Some(false));
+
+        let (ben, other) = (who("ben"), open(world.temp.path()));
+        let arrives = Handover::Arrives(Some(&ben));
+        other.hand_over(&alone(), arrives).unwrap();
+        other.say(&alone(), &ben, true).unwrap();
+        world.write_report();
+        let counts = world.reports.tidy(&alone(), Some(&ben)).unwrap();
+        assert_eq!(counts.is_some(), answer_is_readable);
+        assert!(world.has_report());
+        assert_eq!(other.ticket(&ben).unwrap(), world.given());
+    }
+}
+
 /// MedSim finds no ticket there either.
 #[test]
 fn a_folder_in_the_tickets_place_holds_nobody_up() {

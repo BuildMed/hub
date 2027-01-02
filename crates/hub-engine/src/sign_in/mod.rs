@@ -367,10 +367,18 @@ impl<P: SignIn> Account<P> {
         if let Some(token) = token {
             return Ok(token);
         }
+        // It uses up the stored token. So not if the new one couldn't be kept
+        // without undoing what another hub does.
+        if !self.hold_async().await.is_alone() {
+            return Err(SignInError::Store);
+        }
         let result = self.provider.refresh(&before.refresh).await;
         let writer = self.writer.acquire().await.unwrap();
         // Another hub may have signed out, or somebody else in, meanwhile.
         let held = self.hold_async().await;
+        if !held.is_alone() {
+            return Err(SignInError::Store);
+        }
         if self
             .store
             .load()?

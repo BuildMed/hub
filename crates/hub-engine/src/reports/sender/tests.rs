@@ -201,10 +201,10 @@ async fn a_file_is_deleted_on_the_portals_own_word_only() {
         ("500 Oh|{}", false, 60),
         ("503 Off|{\"error\":\"switched_off\"}", false, 60),
         ("hang up|{}", false, 60),
-        // What it asks for is kept apart. A date isn't read.
-        ("429 Slow\r\nRetry-After: 600|{}", false, 60),
-        ("503 Off\r\nRetry-After: 5|{}", false, 60),
-        ("503 Off\r\nRetry-After: 999999|{}", false, 60),
+        // What it asks for counts instead, and is kept apart. A date isn't read.
+        ("429 Slow\r\nRetry-After: 600|{}", false, 0),
+        ("503 Off\r\nRetry-After: 5|{}", false, 0),
+        ("503 Off\r\nRetry-After: 999999|{}", false, 0),
         (
             "503 Off\r\nRetry-After: Wed, 21 Oct 2037 07:28:00 GMT|{}",
             false,
@@ -354,7 +354,7 @@ async fn each_account_has_its_own_wait_from_the_portal() {
         pace.back_off(Some((account.clone(), time)));
     }
     // None of these was a failure without a word about how long.
-    assert_eq!(pace.wait, Duration::ZERO);
+    assert_eq!((pace.wait, pace.not_before), (Duration::ZERO, None));
     pace.go_on();
     assert!(!pace.may_send(&ana) && !pace.may_send(&ben));
     tokio::time::advance(pace.next()).await;
@@ -581,6 +581,120 @@ async fn it_clears_up_for_whoever_is_signed_in_then() {
     assert!(world.reports.ticket(&ben).unwrap().is_some());
     let seen = world.round(&[&stored(B)]).await;
     assert_eq!(sent_id(&seen[0]), B);
+}
+
+/// What another hub does while this one waits to take its last look. The
+/// token is there already, and the file and the ticket were fine before.
+#[tokio::test]
+async fn the_last_look_sees_what_has_just_ended() {
+    let changes: [fn(&World, &Held); 4] = [
+        |world, held| world.reports.say(held, &who("ana"), false).unwrap(),
+        |world, held| {
+            world.reports.hand_over(held, Handover::Leaves).unwrap();
+            world.vault.delete().unwrap();
+        },
+        // The service ended the session, so the yes and the file stay.
+        |world, _| world.vault.delete().unwrap(),
+        // Ben's own report, which mustn't go out with Ana's token.
+        |world, held| {
+            let ben = who("ben");
+            let to = Handover::Arrives(Some(&ben));
+            world.reports.hand_over(held, to).unwrap();
+            let session = Saved {
+                account: Some(ben.clone()),
+                ..saved("refresh-of-ben")
+            };
+            world.vault.save(&session).unwrap();
+            world.reports.say(held, &ben, true).unwrap();
+            world.write_as("ben", A, "crash");
+        },
+    ];
+    for (n, change) in changes.iter().enumerate() {
+        let world = world().await;
+        world.write(A, "crash");
+        world.account.access_token().await.unwrap();
+        let id = Uuid::parse(A).unwrap();
+        let other = async {
+            let held = world.lock.hold();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            change(&world, &held);
+            drop(held);
+        };
+        let ((), sent, seen) = tokio::join!(
+            biased;
+            other,
+            world.sender.send(&id),
+            testing::serve(&world.listener, &[])
+        );
+        assert!(matches!(sent, Err(Stop::Quiet)), "{n}");
+        assert!(seen.is_empty());
+        assert_eq!(world.has(A), n >= 2);
+    }
+}
+
+/// Else a no could come between the look and the request.
+#[tokio::test]
+async fn the_last_look_is_taken_in_the_hold() {
+    /// Notes at each look at the session whether the lock is held.
+    struct Watched(Memory, PathBuf, Arc<Mutex<Vec<bool>>>);
+    impl SessionStore for Watched {
+        fn load(&self) -> Result<Option<Saved>, SignInError> {
+            let lock = fs::File::options().write(true).open(&self.1).unwrap();
+            self.2.lock().unwrap().push(lock.try_lock().is_err());
+            self.0.load()
+        }
+        fn save(&self, session: &Saved) -> Result<(), SignInError> {
+            self.0.save(session)
+        }
+        fn delete(&self) -> Result<(), SignInError> {
+            self.0.delete()
+        }
+    }
+    let world = world().await;
+    world.write(A, "crash");
+    let token = world.account.access_token().await.unwrap();
+    let held = Arc::new(Mutex::new(Vec::new()));
+    let file = world._temp.path().join("account.lock");
+    let store = Box::new(Watched(world.vault.clone(), file, held.clone()));
+    let account = Account::new("http://localhost:5173", Provider::default(), store, |_| ());
+    let account = Arc::new(account.unwrap().with_lock(world.lock.clone()));
+    let api = format!("http://{}", world.listener.local_addr().unwrap());
+    let sender = Sender::new(&api, "public-key", account, world.reports.clone());
+    let (sender, id) = (Arc::new(sender.unwrap()), Uuid::parse(A).unwrap());
+    let begun = tokio::task::spawn_blocking(move || sender.begin(&id, &token));
+    assert!(matches!(begun.await.unwrap(), Ok(Some(_))));
+    assert_eq!(*held.lock().unwrap(), [true]);
+}
+
+/// So a no that comes after the hold comes after the request's start.
+#[tokio::test]
+async fn a_request_has_begun_when_the_hold_ends() {
+    let world = world().await;
+    world.write(A, "crash");
+    let token = world.account.access_token().await.unwrap();
+    let (sender, id) = (world.sender.clone(), Uuid::parse(A).unwrap());
+    let begun = tokio::task::spawn_blocking(move || sender.begin(&id, &token));
+    let begun = begun.await.unwrap();
+    assert!(matches!(begun, Ok(Some(_))));
+    // Nobody waits for the request yet, and it is at the portal's door.
+    let came = tokio::time::timeout(Duration::from_secs(5), world.listener.accept());
+    came.await.unwrap().unwrap();
+}
+
+/// Another hub could be taking a no or a sign-out just then.
+#[tokio::test]
+async fn without_the_lock_nothing_is_sent_or_cleared_up() {
+    let world = world().await;
+    world.write(A, "crash");
+    world.account.access_token().await.unwrap();
+    let file = world._temp.path().join("account.lock");
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    assert!(world.round(&[]).await.is_empty());
+    assert!(world.has(A));
+    fs::remove_dir(&file).unwrap();
+    let seen = world.round(&[&stored(A)]).await;
+    assert_eq!(sent_id(&seen[0]), A);
 }
 
 /// A game that is still open writes one more.

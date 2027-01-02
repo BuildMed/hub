@@ -1,7 +1,9 @@
 //! Sends the reports that wait, one at a time, to the portal.
 
 use std::collections::{HashMap, HashSet};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use reqwest::StatusCode;
@@ -10,6 +12,7 @@ use tokio::sync::Notify;
 use tokio::time::Instant;
 
 use super::{Report, Reports, Uuid, Verdict, WORDING, judge};
+use crate::net;
 use crate::portal_api::{Api, Reply};
 use crate::sign_in::{AccessToken, Account, AccountId, SignIn, SignInError};
 use crate::strict;
@@ -78,7 +81,7 @@ const CRASH_TRIES: u32 = 3;
 /// What the hub remembers while it is open. After a restart it begins anew.
 #[derive(Default)]
 struct Pace {
-    /// Nothing is sent before, after a failure.
+    /// Nothing is sent before, after a failure without a word about how long.
     not_before: Option<Instant>,
     /// How long the last failure made it wait.
     wait: Duration,
@@ -98,8 +101,6 @@ impl Pace {
             self.not_before = Some(now + self.wait);
             return;
         };
-        // The portal says itself how long, so the hub's own waits don't grow.
-        self.not_before = Some(now + FIRST_WAIT);
         self.asked.retain(|_, until| *until > now);
         self.asked.insert(who, now + time.min(LONGEST_ASKED));
     }
@@ -133,6 +134,9 @@ enum Stop {
     Quiet,
     BackOff(Option<(AccountId, Duration)>),
 }
+
+/// A request that has begun.
+type Begun = Pin<Box<dyn Future<Output = Result<Reply, net::Failure>> + Send>>;
 
 pub struct Sender<P> {
     account: Arc<Account<P>>,
@@ -268,6 +272,48 @@ impl<P: SignIn + 'static> Sender<P> {
         Ok(None)
     }
 
+    /// Takes the last look at everything that a report needs, and begins its
+    /// request, all in one hold. So a no or a sign-out, in any hub, is either
+    /// over before the look, and nothing is sent, or comes after the request
+    /// has begun. `None` if this file can't be sent.
+    fn begin(self: &Arc<Self>, id: &Uuid, token: &AccessToken) -> Result<Option<Begun>, Stop> {
+        let held = self.account.hold();
+        // Whoever this token is for must be signed in still, and be the one who
+        // said yes, and the ticket in the file the one that came with it. An
+        // account that isn't known is nobody's yes.
+        let now = self.account.who().ok().flatten();
+        let who = now.filter(|now| held.is_alone() && token.account() == Some(now));
+        let Some(report) = self.check(id, &who.ok_or(Stop::Quiet)?)? else {
+            return Ok(None);
+        };
+        #[derive(Serialize)]
+        struct Body {
+            wording: u32,
+            report: Report,
+        }
+        let body = serde_json::to_string(&Body {
+            wording: WORDING,
+            report,
+        })
+        .expect("a report serialises");
+        let (this, token) = (Arc::clone(self), token.clone());
+        let mut request: Begun = Box::pin(async move {
+            let request = this
+                .api
+                .request(PATH, Some(body), &token, TIMEOUT, MAX_REPLY);
+            request.await
+        });
+        // A future does nothing until it is polled. Whoever waits for this one
+        // polls it again, so nobody has to be woken for this first time.
+        let first = request
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
+        Ok(Some(match first {
+            Poll::Ready(reply) => Box::pin(std::future::ready(reply)),
+            Poll::Pending => request,
+        }))
+    }
+
     async fn send(self: &Arc<Self>, id: &Uuid) -> Result<(), Stop> {
         let session = self.account.session();
         let mut refused: Option<AccessToken> = None;
@@ -278,32 +324,12 @@ impl<P: SignIn + 'static> Sender<P> {
                 Err(SignInError::SignedOut) => return Err(Stop::Quiet),
                 Err(_) => return Err(Stop::BackOff(None)),
             };
-            // Whoever this token is for must be the one who said yes, and the
-            // ticket in the file the one that came with it. An account that
-            // isn't known is nobody's yes.
-            let Some(who) = token.account() else {
-                return Err(Stop::Quiet);
-            };
-            let (this, file, of) = (Arc::clone(self), id.clone(), who.clone());
-            let checked = tokio::task::spawn_blocking(move || this.check(&file, &of));
-            let Some(report) = checked.await.unwrap_or(Err(Stop::Quiet))? else {
+            let (this, file, with) = (Arc::clone(self), id.clone(), token.clone());
+            let begun = tokio::task::spawn_blocking(move || this.begin(&file, &with));
+            let Some(request) = begun.await.unwrap_or(Err(Stop::Quiet))? else {
                 return Ok(());
             };
-            #[derive(Serialize)]
-            struct Body {
-                wording: u32,
-                report: Report,
-            }
-            let body = serde_json::to_string(&Body {
-                wording: WORDING,
-                report,
-            })
-            .expect("a report serialises");
-            let reply = self
-                .api
-                .request(PATH, Some(body), &token, TIMEOUT, MAX_REPLY)
-                .await
-                .map_err(|_| Stop::BackOff(None))?;
+            let reply = request.await.map_err(|_| Stop::BackOff(None))?;
             return match fate(&reply, id) {
                 Fate::Delete => {
                     let (reports, file) = (Arc::clone(&self.reports), id.clone());
@@ -322,7 +348,7 @@ impl<P: SignIn + 'static> Sender<P> {
                     continue;
                 }
                 Fate::Renew => Err(Stop::BackOff(None)),
-                Fate::Wait(asked) => Err(Stop::BackOff(asked.map(|time| (who.clone(), time)))),
+                Fate::Wait(asked) => Err(Stop::BackOff(token.account().cloned().zip(asked))),
             };
         }
     }

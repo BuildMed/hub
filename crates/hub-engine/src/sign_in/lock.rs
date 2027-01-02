@@ -68,8 +68,9 @@ impl Held {
         }
     }
 
-    /// Whether another hub is surely kept out. A sign-out and a no go ahead
-    /// even if not, and what can wait doesn't.
+    /// Whether another hub is surely kept out. A sign-in, a sign-out and a no
+    /// go ahead even if not. A yes, a renewal, a report and the clearing up
+    /// don't.
     pub fn is_alone(&self) -> bool {
         self.alone
     }
