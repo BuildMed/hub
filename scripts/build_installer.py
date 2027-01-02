@@ -2,6 +2,11 @@
 """Builds the Windows installer without the build machine's folder names in what ships.
 
     python -I scripts/build_installer.py
+    python -I scripts/build_installer.py --release
+
+`--release` builds what players get: with the public addresses and IDs of `apps/hub/release-build.json`, which the hub
+can't download or sign in without, and only from a clean checkout that the build leaves as it was. It fails if one of
+them isn't in the executable.
 
 A plain `cargo tauri build` leaves absolute paths in the executables: every panic location in a dependency names
 Cargo's home folder, which is often inside the user's own. This passes rustc `--remap-path-prefix` for those folders.
@@ -21,6 +26,7 @@ Needs 7-Zip (`7z`), a developer tool, to unpack the setup executable and check w
 import contextlib
 import functools
 import getpass
+import json
 import os
 import platform
 import re
@@ -39,6 +45,20 @@ SETUP = "BuildMed Hub_*-setup.exe"
 
 # Set for the build this script starts; `--before-bundle` refuses without it.
 STARTED = "BUILDMED_HUB_INSTALLER_BUILD"
+
+# What a release is built with. All of it is public, and every player's copy holds it.
+RELEASE = "apps/hub/release-build.json"
+RELEASE_VALUES = {
+    "BUILDMED_HUB_WORKER_URL": r"https://[a-z0-9.-]+",
+    "BUILDMED_HUB_ACCOUNT_URL": r"https://[a-z0-9.-]+",
+    "BUILDMED_HUB_SUPABASE_URL": r"https://[a-z0-9.-]+",
+    # Never a secret key, which starts otherwise.
+    "BUILDMED_HUB_SUPABASE_PUBLISHABLE_KEY": r"sb_publishable_[A-Za-z0-9_-]+",
+    "BUILDMED_HUB_OAUTH_CLIENT_ID": r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",
+}
+
+# Variables that change what Tauri, Cargo or a build script makes.
+CHANGES_A_BUILD = ("BUILDMED_HUB_", "CARGO_PROFILE_", "CARGO_TARGET_", "TAURI_", "TRUNK_BUILD_")
 
 # The texts the search reads the bytes as, with error handlers that keep every byte countable.
 VIEWS = (
@@ -402,7 +422,48 @@ def outputs() -> tuple[list[Path], list[Path], list[Path]]:
     )
 
 
-def build() -> int:
+def release_values() -> dict[str, str]:
+    """The build-time values of a release. Each must be there and have its own form, so none can be left out or
+    swapped for a secret."""
+    values = json.loads((ROOT / RELEASE).read_text(encoding="utf-8"))
+    wrong = {name for name, form in RELEASE_VALUES.items() if not re.fullmatch(form, str(values.get(name)))}
+    wrong |= values.keys() - RELEASE_VALUES.keys()
+    for name in sorted(wrong):
+        # Never the value: it may be a secret that was put there by mistake.
+        print(f"build_installer: {RELEASE}: {name} is missing, unknown or not of its kind", file=sys.stderr)
+    return {} if wrong else values
+
+
+def release_ready() -> bool:
+    """Whether what is built is exactly a commit, with nothing set beside it that changes the build."""
+    ours = sorted(name for name in os.environ if name.upper().startswith(CHANGES_A_BUILD))
+    if ours:
+        print(f"build_installer: unset {', '.join(ours)} first: a release is built from its commit alone", file=sys.stderr)
+        return False
+    return unchanged()
+
+
+def unchanged() -> bool:
+    """Whether the checkout is still exactly the commit."""
+    status = subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=all"], cwd=ROOT, check=True, capture_output=True, text=True
+    )
+    if status.stdout.strip():
+        print("build_installer: a release is built from a commit, and this checkout has changes", file=sys.stderr)
+        return False
+    return True
+
+
+def holds(hub: Path, values: dict[str, str]) -> bool:
+    """Whether the hub was really built with `values`."""
+    data = hub.read_bytes()
+    missing = [name for name, value in values.items() if value.encode() not in data]
+    for name in missing:
+        print(f"build_installer: the hub was built without {name}", file=sys.stderr)
+    return not missing
+
+
+def build(release: bool = False) -> int:
     for name in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR", "CARGO_BUILD_TARGET"):
         if os.environ.get(name):
             print(f"build_installer: unset {name} first", file=sys.stderr)
@@ -411,18 +472,39 @@ def build() -> int:
     if not tool:
         print("build_installer: 7-Zip (7z) is needed to check the setup executable", file=sys.stderr)
         return 2
+    values = {}
+    if release:
+        if not release_ready():
+            return 2
+        values = release_values()
+        if not values:
+            return 2
+        # Trunk brings a lock file up to date before it builds, even with `--locked`. This one only looks.
+        look = ["cargo", "metadata", "--locked", "--format-version", "1"]
+        if subprocess.run(look, cwd=ROOT, stdout=subprocess.DEVNULL).returncode != 0:
+            print("build_installer: Cargo.lock isn't up to date, so the commit can't be built as it is", file=sys.stderr)
+            return 2
     for files in outputs():
         for path in files:
             path.unlink()
     folders = build_folders()
     flags = [f"--remap-path-prefix={path}={name}" for path, name in folders]
-    env = os.environ | {"CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags), STARTED: "1"}
+    env = os.environ | values | {"CARGO_ENCODED_RUSTFLAGS": "\x1f".join(flags), STARTED: "1"}
     # From apps/hub: at the repo root, the Tauri CLI takes worker/package.json as the frontend.
-    if subprocess.run(["cargo", "tauri", "build"], cwd=ROOT / "apps/hub", env=env).returncode != 0:
+    command = ["cargo", "tauri", "build"]
+    if release:
+        # What is built is what the lock file says, in the UI as well.
+        command += ["--", "--locked"]
+        env["TRUNK_BUILD_LOCKED"] = "true"
+    if subprocess.run(command, cwd=ROOT / "apps/hub", env=env).returncode != 0:
+        return 1
+    if release and not unchanged():
         return 1
     built = outputs()
     if not all(len(files) == 1 for files in built):
         print("build_installer: expected one hub, one hub-anchor.exe and one setup under target", file=sys.stderr)
+        return 1
+    if not holds(built[0][0], values):
         return 1
     files = [path for group in built for path in group]
     paths = {what: path for path, what in folders}
@@ -432,8 +514,8 @@ def build() -> int:
 def main(args: list[str]) -> int:
     if args == ["--before-bundle"]:
         return before_bundle()
-    if not args:
-        return build()
+    if args in ([], ["--release"]):
+        return build(release=bool(args))
     print(__doc__, file=sys.stderr)
     return 2
 

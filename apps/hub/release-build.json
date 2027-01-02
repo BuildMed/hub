@@ -1,0 +1,7 @@
+{
+  "BUILDMED_HUB_WORKER_URL": "https://dl.buildmed.org",
+  "BUILDMED_HUB_ACCOUNT_URL": "https://account.buildmed.org",
+  "BUILDMED_HUB_SUPABASE_URL": "https://vcgakmyfvgjwnrcnkkhu.supabase.co",
+  "BUILDMED_HUB_SUPABASE_PUBLISHABLE_KEY": "sb_publishable_wKvxCgNF26lrZJ1cmBvyTA_1jqMjtXY",
+  "BUILDMED_HUB_OAUTH_CLIENT_ID": "7ecab2d0-e54d-4d88-a34e-f0a95d7614b4"
+}

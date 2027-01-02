@@ -597,3 +597,4 @@ Decisions the owner, Duresa Kadi, has made for the hub. Newest last. Record new 
 | Order | **The Hub Test App proves each step before MedSim uses it** (captain). |
 | Windows certificate | **Not yet.** |
 | Reviews | **While Codex Hub is out of usage, a fresh, read-only Claude Opus 5.6 reviews each PR** (owner). This waives the different-model-family rule for that time, and Gemini isn't used instead. The effort and the merge bar don't change, and each review record says Codex was out. |
+| Installers for players | **Built by a workflow run by hand on `main`,** on GitHub's Windows machines as decided on 2026-12-19, with the public addresses and IDs in `apps/hub/release-build.json`. It signs and publishes nothing. GitHub attests the commit, as for the key tool. Each build needs the captain's word, because a public repository's artifacts can be downloaded by anyone signed in to GitHub (`docs/releasing.md`, #25). |

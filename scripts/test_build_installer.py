@@ -6,6 +6,7 @@
 
 import contextlib
 import io
+import json
 import os
 import random
 import subprocess
@@ -19,6 +20,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_installer as b
 
+REPO = b.ROOT
 FOLDER = "D:\\Quvbert Zyxnor\\cargo"
 FOLDERS = {"cargo": Path(FOLDER)}
 NAMES = {"quvb": "the user name", "zyxnor-pc": "the computer name"}
@@ -312,13 +314,14 @@ class Bundling(unittest.TestCase):
         self.hub = self.write("target/release/BuildMed Hub.exe")
         self.write("licenses/THIRD-PARTY-NOTICES.txt", b"checked")
         self.calls = []
+        self.stale = 0
         self.packed = {"BuildMed Hub.exe": b"", "hub-anchor.exe": b"", "uninstall.exe": b""}
         self.packed["THIRD-PARTY-NOTICES.txt"] = b"checked"
         for notice in (b.ROOT / "licenses/extra").glob("nsis*.txt"):
             self.write("licenses/extra/" + notice.name).write_bytes(notice.read_bytes())
         for plugin in ("NSISdl", "StartMenu", "System", "nsDialogs", "nsis_tauri_utils"):
             self.packed[f"$PLUGINSDIR/{plugin}.dll"] = b""
-        clean = {k: v for k, v in os.environ.items() if not k.startswith(("CARGO_", "RUSTFLAGS", b.STARTED))}
+        clean = {k: v for k, v in os.environ.items() if not k.startswith(("CARGO_", "RUSTFLAGS", *b.CHANGES_A_BUILD))}
         for patch in (
             mock.patch.object(b, "ROOT", self.root),
             mock.patch.object(b, "build_folders", lambda: [(Path(FOLDER), "cargo")]),
@@ -339,10 +342,17 @@ class Bundling(unittest.TestCase):
     def unpacked(self) -> list[Path]:
         return [self.write(f"unpacked/{name}", data) for name, data in self.packed.items()]
 
-    def build(self, *outputs: tuple[str, bytes]) -> int:
+    def build(self, *outputs: tuple[str, bytes], args: tuple[str, ...] = (), changes: str = "",
+              changed: str = "") -> int:
         """Runs the script with a stand-in for Cargo that writes `outputs`, then runs the hook as Tauri would."""
 
-        def cargo(args, cwd, env):
+        def cargo(args, cwd, env=None, **_):
+            if args[0] == "git":
+                # `changes` are there before the build, and `changed` is what it leaves.
+                return subprocess.CompletedProcess(args, 0, changed if self.calls else changes)
+            if args[1] == "metadata":
+                return subprocess.CompletedProcess(args, self.stale)
+            self.env = env
             self.calls.append(args)
             for name, data in outputs:
                 self.write(name, data)
@@ -350,7 +360,7 @@ class Bundling(unittest.TestCase):
                 return subprocess.CompletedProcess(args, b.main(["--before-bundle"]))
 
         with mock.patch.object(b.subprocess, "run", cargo):
-            return b.main([])
+            return b.main(list(args))
 
     REST = (
         ("target/x86_64-pc-windows-msvc/release/hub-anchor.exe", b""),
@@ -403,6 +413,71 @@ class Bundling(unittest.TestCase):
             with mock.patch.dict(os.environ, {name: "x"}):
                 self.assertEqual(self.build(), 2)
         self.assertEqual(self.calls, [])
+
+    def release(self, hub: bytes, **options) -> int:
+        """A release build that leaves `hub` as the executable."""
+        if not (self.root / b.RELEASE).exists():
+            self.settings({})
+        return self.build(("target/release/BuildMed Hub.exe", hub), *self.REST, args=("--release",), **options)
+
+    def settings(self, change: dict[str, str | None]) -> dict[str, str]:
+        """Writes the real release values with `change` made to them; None leaves one out."""
+        real = json.loads((REPO / b.RELEASE).read_text(encoding="utf-8"))
+        values = {name: value for name, value in (real | change).items() if value is not None}
+        path = self.root / b.RELEASE
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(values), encoding="utf-8")
+        return values
+
+    def test_a_release_is_built_with_its_values(self):
+        values = self.settings({})
+        whole = "\n".join(values.values()).encode()
+        self.assertEqual(self.release(whole), 0)
+        self.assertEqual({name: self.env[name] for name in values}, values)
+        # An ordinary build gets none of them, and needs none.
+        self.assertEqual(self.build(("target/release/BuildMed Hub.exe", b""), *self.REST), 0)
+        self.assertFalse(values.keys() & self.env.keys())
+        for name, value in values.items():
+            self.assertEqual(self.release(whole.replace(value.encode(), b"")), 1, name)
+
+    def test_a_release_with_a_value_missing_or_of_another_kind_isnt_built(self):
+        for name in b.RELEASE_VALUES:
+            for value in (None, "", "http://example.org", "sb_" + "secret_abc"):
+                self.settings({name: value})
+                with self.subTest(name=name, value=value):
+                    self.assertIn(name, self.refused())
+        self.settings({"BUILDMED_HUB_SENTRY_DSN": "https://example.org"})
+        self.assertIn("BUILDMED_HUB_SENTRY_DSN", self.refused())
+        self.assertEqual(self.calls, [])
+
+    def refused(self) -> str:
+        """What a refused release says: the setting's name, and never its value."""
+        said = io.StringIO()
+        with contextlib.redirect_stderr(said):
+            self.assertEqual(self.release(b""), 2)
+        self.assertNotIn("secret_abc", said.getvalue())
+        self.assertNotIn("example.org", said.getvalue())
+        return said.getvalue()
+
+    def test_a_release_is_exactly_a_commit(self):
+        self.assertEqual(self.release(b"", changes=" M Cargo.lock\n"), 2)
+        for name in ("BUILDMED_HUB_WORKER_URL", "TAURI_CONFIG", "CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS", "TRUNK_BUILD_LOCKED"):
+            with mock.patch.dict(os.environ, {name: "x"}):
+                self.assertEqual(self.release(b""), 2, name)
+        self.assertEqual(self.calls, [])
+
+    def test_a_release_with_a_stale_lock_file_isnt_built(self):
+        self.stale = 101
+        self.assertEqual(self.release(b""), 2)
+        self.assertEqual(self.calls, [])
+
+    def test_a_release_build_changes_nothing_in_the_checkout(self):
+        whole = "\n".join(self.settings({}).values()).encode()
+        self.assertEqual(self.release(whole), 0)
+        self.assertEqual(self.calls[-1], ["cargo", "tauri", "build", "--", "--locked"])
+        self.assertEqual(self.env["TRUNK_BUILD_LOCKED"], "true")
+        self.calls.clear()
+        self.assertEqual(self.release(whole, changed=" M Cargo.lock\n"), 1)
 
 
 if __name__ == "__main__":
