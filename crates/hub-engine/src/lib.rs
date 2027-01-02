@@ -33,6 +33,8 @@ mod portal_api;
 pub mod record;
 #[cfg(any(unix, windows))]
 pub mod repair;
+#[cfg(any(unix, windows))]
+pub mod reports;
 #[cfg(not(target_family = "wasm"))]
 pub mod sign_in;
 mod strict;

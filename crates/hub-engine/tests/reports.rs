@@ -1,0 +1,274 @@
+//! The reports folder on a real disk (`hub_engine::reports`).
+
+mod common;
+
+use std::fs;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
+
+use common::temp::TempDir;
+use hub_engine::reports::{Contents, MAX_REPORT, Outbox, Uuid};
+
+const A: &str = "0f8fad5b-d9cb-469f-a165-70867728950e";
+const B: &str = "7c9e6679-7425-40de-944b-e07fc1f90ae7";
+
+struct World {
+    _temp: TempDir,
+    outbox: Outbox,
+    /// Where the reports go, whether it exists or not.
+    folder: PathBuf,
+}
+
+fn world() -> World {
+    let temp = TempDir::new("reports");
+    let base = fs::canonicalize(temp.path()).unwrap();
+    World {
+        outbox: Outbox::new(&base),
+        folder: base.join("BuildMed/MedSim/development/reports"),
+        _temp: temp,
+    }
+}
+
+fn id(text: &str) -> Uuid {
+    Uuid::parse(text).unwrap()
+}
+
+impl World {
+    fn write(&self, name: &str, text: &str) {
+        fs::write(self.folder.join(name), text).unwrap();
+    }
+
+    fn names(&self) -> Vec<String> {
+        let entries = fs::read_dir(&self.folder).unwrap();
+        let mut names: Vec<_> = entries
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn age(&self, name: &str, days: u64) {
+        let at = SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60);
+        let file = fs::File::options()
+            .write(true)
+            .open(self.folder.join(name))
+            .unwrap();
+        file.set_modified(at).unwrap();
+    }
+}
+
+#[test]
+fn the_folder_comes_with_the_ticket_and_holds_nothing_else() {
+    let world = world();
+    // Nothing is made by looking or by clearing up.
+    assert!(world.outbox.waiting().unwrap().is_empty());
+    assert!(world.outbox.read(&id(A)).unwrap().is_none());
+    world.outbox.delete(&id(A)).unwrap();
+    world.outbox.clear().unwrap();
+    assert!(!world.folder.exists());
+
+    world.outbox.give(&id(A)).unwrap();
+    assert_eq!(world.names(), ["ticket.json"]);
+    let ticket = world.folder.join("ticket.json");
+    assert_eq!(
+        fs::read_to_string(&ticket).unwrap(),
+        format!("{{\"schema\": 1, \"ticket\": \"{A}\"}}")
+    );
+}
+
+#[test]
+fn a_ticket_is_written_only_when_it_changes() {
+    let world = world();
+    world.outbox.give(&id(A)).unwrap();
+    world.age("ticket.json", 3);
+    let written = || {
+        let ticket = fs::metadata(world.folder.join("ticket.json")).unwrap();
+        ticket.modified().unwrap()
+    };
+    let before = written();
+    world.outbox.give(&id(A)).unwrap();
+    assert_eq!(written(), before);
+
+    // Another one, a damaged one, one with more behind it, and what a hub
+    // left that was ended while it wrote.
+    for held in [
+        format!("{{\"schema\": 1, \"ticket\": \"{B}\"}}"),
+        String::new(),
+        format!("{{\"schema\": 1, \"ticket\": \"{A}\"}} "),
+    ] {
+        world.write("ticket.json", &held);
+        world.write("ticket.part", "half");
+        world.outbox.give(&id(A)).unwrap();
+        assert_eq!(world.names(), ["ticket.json"]);
+        let now = fs::read_to_string(world.folder.join("ticket.json")).unwrap();
+        assert_eq!(now, format!("{{\"schema\": 1, \"ticket\": \"{A}\"}}"));
+    }
+}
+
+#[test]
+fn only_finished_reports_are_waiting() {
+    let world = world();
+    world.outbox.give(&id(A)).unwrap();
+    for name in [
+        format!("{A}.json"),
+        format!("{B}.part"),
+        format!("{B}.checkpoint"),
+        format!("{}.json", B.to_uppercase()),
+        format!("{B}.json.txt"),
+        "notes.json".into(),
+    ] {
+        world.write(&name, "{}");
+    }
+    fs::create_dir(
+        world
+            .folder
+            .join("11111111-7425-40de-944b-e07fc1f90ae7.json"),
+    )
+    .unwrap();
+    assert_eq!(world.outbox.waiting().unwrap(), [id(A)]);
+}
+
+#[test]
+fn a_report_is_read_up_to_its_limit_and_then_deleted() {
+    let world = world();
+    world.outbox.give(&id(A)).unwrap();
+    let full = "x".repeat(MAX_REPORT);
+    world.write(&format!("{A}.json"), &full);
+    assert_eq!(
+        world.outbox.read(&id(A)).unwrap(),
+        Some(Contents::Bytes(full.clone().into_bytes()))
+    );
+    world.write(&format!("{A}.json"), &(full + "x"));
+    assert_eq!(world.outbox.read(&id(A)).unwrap(), Some(Contents::TooLong));
+    world.outbox.delete(&id(A)).unwrap();
+    // MedSim may have been first.
+    world.outbox.delete(&id(A)).unwrap();
+    assert_eq!(world.outbox.read(&id(A)).unwrap(), None);
+    assert_eq!(world.names(), ["ticket.json"]);
+}
+
+#[test]
+fn what_waited_for_over_30_days_is_too_old() {
+    let world = world();
+    world.outbox.give(&id(A)).unwrap();
+    let (report, part) = (format!("{A}.json"), format!("{B}.part"));
+    for name in [&report, &part] {
+        world.write(name, "{}");
+        world.age(name, 29);
+    }
+    assert_eq!(world.outbox.waiting().unwrap(), [id(A)]);
+    let fresh = Some(Contents::Bytes(b"{}".to_vec()));
+    assert_eq!(world.outbox.read(&id(A)).unwrap(), fresh);
+    assert!(world.folder.join(&part).exists());
+
+    world.age(&report, 31);
+    world.age(&part, 31);
+    assert_eq!(world.outbox.waiting().unwrap(), [id(A)]);
+    assert_eq!(world.outbox.read(&id(A)).unwrap(), Some(Contents::TooOld));
+    assert!(!world.folder.join(&part).exists());
+}
+
+#[test]
+fn clearing_takes_the_ticket_and_all_that_waits_but_no_strange_file() {
+    let world = world();
+    world.outbox.give(&id(A)).unwrap();
+    for name in [
+        format!("{A}.json"),
+        format!("{A}.part"),
+        format!("{A}.checkpoint"),
+        format!("{B}.checkpoint"),
+        "ticket.part".into(),
+        "notes.txt".into(),
+    ] {
+        world.write(&name, "{}");
+    }
+    // B's run still goes on.
+    let running = world.folder.join(format!("{B}.checkpoint"));
+    let held = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&running)
+        .unwrap();
+    held.try_lock().unwrap();
+    world.outbox.clear().unwrap();
+    assert_eq!(
+        world.names(),
+        [format!("{B}.checkpoint"), "notes.txt".into()]
+    );
+
+    drop(held);
+    world.outbox.clear().unwrap();
+    assert_eq!(world.names(), ["notes.txt"]);
+}
+
+/// A link could have the hub read or delete something else.
+#[cfg(unix)]
+#[test]
+fn links_are_never_followed() {
+    use std::os::unix::fs::symlink;
+
+    let world = world();
+    world.outbox.give(&id(A)).unwrap();
+    let outside = world.folder.join("../secret.json");
+    fs::write(&outside, "secret").unwrap();
+    symlink(&outside, world.folder.join(format!("{A}.json"))).unwrap();
+    assert!(world.outbox.waiting().unwrap().is_empty());
+    assert!(world.outbox.read(&id(A)).is_err());
+    assert!(world.outbox.delete(&id(A)).is_err());
+
+    // The ticket itself: replaced, and its target left alone.
+    fs::remove_file(world.folder.join("ticket.json")).unwrap();
+    symlink(&outside, world.folder.join("ticket.json")).unwrap();
+    world.outbox.give(&id(B)).unwrap();
+    assert!(!world.folder.join("ticket.json").is_symlink());
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "secret");
+
+    // And the folder.
+    let real = world.folder.with_file_name("elsewhere");
+    fs::rename(&world.folder, &real).unwrap();
+    symlink(&real, &world.folder).unwrap();
+    assert!(world.outbox.waiting().is_err());
+    assert!(world.outbox.give(&id(A)).is_err());
+    assert!(world.outbox.clear().is_err());
+    assert!(real.join("ticket.json").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn a_folder_behind_a_junction_is_refused() {
+    let world = world();
+    world.outbox.give(&id(A)).unwrap();
+    let real = world.folder.with_file_name("elsewhere");
+    fs::rename(&world.folder, &real).unwrap();
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(
+            world
+                .folder
+                .to_str()
+                .unwrap()
+                .trim_start_matches(r"\\?\")
+                .replace('/', r"\"),
+        )
+        .arg(
+            real.to_str()
+                .unwrap()
+                .trim_start_matches(r"\\?\")
+                .replace('/', r"\"),
+        )
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    assert!(world.outbox.waiting().is_err());
+    assert!(world.outbox.give(&id(B)).is_err());
+    assert!(world.outbox.clear().is_err());
+    let kept = fs::read_to_string(real.join("ticket.json")).unwrap();
+    assert!(kept.contains(A));
+    fs::remove_dir(&world.folder).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
+fn this_users_folder_is_asked_of_windows() {
+    assert!(Outbox::of_this_user().is_some());
+}
