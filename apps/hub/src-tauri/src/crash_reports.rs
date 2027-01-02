@@ -115,9 +115,11 @@ pub fn allow(yes: bool) {
 }
 
 fn change(consent: &AtomicU64, yes: bool) {
-    let _ = consent.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-        (is_yes(n) != yes).then_some(n + 1)
-    });
+    let now = consent.load(Ordering::SeqCst);
+    if is_yes(now) != yes {
+        // Somebody else's change in between is as new as this one.
+        let _ = consent.compare_exchange(now, now + 1, Ordering::SeqCst, Ordering::SeqCst);
+    }
 }
 
 fn is_yes(consent: u64) -> bool {
