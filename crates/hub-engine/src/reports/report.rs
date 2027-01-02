@@ -407,8 +407,11 @@ text!(
     Version,
     is_version
 );
-text!(Commit, |text| text.len() == 40
-    && all(text, 40, |b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+text!(
+    /// Of MedSim's source.
+    Commit,
+    is_commit
+);
 text!(
     /// `YYYY-MM-DDTHH:MM:SSZ`.
     Time,
@@ -417,7 +420,7 @@ text!(
 text!(
     /// One to five numbers with dots between them.
     Dotted,
-    |text| text.len() <= 32 && text.split('.').count() <= 5 && text.split('.').all(|n| digits(n, 10))
+    is_dotted
 );
 text!(
     /// The name that a graphics card or a processor gives itself. No path, web
@@ -446,6 +449,15 @@ fn digits(text: &str, max: usize) -> bool {
 
 fn is_version(text: &str) -> bool {
     text.split('.').count() == 3 && text.split('.').all(|n| digits(n, 5))
+}
+
+fn is_commit(text: &str) -> bool {
+    text.len() == 40 && all(text, 40, |b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn is_dotted(text: &str) -> bool {
+    let mut groups = text.split('.');
+    text.len() <= 32 && groups.clone().count() <= 5 && groups.all(|n| digits(n, 10))
 }
 
 fn is_time(text: &str) -> bool {
